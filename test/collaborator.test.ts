@@ -290,9 +290,14 @@ function retireHost() {
       }
       return { code: 0, stdout: '{}', stderr: '' };
     },
-    run: async () => ({ code: 0, stdout: '', stderr: '' }),
+    async run(argv) {
+      events.push(`peer run ${argv[0] === 'sh' ? `sh ${argv.at(-1)}` : argv.join(' ')}`);
+      // The .env edit prints only the provider line it left.
+      return { code: 0, stdout: argv[0] === 'sh' ? 'NIBFIN_PROVIDER=scripted\n' : '', stderr: '' };
+    },
     stat: async () => undefined,
-    list: async () => [],
+    // runner add leaves the slot directory claude-1 until runner remove.
+    list: async (d) => (local && d.endsWith('/runners') ? ['claude-1'] : []),
     readPublic: async () => '',
     units: async () => [],
     github,
@@ -361,4 +366,30 @@ test('a retirement that leaves a registration fails the last collaborator scenar
 test('no retirement when no collaborator phase started', async () => {
   // The fake host has no collaborator and no GitHub: touching either would throw.
   deepEqual(await retire({ ...fakeHostContext, github: { ...fakeHostContext.github } } as unknown as RunContext), []);
+});
+
+test("the collaborator's new slot is put on the scripted provider through the peer user, then restarted (R8.27)", async () => {
+  const { host, events } = retireHost();
+  const r = await runCollaborator(['R5.57'], host);
+  const add = events.indexOf('peer gh nibfin runner add claude --count 1 --yes');
+  const set = events.indexOf('peer run sh /home/e2epeer/.local/share/nibfin/runners/claude-1/.env');
+  const restart = events.indexOf('peer run systemctl --user restart nibfin-runner-claude-1.service');
+  equal(add >= 0 && add < set && set < restart, true, events.join('\n'));
+  equal(/run state/.test(r.scenarios[0]?.reason ?? ''), false, r.scenarios[0]?.reason);
+
+  const wrong = retireHost();
+  const peer = {
+    ...wrong.host.peer(),
+    run: async (argv: string[]) => ({
+      code: 0,
+      stdout: argv[0] === 'sh' ? 'NIBFIN_PROVIDER=claude\n' : '',
+      stderr: '',
+    }),
+  };
+  const failed = await runCollaborator(['R5.57'], { ...wrong.host, peer: () => peer });
+  equal(failed.scenarios[0]?.status, 'failed');
+  match(
+    failed.scenarios[0]?.reason ?? '',
+    /run state: the collaborator's Runner claude-1's \.env has NIBFIN_PROVIDER=claude, expected scripted \(Proposal R8\.27\)/,
+  );
 });

@@ -84,7 +84,8 @@ export const scenarios: Scenario[] = [
   dashboardViews,
   dashboardOperations,
   dashboardUpdates,
-  // After dashboard-views, so its paused fixtures do not change that scenario's counts; with the Runners dashboard-operations restored.
+  // After dashboard-views, so its paused fixtures do not change that scenario's counts; with the Runners
+  // dashboard-operations restored: the provisioned number online, all on the scripted provider (R8.27).
   dashboardResolution,
   dashboardLoginRelay,
   runnerAddLogin,
