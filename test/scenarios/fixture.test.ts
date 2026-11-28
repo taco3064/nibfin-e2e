@@ -146,7 +146,8 @@ test('a busy or offline Runner that becomes online and idle within the quiesce d
       },
     };
     await prepareFixture(kit, EXEC, { files: [{ path: 'a.txt', content: 'a\n' }] });
-    equal(runnerReads(h), 4, JSON.stringify(state));
+    // Four reads while waiting, then one for the provider check (R8.27).
+    equal(runnerReads(h), 5, JSON.stringify(state));
     ok(h.fake.writes.length > 0);
     ok(
       h.logs.some((l) => /waiting for the Runners: .*claude-2 \(registration myhost-1a2b3c4d-claude-2\)/.test(l)),

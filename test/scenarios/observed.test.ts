@@ -1,5 +1,5 @@
 import { deepEqual, equal, match, ok } from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -58,6 +58,10 @@ interface SimOptions {
   /** Mounts of every Job container (by container id), replacing the login volume mount. */
   mounts?: (id: string) => unknown[];
   volumeInspect?: { code: number; stdout?: string; stderr?: string };
+  /** A run with real AI (R8.27): the step switches the Runners to Claude for its Jobs. */
+  realAi?: boolean;
+  /** Restarts from this one on (1-based) fail. */
+  failRestartFrom?: number;
 }
 
 /** Simulates Nibfin around runObservedJob: three stage containers, a branch, a PR and a review comment. */
@@ -68,8 +72,11 @@ async function simulate(probe = PROBE, opts: SimOptions = {}) {
     theme: 'dark',
   };
   let files = BEFORE;
+  let restarts = 0;
   const h = setup({
     respond: (argv, o) => {
+      if (argv[0] === 'systemctl' && argv[2] === 'restart')
+        return ++restarts >= (opts.failRestartFrom ?? Infinity) ? { code: 1, stderr: 'Unit not found' } : {};
       const script = argv.at(-1) ?? '';
       if (script.startsWith('umask')) return ((settings = JSON.parse(o.input ?? '{}')), {});
       if (script.startsWith('stat')) return { stdout: `0 755\n0 600\n${JSON.stringify(settings)}` };
@@ -128,9 +135,10 @@ async function simulate(probe = PROBE, opts: SimOptions = {}) {
   );
   h.kit.workDir = mkdtempSync(join(tmpdir(), 'e2e-observed-'));
   const repo = h.repo(EXEC);
-  const done = runObservedJob(h.kit);
+  const done = runObservedJob(h.kit, { realAi: opts.realAi });
 
   await until(() => repo.issues.length > 0 && h.events.open > 0);
+  const providerAtOpen = readFileSync(join(h.dataHome, 'nibfin', 'runners', 'claude-1', '.env'), 'utf8');
   const issue = repo.issues[0] as (typeof repo.issues)[number];
   equal(settings.enableAllProjectMcpServers, undefined);
   h.events.emit('{"ID":"c1","Status":"start"}');
@@ -158,7 +166,7 @@ async function simulate(probe = PROBE, opts: SimOptions = {}) {
   h.events.emit('{"ID":"c2","Status":"died"}');
   h.events.emit('{"ID":"c3","Status":"start"}');
   h.events.emit('{"ID":"c3","Status":"died"}');
-  return { h, out: await done, issue };
+  return { h, out: await done, issue, providerAtOpen };
 }
 
 function ctxWith(facts: ObservedFacts): RunContext {
@@ -304,4 +312,26 @@ test('only a Nibfin comment saying an approving review is missing counts', () =>
     ]),
     'Merge is blocked: waiting for 1 approving review ([secret value removed by nibfin-e2e]).',
   );
+});
+
+test('observed-job runs on the scripted provider; with real AI it switches every slot to Claude for its Jobs and back after', async () => {
+  const scripted = await simulate();
+  match(scripted.providerAtOpen, /^NIBFIN_PROVIDER=scripted$/m);
+  equal(
+    scripted.h.calls.some((c) => c.argv[0] === 'systemctl'),
+    false,
+  );
+
+  const real = await simulate(PROBE, { realAi: true });
+  equal(real.out.status, 'passed', real.out.reason);
+  match(real.providerAtOpen, /^NIBFIN_PROVIDER=claude$/m);
+  for (const slot of ['claude-1', 'claude-2'])
+    match(readFileSync(join(real.h.dataHome, 'nibfin', 'runners', slot, '.env'), 'utf8'), /^NIBFIN_PROVIDER=scripted$/m);
+  equal(real.h.calls.filter((c) => c.argv[0] === 'systemctl' && c.argv[2] === 'restart').length, 4);
+});
+
+test('observed-job with real AI fails when the Runners cannot be put back on scripted', async () => {
+  const { out } = await simulate(PROBE, { realAi: true, failRestartFrom: 3 });
+  equal(out.status, 'failed');
+  match(out.reason, /^putting the Runners back on scripted failed: restarting nibfin-runner-claude-1\.service exited 1: Unit not found$/);
 });

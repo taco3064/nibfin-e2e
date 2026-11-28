@@ -1,6 +1,11 @@
+import { untilAborted } from '../../src/abort.ts';
 import type { Env, ExecResult } from '../../src/host/exec.ts';
 import type { GitHub } from '../../src/host/github.ts';
 import { userRuntimeDir } from '../../src/host/hoststate.ts';
+import type { Platform, RunContext } from '../../src/types.ts';
+import { runnerCount } from './github.ts';
+import { readMachine, shQuote, vmExec } from './vm.ts';
+import { DEADLINE, remoteWait } from './waits.ts';
 
 /**
  * The Runner slot (`claude-<n>`, its directory and service name) of a registration.
@@ -88,4 +93,118 @@ export function idleProblem(runners: LocalRunner[]): string | undefined {
   const bad = runners.filter((r) => r.status !== 'online' || r.busy);
   if (!bad.length) return undefined;
   return `Runners not online and idle: ${bad.map((r) => `${r.slot} (registration ${r.name}) is ${r.status}${r.busy ? ' and busy' : ''}`).join('; ')}`;
+}
+
+/**
+ * What the Runner helpers below need from the host: a Kit has all of it, and so does a
+ * scenario's RunContext through `runnerHostOf`. `exec` runs a command without any secret.
+ */
+export interface RunnerHost {
+  exec: (argv: string[], options?: { env?: Record<string, string> }) => Promise<ExecResult>;
+  env: Env;
+  github: GitHub;
+  sandbox: { execution: string };
+  platform: Platform;
+  facts(stepId: string): Record<string, unknown> | undefined;
+  log(message: string): void;
+  now(): number;
+  /** Rejects with the abort reason once `signal` aborts. */
+  sleep(ms: number): Promise<void>;
+  signal: AbortSignal;
+}
+
+/** A scenario's RunContext as a RunnerHost; the environment is the host's without any secret. */
+export function runnerHostOf(ctx: RunContext): RunnerHost {
+  return {
+    exec: (argv, options) => ctx.exec(argv, options),
+    env: ctx.browserEnv(),
+    github: ctx.github,
+    sandbox: ctx.sandbox,
+    platform: ctx.target.platform,
+    facts: ctx.facts,
+    log: ctx.log,
+    now: () => Date.now(),
+    sleep: (ms) => untilAborted(new Promise((r) => setTimeout(r, ms)), ctx.signal),
+    signal: ctx.signal,
+  };
+}
+
+/**
+ * Re-reads the execution sandbox's Runners every 10 s until they are online and idle
+ * (all `count` the `nibfin` step added, or only `slots` when given), within the quiesce
+ * deadline: a Runner stays busy through a Job's post steps after its container ended,
+ * and while a Job starts. A wrong set of registrations or a failed read fails at once; the
+ * timeout names every Runner still busy or offline and the time waited.
+ */
+export async function waitForIdleRunners(
+  host: RunnerHost,
+  count: number = runnerCount(host.facts),
+  slots?: string[],
+): Promise<void> {
+  const execution = host.sandbox.execution;
+  const start = host.now();
+  const mine = (rs: LocalRunner[]) => (slots ? rs.filter((r) => slots.includes(r.slot)) : rs);
+  const what = slots ? `Runners ${slots.join(', ')}` : `all ${count} Runners`;
+  let last: LocalRunner[] | undefined;
+  let readError: unknown;
+  let logged = false;
+  try {
+    await remoteWait(host, `${what} of ${execution} to be online and idle`, DEADLINE.quiesce, 10_000, async () => {
+      try {
+        last = mine(await localRunners(host.github, execution, count));
+      } catch (error) {
+        readError = error;
+        throw error;
+      }
+      const problem = idleProblem(last);
+      if (problem === undefined) return last;
+      if (!logged) {
+        logged = true;
+        host.log(`${execution}: waiting for the Runners: ${problem}`);
+      }
+      return undefined;
+    });
+  } catch (error) {
+    if (host.signal.aborted || error === readError || last === undefined) throw error;
+    throw new Error(
+      `${idleProblem(last) ?? 'Runners not online and idle'} (after waiting ${Math.round((host.now() - start) / 1000)} s)`,
+      { cause: error },
+    );
+  }
+}
+
+/**
+ * Restarts the slots' user services (`nibfin-runner-<slot>.service`) and waits until each
+ * registration reads online again, so a changed `.env` reaches the next Job. On Linux the
+ * service runs on the host; on Windows inside the podman machine VM, where one POSIX script
+ * restarts them all (Proposal R5.10). A failed restart throws naming the unit or the script.
+ */
+export async function restartSlots(host: RunnerHost, slots: string[], count: number = runnerCount(host.facts)) {
+  const units = slots.map((slot) => `nibfin-runner-${slot}.service`);
+  if (host.platform === 'windows') {
+    const machine = await readMachine(host.exec);
+    await vmExec(
+      host.exec,
+      machine.name,
+      `export XDG_RUNTIME_DIR="\${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; systemctl --user restart ${units.map(shQuote).join(' ')}`,
+    );
+  } else {
+    const runtime = userRuntimeDir(host.env);
+    const options = runtime === undefined ? {} : { env: { XDG_RUNTIME_DIR: runtime } };
+    for (const unit of units) {
+      const r = await host.exec(['systemctl', '--user', 'restart', unit], options);
+      if (r.code !== 0)
+        throw new Error(`restarting ${unit} exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(-1000)}`);
+    }
+  }
+  let last = '';
+  await remoteWait(host, `Runners ${slots.join(', ')} to be online after their restart`, DEADLINE.runnerOnline, 10_000, async () => {
+    const rs = (await localRunners(host.github, host.sandbox.execution, count)).filter((r) => slots.includes(r.slot));
+    last = rs.filter((r) => r.status !== 'online').map((r) => `${r.slot} is ${r.status}`).join('; ');
+    return last ? undefined : true;
+  }).catch((error: unknown) => {
+    throw new Error(last ? `${error instanceof Error ? error.message : String(error)}: ${last}` : String(error), {
+      cause: error,
+    });
+  });
 }

@@ -1,5 +1,5 @@
 import { deepEqual, equal, match, rejects } from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -22,6 +22,7 @@ import {
 } from '../src/provisioning.ts';
 import type { Platform, RunContext, StepOutcome } from '../src/types.ts';
 import { FakeGitHub, cleanRepo, fakeExec, fakeStart } from './host/fakes.ts';
+import { testDataHome, writeSlotEnv } from './scenarios/kit.ts';
 
 const EXEC = 'taco3064/nibfin-e2e-sandbox';
 const PEER = 'taco3064/nibfin-e2e-sandbox-peer';
@@ -34,16 +35,32 @@ function harness(opts: { exec?: Exec; env?: Record<string, string>; fetch?: type
   const fake = new FakeGitHub();
   fake.repos.set(EXEC, cleanRepo('public', tree));
   fake.repos.set(PEER, cleanRepo('private', tree));
+  const dataHome = testDataHome();
   const env: Record<string, string | undefined> = opts.env ?? {
     E2E_SANDBOX_TOKEN: 'sbx-token',
     E2E_CLAUDE_TOKEN: 'claude-token',
+    XDG_DATA_HOME: dataHome,
   };
   const work = mkdtempSync(join(tmpdir(), 'e2e-work-'));
   const recorded = fakeExec();
   const sandboxToken = () => requireEnv(env, 'E2E_SANDBOX_TOKEN');
+  // A successful `runner add claude --count <n>` registers n online Runners and writes each
+  // slot's .env with the command's provider, as gh-nibfin does.
+  const base = opts.exec ?? recorded.exec;
+  const exec: Exec = async (argv, o) => {
+    const r = await base(argv, o);
+    if (r.code === 0 && argv[1] === 'nibfin' && argv[2] === 'runner' && argv[3] === 'add') {
+      const count = Number(argv[argv.indexOf('--count') + 1]);
+      for (let i = 1; i <= count; i++) {
+        writeSlotEnv(dataHome, `claude-${i}`, 'claude');
+        fake.repos.get(EXEC)?.runners.push({ id: 100 + i, name: `myhost-1a2b3c4d-claude-${i}`, status: 'online' });
+      }
+    }
+    return r;
+  };
   const services: HostServices = {
     env,
-    exec: opts.exec ?? recorded.exec,
+    exec,
     start: fakeStart().start,
     fetch: opts.fetch ?? fake.fetch,
     github: createGitHub(sandboxToken, fake.fetch),
@@ -72,6 +89,7 @@ function harness(opts: { exec?: Exec; env?: Record<string, string>; fetch?: type
   const teardown = (id: string) => steps.get(id)?.teardown?.(ctx);
   return {
     fake,
+    dataHome,
     calls: recorded.calls,
     runStep,
     teardown,
@@ -156,7 +174,20 @@ test('nibfin: runner add, init on execution then peer, digest read from the init
   equal(out.facts?.imageDigest, DIGEST);
   deepEqual([out.facts?.executionPr, out.facts?.peerPr], [5, 3]);
   equal(out.facts?.runnerCount, 4);
-  match(out.reason, /^4 Runners added;/);
+  match(out.reason, /^4 Runners added on the scripted provider;/);
+  // Every slot is switched to the scripted provider (R8.27), other lines kept, and restarted before init.
+  equal(out.facts?.provider, 'scripted');
+  for (let i = 1; i <= 4; i++)
+    equal(
+      readFileSync(join(h.dataHome, 'nibfin', 'runners', `claude-${i}`, '.env'), 'utf8'),
+      `RUNNER_NAME=claude-${i}\nNIBFIN_PROVIDER=scripted\n`,
+    );
+  const order = h.calls.map((c) => c.argv.join(' '));
+  const restarts = order.flatMap((c, i) => (/^systemctl --user restart nibfin-runner-claude-\d\.service$/.test(c) ? [i] : []));
+  equal(restarts.length, 4);
+  const add = order.indexOf('gh nibfin runner add claude --count 4 --yes');
+  const init = order.indexOf('gh nibfin init --yes');
+  equal(restarts.every((i) => i > add && i < init), true, order.join('\n'));
   const gh = h.calls.filter((c) => c.argv[0] === 'gh');
   deepEqual(
     gh.map((c) => c.argv.slice(2)),
@@ -728,4 +759,20 @@ test('recordStartTask: a failed list read is recorded and the helper resolves; a
   );
   deepEqual(r.tasks[0], { name: '\\a', error: 'access denied' });
   equal(r.task?.name, '\\b');
+});
+
+test('nibfin: a slot that cannot be restarted on the scripted provider fails the step before init, naming its unit', async () => {
+  const h = harness({
+    exec: async (argv) =>
+      argv[0] === 'systemctl' && argv[3] === 'nibfin-runner-claude-2.service'
+        ? { code: 5, stdout: '', stderr: 'Unit not found' }
+        : { code: 0, stdout: '', stderr: '' },
+  });
+  initPr(h.repo(EXEC), 5, { 'nibfin-issue.yml': image(DIGEST) });
+  initPr(h.repo(PEER), 3, { 'nibfin-issue.yml': 'on: issues\n' });
+  const out = await h.runStep('nibfin');
+  equal(out.status, 'failed');
+  match(out.reason, /restarting nibfin-runner-claude-2\.service exited 5: Unit not found/);
+  equal(out.facts?.provider, undefined);
+  equal(h.repo(EXEC).pulls[0]?.state, 'open');
 });

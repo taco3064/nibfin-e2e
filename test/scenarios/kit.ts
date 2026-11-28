@@ -1,5 +1,7 @@
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createGitHub } from '../../src/host/github.ts';
 import type { ExecOptions, ExecResult, Stream } from '../../src/host/exec.ts';
 import type { Kit } from '../../scenarios/lib/kit.ts';
@@ -53,18 +55,39 @@ export const runner = (id: number, slot: string, extra: { status?: string; busy?
   busy: extra.busy ?? false,
 });
 
+/** A fresh data home under the repository's ignored `.e2e-work/`, for Runner slot directories. */
+export function testDataHome(): string {
+  const root = join(fileURLToPath(new URL('../..', import.meta.url)), '.e2e-work', 'test-data');
+  mkdirSync(root, { recursive: true });
+  return mkdtempSync(join(root, 'home-'));
+}
+
+/** Writes a slot's `.env` under `dataHome` with the given provider line (none when null) and another line. */
+export function writeSlotEnv(dataHome: string, slot: string, provider: string | null): string {
+  const dir = join(dataHome, 'nibfin', 'runners', slot);
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, '.env');
+  writeFileSync(file, `RUNNER_NAME=${slot}\n${provider === null ? '' : `NIBFIN_PROVIDER=${provider}\n`}`);
+  return file;
+}
+
 /**
  * Two clean sandboxes whose main is the baseline tree, `runners` idle Runners (two unless
- * given; the `nibfin` facts record the same count), and a kit over them.
+ * given; the `nibfin` facts record the same count) whose `.env` files set `provider`
+ * (`scripted` unless given), and a kit over them.
  */
 export function setup(
   opts: {
     respond?: (argv: string[], o: ExecOptions) => Partial<ExecResult> | undefined;
     peerRulesets?: 'upgrade';
     runners?: number;
+    provider?: string | null;
   } = {},
 ) {
   const runnerCount = opts.runners ?? 2;
+  const dataHome = testDataHome();
+  for (let i = 1; i <= runnerCount; i++)
+    writeSlotEnv(dataHome, `claude-${i}`, opts.provider === undefined ? 'scripted' : opts.provider);
   const fake = new FakeGitHub();
   fake.trees.set(
     BASE_TREE,
@@ -91,8 +114,9 @@ export function setup(
     stream: events.stream,
     fetch: fake.fetch,
     sandbox: { execution: EXEC, peer: PEER },
+    platform: 'linux',
     workDir: join(tmpdir(), 'nibfin-e2e-test-work'),
-    env: { HOME: '/tmp/none' },
+    env: { HOME: '/tmp/none', XDG_DATA_HOME: dataHome },
     log: (m) => logs.push(m),
     facts: (id) =>
       id === 'nibfin'
@@ -116,7 +140,7 @@ export function setup(
   for (let i = 1; i <= runnerCount; i++) repo(EXEC).runners.push(runner(i, `claude-${i}`));
   /** Aborts the kit's signal, as the harness budget does at its work limit. */
   const abort = (reason = 'harness budget of 190 min ran out') => controller.abort(new Error(reason));
-  return { fake, kit, calls: exec.calls, events, logs, repo, abort };
+  return { fake, kit, calls: exec.calls, events, logs, repo, abort, dataHome };
 }
 
 /** main's files in the fake, by path. */

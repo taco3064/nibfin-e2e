@@ -11,7 +11,7 @@ import { OVERRIDE_MARKER } from '../../scenarios/lib/files.ts';
 import { runFirstJob } from '../../scenarios/lib/single.ts';
 import { modelChoice } from '../../scenarios/model-choice.ts';
 import { createGitHub } from '../../src/host/github.ts';
-import { EXEC, PEER } from './kit.ts';
+import { EXEC, PEER, testDataHome } from './kit.ts';
 import { ctxFor, simulate } from './sim.ts';
 
 const init = (model: string) =>
@@ -244,6 +244,9 @@ const DEFAULT_PROBE = probe('marker=e2e-override-299', 'first_instruction_line='
  * `execComments`: the execution fixture's comments at publish time. `later`: runs on the first
  * job-log fetch of each repo, which comes after runFirstJob captured what it saw at shaped.
  */
+/** A compared Runner's .env as provisioning leaves it: on the scripted provider (R8.27). */
+const SCRIPTED_ENV = 'LANG=C.UTF-8\nNIBFIN_PROVIDER=scripted\n';
+
 function modelSim(
   opts: {
     sameRunner?: boolean;
@@ -256,13 +259,17 @@ function modelSim(
     later?: (repo: string) => void;
   } = {},
 ) {
-  const data = mkdtempSync(join(tmpdir(), 'e2e-model-'));
-  const dir = join(data, 'nibfin', 'runners', 'claude-1');
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, '.env'), 'LANG=C.UTF-8\n');
+  const data = testDataHome();
+  const envOf = (slot: string) => join(data, 'nibfin', 'runners', slot, '.env');
+  for (let i = 1; i <= (opts.runners ?? 2); i++) {
+    mkdirSync(join(data, 'nibfin', 'runners', `claude-${i}`), { recursive: true });
+    writeFileSync(envOf(`claude-${i}`), SCRIPTED_ENV);
+  }
   let restarts = 0;
   const units = new Map<string, string>();
+  /** claude-1's and claude-2's .env at each of their restarts. */
   const envAtStart: string[] = [];
+  const env2AtStart: string[] = [];
   /** Each fixture's labels while its Shape Job runs, before it publishes. */
   const labelsDuringShape = new Map<string, string[]>();
   const during = (repo: string) => () => labelsDuringShape.set(repo, [...(sim.repo(repo).issues[0]?.labels ?? [])]);
@@ -293,8 +300,10 @@ function modelSim(
           return {};
         }
         if (argv[2] === 'is-active') return { stdout: `${units.get(unit) ?? 'active'}\n` };
-        envAtStart.push(readFileSync(join(dir, '.env'), 'utf8'));
-        return ++restarts === 2 && opts.failRestore ? { code: 1, stderr: 'Unit not found' } : {};
+        if (unit === 'nibfin-runner-claude-1.service') envAtStart.push(readFileSync(envOf('claude-1'), 'utf8'));
+        if (unit === 'nibfin-runner-claude-2.service') env2AtStart.push(readFileSync(envOf('claude-2'), 'utf8'));
+        // The first two restarts put claude-1 and claude-2 on Claude; the third is the restore's.
+        return ++restarts === 3 && opts.failRestore ? { code: 1, stderr: 'Unit not found' } : {};
       },
     },
   );
@@ -315,17 +324,20 @@ function modelSim(
     sim.kit.fetch = wrapped;
     sim.kit.github = createGitHub(() => 'tok', wrapped);
   }
-  return { sim, envFile: join(dir, '.env'), envAtStart, labelsDuringShape };
+  return { sim, envFile: envOf('claude-1'), env2File: envOf('claude-2'), envAtStart, env2AtStart, labelsDuringShape };
 }
 
 test('model-choice: the Runner .env model applies to that Runner only, the default is Opus, and the Runner is restored', async () => {
-  const { sim, envFile, envAtStart, labelsDuringShape } = modelSim();
+  const { sim, envFile, env2File, envAtStart, env2AtStart, labelsDuringShape } = modelSim();
   const out = await modelChoice(() => sim.kit).run(ctxFor());
   equal(out.status, 'passed', out.reason);
   // No pause while the Shape can still read it; pause only after the Shape was published.
   deepEqual([labelsDuringShape.get(EXEC), labelsDuringShape.get(PEER)], [['scope'], ['scope']]);
-  deepEqual(envAtStart, ['LANG=C.UTF-8\nNIBFIN_MODEL=sonnet\n', 'LANG=C.UTF-8\n']);
-  equal(readFileSync(envFile, 'utf8'), 'LANG=C.UTF-8\n');
+  // The compared Runners run their Jobs on Claude (R8.27), claude-1 with its model, and go back to scripted.
+  deepEqual(envAtStart, ['LANG=C.UTF-8\nNIBFIN_MODEL=sonnet\nNIBFIN_PROVIDER=claude\n', SCRIPTED_ENV]);
+  deepEqual(env2AtStart, ['LANG=C.UTF-8\nNIBFIN_PROVIDER=claude\n', SCRIPTED_ENV]);
+  equal(readFileSync(envFile, 'utf8'), SCRIPTED_ENV);
+  equal(readFileSync(env2File, 'utf8'), SCRIPTED_ENV);
   equal(sim.repo(EXEC).variableValues.get('NIBFIN_MODEL'), 'haiku');
   equal(sim.repo(PEER).variableValues.get('NIBFIN_MODEL'), 'haiku');
   for (const r of [EXEC, PEER]) {
@@ -434,7 +446,7 @@ test('model-choice: both Jobs on one Runner fail saying so, and the Runner is st
   const out = await modelChoice(() => sim.kit).run(ctxFor());
   equal(out.status, 'failed');
   match(out.reason, /both Jobs landed on one Runner \(claude-1\)/);
-  equal(readFileSync(envFile, 'utf8'), 'LANG=C.UTF-8\n');
+  equal(readFileSync(envFile, 'utf8'), SCRIPTED_ENV);
 });
 
 test('model-choice: a Shape Job that ends without shaped fails fast naming it, and the Runner is still restored', async () => {
@@ -446,7 +458,7 @@ test('model-choice: a Shape Job that ends without shaped fails fast naming it, a
     /the Shape Job of o\/peer#\d+ ended and no shaped followed within 300 s; o\/peer#\d+ labels \[scope\]; latest comment: none/,
   );
   equal(/timed out/.test(out.reason), false);
-  equal(readFileSync(envFile, 'utf8'), 'LANG=C.UTF-8\n');
+  equal(readFileSync(envFile, 'utf8'), SCRIPTED_ENV);
   equal(sim.repo(PEER).issues[0]?.labels?.includes('pause'), false);
   for (const r of [EXEC, PEER]) equal(sim.repo(r).issues[0]?.state, 'closed');
 });
@@ -456,7 +468,7 @@ test('model-choice: a Shape that ends with pending fails at once naming it', asy
   const out = await modelChoice(() => sim.kit).run(ctxFor());
   equal(out.status, 'failed');
   match(out.reason, /the Shape of o\/peer#\d+ ended with pending; o\/peer#\d+ labels \[scope, pending\]/);
-  equal(readFileSync(envFile, 'utf8'), 'LANG=C.UTF-8\n');
+  equal(readFileSync(envFile, 'utf8'), SCRIPTED_ENV);
   for (const r of [EXEC, PEER]) equal(sim.repo(r).issues[0]?.state, 'closed');
 });
 
@@ -471,7 +483,9 @@ test('model-choice: on a host with four Runners, slots 3 and 4 are stopped while
     'is-active nibfin-runner-claude-3.service',
     'is-active nibfin-runner-claude-4.service',
     'restart nibfin-runner-claude-1.service',
+    'restart nibfin-runner-claude-2.service',
     'restart nibfin-runner-claude-1.service',
+    'restart nibfin-runner-claude-2.service',
     'start nibfin-runner-claude-3.service',
     'start nibfin-runner-claude-4.service',
     'is-active nibfin-runner-claude-3.service',
@@ -504,7 +518,7 @@ test('model-choice: a failed restore fails the scenario', async () => {
   equal(out.status, 'failed');
   match(
     out.reason,
-    /restoring Runner claude-1 failed: restarting nibfin-runner-claude-1\.service exited 1: Unit not found/,
+    /restoring Runners claude-1, claude-2 \(no NIBFIN_MODEL, NIBFIN_PROVIDER=scripted\) failed: restarting nibfin-runner-claude-1\.service exited 1: Unit not found/,
   );
 });
 

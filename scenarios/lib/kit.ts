@@ -3,7 +3,7 @@ import { createStream } from '../../src/host/exec.ts';
 import type { Env, Exec, Stream } from '../../src/host/exec.ts';
 import type { GitHub } from '../../src/host/github.ts';
 import type { HostServices } from '../../src/host/services.ts';
-import type { RunContext } from '../../src/types.ts';
+import type { Platform, RunContext } from '../../src/types.ts';
 
 /** main's head right after `init`'s PR merged, recorded by the `nibfin` step. */
 export interface Baseline {
@@ -19,6 +19,8 @@ export interface Kit {
   /** Unauthenticated fetch for the registry. */
   fetch: typeof fetch;
   sandbox: { execution: string; peer: string };
+  /** The platform the run is on; on Windows the Runners run inside the podman machine VM (Proposal R5.10). */
+  platform: Platform;
   /** `<repo root>/.e2e-work/`, ignored by Git. */
   workDir: string;
   env: Env;
@@ -42,6 +44,7 @@ export function createKit(host: HostServices, ctx: RunContext): Kit {
     stream: createStream(host.env, ctx.log),
     fetch: host.fetch,
     sandbox: ctx.sandbox,
+    platform: ctx.target.platform,
     workDir: host.workDir(),
     env: host.env,
     log: ctx.log,
