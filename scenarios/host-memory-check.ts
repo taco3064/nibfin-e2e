@@ -1,12 +1,17 @@
 import type { KitFor } from './lib/kit.ts';
-import type { Scenario } from '../src/types.ts';
-import { Checks, excerpt } from './lib/checks.ts';
-import { close, comments, labels, prepareFixture } from './lib/fixture.ts';
+import type { Outcome, Scenario } from '../src/types.ts';
+import { Checks, excerpt, redact } from './lib/checks.ts';
+import { clearLibraryVariables, close, comments, labels, prepareFixture } from './lib/fixture.ts';
 import { causeCodes, initEvents } from './lib/joblog.ts';
 import { runFirstJob } from './lib/single.ts';
 import { DEADLINE } from './lib/waits.ts';
 
-/** Proposal R6.3 (and R6.1 on Windows): with limits off, the host memory check sets pending when memory is short. */
+/**
+ * Proposal R6.3 (and R6.1 on Windows): with limits off, the host memory check sets pending when memory is short.
+ * The library variables it sets on the execution sandbox are removed again however it ends, so the
+ * later scenarios that file Issues without prepareFixture do not run their Jobs under the memory check;
+ * a failed removal fails this scenario, after any failure of its own.
+ */
 export function hostMemoryCheck(kitFor: KitFor): Scenario {
   return {
     id: 'host-memory-check',
@@ -17,13 +22,15 @@ export function hostMemoryCheck(kitFor: KitFor): Scenario {
       const kit = kitFor(ctx);
       const repo = kit.sandbox.execution;
       const c = new Checks(kit.secrets());
-      // No .nibfin.json, so no config or tool step can stop the Job first.
-      await prepareFixture(kit, repo, {
-        files: [],
-        variables: { NIBFIN_CONTAINER_LIMITS: 'off', NIBFIN_MEMORY: '1024g' },
-      });
       let n: number | undefined;
+      let body: { outcome: Outcome } | { error: unknown };
       try {
+        // No .nibfin.json, so no config or tool step can stop the Job first. Inside the try, so a
+        // throw after the variables were set still reaches their removal below.
+        await prepareFixture(kit, repo, {
+          files: [],
+          variables: { NIBFIN_CONTAINER_LIMITS: 'off', NIBFIN_MEMORY: '1024g' },
+        });
         const job = await runFirstJob(kit, repo, {
           title: 'e2e host memory check: add double(n)',
           file: 'host-memory-check',
@@ -61,10 +68,30 @@ export function hostMemoryCheck(kitFor: KitFor): Scenario {
           job.log !== undefined && initEvents(job.log.text).length === 0 && !l.includes('shaped'),
           job.logError ?? 'checked the Job log',
         );
-      } finally {
-        if (n !== undefined) await close(kit, repo, n).catch(() => {});
+        body = { outcome: c.outcome() };
+      } catch (error) {
+        body = { error };
       }
-      return c.outcome();
+      if (n !== undefined) await close(kit, repo, n).catch(() => {});
+      let cleanup: string | undefined;
+      try {
+        await clearLibraryVariables(kit, repo);
+      } catch (error) {
+        cleanup = redact(
+          `removing the execution sandbox's library variables failed: ${error instanceof Error ? error.message : String(error)}`,
+          kit.secrets(),
+        );
+      }
+      if ('error' in body) {
+        if (cleanup === undefined) throw body.error;
+        const message = body.error instanceof Error ? body.error.message : String(body.error);
+        throw new Error(`${message}; ${cleanup}`, { cause: body.error });
+      }
+      if (cleanup === undefined) return body.outcome;
+      return {
+        status: 'failed',
+        reason: body.outcome.status === 'failed' ? `${body.outcome.reason}; ${cleanup}` : cleanup,
+      };
     },
   };
 }

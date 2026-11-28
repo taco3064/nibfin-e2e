@@ -1,6 +1,6 @@
 import { deepEqual, equal, match, ok, rejects } from 'node:assert/strict';
 import { test } from 'node:test';
-import { approvalRuleset, prepareFixture } from '../../scenarios/lib/fixture.ts';
+import { approvalRuleset, clearLibraryVariables, prepareFixture } from '../../scenarios/lib/fixture.ts';
 import type { FixtureState } from '../../scenarios/lib/fixture.ts';
 import { localRunners, runnerSlot, setSlotServices, slotsOf } from '../../scenarios/lib/runners.ts';
 import { DEADLINE } from '../../scenarios/lib/waits.ts';
@@ -308,6 +308,31 @@ test('preparing the peer reads the Runners from the execution sandbox only', asy
   await prepareFixture(h.kit, PEER, { files: [] });
   ok(h.fake.reads.includes(`/repos/${EXEC}/actions/runners`));
   equal(h.fake.reads.includes(`/repos/${PEER}/actions/runners`), false);
+});
+
+test('clearLibraryVariables removes only the library variables, writes nothing when none is set, and reports what stays', async () => {
+  const h = setup();
+  const r = h.repo(EXEC);
+  r.variables.push('NIBFIN_CONTAINER_LIMITS', 'NIBFIN_MEMORY', 'NIBFIN_INIT_OWNED');
+  r.variableValues.set('NIBFIN_MEMORY', '1024g');
+  r.variableValues.set('NIBFIN_INIT_OWNED', 'kept');
+  await clearLibraryVariables(h.kit, EXEC);
+  deepEqual(r.variables, ['NIBFIN_INIT_OWNED']);
+  equal(r.variableValues.get('NIBFIN_INIT_OWNED'), 'kept');
+  const before = h.fake.writes.length;
+  await clearLibraryVariables(h.kit, EXEC);
+  equal(h.fake.writes.length, before);
+
+  r.variables.push('NIBFIN_MODEL');
+  r.variableValues.set('NIBFIN_MODEL', 'haiku');
+  const original = h.fake.fetch;
+  const gh = createGitHub(() => 'tok', async (input, init) =>
+    init?.method === 'DELETE' ? new Response(null, { status: 204 }) : original(input, init),
+  );
+  await rejects(
+    clearLibraryVariables({ ...h.kit, github: gh }, EXEC),
+    /^Error: o\/exec: variables read back wrong: NIBFIN_MODEL is "haiku", expected null$/,
+  );
 });
 
 test('library variables converge to the fixture before the content write; other variables are kept', async () => {

@@ -140,18 +140,42 @@ test('host-memory-check: a token in the comment is not printed in the passed res
   match(out.reason, /HOST_MEMORY_INSUFFICIENT: 1024g memory needed; \[secret value removed by nibfin-e2e\]/);
 });
 
+const MEMORY_SHORT = () => ({
+  memory: 0,
+  labels: ['pending'],
+  comments: [
+    'HOST_MEMORY_INSUFFICIENT: the host has 7 GiB free memory, 1024g is needed. Free memory, then remove pending.',
+  ],
+  log: 'checking memory\n',
+});
+
+/** Variables `init` owns, which host-memory-check must keep. */
+function withInitVariable(sim: ReturnType<typeof simulate>) {
+  const r = sim.repo(EXEC);
+  r.variables.push('NIBFIN_INIT_OWNED');
+  r.variableValues.set('NIBFIN_INIT_OWNED', 'kept');
+}
+
+/** Replaces the kit's GitHub client with one whose requests `answer` may intercept. */
+function intercept(sim: ReturnType<typeof simulate>, answer: (path: string, method: string) => Response | undefined) {
+  const inner = sim.kit.fetch;
+  sim.kit.github = createGitHub(
+    () => 'tok',
+    async (input, init) => answer(new URL(String(input)).pathname, init?.method ?? 'GET') ?? inner(input, init),
+  );
+}
+
+const DELETE_IGNORED = (path: string, method: string) =>
+  method === 'DELETE' && path.startsWith(`/repos/${EXEC}/actions/variables/`) ? new Response(null, { status: 204 }) : undefined;
+
 test('host-memory-check: limits off, pending and a memory comment pass; an agent run fails', async () => {
-  const good = simulate(() => ({
-    memory: 0,
-    labels: ['pending'],
-    comments: [
-      'HOST_MEMORY_INSUFFICIENT: the host has 7 GiB free memory, 1024g is needed. Free memory, then remove pending.',
-    ],
-    log: 'checking memory\n',
-  }));
+  const good = simulate(MEMORY_SHORT);
+  withInitVariable(good);
   const out = await hostMemoryCheck(() => good.kit).run(ctxFor());
   equal(out.status, 'passed', out.reason);
-  deepEqual(good.repo(EXEC).variables.sort(), ['NIBFIN_CONTAINER_LIMITS', 'NIBFIN_MEMORY']);
+  deepEqual(good.repo(EXEC).variables.sort(), ['NIBFIN_INIT_OWNED']);
+  equal(good.repo(EXEC).variableValues.get('NIBFIN_INIT_OWNED'), 'kept');
+  ok(good.fake.writes.includes(`DELETE /repos/${EXEC}/actions/variables/NIBFIN_MEMORY`));
 
   const bad = simulate(() => ({ memory: 3e9, labels: ['shaped'], comments: [], log: init('claude-opus-4-5') }));
   const failed = await hostMemoryCheck(() => bad.kit).run(ctxFor());
@@ -159,6 +183,58 @@ test('host-memory-check: limits off, pending and a memory comment pass; an agent
   match(failed.reason, /R6\.3: with limits off the container has no memory or CPU limit/);
   match(failed.reason, /R6\.3: the Issue gets pending/);
   match(failed.reason, /R6\.3: no agent ran/);
+  deepEqual(bad.repo(EXEC).variables, []);
+});
+
+test('host-memory-check: a throw in the body still removes the library variables and reports the original error', async () => {
+  const sim = simulate(MEMORY_SHORT);
+  withInitVariable(sim);
+  intercept(sim, (path) =>
+    /^\/repos\/o\/exec\/issues\/\d+\/comments$/.test(path)
+      ? new Response(JSON.stringify({ message: 'Server Error' }), { status: 500 })
+      : undefined,
+  );
+  await rejects(hostMemoryCheck(() => sim.kit).run(ctxFor()), (e: Error) => {
+    match(e.message, /500/);
+    equal(e.message.includes('library variables'), false);
+    return true;
+  });
+  deepEqual(sim.repo(EXEC).variables, ['NIBFIN_INIT_OWNED']);
+  equal(
+    sim.repo(EXEC).issues.every((i) => i.state === 'closed'),
+    true,
+  );
+});
+
+test('host-memory-check: a removal that does not read back fails the pass, naming the repository and each variable', async () => {
+  const sim = simulate(MEMORY_SHORT);
+  intercept(sim, DELETE_IGNORED);
+  const out = await hostMemoryCheck(() => sim.kit).run(ctxFor());
+  equal(out.status, 'failed');
+  match(out.reason, /^removing the execution sandbox's library variables failed: o\/exec: variables read back wrong:/);
+  match(out.reason, /NIBFIN_CONTAINER_LIMITS is "off", expected null/);
+  match(out.reason, /NIBFIN_MEMORY is "1024g", expected null/);
+});
+
+test('host-memory-check: a failed removal is added after the body failure, and after a body throw', async () => {
+  const bad = simulate(() => ({ memory: 3e9, labels: ['shaped'], comments: [], log: init('claude-opus-4-5') }));
+  intercept(bad, DELETE_IGNORED);
+  const failed = await hostMemoryCheck(() => bad.kit).run(ctxFor());
+  equal(failed.status, 'failed');
+  match(failed.reason, /^.*R6\.3: the Issue gets pending.*; removing the execution sandbox's library variables failed: o\/exec: .*NIBFIN_MEMORY is "1024g"/);
+
+  const thrown = simulate(MEMORY_SHORT);
+  intercept(thrown, (path, method) =>
+    /^\/repos\/o\/exec\/issues\/\d+\/comments$/.test(path)
+      ? new Response(JSON.stringify({ message: 'Server Error' }), { status: 500 })
+      : DELETE_IGNORED(path, method),
+  );
+  await rejects(hostMemoryCheck(() => thrown.kit).run(ctxFor()), (e: Error) => {
+    match(e.message, /500.*; removing the execution sandbox's library variables failed: o\/exec: .*NIBFIN_CONTAINER_LIMITS is "off"/s);
+    ok(e.cause instanceof Error);
+    equal((e.cause as Error).message.includes('library variables'), false);
+    return true;
+  });
 });
 
 const probe = (...lines: string[]) => '```e2e-probe\n' + lines.join('\n') + '\n```';
