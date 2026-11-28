@@ -4,6 +4,7 @@ import type { RunContext } from '../../src/types.ts';
 import { nibfinFacts } from '../lib/github.ts';
 import {
   check,
+  CONFIRM,
   commandSchemaFrom,
   fail,
   fieldProblems,
@@ -47,7 +48,6 @@ const PREVIEW = /^(preview|next|continue|plan|check)\b/i;
 
 /** Open dialogs only, so controls elsewhere on the page (for example run strips) never count as a confirm step. */
 const openDialogs = (page: Page) => page.getByRole('dialog').or(page.getByRole('alertdialog'));
-const CONFIRM = /^(confirm|apply|run|yes|proceed)\b/i;
 /** The Runner view's add and remove controls: the whole word anywhere in the name, as in the R9.17 check. */
 export const RUNNER_ADD = /\badd\b/i;
 export const RUNNER_REMOVE = /\bremove\b/i;
@@ -73,15 +73,56 @@ export async function repoOperation(
   return mustButton(page, REPO_OPERATION[op], rule, repoViewOf(repo));
 }
 
-/** Sets a dialog field by its label: a select, a combobox, a checkbox or a text field. */
-export async function setField(d: Locator, label: RegExp, value: string | boolean): Promise<void> {
+/** The roles of a labelled group of radios or toggle buttons, such as a single- or multiple-choice toggle group. */
+const GROUP_ROLES = new Set(['group', 'radiogroup', 'toolbar']);
+
+const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * Chooses `value` in a labelled group of radios or toggle buttons: the item named exactly
+ * `value` (case-insensitive), a radio first, else a button. Returns `'already'` without
+ * clicking when that item is already checked or pressed, else clicks it and returns
+ * `'set'`. Throws naming the group's options when it has no such item.
+ */
+async function chooseInGroup(group: Locator, label: RegExp, value: string): Promise<'set' | 'already'> {
+  const name = new RegExp(`^\\s*${escapeRegExp(value)}\\s*$`, 'i');
+  const radio = group.getByRole('radio', { name });
+  const item = (await radio.count()) ? radio.first() : group.getByRole('button', { name }).first();
+  if (!(await item.count())) {
+    const options = await group
+      .getByRole('radio')
+      .or(group.getByRole('button'))
+      .allTextContents()
+      .catch(() => [] as string[]);
+    const listed = options.map((o) => `"${o.replace(/\s+/g, ' ').trim()}"`).join(', ') || 'none';
+    throw new Error(`the ${label} group has no "${value}" option; options: ${listed}`);
+  }
+  const chosen =
+    (await item.getAttribute('aria-checked')) === 'true' ||
+    (await item.getAttribute('aria-pressed')) === 'true' ||
+    (await item.isChecked().catch(() => false));
+  if (chosen) return 'already';
+  await item.click();
+  return 'set';
+}
+
+/**
+ * Sets a dialog field by its label: a group of radios or toggle buttons, a select, a
+ * combobox, a checkbox or a text field. For a group it returns `'already'` when `value`
+ * was already chosen and nothing was clicked; every other case returns `'set'`.
+ */
+export async function setField(d: Locator, label: RegExp, value: string | boolean): Promise<'set' | 'already'> {
   const f = d.getByLabel(label).first();
   if (!(await f.count())) throw new Error(`the dialog has no field labelled ${label}`);
-  if (typeof value === 'boolean') return f.setChecked(value);
+  if (typeof value === 'boolean') {
+    await f.setChecked(value);
+    return 'set';
+  }
   const tag = await f.evaluate((el) => el.tagName.toLowerCase());
+  if (tag === 'fieldset' || GROUP_ROLES.has((await f.getAttribute('role')) ?? '')) return chooseInGroup(f, label, value);
   if (tag === 'select') {
     await f.selectOption({ label: value }).catch(() => f.selectOption(value));
-    return;
+    return 'set';
   }
   const role = await f.getAttribute('role');
   if (role === 'combobox' || tag === 'button') {
@@ -91,9 +132,10 @@ export async function setField(d: Locator, label: RegExp, value: string | boolea
       .getByRole('option', { name: new RegExp(`^\\s*${value}\\s*$`, 'i') })
       .first()
       .click();
-    return;
+    return 'set';
   }
   await f.fill(value);
+  return 'set';
 }
 
 /** Preview → confirm → progress → read-back; returns the dialog's final text (Proposal R9.21, R9.22). */

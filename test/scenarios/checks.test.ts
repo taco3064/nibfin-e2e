@@ -2,6 +2,7 @@ import { deepEqual, equal, ok, throws } from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   ALREADY_LOGGED_IN,
+  CONFIRM,
   LOGIN_START,
   noRelayedUrlObserved,
   classifyUpdateMarker,
@@ -606,6 +607,7 @@ test('the no-relayed-URL reason names each dialog step and what the dialog showe
   const base = {
     provider: { kind: 'set' } as const,
     start: { kind: 'clicked', name: 'Start login' } as const,
+    confirm: { kind: 'clicked', name: 'Apply' } as const,
     waitedMs: 180_000,
     buttons: ['Cancel'],
     fields: [{ role: 'combobox', name: 'Provider' }],
@@ -613,7 +615,8 @@ test('the no-relayed-URL reason names each dialog step and what the dialog showe
   };
   equal(
     noRelayedUrlObserved(base),
-    'no https URL after 180 s; provider: set to claude; start: clicked "Start login"; dialog buttons: "Cancel"; ' +
+    'no https URL after 180 s; provider: set to claude; start: clicked "Start login"; confirm: clicked "Apply"; ' +
+      'dialog buttons: "Cancel"; ' +
       'dialog fields: combobox "Provider"; dialog text ends: "Waiting for the CLI… still waiting"',
   );
   const absent = noRelayedUrlObserved({ ...base, provider: { kind: 'absent' }, buttons: [], fields: undefined });
@@ -624,6 +627,8 @@ test('the no-relayed-URL reason names each dialog step and what the dialog showe
     provider: { kind: 'failed', error: 'locator.selectOption: Timeout 500ms exceeded.' },
   });
   ok(failed.includes('; provider: could not be set: locator.selectOption: Timeout 500ms exceeded.;'), failed);
+  const already = noRelayedUrlObserved({ ...base, provider: { kind: 'already' } });
+  ok(already.includes('; provider: claude already selected;'), already);
   equal(
     noRelayedUrlObserved({ ...base, start: { kind: 'not-needed', why: 'url' } }).split('; ')[2],
     'start: not needed (the dialog showed a URL)',
@@ -639,10 +644,39 @@ test('the no-relayed-URL reason names each dialog step and what the dialog showe
   ok(!none.includes('existing login'), none);
 });
 
+test('the no-relayed-URL reason names the confirm step right after the start step', () => {
+  const base = {
+    provider: { kind: 'absent' } as const,
+    start: { kind: 'clicked', name: 'Preview' } as const,
+    waitedMs: 180_000,
+    buttons: [],
+    fields: [],
+    text: '',
+  };
+  const confirmPart = (confirm: Parameters<typeof noRelayedUrlObserved>[0]['confirm']) =>
+    noRelayedUrlObserved({ ...base, confirm }).split('; ')[3];
+  equal(confirmPart({ kind: 'clicked', name: 'Apply' }), 'confirm: clicked "Apply"');
+  equal(
+    confirmPart({ kind: 'not-needed', why: 'no start click' }),
+    'confirm: not needed (no start control was clicked)',
+  );
+  equal(
+    confirmPart({ kind: 'not-needed', why: 'start confirmed' }),
+    'confirm: not needed (the start control confirmed)',
+  );
+  equal(confirmPart({ kind: 'not-needed', why: 'url' }), 'confirm: not needed (the dialog showed a URL)');
+  equal(confirmPart({ kind: 'not-needed', why: 'code field' }), 'confirm: not needed (the dialog showed a code field)');
+  const none = noRelayedUrlObserved({ ...base, confirm: { kind: 'none', waitedMs: 180_000, shown: ['Cancel', 'Close'] } });
+  ok(none.includes(`; confirm: no ${CONFIRM} control appeared within 180 s; buttons shown: "Cancel", "Close";`), none);
+  const unread = noRelayedUrlObserved({ ...base, confirm: { kind: 'none', waitedMs: 2_000, shown: undefined } });
+  ok(unread.includes('; confirm: no /^(confirm|apply|run|yes|proceed)\\b/i control appeared within 2 s; the buttons shown could not be read;'), unread);
+});
+
 test('the no-relayed-URL reason quotes a line reporting an existing login and only the end of the text', () => {
   const m = noRelayedUrlObserved({
     provider: { kind: 'absent' },
     start: { kind: 'none', waitedMs: 15_000, shown: [] },
+    confirm: { kind: 'not-needed', why: 'no start click' },
     waitedMs: 180_000,
     buttons: [],
     fields: [],
