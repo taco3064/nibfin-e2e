@@ -12,7 +12,7 @@ import type { Kit } from './lib/kit.ts';
 import { first, parseProbe } from './lib/probe.ts';
 import { runnerCount } from './lib/github.ts';
 import { localRunners, setSlotServices, slotsOf } from './lib/runners.ts';
-import { editRunnerEnv } from './lib/runner-env.ts';
+import { editRunnerEnv, setRunnerProvider } from './lib/runner-env.ts';
 import { runFirstJob } from './lib/single.ts';
 import type { FirstJob } from './lib/single.ts';
 import { DEADLINE, remoteWait } from './lib/waits.ts';
@@ -25,17 +25,6 @@ const SLOT = 'claude-1';
  * after these are stopped while it runs, so its two Jobs land on claude-1 and claude-2.
  */
 const COMPARED = ['claude-1', 'claude-2'];
-
-/** Restarts the slot's user service and waits until its registration is online again. */
-async function restart(kit: Kit, slot: string, count: number): Promise<void> {
-  const r = await kit.exec(['systemctl', '--user', 'restart', `nibfin-runner-${slot}.service`]);
-  if (r.code !== 0)
-    throw new Error(`restarting nibfin-runner-${slot}.service exited ${r.code}: ${r.stderr.trim().slice(-1000)}`);
-  await remoteWait(kit, `Runner ${slot} to be online after its restart`, DEADLINE.runnerOnline, 10_000, async () => {
-    const runner = (await localRunners(kit.github, kit.sandbox.execution, count)).find((x) => x.slot === slot);
-    return runner?.status === 'online' ? true : undefined;
-  });
-}
 
 /** Starts the stopped slots again and waits until every Runner the host has reads online. */
 async function startStopped(kit: Kit, slots: string[], count: number): Promise<void> {
@@ -123,8 +112,10 @@ export function modelChoice(kitFor: KitFor): Scenario {
           stopped = true;
           await setSlotServices(kit.exec, kit.env, 'stop', extra);
         }
+        // The compared Runners run their Jobs on real Claude (Proposal R8.27); setting the
+        // provider restarts them, so claude-1 also picks up its NIBFIN_MODEL.
         editRunnerEnv(kit.env, SLOT, 'NIBFIN_MODEL', 'sonnet');
-        await restart(kit, SLOT, count);
+        await setRunnerProvider(kit, 'claude', COMPARED, count);
 
         const run = (repo: string) =>
           runFirstJob(kit, repo, {
@@ -201,9 +192,9 @@ export function modelChoice(kitFor: KitFor): Scenario {
       const restores: string[] = [];
       try {
         editRunnerEnv(kit.env, SLOT, 'NIBFIN_MODEL', undefined);
-        await restart(kit, SLOT, count);
+        await setRunnerProvider(kit, 'scripted', COMPARED, count);
       } catch (error) {
-        restores.push(`restoring Runner ${SLOT} failed: ${message(error)}`);
+        restores.push(`restoring Runners ${COMPARED.join(', ')} (no NIBFIN_MODEL, NIBFIN_PROVIDER=scripted) failed: ${message(error)}`);
       }
       if (stopped) {
         try {

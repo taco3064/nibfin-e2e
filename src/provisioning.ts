@@ -29,6 +29,8 @@ import { createKit } from '../scenarios/lib/kit.ts';
 import { runObservedJob } from '../scenarios/lib/observed.ts';
 import type { StartTaskRecord, TaskSeen } from '../scenarios/lib/github.ts';
 import { startTask } from '../scenarios/lib/start-task.ts';
+import { requireProvider, setRunnerProvider } from '../scenarios/lib/runner-env.ts';
+import { slotsOf } from '../scenarios/lib/runners.ts';
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -69,10 +71,10 @@ export async function recordStartTask(
 export const OUTPUT_BUDGET = MAX_REASON - 500;
 
 /**
- * How many Claude Runners the `nibfin` step adds on each platform. The Linux leg runs on a
- * 4 vCPU, 16 GB GitHub-hosted host, so four agent Jobs fit at once and lifecycle scenarios
- * queue less; the Windows leg keeps two (macOS host provisioning is not supported yet and
- * keeps two as well). Scenarios read the count from the step's `runnerCount` fact.
+ * How many Runners the `nibfin` step adds on each platform: `claude-<n>` slots, which it then
+ * switches to the scripted provider. The Linux leg runs on a 4 vCPU, 16 GB GitHub-hosted host,
+ * so four Jobs fit at once; the Windows leg keeps two (macOS host provisioning is not supported
+ * yet and keeps two as well). Scenarios read the count from the step's `runnerCount` fact.
  */
 export const RUNNER_COUNT = { linux: 4, macos: 2, windows: 2 } satisfies Record<Platform, number>;
 
@@ -282,6 +284,13 @@ export function createProvisioning(host: HostServices): ProvisioningStep[] {
               (t) => readTask(run, t),
               before.tasks,
             );
+          // Every sandbox Runner runs the test-only scripted provider (Proposal R8.26, R8.27):
+          // runner add wrote claude, and only the Runner's own .env selects a provider (R4.17).
+          // No Issue exists yet, so every Runner is idle.
+          const kit = createKit(host, ctx);
+          await setRunnerProvider(kit, 'scripted', slotsOf(count), count);
+          await requireProvider(kit, 'scripted', count);
+          facts.provider = 'scripted';
           await nibfin(['init', '--yes']);
           await nibfin(['init', '-R', SANDBOX.peer, '--yes']);
           const execution = await readInitPr(host.github, SANDBOX.execution);
@@ -303,7 +312,7 @@ export function createProvisioning(host: HostServices): ProvisioningStep[] {
           facts.peerBaseline = await baseline(host.github, SANDBOX.peer);
           return {
             status: 'passed',
-            reason: `${count} Runners added; init PRs #${execution.number} and #${peer.number} merged; image ${digest}`,
+            reason: `${count} Runners added on the scripted provider; init PRs #${execution.number} and #${peer.number} merged; image ${digest}`,
             facts,
           };
         } catch (error) {
@@ -328,7 +337,7 @@ export function createProvisioning(host: HostServices): ProvisioningStep[] {
       // several scenarios (Issue #299). The sandbox reset removes what it leaves.
       id: 'observed-job',
       requires: ['nibfin'],
-      run: (ctx) => runObservedJob(createKit(host, ctx)),
+      run: (ctx) => runObservedJob(createKit(host, ctx), { realAi: ctx.target.realAi }),
     },
     {
       // The collaborator's side (Issue #300): its teardown runs before nibfin's and the sandbox reset.

@@ -2,12 +2,14 @@ import { commitOnMain, createTree, mainHead, rulesets } from '../../src/host/san
 import type { TreeEntry } from '../../src/host/sandbox.ts';
 import { excerpt, redact } from './checks.ts';
 import { runningJobContainers, watchJobContainers } from './containers.ts';
-import { runnerCount } from './github.ts';
 import { baselineOf } from './kit.ts';
 import type { Kit } from './kit.ts';
-import { idleProblem, localRunners } from './runners.ts';
-import type { LocalRunner } from './runners.ts';
-import { DEADLINE, remoteWait } from './waits.ts';
+import { requireProvider } from './runner-env.ts';
+import type { SandboxProvider } from './runner-env.ts';
+import { waitForIdleRunners } from './runners.ts';
+import { DEADLINE } from './waits.ts';
+
+export { waitForIdleRunners } from './runners.ts';
 
 /** Repository variables the library manages; variables `init` owns are never touched. */
 export const LIBRARY_VARIABLES = ['NIBFIN_MODEL', 'NIBFIN_CONTAINER_LIMITS', 'NIBFIN_MEMORY'] as const;
@@ -26,6 +28,11 @@ export interface FixtureState {
   files: FixtureFile[];
   variables?: Partial<Record<LibraryVariable, string>>;
   ruleset?: FixtureRuleset;
+  /**
+   * The provider every local Runner's `.env` must set before the fixture is written: `scripted`
+   * (the default, Proposal R8.27), or `claude` for a real-AI scenario whose Runners already run Claude.
+   */
+  provider?: SandboxProvider;
 }
 
 /** A ruleset on the default branch requiring one approving review, with no bypass actor. */
@@ -78,45 +85,6 @@ async function waitForContainers(kit: Kit, repo: string): Promise<void> {
     }
   } finally {
     watch.stop();
-  }
-}
-
-/**
- * Re-reads the execution sandbox's Runners every 10 s until all of them (the count the
- * `nibfin` step added) are online and idle,
- * within the quiesce deadline: a Runner stays busy through a Job's post steps after its
- * container ended, and while a Job starts. A wrong set of registrations or a failed read
- * fails at once; the timeout names every Runner still busy or offline and the time waited.
- */
-async function waitForIdleRunners(kit: Kit): Promise<void> {
-  const execution = kit.sandbox.execution;
-  const count = runnerCount(kit.facts);
-  const start = kit.now();
-  let last: LocalRunner[] | undefined;
-  let readError: unknown;
-  let logged = false;
-  try {
-    await remoteWait(kit, `all ${count} Runners of ${execution} to be online and idle`, DEADLINE.quiesce, 10_000, async () => {
-      try {
-        last = await localRunners(kit.github, execution, count);
-      } catch (error) {
-        readError = error;
-        throw error;
-      }
-      const problem = idleProblem(last);
-      if (problem === undefined) return last;
-      if (!logged) {
-        logged = true;
-        kit.log(`${execution}: waiting for the Runners: ${problem}`);
-      }
-      return undefined;
-    });
-  } catch (error) {
-    if (kit.signal.aborted || error === readError || last === undefined) throw error;
-    throw new Error(
-      `${idleProblem(last) ?? 'Runners not online and idle'} (after waiting ${Math.round((kit.now() - start) / 1000)} s)`,
-      { cause: error },
-    );
   }
 }
 
@@ -183,7 +151,8 @@ async function writeContent(kit: Kit, repo: string, files: FixtureFile[]): Promi
 /**
  * Puts the sandbox into a state that depends only on the arguments, in four phases that
  * each must succeed before the next: quiesce (no open Issue, no running Job container,
- * then a wait of up to DEADLINE.quiesce for every Runner the `nibfin` step added to be online and idle), clear settings (library variables and `e2e-` rulesets),
+ * then a wait of up to DEADLINE.quiesce for every Runner the `nibfin` step added to be online and idle,
+ * and every Runner's `.env` on the expected provider), clear settings (library variables and `e2e-` rulesets),
  * content (main = baseline + `files`), then the fixture ruleset. Every fixture runs it first.
  */
 export async function prepareFixture(kit: Kit, repo: string, state: FixtureState): Promise<{ tree: string }> {
@@ -199,6 +168,7 @@ export async function prepareFixture(kit: Kit, repo: string, state: FixtureState
   await closeOpenIssues(kit, repo);
   await waitForContainers(kit, repo);
   await waitForIdleRunners(kit);
+  await requireProvider(kit, state.provider ?? 'scripted');
   // 2. Clear settings: nothing may refuse or change the content write.
   await setVariables(kit, repo, state.variables ?? {});
   await clearE2eRulesets(kit, repo);

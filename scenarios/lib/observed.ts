@@ -30,6 +30,9 @@ import { parseProbe } from './probe.ts';
 import { CLAUDE_VOLUME, inspectVolume, readLoginFacts, removeLoginKey, statVolume } from './volume.ts';
 import type { LoginFacts, VolumeFile, VolumeInfo } from './volume.ts';
 import { DEADLINE, remoteWait } from './waits.ts';
+import { runnerCount } from './github.ts';
+import { setRunnerProvider } from './runner-env.ts';
+import { slotsOf } from './runners.ts';
 
 /** What the observed-job step saw; scenarios read it through `facts('observed-job')`. */
 export interface ObservedFacts {
@@ -153,8 +156,32 @@ export function jobImagesOf(watch: Pick<Watch, 'events' | 'projections'>): strin
     .map((e) => watch.projections.get(e.id)?.imageName ?? '(not inspected)');
 }
 
-/** Runs one fixture through Shape → Deliver → Review and records what its Jobs ran with (Issue #299). */
-export async function runObservedJob(kit: Kit): Promise<StepOutcome> {
+/**
+ * Runs one fixture through Shape → Deliver → Review and records what its Jobs ran with, for the
+ * several scenarios that read it (Issue #299). Its Jobs run on the `scripted` provider's defaults;
+ * in a run with real AI they run on Claude (Proposal R8.27): every slot is switched to Claude
+ * after the fixture is prepared and back to `scripted` once the step ends, and a failed switch
+ * back fails the step.
+ */
+export async function runObservedJob(kit: Kit, opts: { realAi?: boolean } = {}): Promise<StepOutcome> {
+  if (!opts.realAi) return observe(kit, async () => {});
+  const slots = slotsOf(runnerCount(kit.facts));
+  let switched = false;
+  const out = await observe(kit, async () => {
+    switched = true;
+    await setRunnerProvider(kit, 'claude', slots);
+  });
+  if (!switched) return out;
+  try {
+    await setRunnerProvider(kit, 'scripted', slots);
+    return out;
+  } catch (error) {
+    const restore = redact(`putting the Runners back on scripted failed: ${message(error)}`, kit.secrets());
+    return { ...out, status: 'failed', reason: out.status === 'failed' ? `${restore}; the step had also failed: ${out.reason}` : restore };
+  }
+}
+
+async function observe(kit: Kit, afterPrepare: () => Promise<void>): Promise<StepOutcome> {
   const repo = kit.sandbox.execution;
   const facts: ObservedFacts = { repo };
   // Facts hold agent-written text (the probe block, branch paths, log lines), which GitHub
@@ -182,6 +209,7 @@ export async function runObservedJob(kit: Kit): Promise<StepOutcome> {
       variables: { NIBFIN_MODEL: 'haiku' },
       ruleset: approvalRuleset(),
     });
+    await afterPrepare();
     await removeLoginKey(kit.exec, 'enableAllProjectMcpServers');
     facts.loginVolume = await attempt(() => inspectVolume(kit.exec, CLAUDE_VOLUME));
     facts.volumeFiles = { beforeJobs: await attempt(() => statVolume(kit.exec, CLAUDE_VOLUME)) };

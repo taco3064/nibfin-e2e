@@ -25,7 +25,7 @@ export const DEADLINE = {
  * drive no Nibfin work. They end with the abort reason once `kit.signal` aborts.
  */
 export async function remoteWait<T>(
-  kit: Kit,
+  kit: Pick<Kit, 'now' | 'sleep' | 'signal'>,
   what: string,
   deadlineMs: number,
   intervalMs: number,
