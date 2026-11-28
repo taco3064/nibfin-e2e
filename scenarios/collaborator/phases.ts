@@ -2,6 +2,7 @@ import { join } from 'node:path';
 import type { ExecResult } from '../../src/host/exec.ts';
 import type { PeerStat } from '../../src/host/peer.ts';
 import type { RunContext } from '../../src/types.ts';
+import { providerOf } from '../lib/runner-env.ts';
 import { createProber } from './hook.ts';
 import type { ProbeResult } from './hook.ts';
 import { parseRegistrationComment } from './parse.ts';
@@ -203,6 +204,7 @@ export async function register(ctx: RunContext, clock: Clock = realClock): Promi
       ctx.log(message(error));
     }
   }
+  if (added.length) await peerOnScripted(ctx, added, clock);
   const [owner, name] = repo.split('/') as [string, string];
   return {
     permission: String(perm.data.permission),
@@ -221,6 +223,62 @@ export async function register(ctx: RunContext, clock: Clock = realClock): Promi
     deployKeys: await deployKeys(gh, repo),
     deployKeyDir: join(peer.dataHome, 'nibfin', 'deploy-keys', 'github.com', owner, name),
   };
+}
+
+/**
+ * Writes `NIBFIN_PROVIDER=scripted` into the .env of a slot, keeping every other line and the file's
+ * mode (`sed -i`), and prints only the provider line back. `$1` is the .env path.
+ */
+const PEER_SCRIPTED = [
+  'sed -i "/^NIBFIN_PROVIDER=/d" "$1"',
+  '{ [ -z "$(tail -c 1 "$1")" ] || echo >> "$1"; }',
+  'printf "%s\\n" NIBFIN_PROVIDER=scripted >> "$1"',
+  'grep "^NIBFIN_PROVIDER=" "$1"',
+].join(' && ');
+
+/**
+ * The collaborator's `runner add claude` gives its new slot `NIBFIN_PROVIDER=claude`, and that
+ * Runner can take the execution sandbox's fixture Jobs, so the slot is put on the scripted
+ * provider (Proposal R8.27) as the collaborator would, through the peer user's own commands:
+ * the .env is edited and read back, the service restarted, and the registrations must be
+ * online again. Any failure throws as run state naming the slot and its value.
+ */
+async function peerOnScripted(ctx: RunContext, added: Registration[], clock: Clock): Promise<void> {
+  const peer = ctx.peer();
+  const runners = join(peer.dataHome, 'nibfin', 'runners');
+  const slots = (await localState(ctx)).runnerDirs;
+  if (!slots.length)
+    throw new Error(
+      `run state: the collaborator's runner add registered ${added.map((x) => x.name).join(', ')} but left no claude-<n> directory under ${runners}`,
+    );
+  for (const slot of slots) {
+    const set = await peer.run(['sh', '-c', PEER_SCRIPTED, 'sh', join(runners, slot, '.env')]);
+    const value = providerOf(set.stdout);
+    if (set.code !== 0 || value !== 'scripted')
+      throw new Error(
+        `run state: the collaborator's Runner ${slot}'s .env has NIBFIN_PROVIDER=${value ?? 'none'}, expected scripted (Proposal R8.27)${set.code === 0 ? '' : `; setting it exited ${set.code}: ${set.stderr.trim().slice(-300)}`}`,
+      );
+    const restart = await peer.run(['systemctl', '--user', 'restart', `nibfin-runner-${slot}.service`]);
+    if (restart.code !== 0)
+      throw new Error(
+        `run state: restarting the collaborator's nibfin-runner-${slot}.service exited ${restart.code}: ${restart.stderr.trim().slice(-300)}`,
+      );
+  }
+  const ids = new Set(added.map((x) => x.id));
+  await until(
+    `the collaborator's registrations online again after moving ${slots.join(', ')} to the scripted provider`,
+    async () => {
+      const mine = (await registrations(ctx.github, ctx.sandbox.execution)).filter((x) => ids.has(x.id));
+      const state = mine.map((x) => `${x.name} ${x.status}`).join(', ') || 'none listed';
+      return { value: mine.length === ids.size && mine.every((x) => x.status === 'online') ? true : undefined, state };
+    },
+    3 * 60_000,
+    clock,
+    10_000,
+  ).catch((error: unknown) => {
+    throw new Error(`run state: ${message(error)}`, { cause: error });
+  });
+  ctx.log(`the collaborator's Runners ${slots.join(', ')} run with NIBFIN_PROVIDER=scripted`);
 }
 
 /** The public registration, once per run. */
