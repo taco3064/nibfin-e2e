@@ -2,7 +2,8 @@ import type { KitFor } from './lib/kit.ts';
 import type { Outcome, Scenario } from '../src/types.ts';
 import { Checks, excerpt, redact } from './lib/checks.ts';
 import { clearLibraryVariables, close, comments, labels, prepareFixture } from './lib/fixture.ts';
-import { causeCodes, initEvents } from './lib/joblog.ts';
+import { agentRan } from './lib/analysis.ts';
+import { causeCodes } from './lib/joblog.ts';
 import { runFirstJob } from './lib/single.ts';
 import { DEADLINE } from './lib/waits.ts';
 
@@ -54,7 +55,8 @@ export function hostMemoryCheck(kitFor: KitFor): Scenario {
             JSON.stringify({ memory: p.memory, nanoCpus: p.nanoCpus, cpuQuota: p.cpuQuota }),
           );
         const l = await labels(kit, repo, n);
-        const comment = (await comments(kit, repo, n)).map((x) => x.body).join('\n');
+        const cs = await comments(kit, repo, n);
+        const comment = cs.map((x) => x.body).join('\n');
         c.hold('R6.3', 'the Issue gets pending', l.includes('pending'), l.join(', '));
         c.hold(
           'R6.3',
@@ -62,12 +64,8 @@ export function hostMemoryCheck(kitFor: KitFor): Scenario {
           /memory/i.test(comment) && causeCodes(comment).length > 0,
           excerpt(comment, 300, kit.secrets()) || 'no comment',
         );
-        c.hold(
-          'R6.3',
-          'no agent ran',
-          job.log !== undefined && initEvents(job.log.text).length === 0 && !l.includes('shaped'),
-          job.logError ?? 'checked the Job log',
-        );
+        const ran = agentRan(l, cs);
+        c.hold('R6.3', 'no agent ran', ran === undefined, ran ?? 'no shaped label, no Shape comment');
         body = { outcome: c.outcome() };
       } catch (error) {
         body = { error };

@@ -1,6 +1,7 @@
 // Pure readings of GitHub state the Issue-fixture waits share: run titles, stage runs, comment
 // markers and per-rule checks. No I/O here.
 import type { Outcome, RuleId } from '../../src/types.ts';
+import { SHAPE_MARKER } from './marks.ts';
 
 export const STAGES = ['route', 'scope', 'shape', 'deliver', 'review', 'finish'] as const;
 export type Stage = (typeof STAGES)[number];
@@ -184,4 +185,17 @@ export class Checks {
     if (this.problems.length) return { status: 'failed', reason: this.problems.join('; ') + notes };
     return { status: 'passed', reason: passed + notes };
   }
+}
+
+/**
+ * Why an agent ran for a Job Core should have stopped before any agent, or undefined when nothing
+ * shows it: the Issue got `shaped`, or holds a Shape comment (marker `<!-- nibfin:shape… -->`,
+ * which also covers a blocked or wrong Shape). These signs hold on every provider, also on the
+ * scripted one, whose Jobs print no CLI init event (Proposal R8.26).
+ */
+export function agentRan(labels: string[], comments: { body?: string | null }[]): string | undefined {
+  const shape = comments.map((c) => markerOf(c.body ?? undefined)).find((m) => m !== undefined && SHAPE_MARKER.test(m));
+  if (labels.includes('shaped')) return 'an agent ran: the Issue got shaped';
+  if (shape !== undefined) return `an agent ran: the Issue has a Shape comment (marker ${shape})`;
+  return undefined;
 }

@@ -6,6 +6,7 @@ import { Check, message, precondition, tail } from '../lib/check.ts';
 import { readContainer, watchJobContainers } from '../lib/containers.ts';
 import type { ContainerEvent, Watch } from '../lib/containers.ts';
 import { TASK_BODY } from '../lib/files.ts';
+import { withScript } from '../lib/script.ts';
 import { addLabel, close, issueState, labels, openFixture, prepareFixture } from '../lib/fixture.ts';
 import { nibfinFacts, openPulls, putFile, readFile, registrations, removeLabel } from '../lib/github.ts';
 import { oldCandidates, requireCurrentImage, tagDigest } from '../lib/image.ts';
@@ -25,6 +26,18 @@ const CORE = 'taco3064/nibfin-core';
 const WORKFLOWS = '.github/workflows';
 const SECOND = 1000;
 const MIN = 60 * SECOND;
+
+/** How long the old-image Job's upgrade-PR wait (`upgradePr`) may take. */
+const UPGRADE_PR_WAIT = 10 * MIN;
+
+/**
+ * The fixture's script (Proposal R8.26): Shape is held for 20 min, so the first Job, on the old
+ * image, is still running across the upgrade PR (up to UPGRADE_PR_WAIT) and its merge; the
+ * other roles take the scripted defaults, which complete the Issue on the new image.
+ */
+export const IMAGE_SWITCH_BODY = withScript(TASK_BODY, {
+  'shape-author': { delay: (UPGRADE_PR_WAIT + 10 * MIN) / SECOND },
+});
 
 const ref = (digest: string) => `${IMAGE}@${digest}`;
 /** Image references that pin a digest; the bare `ghcr.io/taco3064/nibfin` name is not a pin. */
@@ -112,7 +125,7 @@ async function upgradePr(
   branch: string,
   up: () => string | undefined,
 ): Promise<number[]> {
-  return remoteWait(kit, 'gh nibfin upgrade --yes to open a PR', 10 * MIN, 10 * SECOND, async () => {
+  return remoteWait(kit, 'gh nibfin upgrade --yes to open a PR', UPGRADE_PR_WAIT, 10 * SECOND, async () => {
     const list = async () =>
       (await openPulls(kit.github, repo))
         .filter((p) => !before.includes(p.number) && p.head.ref !== branch)
@@ -179,7 +192,7 @@ export function imageSwitch(kitFor: KitFor): Scenario {
 
           // 4. The old Job.
           const since = new Date(kit.now() - MIN).toISOString();
-          const issue = await openFixture(kit, repo, 'e2e image switch: add double(n)', TASK_BODY);
+          const issue = await openFixture(kit, repo, 'e2e image switch: add double(n)', IMAGE_SWITCH_BODY);
           n = issue;
           const branch = `nibfin/issue-${issue}`;
           const imagesAt = new Map<string, LocalImage[] | string>();

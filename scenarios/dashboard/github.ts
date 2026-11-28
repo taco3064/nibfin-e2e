@@ -80,14 +80,17 @@ export interface Sandboxes {
 }
 
 /** Creates one Issue with its labels and Assignee in the create call, so it is never open without them. */
+/** The body of a Dashboard fixture Issue, unless the caller gives one. */
+export const FIXTURE_BODY = `Fixture for the nibfin-e2e Dashboard scenarios (nibfin-e2e #298). Created by the gate; the sandbox is reset after the run.`;
+
 export async function createIssue(
   gh: GitHub,
   repo: string,
   title: string,
   labels: string[],
   assignee: string,
+  body: string = FIXTURE_BODY,
 ): Promise<Issue> {
-  const body = `Fixture for the nibfin-e2e Dashboard scenarios (nibfin-e2e #298). Created by the gate; the sandbox is reset after the run.`;
   const { data } = await gh.rest<RawIssue>('POST', `/repos/${repo}/issues`, {
     title,
     body,
