@@ -27,6 +27,7 @@ import {
   gotoView,
   issueElement,
   mustButton,
+  mustRepoButton,
   openDashboard,
   openPage,
   podmanPs,
@@ -56,12 +57,13 @@ export const RUNNER_LOGIN = /\blog ?in\b/i;
 
 /** The repo view's operations (R9.15): Init where Nibfin is not used yet, Upgrade where it is. */
 export const REPO_OPERATION = { init: /^init\b/i, upgrade: /^upgrade\b/i } as const;
-/** The `where` of a repo-view lookup, naming the repository selected. */
-export const repoViewOf = (repo: string) => `the repo view of ${repo}`;
+export { repoViewOf } from './support.ts';
 
 /**
- * Opens `repo` in the repo view and returns its `op` button. When the view does not offer
- * it, fails `rule` naming the repository and listing the buttons shown.
+ * Opens `repo` in the repo view and returns its `op` button. When the view does not show
+ * `repo` as open, fails with that cause (see `selectRepo`). When it does not offer the
+ * button, fails `rule` naming the repository, the one the view shows as open, whether the view
+ * marks it as not using Nibfin, and the buttons shown.
  */
 export async function repoOperation(
   page: Page,
@@ -70,7 +72,7 @@ export async function repoOperation(
   rule: string,
 ): Promise<Locator> {
   await selectRepo(page, repo);
-  return mustButton(page, REPO_OPERATION[op], rule, repoViewOf(repo));
+  return mustRepoButton(page, REPO_OPERATION[op], rule, repo);
 }
 
 /** The roles of a labelled group of radios or toggle buttons, such as a single- or multiple-choice toggle group. */
@@ -199,7 +201,9 @@ async function commandDialogs(page: Page, ctx: RunContext, schema: Map<string, S
   const open = async (view: 'runner' | 'repo', name: RegExp, command: string, repo = ctx.sandbox.execution) => {
     await gotoView(page, view);
     if (view === 'repo') await selectRepo(page, repo);
-    await (await mustButton(page, name, 'R9.12', view === 'repo' ? repoViewOf(repo) : `the ${view} view`)).click();
+    const b =
+      view === 'repo' ? await mustRepoButton(page, name, 'R9.12', repo) : await mustButton(page, name, 'R9.12', `the ${view} view`);
+    await b.click();
     const d = await dialog(page);
     const inputs = schema.get(command);
     if (!inputs) problems.push(`${command}: not in /api/commands`);
@@ -270,7 +274,7 @@ async function planningProgress(page: Page, ctx: RunContext, notes: string[]) {
     progress.slice(0, 3).join(' | '),
   );
 
-  await (await mustButton(page, REPO_OPERATION.upgrade, 'R9.6', repoViewOf(exec))).click();
+  await (await mustRepoButton(page, REPO_OPERATION.upgrade, 'R9.6', exec)).click();
   d = await dialog(page);
   await (await mustButton(d, PREVIEW, 'R9.6', 'the upgrade dialog')).click();
   await d.getByRole('button', { name: CONFIRM }).first().waitFor({ state: 'visible', timeout: 180_000 });
