@@ -28,6 +28,9 @@ npm run e2e -- --rule R5.13 --rule R5.14 --section 3 --gh-nibfin-commit <40-hex 
 
 # Run everything (pre-release); adds a gate that needs 100% coverage
 npm run e2e -- --all --gh-nibfin-commit <40-hex sha>
+
+# The full run before a release: also the real-AI smoke scenarios, with real Claude
+npm run e2e -- --all --real-ai --gh-nibfin-commit <40-hex sha>
 ```
 
 Only scenarios for the current platform run. Each provisioning step, scenario and
@@ -38,6 +41,75 @@ resolved it).
 
 Exit codes: `2` usage or validation error, `1` a scenario or a teardown failed
 or the `--all` gate did not pass, `0` otherwise.
+
+### Providers and real AI
+
+Every sandbox Runner normally runs the test-only `scripted` provider (Proposal R8.26,
+R8.27): no AI is called, and each agent role does what the fixture Issue's
+` ```nibfin-script ` block says (`scenarios/lib/script.ts`, format per nibfin-core
+`src/stages/README.md`, "Scripted provider"), or its default, which completes the Issue.
+Only a Runner's own `.env` selects the provider (R4.17) and gh-nibfin offers no
+`scripted` option, so the harness writes `NIBFIN_PROVIDER=scripted` into each slot's `.env`
+itself, keeping every other line, restarts the slot and reads the line back (on Windows
+inside the podman machine VM). Only the provider value is ever shown. `prepareFixture`,
+dashboard-updates and dashboard-resolution check every local Runner's provider before
+they file a fixture and stop with `run state: Runner <slot>'s .env has NIBFIN_PROVIDER=…,
+expected scripted (Proposal R8.27)`, so no fixture Job runs on real AI by accident.
+
+Fixtures that need a known result carry a script: image-switch holds Shape for 20 min so
+the old-image Job outlives the upgrade PR and its merge, dashboard-updates' fixture E holds
+Shape until the scenario cancels it, and the dashboard-resolution fixtures script the
+blocked Shape, the repair decision with its options, the Shape choice and the invalid-config
+follow-up. Every other fixture runs on the defaults.
+
+Real-AI smoke scenarios carry `realAi: true` because their rules need the real CLI:
+model-choice (the model from the CLI's `init` event and the agent run's probe line),
+login-volume (the CLI home the observed Shape's agent probes), and runner-add-login,
+login-command and dashboard-login-relay (the real CLI login guide). They run only with
+`--all --real-ai`; then observed-job and model-choice switch the Runners they use to
+`claude` for their Jobs and back to `scripted` afterwards. `--real-ai` is a usage error
+with any other selection: retests and rule or section runs never use real AI. Without it
+those scenarios are left out, and the rules only they cover (R5.30, R5.34, R6.11, R6.12,
+R6.16, R6.26–R6.28, R7.6) are listed as `notInMode` (`not run in this mode`) in `--list`,
+the result and the gate's plan and report: never a coverage gap, never filed, and coverage
+still counts them. A selection whose rules are all real-AI-only runs nothing. An `--all`
+run without real AI fails the release check (R8.16) with `N real-AI smoke rules are not run
+without real AI; a release needs a full run with real AI`.
+
+Scenarios that change a Runner's provider put it back on `scripted`, and a failed restore
+fails them as run state: upgrade (its R5.40 check leaves `claude`), model-choice,
+dashboard-operations' runner cycle (its new slots get `claude`; restored whether the cycle
+passed or failed, before its pause and resume part and the later Dashboard scenarios) and
+collaborator-register (the collaborator's new slot, through the peer user's own commands).
+
+`.github/workflows/e2e.yml` is a protected path, so the workflow input that turns real AI on
+is applied by the Owner in a maintenance PR. Until then no workflow run uses real AI, and
+every full run reports the release check as failed for that reason. The change:
+
+1. Under `on.workflow_dispatch.inputs`, add:
+
+   ```yaml
+   real_ai:
+     description: "Full run only: run the real-AI smoke scenarios with real Claude"
+     type: boolean
+     required: false
+     default: true
+   ```
+
+2. In the `select` job's `plan` step, add `REAL_AI: ${{ inputs.real_ai }}` to `env`, and in the
+   `workflow_dispatch` branch replace `[[ ${#args[@]} -gt 0 ]] || args=(--all)` with:
+
+   ```sh
+   if [[ ${#args[@]} -eq 0 ]]; then
+     args=(--all)
+     [[ "$REAL_AI" == true ]] && args+=(--real-ai)
+   fi
+   ```
+
+   `--real-ai` is thus passed only for a manual run whose `rules` and `sections` are both empty
+   (a full run); a retest (`repository_dispatch`) never gets it.
+
+3. The `run` job does not change: the plan carries the mode (`realAi`) to `npm run e2e -- --plan`.
 
 `--plan <path>` runs the selection of a gate plan (below) instead of
 `--all`/`--rule`/`--section`. A scenario whose selected rules are all waiting is
@@ -63,7 +135,9 @@ document to stdout (with a Markdown `summary` for `$GITHUB_STEP_SUMMARY`) and
 writes no file.
 
 - `select --delivered <owner/repo>#<n>` (nibfin-core, gh-nibfin or nibfin-e2e),
-  `select --rule … --section …` or `select --all`: prints the plan. A delivered Issue selects the
+  `select --rule … --section …` or `select --all [--real-ai]`: prints the plan, with `realAi`
+  (true only for `--all --real-ai`, which the harness takes from the plan) and `notInMode`, the
+  selected rules only real-AI smoke scenarios cover when the run has no real AI. A delivered Issue selects the
   ids of its approved Shape's `Proposal rules:` line; a Shape without the line,
   with a malformed line, or no single Shape falls back to the `R` ids, ranges and
   `§` sections under the Issue's `## Authority`, and the decisions say so. A
@@ -114,8 +188,8 @@ and `GITHUB_REPOSITORY` (`taco3064/nibfin-e2e`); `proposal-updated` also needs
 
 Exit codes: `2` usage or input error (no write), `1` a failure was found, a
 selected rule has a coverage gap, a write or read-back failed, the plan is missing
-or unusable, or the whole-map coverage check failed in an `--all` run, `0`
-otherwise. In other runs (`--delivered`, `--rule`, `--section`) unselected gaps
+or unusable, or the whole-map coverage check or the release check (real-AI smoke rules
+not run) failed in an `--all` run, `0` otherwise. Not-in-mode rules are listed only. In other runs (`--delivered`, `--rule`, `--section`) unselected gaps
 are only listed, and the coverage check row notes that it does not fail the run. The harness
 never reads `NIBFIN_GITHUB_TOKEN` and drops it from every child's environment.
 
@@ -133,8 +207,8 @@ through another step), in this order:
 | `podman`       | Linux: checks Podman. Windows: installs the pinned Podman MSI (sha256 checked) and runs `podman machine init`; `runner add` starts the machine                                                                                                                                                                                                                                                                                   |
 | `claude-login` | Writes the Claude token into `env` of `settings.json` in the `nibfin-home-claude` volume, keeping every other key                                                                                                                                                                                                                                                                                                                |
 | `sandboxes`    | Refuses to start while a runner registration is online on the execution sandbox, then resets both sandboxes and reads them back                                                                                                                                                                                                                                                                                                  |
-| `nibfin`       | In a clone of the execution sandbox: records the host state (`hostBefore`; on Windows it first adds a `[wsl2]` section with the default `nestedVirtualization=true` when `.wslconfig` has none), then `gh nibfin runner add claude --count <n>` (4 on Linux, 2 on Windows, recorded as `runnerCount`), `init` on execution then peer; reads the image digest from the init PR, rebase-merges both init PRs and records each sandbox's `main` head and tree as its baseline               |
-| `observed-job` | Runs one agent fixture on the execution sandbox through Shape, Deliver and Review and records what its Jobs ran with (container projection, probe output, log facts, login volume facts, how the PR ended) for the scenarios that read it                                                                                                                                                                                        |
+| `nibfin`       | In a clone of the execution sandbox: records the host state (`hostBefore`; on Windows it first adds a `[wsl2]` section with the default `nestedVirtualization=true` when `.wslconfig` has none), then `gh nibfin runner add claude --count <n>` (4 on Linux, 2 on Windows, recorded as `runnerCount`), sets every slot to `NIBFIN_PROVIDER=scripted` and restarts it (recorded as `provider`), `init` on execution then peer; reads the image digest from the init PR, rebase-merges both init PRs and records each sandbox's `main` head and tree as its baseline               |
+| `observed-job` | Runs one fixture on the execution sandbox through Shape, Deliver and Review (on the `scripted` defaults; with `--real-ai` on Claude) and records what its Jobs ran with (container projection, probe output, log facts, login volume facts, how the PR ended) for the scenarios that read it                                                                                                                                                                                        |
 | `collaborator` | Linux only. Checks that the second account is a write (not admin) collaborator on the execution sandbox; creates the OS user `e2epeer` (subordinate ids, linger and its user manager); installs the built gh-nibfin for it; clones the execution sandbox into its home; writes its `nibfin-home-claude` volume; generates an ed25519 key as `e2epeer` and adds the public half to the second account as `nibfin-e2e-peer-<time>` |
 
 Whatever the selection, the last collaborator scenario a run starts then retires
@@ -279,9 +353,10 @@ reused). A selected rule with no entry is a coverage gap that files a `request`
 
 Scenarios that run fixture Issues use the shared library in `scenarios/lib/`:
 
-- `prepareFixture(kit, repo, {files, variables, ruleset})` (`fixture.ts`) is the
+- `prepareFixture(kit, repo, {files, variables, ruleset, provider})` (`fixture.ts`) is the
   first call of every fixture. It closes open Issues, waits on `podman events`
-  for running Job containers to end, and requires every Runner the `nibfin` step added online and idle;
+  for running Job containers to end, and requires every Runner the `nibfin` step added online and idle
+  and on `provider` (`scripted` unless given; `requireProvider`, `runner-env.ts`);
   then it sets the library variables (`NIBFIN_MODEL`, `NIBFIN_CONTAINER_LIMITS`,
   `NIBFIN_MEMORY`) and deletes every `e2e-` ruleset; then it makes `main`'s tree
   the recorded baseline plus exactly `files` (fast-forward only); only then does
@@ -291,6 +366,11 @@ Scenarios that run fixture Issues use the shared library in `scenarios/lib/`:
   `runnerSlot(registrationName)` (`runners.ts`), never by a literal registration
   name: gh-nibfin names registrations `<hostname>-<hostid>-<slot>`. Runner
   checks always read the execution sandbox, where the Runners register.
+  `setRunnerProvider(host, provider, slots)` (`runner-env.ts`) waits for those Runners to be idle,
+  sets their `.env` provider line, reads it back and restarts them; a Kit is a host, and a
+  scenario's `RunContext` becomes one through `runnerHostOf` (`runners.ts`).
+- `withScript(body, script)` (`script.ts`) appends the fixture's ` ```nibfin-script ` block, the
+  known results the scripted provider gives each agent role.
 - `watchJobContainers` (`containers.ts`) follows the Job containers of an Issue
   on `podman events` and keeps only an allowlisted projection of
   `podman container inspect`: the container environment holds the Nibfin token.
