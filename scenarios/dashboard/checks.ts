@@ -415,9 +415,66 @@ const SHOWN_NAME_MAX = 40;
  * `<rule>: expected a <name> button in <where>; observed none` prefix, then the buttons
  * shown (whitespace-collapsed, each trimmed to 40 characters, at most 15), "no buttons
  * shown" for an empty list, or "the buttons shown could not be read" when `shown` is undefined.
+ * With `view` (a repo-view lookup), the repository the view shows as open and whether it is
+ * marked as not using Nibfin come before the buttons, so a view still on another repository
+ * can be told apart from one that misreads the requested repository.
  */
-export function missingButtonMessage(rule: string, name: RegExp, where: string, shown: string[] | undefined): string {
-  return `${rule}: expected a ${name} button in ${where}; observed none; ${shownButtons(shown)}`;
+export function missingButtonMessage(
+  rule: string,
+  name: RegExp,
+  where: string,
+  shown: string[] | undefined,
+  view?: RepoViewState,
+): string {
+  const state = view ? `${repoViewState(view)}; ` : '';
+  return `${rule}: expected a ${name} button in ${where}; observed none; ${state}${shownButtons(shown)}`;
+}
+
+/** What the repo view showed when one of its buttons was missing. */
+export interface RepoViewState {
+  /** The repository the view shows as open, as shown; undefined when none could be read. */
+  open?: string;
+  /** The view's phrase marking that repository as not using Nibfin, as shown. */
+  notInNibfin?: string;
+}
+
+function repoViewState(view: RepoViewState): string {
+  const open =
+    view.open === undefined ? 'no open repository could be read' : `the view shows ${view.open} as the open repository`;
+  const marker =
+    view.notInNibfin === undefined
+      ? ', with no not-using-Nibfin marker'
+      : `, marked as not using Nibfin ("${view.notInNibfin}")`;
+  return open + marker;
+}
+
+/**
+ * The repository a collapsed repo picker names as open: `Repository` (capitalised, so the
+ * "Repositories using Nibfin" heading and lowercase help text do not match), optional
+ * whitespace, then `[HOST/]OWNER/REPO`. The Dashboard renders the label and the name as two
+ * adjacent spans, so the page text may have no space between them. Returns the name as shown.
+ */
+export function openRepoFromText(text: string): string | undefined {
+  return /\bRepository\s*((?:[\w.-]+\/)?[\w.-]+\/[\w.-]+)/.exec(text)?.[1];
+}
+
+/** Whether a shown repository name is `requested`, ignoring case and an optional `HOST/` prefix. */
+export function sameRepo(shown: string, requested: string): boolean {
+  const s = shown.toLowerCase();
+  const r = requested.toLowerCase();
+  if (s === r) return true;
+  return s.endsWith(`/${r}`) && /^[\w.-]+\/$/.test(s.slice(0, s.length - r.length));
+}
+
+const NOT_IN_NIBFIN = /\b(not in Nibfin|does not use Nibfin|no Nibfin workflows)\b/i;
+
+/** The first phrase in `texts` marking a repository as not using Nibfin, quoted as shown. */
+export function notInNibfinMarker(texts: string[]): string | undefined {
+  for (const t of texts) {
+    const m = NOT_IN_NIBFIN.exec(t.replace(/\s+/g, ' '));
+    if (m) return m[1];
+  }
+  return undefined;
 }
 
 /** Names quoted for a reason: whitespace-collapsed, each trimmed to 40 characters, at most 15, then "… and N more". */

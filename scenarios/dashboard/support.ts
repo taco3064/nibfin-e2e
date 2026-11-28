@@ -15,9 +15,12 @@ import {
   buttonNamesFromAriaSnapshot,
   fieldsFromAriaSnapshot,
   missingButtonMessage,
+  notInNibfinMarker,
+  openRepoFromText,
   parseJobStarts,
   parseSessionUrl,
   redact,
+  sameRepo,
   shownState,
   updateMarkerState,
 } from './checks.ts';
@@ -570,6 +573,19 @@ const SHOWN_READ_MS = 2_000;
  * followed by the buttons the scope shows.
  */
 export async function mustButton(scope: Page | Locator, name: RegExp, rule: string, where: string): Promise<Locator> {
+  const r = await awaitButton(scope, name);
+  if ('found' in r) return r.found;
+  throw new Error(missingButtonMessage(rule, name, where, r.shown));
+}
+
+/**
+ * Waits up to 15 s for a button in `scope` whose name matches. Returns it, or the names of
+ * the buttons the scope shows (undefined when they cannot be read) when none appears.
+ */
+async function awaitButton(
+  scope: Page | Locator,
+  name: RegExp,
+): Promise<{ found: Locator } | { shown: string[] | undefined }> {
   const b = scope.getByRole('button', { name });
   const n = await until(
     () => b.count(),
@@ -577,10 +593,75 @@ export async function mustButton(scope: Page | Locator, name: RegExp, rule: stri
     BUTTON_WAIT_MS,
     BUTTON_POLL_MS,
   );
-  if (n > 0) return b.first();
+  if (n > 0) return { found: b.first() };
   const root = 'goto' in scope ? scope.locator('body') : scope;
   const shown = await root.ariaSnapshot({ timeout: SHOWN_READ_MS }).then(buttonNamesFromAriaSnapshot, () => undefined);
-  throw new Error(missingButtonMessage(rule, name, where, shown));
+  return { shown };
+}
+
+/** The `where` of a repo-view lookup, naming the repository selected. */
+export const repoViewOf = (repo: string) => `the repo view of ${repo}`;
+
+/**
+ * `mustButton` in the repo view of `repo`. When the button does not appear, the failure also
+ * names the repository the view shows as open (or that none could be read) and whether the
+ * view marks it as not using Nibfin, before the buttons shown. A view still on another
+ * repository is thereby told apart from one that misreads `repo`.
+ */
+export async function mustRepoButton(page: Page, name: RegExp, rule: string, repo: string): Promise<Locator> {
+  const r = await awaitButton(page, name);
+  if ('found' in r) return r.found;
+  const open = await openRepo(page);
+  const notInNibfin = notInNibfinMarker([...(r.shown ?? []), (await bounded(bodyText(page), OPEN_READ_MS)) ?? '']);
+  throw new Error(missingButtonMessage(rule, name, repoViewOf(repo), r.shown, { open, notInNibfin }));
+}
+
+/** Bound on each read of the open repository, so a vanished page returns nothing instead of hanging. */
+const OPEN_READ_MS = 2_000;
+const OWNER_REPO = /(?:[\w.-]+\/)?[\w.-]+\/[\w.-]+/;
+
+/** `p`'s value, or undefined when it rejects or has not settled within `ms`. */
+function bounded<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), ms);
+  });
+  return Promise.race([p.catch(() => undefined), timeout]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * The repository the repo view shows as open, or undefined when none can be read. Tried in
+ * order: the collapsed picker's `Repository OWNER/REPO` text; the name of a pressed or
+ * selected button or option naming OWNER/REPO (the expanded picker marks the open entry);
+ * the selected option of the picker's repository list.
+ */
+export async function openRepo(page: Page): Promise<string | undefined> {
+  const fromText = openRepoFromText((await bounded(bodyText(page), OPEN_READ_MS)) ?? '');
+  if (fromText) return fromText;
+  const marked = await bounded(
+    page
+      .locator('button[aria-pressed="true"], [role="option"][aria-selected="true"], [role="button"][aria-pressed="true"]')
+      .evaluateAll((els) => els.map((el) => el.getAttribute('aria-label') || el.textContent || '')),
+    OPEN_READ_MS,
+  );
+  for (const name of marked ?? []) {
+    const m = OWNER_REPO.exec(name);
+    if (m) return m[0];
+  }
+  const list = (repoBoxes(page)[0] as Locator).first();
+  const selected = await bounded(
+    (async () =>
+      (await list.count())
+        ? list.evaluate((el) =>
+            el.tagName.toLowerCase() === 'select'
+              ? ((el as unknown as { selectedOptions: { textContent: string | null }[] }).selectedOptions[0]
+                  ?.textContent ?? '')
+              : '',
+          )
+        : '')(),
+    OPEN_READ_MS,
+  );
+  return selected ? OWNER_REPO.exec(selected)?.[0] : undefined;
 }
 
 /** Wait for the repository box after expanding a collapsed picker. */
@@ -625,8 +706,18 @@ async function repoBox(page: Page): Promise<Locator | undefined> {
  * repository, or one not using Nibfin yet (R9.16), can be typed as OWNER/REPO. When the
  * expanded picker shows no repository box, this fails naming the repository rather than
  * typing it anywhere else, so the caller reports that cause and not a later missing button.
+ *
+ * With `confirm` (the default) it then waits up to `waitMs` until the view shows `repo` as
+ * the open repository (see `openRepo`); a repository already open returns at once. When the
+ * view does not, it fails naming `repo` and the repository the view shows, or that none could
+ * be read, so a view still on the previous repository is reported as such. `confirm: false`
+ * only selects, for a repository whose read is expected to fail.
  */
-export async function selectRepo(page: Page, repo: string): Promise<void> {
+export async function selectRepo(
+  page: Page,
+  repo: string,
+  { waitMs = 15_000, confirm = true }: { waitMs?: number; confirm?: boolean } = {},
+): Promise<void> {
   const change = page.getByRole('button', { name: /^change\b/i });
   const expanded = (await change.count()) > 0;
   if (expanded) {
@@ -666,8 +757,19 @@ export async function selectRepo(page: Page, repo: string): Promise<void> {
     if (!(await link.count())) throw new Error(`no repository picker and no entry for ${repo} in the repo view`);
     await link.first().click();
   }
-  await page.waitForTimeout(1000);
+  if (!confirm) return;
+  const shown = await until(
+    () => openRepo(page),
+    (s) => s !== undefined && sameRepo(s, repo),
+    waitMs,
+    OPEN_POLL_MS,
+  );
+  if (shown !== undefined && sameRepo(shown, repo)) return;
+  const what = shown === undefined ? 'no open repository could be read' : `it shows ${shown} as the open repository`;
+  throw new Error(`the repo view did not open ${repo} within ${waitMs / 1000} s; ${what}`);
 }
+
+const OPEN_POLL_MS = 250;
 
 /** Repository names the repo view offers for selection. */
 export async function repoOptions(page: Page): Promise<string[]> {

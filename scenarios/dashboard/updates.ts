@@ -569,9 +569,10 @@ async function failures(ctx: RunContext, secrets: Secrets, markers: Record<strin
   try {
     const { page } = await openPage(ctx);
     await openDashboard(page, dash);
-    // A failed read.
+    // A failed read. Only selected, not confirmed as open: the read of this repository fails
+    // by design, and the check below judges the page text itself.
     await gotoView(page, 'repo');
-    await selectRepo(page, 'taco3064/nibfin-e2e-no-such-repository-298');
+    await selectRepo(page, 'taco3064/nibfin-e2e-no-such-repository-298', { confirm: false });
     await sleep(5000);
     const t = await bodyText(page);
     check(
