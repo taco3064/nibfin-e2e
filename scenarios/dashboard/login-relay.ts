@@ -3,12 +3,13 @@ import type { Locator } from 'playwright-core';
 import {
   buttonNamesFromAriaSnapshot,
   check,
+  CONFIRM,
   fail,
   fieldsFromAriaSnapshot,
   LOGIN_START,
   noRelayedUrlObserved,
 } from './checks.ts';
-import type { FormField, ProviderStep, StartStep } from './checks.ts';
+import type { ConfirmStep, FormField, ProviderStep, StartStep } from './checks.ts';
 import { sleep, until } from './github.ts';
 import {
   claudeLoggedIn,
@@ -27,7 +28,10 @@ import { RUNNER_LOGIN, setField } from './operations.ts';
 /** Deliberately invalid: no authorization can happen, so no person is needed. */
 const BOGUS_CODE = 'nibfin-e2e-298-invalid-code';
 
-/** How long the login dialog's start control and relayed URL are awaited, and how often they are read. */
+/**
+ * How long the login dialog's start control is awaited, how long its confirm step and
+ * relayed URL are awaited together, and how often the dialog is read.
+ */
 export const RELAY_WAITS = { startMs: 15_000, urlMs: 180_000, pollMs: 250 };
 
 const PROVIDER = /provider/i;
@@ -45,6 +49,18 @@ async function snapshotOf(d: Locator): Promise<{ buttons?: string[]; fields?: Fo
   }
 }
 
+/** A control's accessible label: its aria-label, else its whitespace-collapsed text. */
+async function labelOf(b: Locator): Promise<string> {
+  const label = (await b.getAttribute('aria-label')) ?? (await b.textContent()) ?? '';
+  return label.replace(/\s+/g, ' ').trim();
+}
+
+/** Whether the dialog shows a text field other than the provider, that is the field for the pasted code. */
+async function codeFieldShown(d: Locator): Promise<boolean> {
+  const fields = await d.ariaSnapshot({ timeout: SNAPSHOT_READ_MS }).then(fieldsFromAriaSnapshot, () => []);
+  return fields.some((f) => f.role === 'textbox' && !PROVIDER.test(f.name));
+}
+
 /** The https URL the dialog shows: a link's href, else the first https URL in its text. */
 async function shownUrl(d: Locator): Promise<string | undefined> {
   const link = d.locator('a[href^="https://"]').first();
@@ -56,27 +72,28 @@ async function shownUrl(d: Locator): Promise<string | undefined> {
 }
 
 /**
- * Drives the opened login dialog to the URL the CLI printed (Proposal R6.16): sets the
- * provider to claude when the dialog has a provider field, clicks a {@link LOGIN_START}
- * control unless the dialog already shows a URL or a code field, then waits for the
- * relayed https URL. Without one it fails with the R6.16 reason naming each step's
- * outcome, how long it waited and what the dialog showed (Proposal R1.14).
+ * Drives the opened login dialog to the URL the CLI printed (Proposal R6.16): chooses
+ * claude when the dialog has a provider field (leaving it alone when already chosen),
+ * clicks a {@link LOGIN_START} control unless the dialog already shows a URL or a code
+ * field, then confirms the preview that start leads to with a {@link CONFIRM} control
+ * (Proposal R9.21) and waits for the relayed https URL. The confirm control is clicked at
+ * most once and never after a code field shows, so the code step's button is never taken
+ * for it. Without a URL it fails with the R6.16 reason naming each step's outcome, how
+ * long it waited and what the dialog showed (Proposal R1.14).
  */
 export async function relayedLoginUrl(d: Locator, waits = RELAY_WAITS): Promise<string> {
   let provider: ProviderStep;
   if (!(await d.getByLabel(PROVIDER).count())) provider = { kind: 'absent' };
   else
     provider = await setField(d, PROVIDER, 'claude').then(
-      (): ProviderStep => ({ kind: 'set' }),
+      (r): ProviderStep => (r === 'already' ? { kind: 'already' } : { kind: 'set' }),
       (e: unknown): ProviderStep => ({ kind: 'failed', error: firstLine(e) }),
     );
 
   const go = d.getByRole('button', { name: LOGIN_START });
   const read = async () => {
     const url = (await d.locator('a[href^="https://"]').count()) > 0;
-    const fields = await d.ariaSnapshot({ timeout: SNAPSHOT_READ_MS }).then(fieldsFromAriaSnapshot, () => []);
-    const code = fields.some((f) => f.role === 'textbox' && !PROVIDER.test(f.name));
-    return { url, code, go: (await go.count()) > 0 };
+    return { url, code: await codeFieldShown(d), go: (await go.count()) > 0 };
   };
   const startedAt = Date.now();
   const seen = await until(read, (v) => v.url || v.code || v.go, waits.startMs, waits.pollMs);
@@ -85,21 +102,43 @@ export async function relayedLoginUrl(d: Locator, waits = RELAY_WAITS): Promise<
   else if (seen.code) start = { kind: 'not-needed', why: 'code field' };
   else if (seen.go) {
     const b = go.first();
-    const label = (await b.getAttribute('aria-label')) ?? (await b.textContent()) ?? '';
+    const label = await labelOf(b);
     await b.click();
-    start = { kind: 'clicked', name: label.replace(/\s+/g, ' ').trim() };
+    start = { kind: 'clicked', name: label };
   } else start = { kind: 'none', waitedMs: Date.now() - startedAt, shown: (await snapshotOf(d)).buttons };
 
+  let confirm: ConfirmStep | undefined;
+  if (start.kind === 'none') confirm = { kind: 'not-needed', why: 'no start click' };
+  else if (start.kind === 'not-needed') confirm = { kind: 'not-needed', why: start.why };
+  else if (CONFIRM.test(start.name)) confirm = { kind: 'not-needed', why: 'start confirmed' };
+
+  // One wait for the confirm step and the URL, so the worst case stays waits.urlMs.
   const waitedFrom = Date.now();
-  const url = await until(() => shownUrl(d), (u) => u !== undefined, waits.urlMs, waits.pollMs);
-  if (url) return url;
+  const deadline = waitedFrom + waits.urlMs;
+  const yes = d.getByRole('button', { name: CONFIRM }).filter({ visible: true });
+  for (;;) {
+    const url = await shownUrl(d);
+    if (url) return url;
+    if (!confirm) {
+      if (await codeFieldShown(d)) confirm = { kind: 'not-needed', why: 'code field' };
+      else if (await yes.count().catch(() => 0)) {
+        const b = yes.first();
+        const label = await labelOf(b);
+        await b.click();
+        confirm = { kind: 'clicked', name: label };
+      }
+    }
+    if (Date.now() >= deadline) break;
+    await sleep(waits.pollMs);
+  }
   const waitedMs = Date.now() - waitedFrom;
   const { buttons, fields } = await snapshotOf(d);
+  confirm ??= { kind: 'none', waitedMs, shown: buttons };
   const text = await d.innerText().catch(() => '');
   fail(
     'R6.16',
     'the dialog to relay the URL the CLI printed',
-    noRelayedUrlObserved({ provider, start, waitedMs, buttons, fields, text }),
+    noRelayedUrlObserved({ provider, start, confirm, waitedMs, buttons, fields, text }),
   );
 }
 
@@ -155,11 +194,13 @@ export const dashboardLoginRelay = defineScenario({
     } finally {
       await dash.stop();
     }
-    // Run-state guard, not an R6.16 assertion: later scenarios need the login.
+    // Run-state guard, not an R6.16 assertion: later scenarios need the login. Confirming
+    // the dialog's preview starts a real claude re-login on the run's login volume, which
+    // is then given an invalid code.
     const status = await statusJson(ctx);
     if (!claudeLoggedIn(status))
       throw new Error(
-        'run state: claude is no longer logged in after the cancelled Dashboard login; the run’s login was lost',
+        "run state: claude is no longer logged in after the Dashboard's confirmed claude re-login was given an invalid code; the run's login was lost",
       );
     return 'the login dialog relayed the CLI URL and one code field; an invalid code showed as a failure; claude is still logged in';
   },

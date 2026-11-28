@@ -1,6 +1,6 @@
-// The Dashboard login relay's dialog steps (Proposal R6.16, R1.14): the provider, the
-// start control and the URL wait each record their outcome, and the failure when no
-// https URL is relayed names those outcomes and what the dialog showed.
+// The Dashboard login relay's dialog steps (Proposal R6.16, R9.21, R1.14): the provider,
+// the start control, the confirm control and the URL wait each record their outcome, and
+// the failure when no https URL is relayed names those outcomes and what the dialog showed.
 import { equal, match, ok } from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
@@ -150,4 +150,66 @@ test('a dialog already showing a code field is not clicked through', async (t) =
   const m = await reason(d);
   match(m, /start: not needed \(the dialog showed a code field\)/);
   equal(await d.getByRole('button', { name: 'Continue' }).getAttribute('data-clicked'), null);
+});
+
+/** A "Preview" button whose click shows `buttons`; an "Apply" among them appends the login link when clicked. */
+const preview = (buttons: string[]) => `<button id="go">Preview</button><script>
+  document.getElementById('go').onclick = () => {
+    const dlg = document.querySelector('[role=dialog]');
+    const p = document.createElement('p');
+    p.textContent = 'Nothing is applied until you confirm.';
+    dlg.append(p);
+    for (const name of ${JSON.stringify(buttons)}) {
+      const b = document.createElement('button');
+      b.textContent = name;
+      if (name === 'Apply')
+        b.onclick = () => {
+          b.dataset.clicked = 'yes';
+          const a = document.createElement('a');
+          a.href = ${JSON.stringify(LOGIN_URL)};
+          a.textContent = 'Open the login page';
+          dlg.append(a);
+        };
+      dlg.append(b);
+    }
+  };
+</script>`;
+
+test('a preview whose URL appears only after Apply: Apply is clicked and the URL relayed', async (t) => {
+  const d = await render(t, preview(['Cancel', 'Apply']));
+  if (!d) return;
+  equal(await relayedLoginUrl(d, WAITS), LOGIN_URL);
+  equal(await d.getByRole('button', { name: 'Apply' }).getAttribute('data-clicked'), 'yes');
+});
+
+test('a preview without a confirm control: the reason names the missing confirm step', async (t) => {
+  const d = await render(t, preview(['Cancel', 'Close']));
+  if (!d) return;
+  const m = await reason(d);
+  ok(m.startsWith(PREFIX), m);
+  match(m, /; start: clicked "Preview"; confirm: no \/\^\(confirm\|apply\|run\|yes\|proceed\)\\b\/i control appeared within 1(\.\d)? s; buttons shown: "Preview", "Cancel", "Close";/);
+});
+
+/** A provider toggle group drawn as radios, with claude checked or not; clicking an item records it. */
+const providerGroup = (claudeChecked: boolean) => `<div role="radiogroup" aria-label="Provider">
+  <button type="button" role="radio" aria-checked="${claudeChecked}" onclick="this.dataset.clicked = 'yes'; this.setAttribute('aria-checked', 'true')">claude</button>
+  <button type="button" role="radio" aria-checked="false" onclick="this.dataset.clicked = 'yes'">codex</button>
+</div>`;
+
+test('a provider toggle group with claude already checked is left alone', async (t) => {
+  const d = await render(t, `${providerGroup(true)}<a href="${LOGIN_URL}">Open</a>`);
+  if (!d) return;
+  equal(await relayedLoginUrl(d, WAITS), LOGIN_URL);
+  equal(await d.getByRole('radio', { name: 'claude' }).getAttribute('data-clicked'), null);
+  const failing = await render(t, `${providerGroup(true)}<button>Close</button>`);
+  if (!failing) return;
+  match(await reason(failing), /; provider: claude already selected;/);
+});
+
+test('a provider toggle group with claude not checked gets claude clicked', async (t) => {
+  const d = await render(t, `${providerGroup(false)}<a href="${LOGIN_URL}">Open</a>`);
+  if (!d) return;
+  equal(await relayedLoginUrl(d, WAITS), LOGIN_URL);
+  equal(await d.getByRole('radio', { name: 'claude' }).getAttribute('data-clicked'), 'yes');
+  equal(await d.getByRole('radio', { name: 'codex' }).getAttribute('data-clicked'), null);
 });

@@ -446,15 +446,29 @@ function shownButtons(shown: string[] | undefined): string {
 /**
  * The control that starts or continues a Dashboard login (Proposal R6.16). Anchored at
  * the start of the name and ending on a word boundary, so "Close", "Cancel",
- * "Cancel login" and "Restart" never match.
+ * "Cancel login" and "Restart" never match. A start such as "Preview" leads to the
+ * dialog's preview, which the {@link CONFIRM} step then confirms (Proposal R9.21).
  */
 export const LOGIN_START = /^(start|log ?in|continue|next|preview|confirm)\b/i;
+
+/**
+ * A dialog's confirm control after its preview (Proposal R9.21), such as "Apply".
+ * Anchored at the start of the name and ending on a word boundary.
+ */
+export const CONFIRM = /^(confirm|apply|run|yes|proceed)\b/i;
 
 /** Dialog text that reports an existing login; it needs the word "already", so "not logged in" does not match. */
 export const ALREADY_LOGGED_IN = /\balready\s+(logged|signed)\s+in\b|\balready\s+authenticated\b/i;
 
-/** What the login dialog's provider step did: set to claude, no provider field, or the error setting it raised. */
-export type ProviderStep = { kind: 'set' } | { kind: 'absent' } | { kind: 'failed'; error: string };
+/**
+ * What the login dialog's provider step did: set to claude, claude already selected so
+ * nothing was clicked, no provider field, or the error setting it raised.
+ */
+export type ProviderStep =
+  | { kind: 'set' }
+  | { kind: 'already' }
+  | { kind: 'absent' }
+  | { kind: 'failed'; error: string };
 
 /**
  * What the login dialog's start step did: the control it clicked, no click because the
@@ -466,6 +480,24 @@ export type StartStep =
   | { kind: 'not-needed'; why: 'url' | 'code field' }
   | { kind: 'none'; waitedMs: number; shown: string[] | undefined };
 
+/**
+ * What the login dialog's confirm step did: the {@link CONFIRM} control it clicked; no
+ * click because there was no start click, the start control itself confirmed, or the
+ * dialog already showed a URL or a code field; or no confirm control within the wait
+ * together with the buttons shown (undefined when they could not be read).
+ */
+export type ConfirmStep =
+  | { kind: 'clicked'; name: string }
+  | { kind: 'not-needed'; why: 'no start click' | 'start confirmed' | 'url' | 'code field' }
+  | { kind: 'none'; waitedMs: number; shown: string[] | undefined };
+
+const CONFIRM_NOT_NEEDED: Record<Extract<ConfirmStep, { kind: 'not-needed' }>['why'], string> = {
+  'no start click': 'no start control was clicked',
+  'start confirmed': 'the start control confirmed',
+  url: 'the dialog showed a URL',
+  'code field': 'the dialog showed a code field',
+};
+
 const LOGGED_IN_LINE_MAX = 120;
 const DIALOG_TEXT_TAIL = 300;
 
@@ -473,7 +505,7 @@ const seconds = (ms: number) => `${Math.round(ms / 100) / 10} s`;
 
 /**
  * The observed part of the R6.16 failure when the login dialog relayed no https URL:
- * how long it waited, the provider and start steps' outcomes, the line reporting an
+ * how long it waited, the provider, start and confirm steps' outcomes, the line reporting an
  * existing login if the text has one, the dialog's buttons and fields (undefined when
  * they could not be read) and the end of its text. It does not redact; the scenario's
  * failure handling redacts every reason.
@@ -481,6 +513,7 @@ const seconds = (ms: number) => `${Math.round(ms / 100) / 10} s`;
 export function noRelayedUrlObserved(o: {
   provider: ProviderStep;
   start: StartStep;
+  confirm: ConfirmStep;
   waitedMs: number;
   buttons: string[] | undefined;
   fields: FormField[] | undefined;
@@ -489,7 +522,15 @@ export function noRelayedUrlObserved(o: {
   const parts = [`no https URL after ${seconds(o.waitedMs)}`];
   const p = o.provider;
   parts.push(
-    `provider: ${p.kind === 'set' ? 'set to claude' : p.kind === 'absent' ? 'no provider field' : `could not be set: ${p.error}`}`,
+    `provider: ${
+      p.kind === 'set'
+        ? 'set to claude'
+        : p.kind === 'already'
+          ? 'claude already selected'
+          : p.kind === 'absent'
+            ? 'no provider field'
+            : `could not be set: ${p.error}`
+    }`,
   );
   const s = o.start;
   parts.push(
@@ -499,6 +540,16 @@ export function noRelayedUrlObserved(o: {
         : s.kind === 'not-needed'
           ? `not needed (the dialog showed ${s.why === 'url' ? 'a URL' : 'a code field'})`
           : `no ${LOGIN_START} control appeared within ${seconds(s.waitedMs)}; ${shownButtons(s.shown)}`
+    }`,
+  );
+  const c = o.confirm;
+  parts.push(
+    `confirm: ${
+      c.kind === 'clicked'
+        ? `clicked "${c.name}"`
+        : c.kind === 'not-needed'
+          ? `not needed (${CONFIRM_NOT_NEEDED[c.why]})`
+          : `no ${CONFIRM} control appeared within ${seconds(c.waitedMs)}; ${shownButtons(c.shown)}`
     }`,
   );
   const line = o.text.split('\n').find((l) => ALREADY_LOGGED_IN.test(l));
