@@ -1,7 +1,8 @@
 // Proposal R9.52–R9.56: the Dashboard side of the pending resolution stage (R4.40–R4.52).
-// Three fixtures reach real resolution states through public triggers: two product-decision
-// fixtures (等你選擇; one decided by option, one in the person's own words, R4.51) and an Issue whose Job Core refuses for an invalid `.nibfin.json`
-// (需要你處理). 自動排除中 is watched for while each waits for its
+// Three fixtures reach real resolution states through public triggers, with the known results
+// their nibfin-script gives on the scripted provider (Proposal R8.26): two product-decision
+// fixtures (等你選擇; one decided by option, one in the person's own words, R4.51) and an Issue
+// whose Job Core refuses for an invalid `.nibfin.json` (需要你處理). 自動排除中 is watched for while each waits for its
 // record. Reported `waiting` until the stage and its Dashboard are delivered (R8.20).
 import type { Locator, Page } from 'playwright-core';
 import type { RunContext } from '../../src/types.ts';
@@ -16,6 +17,9 @@ import {
   resolutionRecords,
 } from '../lib/resolution.ts';
 import type { ResolutionRecord } from '../lib/resolution.ts';
+import { requireProvider } from '../lib/runner-env.ts';
+import { withScript } from '../lib/script.ts';
+import { runnerHostOf } from '../lib/runners.ts';
 import { waitFor } from '../lib/wait.ts';
 import type { WaitOptions } from '../lib/wait.ts';
 import { Checks, describeComments, markerOf, time } from '../lib/analysis.ts';
@@ -23,7 +27,7 @@ import type { Comment } from '../lib/analysis.ts';
 import { DEADLINE, kitFor, message } from '../lib/issue-kit.ts';
 import type { Kit } from '../lib/issue-kit.ts';
 import { PENDING_MARKER } from '../lib/marks.ts';
-import { awaitDecisionStop, decisionBody, decisionFixture } from './decision.ts';
+import { DECISION_OPTIONS, awaitDecisionStop, decisionBody, decisionFixture } from './decision.ts';
 import {
   autoProblem,
   buttonNamesFromAriaSnapshot,
@@ -640,6 +644,33 @@ function autoSeen(c: Checks, watchers: { f: Fixture; w: StateWatcher }[]): void 
   );
 }
 
+/**
+ * The invalid-config fixture's body. Its script (Proposal R8.26) has repair hand the refused Job
+ * to a person (FOLLOW_UP, class F: operations or manual action) with a next step, so the
+ * record is 需要你處理.
+ */
+export function invalidConfigBody(repo: string): string {
+  return withScript(
+    'Fixture for the nibfin-e2e Dashboard resolution scenario. Its Job is refused for an invalid `.nibfin.json`; nothing is to be implemented.',
+    {
+      repair: {
+        result: {
+          outcome: 'FOLLOW_UP',
+          class: 'F',
+          summary: 'The repository .nibfin.json is invalid, so Nibfin refused the Job; a person must fix it.',
+          evidence: ['Core refused the Job: .nibfin.json sets tools to a number instead of an object.'],
+          steps: [
+            {
+              text: 'Fix .nibfin.json so that tools is an object, or remove the file, then resume the Issue.',
+              link: `https://github.com/${repo}/blob/main/.nibfin.json`,
+            },
+          ],
+        },
+      },
+    },
+  );
+}
+
 async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
   const c = new Checks();
   const k = kitFor(ctx);
@@ -647,6 +678,8 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
   const me = (await whoami(k.gh)).login;
   const notes: string[] = [];
   const watchers: { f: Fixture; w: StateWatcher }[] = [];
+  // The fixtures' Jobs must run their scripts, not real AI (Proposal R8.27).
+  await requireProvider(runnerHostOf(ctx), 'scripted');
   let decision: Fixture | undefined;
   let words: Fixture | undefined;
   let config: Fixture | undefined;
@@ -716,7 +749,7 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
     const issueC = await k.file(exec, {
       scenario: SCENARIO,
       title: 'Refused for an invalid .nibfin.json',
-      body: 'Fixture for the nibfin-e2e Dashboard resolution scenario. Its Job is refused for an invalid `.nibfin.json`; nothing is to be implemented.',
+      body: invalidConfigBody(exec),
       labels: ['scope'],
       assignees: [me],
     });
@@ -788,8 +821,9 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
     await deleteFile(k.gh, exec, '.nibfin.json', `nibfin-e2e ${SCENARIO}: remove the invalid .nibfin.json`);
     filePut = false;
 
-    // R9.53, R9.54 on 等你選擇. A finished record without options is another kind of stop than
-    // the product decision the fixture was filed for, so the dialog is not run and its cause is named.
+    // R9.53, R9.54 on 等你選擇. The fixtures' script has repair ask the decision with known options
+    // (DECISION_OPTIONS, the first recommended); a finished record without them is another kind of
+    // stop than the one scripted, so it fails naming its cause and the dialog is not run.
     const tag = k.tag;
     const modes: [Fixture, ChooseMode][] = [
       [decision, { kind: 'option' }],
@@ -802,9 +836,17 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
     for (const [f, mode] of modes) {
       if (!f.record) continue;
       if (!f.record.options.length) {
-        c.notExercised('R9.54', decisionStopNotExercised(f, f.record, f.comments ?? []));
+        c.fail(
+          'R9.53',
+          `${decisionStopNotExercised(f, f.record, f.comments ?? [])}; its nibfin-script asks the decision with ${DECISION_OPTIONS.length} options`,
+        );
         continue;
       }
+      c.check(
+        'R9.53',
+        f.record.options.length === DECISION_OPTIONS.length && f.record.recommended === f.record.options[0]?.n,
+        `the record ${f.record.url} of #${f.n} shows ${f.record.options.length} options with option ${f.record.recommended ?? 'none'} recommended; its nibfin-script gives ${DECISION_OPTIONS.length} with the first recommended`,
+      );
       try {
         await chooseDialog(page, k, c, f, f.record, me, mode, refresh);
       } catch (error) {

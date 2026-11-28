@@ -20,6 +20,7 @@ import {
 import type { ManualRefresh, PauseView } from './checks.ts';
 import {
   assertQuietSandboxes,
+  FIXTURE_BODY,
   createIssue,
   ensureFixtures,
   findByTitle,
@@ -29,6 +30,9 @@ import {
   sleep,
   until,
 } from './github.ts';
+import { requireProvider } from '../lib/runner-env.ts';
+import { runnerHostOf } from '../lib/runners.ts';
+import { withScript } from '../lib/script.ts';
 import type { Issue } from './github.ts';
 import {
   bodyText,
@@ -290,6 +294,12 @@ async function remoteChange(ctx: RunContext, secrets: Secrets, markers: Record<s
   }
 }
 
+/**
+ * Fixture E's body: its script (Proposal R8.26) holds Shape for 20 min, so E's one local Job stays
+ * busy through the busy, run strip and refresh checks until the scenario cancels that run.
+ */
+export const FIXTURE_E_BODY = withScript(FIXTURE_BODY, { 'shape-author': { delay: 20 * 60 } });
+
 /** The single local Job for fixture E: busy, back to idle, then its timeline interval (R9.23, R9.5). */
 async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<string, string>, notes: string[]) {
   const gh = ctx.github;
@@ -305,6 +315,8 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
       'precondition: fixture E already exists in this run; nothing was created and nothing is asserted about the product',
     );
   await assertQuietSandboxes({ github: gh, sandboxes: ctx.sandbox, podmanPs: () => podmanPs(ctx), log: ctx.log });
+  // E's Job must run its script, not real AI (Proposal R8.27).
+  await requireProvider(runnerHostOf(ctx), 'scripted');
 
   const watcher = await watchLocalJobStarts(ctx);
   const dashP = await startDashboard(ctx, secrets);
@@ -324,7 +336,7 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
     markers.runner = await readUpdateMarker(runner);
 
     const from = Date.now();
-    E = await createIssue(gh, exec, fixtureTitle('E'), FIXTURE_E.labels, await me(gh));
+    E = await createIssue(gh, exec, fixtureTitle('E'), FIXTURE_E.labels, await me(gh), FIXTURE_E_BODY);
     const first = await until(
       async () => watcher.starts().filter((s) => s.at >= from - 5000),
       (s) => s.length > 0,

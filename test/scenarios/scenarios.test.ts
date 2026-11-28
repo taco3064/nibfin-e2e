@@ -58,14 +58,21 @@ test('config-rejections: a case whose comment misses an item, or where an agent 
     const i = n++;
     if (i === 1) return { labels: ['pending'], comments: ['.nibfin.json: unknown skill shap'], log: '' };
     if (i === 5) return { labels: ['shaped'], comments: [`.nibfin.json ${ALL_NAMES}`], log: init('claude-opus-4-5') };
+    // A scripted agent prints no CLI init event; its Shape comment still shows it ran (R8.26).
+    if (i === 6)
+      return { labels: ['pending'], comments: [`<!-- nibfin:shape-blocked -->\n.nibfin.json ${ALL_NAMES}`], log: '' };
     return { labels: ['pending'], comments: [`.nibfin.json ${ALL_NAMES}`], log: '' };
   });
   const out = await configRejections(() => sim.kit).run(ctxFor());
   equal(out.status, 'failed');
   match(out.reason, /R7\.5: wrong role name: the comment names .* \(observed: missing accept, deliver, scope, shape\)/);
   match(out.reason, /R7\.4: removed allowedDomains: the Issue gets pending \(observed: scope, shaped\)/);
-  match(out.reason, /R7\.4: removed allowedDomains: no agent ran \(observed: an agent ran\)/);
-  equal(/R7\.10/.test(out.reason), false);
+  match(out.reason, /R7\.4: removed allowedDomains: no agent ran \(observed: an agent ran: the Issue got shaped\)/);
+  match(
+    out.reason,
+    /R7\.10: removed writerBackend: no agent ran \(observed: an agent ran: the Issue has a Shape comment \(marker shape-blocked\)\)/,
+  );
+  equal(/R7\.1:/.test(out.reason), false);
 });
 
 const caseIndex = (name: string) => CASES.findIndex((k) => k.name === name);

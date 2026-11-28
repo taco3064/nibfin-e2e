@@ -4,7 +4,7 @@ import { Checks } from './lib/checks.ts';
 import { json } from './lib/files.ts';
 import type { FixtureFile } from './lib/fixture.ts';
 import { close, comments, labels, prepareFixture } from './lib/fixture.ts';
-import { initEvents } from './lib/joblog.ts';
+import { agentRan } from './lib/analysis.ts';
 import { message } from './lib/kit.ts';
 import { runFirstJob } from './lib/single.ts';
 import { DEADLINE } from './lib/waits.ts';
@@ -114,7 +114,8 @@ export function configRejections(kitFor: KitFor): Scenario {
           });
           n = job.issue;
           const l = await labels(kit, repo, n);
-          const text = (await comments(kit, repo, n)).map((x) => x.body).join('\n');
+          const cs = await comments(kit, repo, n);
+          const text = cs.map((x) => x.body).join('\n');
           c.hold(k.rule, `${k.name}: the Issue gets pending`, l.includes('pending'), l.join(', '));
           const missing = k.names.filter((s) => !names(text, s));
           c.hold(
@@ -123,13 +124,8 @@ export function configRejections(kitFor: KitFor): Scenario {
             missing.length === 0,
             missing.length ? `missing ${missing.join(', ')}` : 'all named',
           );
-          const agent = initEvents(job.log?.text ?? '').length > 0 || l.includes('shaped');
-          c.hold(
-            k.rule,
-            `${k.name}: no agent ran`,
-            job.log !== undefined && !agent,
-            job.logError ?? (agent ? 'an agent ran' : 'no init event, no Shape'),
-          );
+          const ran = agentRan(l, cs);
+          c.hold(k.rule, `${k.name}: no agent ran`, ran === undefined, ran ?? 'no shaped label, no Shape comment');
         } catch (error) {
           c.hold(k.rule, `${k.name}: the case ran`, false, message(error));
         } finally {
