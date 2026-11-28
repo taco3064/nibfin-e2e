@@ -53,14 +53,26 @@ function otherPins(files: Map<string, string>, want: string): string[] {
   );
 }
 
-/** User units whose names are new, and files added under /etc/systemd/system. */
-function hostAdditions(before: HostState, now: HostState): string[] {
-  if (before.platform !== 'linux' || now.platform !== 'linux') return [];
+/**
+ * What the host gained between two reads: new user units and files added under /etc/systemd/system
+ * (`added`), and new user units that only exist at runtime (`skipped`, by name). A scope unit
+ * (`*.scope`) or a unit listed as `transient` is created by systemd only through its runtime API,
+ * never from a unit file (systemd.scope(5), systemctl(1) `is-enabled`), so it cannot persist as an
+ * install; Podman creates such scopes for every container and podman process. Those are not judged
+ * but are named in the evidence. Every other new unit and every new system file is reported.
+ */
+export function hostAdditions(before: HostState, now: HostState): { added: string[]; skipped: string[] } {
+  if (before.platform !== 'linux' || now.platform !== 'linux') return { added: [], skipped: [] };
   const had = new Set(before.units.map((u) => u.name));
-  return [
-    ...now.units.filter((u) => !had.has(u.name)).map((u) => `systemd user unit ${u.name}`),
-    ...now.systemFiles.filter((f) => !before.systemFiles.includes(f)).map((f) => `/etc/systemd/system/${f}`),
-  ];
+  const fresh = now.units.filter((u) => !had.has(u.name));
+  const runtime = (u: { name: string; state: string }) => u.name.endsWith('.scope') || u.state === 'transient';
+  return {
+    added: [
+      ...fresh.filter((u) => !runtime(u)).map((u) => `systemd user unit ${u.name}`),
+      ...now.systemFiles.filter((f) => !before.systemFiles.includes(f)).map((f) => `/etc/systemd/system/${f}`),
+    ],
+    skipped: fresh.filter(runtime).map((u) => u.name),
+  };
 }
 
 interface Found {
@@ -356,6 +368,7 @@ export function imageSwitch(kitFor: KitFor): Scenario {
           );
           let nextId: string | undefined;
           let nextNote = '';
+          let runtimeNote = '';
           if (next) {
             const target = String(next.id);
             const matches = async (e: ContainerEvent) =>
@@ -416,7 +429,8 @@ export function imageSwitch(kitFor: KitFor): Scenario {
               if (atOld.some((i) => i.repoDigests.includes(ref(dNew))))
                 nextNote = `; ${ref(dNew)} was already on the host when the old Job started (its removal was refused)`;
             }
-            const added = hostAdditions(hostBefore, hostAfter);
+            const { added, skipped } = hostAdditions(hostBefore, hostAfter);
+            if (skipped.length) runtimeNote = `; runtime-only user units not judged: ${skipped.join(', ')}`;
             c.that(!added.length, RULE, `the host gained ${added.join(', ')} between the start and run ${target}`);
 
             const died = await w
@@ -443,7 +457,7 @@ export function imageSwitch(kitFor: KitFor): Scenario {
           const parts = [
             `D_old ${old} (nibfin-core ${found.oldSha}) and D_new ${dNew} (nibfin-core ${found.newSha})`,
             `old container ${oldId} of run ${oldRunId} kept ${ref(old)} over ${reads} read(s) after upgrade PR #${pr} merged at ${mergedAt}`,
-            next ? `next container ${nextId ?? 'none'} of run ${next.id} ran ${ref(dNew)}${nextNote}` : 'no next Job',
+            next ? `next container ${nextId ?? 'none'} of run ${next.id} ran ${ref(dNew)}${nextNote}${runtimeNote}` : 'no next Job',
             `stage runs created before the merge (not judged): ${beforeRuns.join(', ') || 'none'}`,
             `wake: ${wake ?? 'none'}`,
           ];

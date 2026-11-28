@@ -1,8 +1,10 @@
 import { deepEqual, equal, match, rejects } from 'node:assert/strict';
 import { test } from 'node:test';
+import type { LinuxHostState } from '../../src/host/hoststate.ts';
 import { parseContainerLine, readContainer } from '../../scenarios/lib/containers.ts';
 import { mainDigest, oldCandidates, tagDigest } from '../../scenarios/lib/image.ts';
 import { stageRunsAround } from '../../scenarios/lib/joblog.ts';
+import { hostAdditions } from '../../scenarios/management/image-switch.ts';
 import { imagesNamed } from '../../scenarios/lib/observed.ts';
 import { repin } from '../../scenarios/lib/workflows.ts';
 import { fakeExec } from '../host/fakes.ts';
@@ -149,4 +151,47 @@ test('stageRunsAround: agent stage runs of the Issue only, created_at equal to m
     ).next?.id,
     10,
   );
+});
+
+test('hostAdditions skips new scope and transient user units but still reports installed units and system files', () => {
+  const host = (units: [string, string][], systemFiles: string[] = []): LinuxHostState => ({
+    platform: 'linux',
+    units: units.map(([name, state]) => ({ name, state })),
+    linger: 'no',
+    systemFiles,
+    readAt: 0,
+    pathDirs: [],
+  });
+  const LIBPOD = 'libpod-238c45dfefae6b6f4a888800cede18190b76e15161b3e287a650a8b6688bdcf8.scope';
+  const before = host([['podman.socket', 'disabled']], ['multi-user.target.wants/sshd.service']);
+
+  deepEqual(
+    hostAdditions(
+      before,
+      host(
+        [
+          ['podman.socket', 'disabled'],
+          [LIBPOD, 'transient'],
+          ['podman-19182.scope', 'transient'],
+          ['nibfin-core.service', 'enabled'],
+        ],
+        ['multi-user.target.wants/sshd.service'],
+      ),
+    ),
+    { added: ['systemd user unit nibfin-core.service'], skipped: [LIBPOD, 'podman-19182.scope'] },
+  );
+  // A scope is skipped by its suffix even when its state is not `transient`.
+  deepEqual(hostAdditions(before, host([['other.scope', 'static']], before.systemFiles)), {
+    added: [],
+    skipped: ['other.scope'],
+  });
+  deepEqual(hostAdditions(before, host([['run-u7.service', 'transient']], before.systemFiles)), {
+    added: [],
+    skipped: ['run-u7.service'],
+  });
+  deepEqual(hostAdditions(before, before), { added: [], skipped: [] });
+  deepEqual(hostAdditions(before, host([['podman.socket', 'disabled']], [...before.systemFiles, 'nibfin.service'])), {
+    added: ['/etc/systemd/system/nibfin.service'],
+    skipped: [],
+  });
 });
