@@ -214,6 +214,15 @@ export async function prepareFixture(kit: Kit, repo: string, state: FixtureState
   return { tree };
 }
 
+/**
+ * Removes every library variable (LIBRARY_VARIABLES) from a sandbox repository and reads the
+ * variables back; the repository's other variables, such as those `init` owns, are kept. It throws,
+ * naming the repository and each library variable still present with its value, if any remains.
+ */
+export async function clearLibraryVariables(kit: Kit, repo: string): Promise<void> {
+  await setVariables(kit, repo, {});
+}
+
 /** Deletes the `e2e-` rulesets of a repository (tidiness; the next prepareFixture does it too). */
 export async function deleteE2eRulesets(kit: Kit, repo: string): Promise<void> {
   await clearE2eRulesets(kit, repo);
