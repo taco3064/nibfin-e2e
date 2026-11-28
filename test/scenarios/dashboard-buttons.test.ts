@@ -1,6 +1,12 @@
 import { deepEqual, equal, ok } from 'node:assert/strict';
 import { test } from 'node:test';
-import { buttonNamesFromAriaSnapshot, missingButtonMessage } from '../../scenarios/dashboard/checks.ts';
+import {
+  buttonNamesFromAriaSnapshot,
+  missingButtonMessage,
+  notInNibfinMarker,
+  openRepoFromText,
+  sameRepo,
+} from '../../scenarios/dashboard/checks.ts';
 import {
   REPO_OPERATION,
   RUNNER_ADD,
@@ -76,4 +82,44 @@ test('the missing-button message collapses, trims and caps the names shown', () 
   ok(first.endsWith('…'));
   ok(m.includes('"B13"') && !m.includes('"B14"'), m);
   ok(m.endsWith(' … and 5 more'), m);
+});
+
+test('the missing-button message of a repo view names the open repository and its not-in-Nibfin marker', () => {
+  const prefix = 'R9.12: expected a /^upgrade\\b/i button in the repo view of o/sandbox; observed none';
+  const where = repoViewOf('o/sandbox');
+  equal(
+    missingButtonMessage('R9.12', REPO_OPERATION.upgrade, where, ['Init'], { open: 'o/new', notInNibfin: 'Not in Nibfin' }),
+    `${prefix}; the view shows o/new as the open repository, marked as not using Nibfin ("Not in Nibfin"); buttons shown: "Init"`,
+  );
+  equal(
+    missingButtonMessage('R9.12', REPO_OPERATION.upgrade, where, [], {}),
+    `${prefix}; no open repository could be read, with no not-using-Nibfin marker; no buttons shown`,
+  );
+  equal(missingButtonMessage('R9.12', REPO_OPERATION.upgrade, where, []), `${prefix}; no buttons shown`);
+});
+
+test('the open repository is read from the collapsed picker text', () => {
+  equal(openRepoFromText('Refresh Repositoryo/r Change'), 'o/r');
+  equal(openRepoFromText('Repository github.com/o/r Change'), 'github.com/o/r');
+  equal(openRepoFromText('Repository taco3064/nibfin-e2e-sandbox'), 'taco3064/nibfin-e2e-sandbox');
+  equal(openRepoFromText('Repositories using Nibfin o/a o/b'), undefined);
+  equal(openRepoFromText('open a repository o/r by hand'), undefined);
+  equal(openRepoFromText('Repository'), undefined);
+});
+
+test('a shown repository is the requested one ignoring case and a host prefix', () => {
+  ok(sameRepo('o/r', 'o/r'));
+  ok(sameRepo('O/R', 'o/r'));
+  ok(sameRepo('github.com/o/r', 'o/r'));
+  ok(!sameRepo('o/r2', 'o/r'));
+  ok(!sameRepo('xo/r', 'o/r'));
+  ok(!sameRepo('a/b/o/r', 'o/r'));
+});
+
+test('the not-in-Nibfin marker is the first phrase found, quoted as shown', () => {
+  equal(notInNibfinMarker(['Refresh', 'Not in Nibfin', 'Init']), 'Not in Nibfin');
+  equal(notInNibfinMarker(['This repository does not use Nibfin yet']), 'does not use Nibfin');
+  equal(notInNibfinMarker(['No  Nibfin workflows']), 'No Nibfin workflows');
+  equal(notInNibfinMarker(['Upgrade', 'Uses Nibfin']), undefined);
+  equal(notInNibfinMarker(['not in Nibfinx']), undefined);
 });

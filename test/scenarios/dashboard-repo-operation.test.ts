@@ -7,8 +7,13 @@ import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import type { BrowserContext, Page } from 'playwright-core';
-import { repoOperation } from '../../scenarios/dashboard/operations.ts';
-import { browserLaunchOptions, registerIssueEngine, selectRepo } from '../../scenarios/dashboard/support.ts';
+import { REPO_OPERATION, repoOperation } from '../../scenarios/dashboard/operations.ts';
+import {
+  browserLaunchOptions,
+  mustRepoButton,
+  registerIssueEngine,
+  selectRepo,
+} from '../../scenarios/dashboard/support.ts';
 import { childEnv } from '../../src/host/exec.ts';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
@@ -59,16 +64,25 @@ after(async () => {
 });
 
 /**
- * A repo view modelled on the Dashboard's picker: collapsed to `Repository <name>` with a
- * Change button; expanded, a search filter first and then the hand-entry OWNER/REPO form.
- * The view offers Upgrade on `o/sandbox` and Init on any other; with `initNowhere`, Upgrade on every one.
+ * A repo view modelled on the Dashboard's picker: collapsed to `Repository<name>` (two adjacent
+ * spans, no space between them) with a Change button; expanded, a search filter first and then
+ * the hand-entry OWNER/REPO form. The view offers Upgrade on `o/sandbox` and Init plus a
+ * "Not in Nibfin" marker on any other; with `initNowhere`, Upgrade on every one.
  * With `issueFilter`, a "Search Issues" box like the dependency graph's sits outside the picker;
  * with `listOnly`, the expanded picker shows only its list, with no box at all.
+ * With `delayMs`, a submitted repository collapses the picker back to the previous one, which
+ * stays shown with its buttons until the new one appears after that delay; with `ignoreSubmit`,
+ * the previous one stays shown for good.
  */
 function repoView(
   open: string,
   initNowhere = false,
-  { issueFilter = false, listOnly = false }: { issueFilter?: boolean; listOnly?: boolean } = {},
+  {
+    issueFilter = false,
+    listOnly = false,
+    delayMs = 0,
+    ignoreSubmit = false,
+  }: { issueFilter?: boolean; listOnly?: boolean; delayMs?: number; ignoreSubmit?: boolean } = {},
 ): string {
   return `<main>
   ${issueFilter ? '<section id="graph"><input type="search" aria-label="Search Issues"></section>' : ''}
@@ -79,13 +93,18 @@ function repoView(
     {
     const picker = document.getElementById('picker');
     const ops = document.getElementById('ops');
+    let current;
     function show(repo) {
-      picker.innerHTML = '<p>Repository <strong></strong></p><button type="button" id="change">Change</button>';
-      picker.querySelector('strong').textContent = repo;
+      current = repo;
+      picker.innerHTML =
+        '<p><span>Repository</span><span id="name"></span></p><button type="button" id="change">Change</button>';
+      picker.querySelector('#name').textContent = repo;
       picker.querySelector('#change').onclick = expand;
       const adopted = ${initNowhere} || repo === 'o/sandbox';
       ops.innerHTML = '<button type="button">Refresh</button>' +
-        (adopted ? '<button type="button">Upgrade</button>' : '<button type="button">Init</button>');
+        (adopted
+          ? '<button type="button">Upgrade</button>'
+          : '<button type="button">Not in Nibfin</button><button type="button">Init</button>');
     }
     function expand() {
       if (${listOnly}) {
@@ -99,7 +118,12 @@ function repoView(
         '<button type="submit">Open</button></form>';
       picker.querySelector('form').onsubmit = (e) => {
         e.preventDefault();
-        show(picker.querySelector('input[type=text]').value);
+        const next = picker.querySelector('input[type=text]').value;
+        if (${ignoreSubmit}) show(current);
+        else if (${delayMs} > 0) {
+          show(current);
+          setTimeout(() => show(next), ${delayMs});
+        } else show(next);
       };
     }
     show(${JSON.stringify(open)});
@@ -130,7 +154,10 @@ test('Init offered nowhere fails R9.12 naming the selected repository and the bu
   const p = await render(t, repoView('o/sandbox', true));
   if (!p) return;
   await rejects(repoOperation(p, 'o/new', 'init', 'R9.12'), (error: Error) => {
-    match(error.message, /^R9\.12: expected a \/\^init\\b\/i button in the repo view of o\/new; observed none; buttons shown:/);
+    match(
+      error.message,
+      /^R9\.12: expected a \/\^init\\b\/i button in the repo view of o\/new; observed none; the view shows o\/new as the open repository, with no not-using-Nibfin marker; buttons shown:/,
+    );
     ok(error.message.includes('"Change"'), error.message);
     ok(error.message.includes('"Upgrade"'), error.message);
     return true;
@@ -151,7 +178,7 @@ test('selectRepo still opens a typed repository in a picker that is only the han
   const p = await render(
     t,
     `<form><input type="text" aria-label="Repository" placeholder="OWNER/REPO"><button type="submit">Open</button></form>
-     <p id="open"></p>
+     <p><span>Repository</span><span id="open"></span></p>
      <script>
        document.querySelector('form').onsubmit = (e) => {
          e.preventDefault();
@@ -191,7 +218,7 @@ test('selectRepo skips an unnamed combobox outside the picker and uses the hand-
     t,
     `<select><option>Stage</option><option>Shape</option></select>
      <form><input type="text" aria-label="Repository" placeholder="OWNER/REPO"><button type="submit">Open</button></form>
-     <p id="open"></p>
+     <p><span>Repository</span><span id="open"></span></p>
      <script>
        document.querySelector('form').onsubmit = (e) => {
          e.preventDefault();
@@ -215,10 +242,85 @@ test('selectRepo clicks the matching option of a combobox inside a repository-na
      <p id="open"></p>
      <script>
        for (const o of document.querySelectorAll('[role=option]'))
-         o.onclick = () => { document.getElementById('open').textContent = o.textContent; };
+         o.onclick = () => {
+           for (const x of document.querySelectorAll('[role=option]')) x.removeAttribute('aria-selected');
+           o.setAttribute('aria-selected', 'true');
+           document.getElementById('open').textContent = o.textContent;
+         };
      </script>`,
   );
   if (!p) return;
   await selectRepo(p, 'o/b');
   equal(await p.locator('#open').innerText(), 'o/b');
+});
+
+test('switching from a repository not using Nibfin finds Upgrade only once the view shows the new one', async (t) => {
+  const p = await render(t, repoView('o/new', false, { delayMs: 1500 }));
+  if (!p) return;
+  const started = Date.now();
+  await selectRepo(p, 'o/sandbox');
+  ok(Date.now() - started >= 1000, 'selectRepo waited for the delayed view');
+  equal(await p.locator('#name').innerText(), 'o/sandbox');
+  equal(await p.getByRole('button', { name: 'Upgrade' }).count(), 1);
+  equal(await (await repoOperation(p, 'o/sandbox', 'upgrade', 'R9.12')).innerText(), 'Upgrade');
+});
+
+test('selectRepo returns at once for the repository already open', async (t) => {
+  const p = await render(t, repoView('o/sandbox'));
+  if (!p) return;
+  // Only the confirmation's own time counts: the same selection without it is the baseline,
+  // so a loaded test host slowing the clicks does not matter. The former fixed wait was 1 s.
+  const timed = async (confirm: boolean) => {
+    const started = Date.now();
+    await selectRepo(p, 'o/sandbox', { confirm });
+    return Date.now() - started;
+  };
+  const bare = await timed(false);
+  const confirmed = await timed(true);
+  ok(confirmed - bare < 500, `confirming took ${confirmed - bare} ms more than selecting alone`);
+});
+
+test('a view that stays on the previous repository fails naming both repositories', async (t) => {
+  const p = await render(t, repoView('o/new', false, { ignoreSubmit: true }));
+  if (!p) return;
+  await rejects(selectRepo(p, 'o/sandbox', { waitMs: 1000 }), (error: Error) => {
+    equal(
+      error.message,
+      'the repo view did not open o/sandbox within 1 s; it shows o/new as the open repository',
+    );
+    return true;
+  });
+  await rejects(repoOperation(p, 'o/sandbox', 'upgrade', 'R9.12'), (error: Error) => {
+    ok(error.message.startsWith('the repo view did not open o/sandbox'), error.message);
+    ok(!error.message.includes('expected a'), error.message);
+    return true;
+  });
+});
+
+test('selectRepo fails saying no open repository could be read when the view names none', async (t) => {
+  const p = await render(
+    t,
+    `<form><input type="text" aria-label="Repository" placeholder="OWNER/REPO"><button type="submit">Open</button></form>
+     <script>document.querySelector('form').onsubmit = (e) => e.preventDefault();</script>`,
+  );
+  if (!p) return;
+  await rejects(selectRepo(p, 'o/typed', { waitMs: 500 }), (error: Error) => {
+    equal(error.message, 'the repo view did not open o/typed within 0.5 s; no open repository could be read');
+    return true;
+  });
+  await selectRepo(p, 'o/typed', { confirm: false });
+});
+
+test('a missing repo-view button names the open repository and its not-in-Nibfin marker', async (t) => {
+  const p = await render(t, repoView('o/new'));
+  if (!p) return;
+  await rejects(mustRepoButton(p, REPO_OPERATION.upgrade, 'R9.12', 'o/sandbox'), (error: Error) => {
+    match(
+      error.message,
+      /^R9\.12: expected a \/\^upgrade\\b\/i button in the repo view of o\/sandbox; observed none; the view shows o\/new as the open repository, marked as not using Nibfin \("Not in Nibfin"\); buttons shown: /,
+    );
+    ok(error.message.includes('"Init"'), error.message);
+    ok(error.message.includes('"Change"'), error.message);
+    return true;
+  });
 });
