@@ -164,7 +164,7 @@ async function simulate(probe = PROBE, opts: SimOptions = {}) {
 function ctxWith(facts: ObservedFacts): RunContext {
   return {
     ...fakeHostContext,
-    target: { ghNibfinCommit: 'a'.repeat(40), platform: 'linux' },
+    target: { ghNibfinCommit: 'a'.repeat(40), platform: 'linux', realAi: false },
     log: () => {},
     defer: () => {},
     upcoming: () => [],

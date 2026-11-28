@@ -146,6 +146,8 @@ export const dashboardLoginRelay = defineScenario({
   id: 'dashboard-login-relay',
   rules: ['R6.16'],
   requires: ['nibfin'],
+  // A real-AI smoke scenario (Proposal R8.27): it relays the real CLI's login URL.
+  realAi: true,
   async run(ctx, secrets) {
     const dash = await startDashboard(ctx, secrets);
     try {

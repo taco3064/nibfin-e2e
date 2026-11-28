@@ -43,7 +43,7 @@ export function context(github: RunContext['github'], extra: Partial<RunContext>
     ...fakeHostContext,
     sandbox: { execution: 'o/exec', peer: 'o/peer' },
     github,
-    target: { ghNibfinCommit: 'a'.repeat(40), platform: 'linux' },
+    target: { ghNibfinCommit: 'a'.repeat(40), platform: 'linux', realAi: false },
     log: () => {},
     facts: () => undefined,
     defer: () => {},

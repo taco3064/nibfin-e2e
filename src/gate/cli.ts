@@ -46,14 +46,14 @@ const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
 
 export const USAGE = `usage: npm run gate -- <subcommand>
   select (--delivered <owner/repo>#<n> [--since-last-retest] | --delivered-since <YYYY-MM-DDTHH:MM:SSZ>
-          | --rule R<s>.<n> ... --section <n> ... | --all)
+          | --rule R<s>.<n> ... --section <n> ... | --all [--real-ai])
   report [--plan <path>] --results <dir>
   report --leg --results <dir>
   proposal-updated`;
 
 /**
  * Runs one gate subcommand: 0 ok; 1 a failure, a selected gap, a failed write or read-back, no usable
- * plan, or a failed coverage check in an `--all` run (with `--leg`: only the leg's own failures or a
+ * plan, or a failed coverage or release check in an `--all` run (with `--leg`: only the leg's own failures or a
  * failed filing); 2 usage or input error.
  */
 export async function main(argv: string[], deps: GateDeps): Promise<number> {
@@ -73,6 +73,7 @@ export async function main(argv: string[], deps: GateDeps): Promise<number> {
       rule: { type: 'string', multiple: true },
       section: { type: 'string', multiple: true },
       all: { type: 'boolean' },
+      'real-ai': { type: 'boolean' },
     },
     report: { plan: { type: 'string' }, results: { type: 'string' }, leg: { type: 'boolean' } },
     'proposal-updated': {},
@@ -120,7 +121,12 @@ export async function main(argv: string[], deps: GateDeps): Promise<number> {
       rules.length + sections.length > 0,
     ].filter(Boolean).length;
     let request: PlanRequest | undefined;
+    const realAi = values['real-ai'] === true;
     if (sinceLast && delivered === undefined) usage.push('--since-last-retest needs --delivered <owner/repo>#<n>');
+    if (realAi && values.all !== true)
+      usage.push(
+        '--real-ai needs --all: only a full run uses real AI (Proposal R8.27); retests and rule or section runs never do',
+      );
     if (modes !== 1)
       usage.push('select needs exactly one of --delivered, --delivered-since, --all or a --rule/--section selection');
     else if (delivered !== undefined) {
@@ -131,7 +137,7 @@ export async function main(argv: string[], deps: GateDeps): Promise<number> {
       if (!ISO_UTC.test(since) || Number.isNaN(Date.parse(since)))
         usage.push(`--delivered-since ${since}: expected an ISO 8601 UTC time such as 2026-11-28T00:00:00Z`);
       else request = { mode: 'delivered-since', since };
-    } else if (values.all) request = { mode: 'all' };
+    } else if (values.all) request = { mode: 'all', realAi };
     else {
       request = { mode: 'select', rules, sections };
       usage.push(...select(map.entries, deps.scenarios, { all: false, rules, sections }).errors);

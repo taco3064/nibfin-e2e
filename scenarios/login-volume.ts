@@ -35,6 +35,9 @@ export const loginVolume: Scenario = {
   rules: ['R6.12'],
   platforms: ['linux'],
   requires: ['observed-job'],
+  // A real-AI smoke scenario (Proposal R8.27): R6.12 needs the CLI home the agent of the
+  // observed-job Shape probes, which only a real CLI run reports.
+  realAi: true,
   // Reads only the observed-job provisioning facts and makes no GitHub, host or sandbox call, so it runs alongside its neighbours.
   concurrent: true,
   async run(ctx) {

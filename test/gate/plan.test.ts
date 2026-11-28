@@ -132,3 +132,56 @@ test('--all files no gaps, lists every gap and still marks waiting rules', async
   equal(p.coverage.passed, false);
   equal(gh.writes.length, 0);
 });
+
+/** R3.1 only a real-AI smoke scenario covers; R3.2 the scripted scenario b covers too. */
+const realAiScenarios = scenarios.map((s) => (s.id === 'a' ? { ...s, realAi: true } : s));
+
+async function modePlan(request: PlanRequest): Promise<Plan> {
+  const out = await makePlan(new FakeGate(), map, realAiScenarios, request);
+  if ('usage' in out) throw new Error(out.usage.join('; '));
+  return out.plan;
+}
+
+const NOT_IN_MODE = 'real-AI smoke rule (Proposal R8.27): runs only in a full run with real AI';
+
+test('a rule only real-AI scenarios cover is not run in this mode: not selected, no gap, nothing to execute', async () => {
+  const p = await modePlan({ mode: 'select', rules: ['R3.1'], sections: [] });
+  equal(p.realAi, false);
+  deepEqual(p.selection, { all: false, rules: [] });
+  deepEqual(p.notInMode, [{ id: 'R3.1', reason: NOT_IN_MODE }]);
+  deepEqual(p.gaps, []);
+  equal(p.execute, false);
+  deepEqual(
+    p.decisions.find((d) => d.subject === 'R3.1'),
+    { subject: 'R3.1', decision: 'not run in this mode', reason: NOT_IN_MODE },
+  );
+  equal(
+    p.decisions.some((d) => d.subject === 'release check'),
+    false,
+  );
+  // A rule a scripted scenario also declares still runs.
+  const shared = await modePlan({ mode: 'select', rules: ['R3.1', 'R3.2'], sections: [] });
+  deepEqual(shared.selection, { all: false, rules: ['R3.2'] });
+  equal(shared.execute, true);
+});
+
+test('an --all plan without real AI fails the release check; with real AI it leaves nothing out', async () => {
+  const p = await modePlan({ mode: 'all' });
+  equal(p.realAi, false);
+  deepEqual(p.notInMode, [{ id: 'R3.1', reason: NOT_IN_MODE }]);
+  deepEqual(
+    p.decisions.find((d) => d.subject === 'release check'),
+    {
+      subject: 'release check',
+      decision: 'failed',
+      reason: '1 real-AI smoke rule is not run without real AI; a release needs a full run with real AI (R8.16, R8.27)',
+    },
+  );
+  const real = await modePlan({ mode: 'all', realAi: true });
+  equal(real.realAi, true);
+  deepEqual(real.notInMode, []);
+  equal(
+    real.decisions.some((d) => d.subject === 'release check'),
+    false,
+  );
+});

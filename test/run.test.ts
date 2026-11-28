@@ -5,7 +5,7 @@ import { select } from '../src/select.ts';
 import type { MapEntry, Outcome, ProvisioningStep, RunContext, RunTarget, Scenario } from '../src/types.ts';
 import { fakeHostContext as host, passed, scenario, step } from './fixtures.ts';
 
-const target: RunTarget = { ghNibfinCommit: 'a'.repeat(40), platform: 'linux' };
+const target: RunTarget = { ghNibfinCommit: 'a'.repeat(40), platform: 'linux', realAi: false };
 
 function entriesFor(list: Scenario[]): MapEntry[] {
   const rules = [...new Set(list.flatMap((s) => s.rules))].sort();
@@ -610,4 +610,39 @@ test('without a budget nothing is bounded and the signal never aborts', async ()
   const r = await runAll([s]);
   equal(r.scenarios[0]?.status, 'passed');
   equal(aborted, false);
+});
+
+test('without real AI the real-AI scenarios do not run; their rules are not in mode, not without a scenario, and still covered', async () => {
+  const smoke: Scenario = { ...scenario('ai', ['R1.1', 'R1.2'], ['linux'], passed), realAi: true };
+  const plain = scenario('s', ['R1.2'], ['linux'], passed);
+  const list = [smoke, plain];
+  const { selected } = select(entriesFor(list), list, { all: true });
+  const r = await run({ selection: { all: true }, selected, steps: [], target, host, log: () => {} });
+  equal(r.meta.realAi, false);
+  deepEqual(
+    r.scenarios.map((s) => s.id),
+    ['s'],
+  );
+  deepEqual(
+    r.notInMode.map((n) => n.id),
+    ['R1.1'],
+  );
+  deepEqual(r.rulesWithoutScenarioOnPlatform, []);
+  equal(r.coverage.covered, r.coverage.total);
+  deepEqual(r.gate, {
+    passed: false,
+    reasons: ['1 real-AI smoke rule is not run without real AI; a release needs a full run with real AI (R8.16, R8.27)'],
+  });
+
+  const real = select(entriesFor(list), list, { all: true }, { realAi: true }).selected;
+  const rr = await run({
+    selection: { all: true },
+    selected: real,
+    steps: [],
+    target: { ...target, realAi: true },
+    host,
+    log: () => {},
+  });
+  equal(rr.meta.realAi, true);
+  deepEqual(rr.gate, { passed: true, reasons: [] });
 });

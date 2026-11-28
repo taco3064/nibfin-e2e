@@ -14,6 +14,11 @@ import type {
   StepOutcome,
 } from './types.ts';
 
+/** Why an `--all` run without real AI cannot release: its real-AI smoke rules did not run (Proposal R8.16, R8.27). */
+export function releaseCheckReason(count: number): string {
+  return `${count} real-AI smoke rule${count === 1 ? ' is' : 's are'} not run without real AI; a release needs a full run with real AI (R8.16, R8.27)`;
+}
+
 export function detectPlatform(nodePlatform: string): Platform | undefined {
   const map = new Map<string, Platform>([
     ['linux', 'linux'],
@@ -60,8 +65,10 @@ export interface RunResult {
   provisioning: StepResult[];
   scenarios: ScenarioResult[];
   teardown: TeardownResult[];
-  /** Selected non-excluded rules that no selected scenario runs on this platform. */
+  /** Selected non-excluded rules that no selected scenario runs on this platform; not-in-mode rules are listed apart. */
   rulesWithoutScenarioOnPlatform: RuleId[];
+  /** Selected rules only real-AI smoke scenarios cover, left out because the run has no real AI (Proposal R8.27). */
+  notInMode: { id: RuleId; reason: string }[];
   coverage: Coverage;
   gate?: { passed: boolean; reasons: string[] };
 }
@@ -376,10 +383,12 @@ export async function run(input: RunInput): Promise<RunResult> {
 
   const digest = provisioning.map((p) => p.facts?.imageDigest).find((d) => typeof d === 'string');
   const onPlatform = new Set(onThisPlatform.flatMap((s) => s.rules));
+  const notInMode = new Set(selected.notInMode.map((r) => r.id));
   const rulesWithoutScenarioOnPlatform = selected.entries
-    .filter((e) => !isExcluded(e) && !onPlatform.has(e.id))
+    .filter((e) => !isExcluded(e) && !onPlatform.has(e.id) && !notInMode.has(e.id))
     .map((e) => e.id);
-  const coverage = computeCoverage(selected.entries, selected.scenarios);
+  // Real-AI scenarios left out in this mode still cover their rules: leaving them out is no gap.
+  const coverage = computeCoverage(selected.entries, [...selected.scenarios, ...selected.leftOut]);
 
   const result: RunResult = {
     meta: {
@@ -395,6 +404,7 @@ export async function run(input: RunInput): Promise<RunResult> {
     scenarios,
     teardown,
     rulesWithoutScenarioOnPlatform,
+    notInMode: selected.notInMode,
     coverage,
   };
   if (input.selection.all) {
@@ -402,6 +412,7 @@ export async function run(input: RunInput): Promise<RunResult> {
     if (coverage.covered < coverage.total) {
       reasons.push(`coverage is ${coverage.percent}% (${coverage.covered}/${coverage.total}); a release needs 100%`);
     }
+    if (selected.notInMode.length) reasons.push(releaseCheckReason(selected.notInMode.length));
     for (const s of scenarios) if (s.status !== 'passed') reasons.push(`scenario ${s.id} ${s.status}: ${s.reason}`);
     for (const t of teardown) if (t.status !== 'passed') reasons.push(`teardown ${t.id} ${t.status}: ${t.reason}`);
     result.gate = { passed: reasons.length === 0, reasons };

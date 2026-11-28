@@ -6,7 +6,7 @@ import { decisionTable } from './decisions.ts';
 import type { Decision } from './decisions.ts';
 import { cap, fence, fileSubject, filingContext, MAX_BODY } from './file.ts';
 import type { Filed, Subject } from './file.ts';
-import { NOT_IN_MAP } from './plan.ts';
+import { NOT_IN_MAP, releaseCheck } from './plan.ts';
 import type { Gap } from './plan.ts';
 
 export interface RunEnv {
@@ -66,6 +66,8 @@ export function validateResult(path: string, text: string, registry: Registry): 
     return { error: 'meta.platform is missing or unknown' };
   if (meta.runner !== undefined && meta.runner !== null && typeof meta.runner !== 'string')
     return { error: 'meta.runner must be a string or null' };
+  // A result written before the real-AI mode existed has no meta.realAi; it reads as without real AI.
+  if (meta.realAi !== undefined && typeof meta.realAi !== 'boolean') return { error: 'meta.realAi must be a boolean' };
   const stepIds = new Set(registry.steps.map((s) => s.id));
   const scenarioIds = new Set(registry.scenarios.map((s) => s.id));
   const ruleIds = new Set(registry.entries.map((e) => e.id));
@@ -149,6 +151,10 @@ interface Occurrence {
  */
 export interface PlanView {
   selection: { all: boolean };
+  /** Whether the run used real AI; false for a plan written before the field existed. */
+  realAi: boolean;
+  /** Rules not run in this mode (Proposal R8.27); listed only. Empty for an older plan. */
+  notInMode: { id: RuleId; reason: string }[];
   gaps: Gap[];
   unselectedGaps: { id: RuleId; missingPlatforms: Platform[] }[];
   coverage: { passed: boolean; covered: number; total: number };
@@ -165,7 +171,16 @@ export function readPlanView(text: string): PlanView | { error: string } {
     return { error: `not JSON: ${(error as Error).message}` };
   }
   if (!isObject(raw)) return { error: 'not a plan object' };
-  const { selection, gaps, unselectedGaps, coverage, source } = raw;
+  const { selection, gaps, unselectedGaps, coverage, source, realAi, notInMode } = raw;
+  if (realAi !== undefined && typeof realAi !== 'boolean') return { error: 'realAi must be a boolean' };
+  if (
+    notInMode !== undefined &&
+    !(
+      Array.isArray(notInMode) &&
+      notInMode.every((r) => isObject(r) && typeof r.id === 'string' && RULE.test(r.id) && typeof r.reason === 'string')
+    )
+  )
+    return { error: 'notInMode must be a list of {id, reason}' };
   if (!isObject(selection) || typeof selection.all !== 'boolean') return { error: 'selection must be {all, ...}' };
   const platforms = (v: unknown) => Array.isArray(v) && v.every((p) => (PLATFORMS as readonly unknown[]).includes(p));
   if (
@@ -206,6 +221,8 @@ export function readPlanView(text: string): PlanView | { error: string } {
     : null;
   return {
     selection: { all: selection.all },
+    realAi: realAi === true,
+    notInMode: ((notInMode ?? []) as { id: string; reason: string }[]).map((r) => ({ id: r.id, reason: r.reason })),
     gaps: gaps as Gap[],
     unselectedGaps: unselectedGaps as PlanView['unselectedGaps'],
     coverage: coverage as PlanView['coverage'],
@@ -444,6 +461,8 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
     subjects.push({ title, body });
     decisions.push({ subject: title, decision: 'coverage gap: request', reason: missing });
   }
+  for (const r of plan?.notInMode ?? [])
+    decisions.push({ subject: r.id, decision: 'not run in this mode, listed only', reason: r.reason });
   for (const g of plan?.unselectedGaps ?? []) {
     decisions.push({
       subject: g.id,
@@ -488,7 +507,11 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
   // red only for its own selection: failures, selected gaps and failed filings. Without a usable
   // plan the gate cannot tell whether the run was `--all`, so it fails.
   const coverageFails = plan === null || (plan.selection.all && plan.coverage.passed !== true);
+  // An `--all` run without real AI leaves the real-AI smoke rules out, so it cannot release
+  // (Proposal R8.16, R8.27); nothing is filed for that. Other runs are not failed by it.
+  const releaseFails = plan !== null && plan.selection.all && plan.notInMode.length > 0;
+  if (releaseFails && plan) decisions.push(releaseCheck(plan.notInMode.length));
   const selectedGaps = plan?.gaps.length ?? 0;
-  const failed = failureCount > 0 || selectedGaps > 0 || filingFailed || coverageFails;
+  const failed = failureCount > 0 || selectedGaps > 0 || filingFailed || coverageFails || releaseFails;
   return { output: { decisions, filed, coverage, summary: decisionTable('Gate report', decisions) }, failed };
 }

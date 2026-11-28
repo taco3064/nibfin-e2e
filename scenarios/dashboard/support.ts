@@ -45,6 +45,8 @@ export function defineScenario(def: {
   requires?: string[];
   /** Starts together with consecutive concurrent neighbours (see `Scenario.concurrent`). */
   concurrent?: boolean;
+  /** A real-AI smoke scenario, run only in a full run with real AI (see `Scenario.realAi`). */
+  realAi?: boolean;
   gate?(ctx: RunContext): Promise<Outcome | undefined>;
   run(ctx: RunContext, secrets: Secrets): Promise<string>;
 }): Scenario {
@@ -54,6 +56,7 @@ export function defineScenario(def: {
     platforms: ['linux'],
     requires: def.requires,
     ...(def.concurrent ? { concurrent: true } : {}),
+    ...(def.realAi ? { realAi: true } : {}),
     async run(ctx): Promise<Outcome> {
       const seen = new Set<string>();
       const secrets: Secrets = { add: (v) => void seen.add(v) };

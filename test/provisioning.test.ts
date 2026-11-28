@@ -58,7 +58,7 @@ function harness(opts: { exec?: Exec; env?: Record<string, string>; fetch?: type
   const facts = new Map<string, Record<string, unknown> | undefined>();
   const ctx: RunContext = {
     ...createHostContext(services),
-    target: { ghNibfinCommit: COMMIT, platform: opts.platform ?? 'linux' },
+    target: { ghNibfinCommit: COMMIT, platform: opts.platform ?? 'linux', realAi: false },
     log: () => {},
     facts: (id) => facts.get(id),
     defer: () => {},

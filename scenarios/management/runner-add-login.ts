@@ -291,6 +291,8 @@ export const runnerAddLogin = defineScenario({
   // R6.11: Codex branch only (codex login [--device-auth]); the Claude /login branch is not exercised here (the gate's Claude login must stay in place).
   rules: ['R5.30', 'R5.34', 'R6.11'],
   requires: ['nibfin'],
+  // A real-AI smoke scenario (Proposal R8.27): it drives the real CLI's login guide.
+  realAi: true,
   async run(ctx, secrets) {
     let before: Registration[];
     let image: { digest: string; id: string };

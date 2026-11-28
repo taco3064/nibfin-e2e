@@ -120,7 +120,7 @@ export function simulate(
 export function ctxFor(facts: Record<string, Record<string, unknown>> = {}): RunContext {
   return {
     ...fakeHostContext,
-    target: { ghNibfinCommit: 'a'.repeat(40), platform: 'linux' },
+    target: { ghNibfinCommit: 'a'.repeat(40), platform: 'linux', realAi: false },
     log: () => {},
     defer: () => {},
     upcoming: () => [],
