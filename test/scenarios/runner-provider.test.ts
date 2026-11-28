@@ -123,3 +123,31 @@ test('on Windows the provider is written, read back and restarted inside the pod
   );
   await requireProvider(h.kit, 'scripted');
 });
+
+test('on Windows a slot without a provider line reads as none, and an unreadable .env fails naming the slot', async () => {
+  let out = '';
+  const h = setup({
+    runners: 2,
+    respond: (argv) => {
+      if (argv.join(' ') === 'podman machine inspect')
+        return { stdout: JSON.stringify([{ Name: 'podman-machine-default', State: 'running' }]) };
+      if (argv[0] === 'podman' && argv[2] === 'ssh') return { stdout: out };
+      return undefined;
+    },
+  });
+  h.kit.platform = 'windows';
+  // No trailing space after a slot without a provider line; claude-10 must not count for claude-1.
+  out = 'nibfin-e2e-provider claude-10 NIBFIN_PROVIDER=claude\nnibfin-e2e-provider claude-1\nnibfin-e2e-provider claude-2 NIBFIN_PROVIDER=scripted\n';
+  deepEqual(
+    [...(await readProviders(h.kit, ['claude-1', 'claude-2']))],
+    [
+      ['claude-1', undefined],
+      ['claude-2', 'scripted'],
+    ],
+  );
+  out = 'nibfin-e2e-provider claude-1 -\n';
+  await rejects(
+    readProviders(h.kit, ['claude-1']),
+    /^Error: run state: Runner claude-1's \.env cannot be read inside podman machine podman-machine-default$/,
+  );
+});

@@ -77,8 +77,11 @@ export async function readProviders(host: RunnerHost, slots: string[]): Promise<
     .join('; ');
   const lines = (await vmExec(host.exec, machine.name, script)).replace(/\r/g, '').split('\n');
   for (const slot of slots) {
-    const line = lines.find((l) => l.startsWith(`${MARK} ${slot} `));
-    const rest = line?.slice(`${MARK} ${slot} `.length) ?? '-';
+    // `<mark> <slot> <provider line>`, `<mark> <slot>` (with or without the trailing space) when
+    // the file has no provider line, `<mark> <slot> -` when it cannot be read. Slots are
+    // `claude-<n>`, so the name needs no escaping.
+    const m = lines.map((l) => new RegExp(`^${MARK} ${slot}(?: (.*))?$`).exec(l)).find((x) => x !== null);
+    const rest = m ? (m[1] ?? '').trim() : '-';
     if (rest === '-')
       throw new Error(`run state: Runner ${slot}'s .env cannot be read inside podman machine ${machine.name}`);
     out.set(slot, providerOf(rest));
