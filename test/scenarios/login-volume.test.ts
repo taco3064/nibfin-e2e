@@ -65,7 +65,7 @@ function facts(over: Partial<ObservedFacts> = {}): ObservedFacts {
 
 const ctxWith = (f: ObservedFacts): RunContext => ({
   ...fakeHostContext,
-  target: { ghNibfinCommit: 'a'.repeat(40), platform: 'linux' },
+  target: { ghNibfinCommit: 'a'.repeat(40), platform: 'linux', realAi: false },
   log: () => {},
   defer: () => {},
   upcoming: () => [],

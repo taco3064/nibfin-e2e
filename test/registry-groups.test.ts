@@ -1,4 +1,4 @@
-import { equal } from 'node:assert/strict';
+import { deepEqual, equal } from 'node:assert/strict';
 import { test } from 'node:test';
 import { scenarios } from '../src/registry.ts';
 import { scenarioGroups } from '../src/run.ts';
@@ -20,4 +20,14 @@ test('scenarios that stop Runners, change shared state or scan the whole sandbox
   for (const g of groups())
     for (const id of ['model-choice', 'dashboard-serving'])
       equal(g.includes(id), false, `${id} is in the concurrent group ${g.join(', ')}`);
+});
+
+test('exactly the login, login-volume and model-choice scenarios are real-AI smoke scenarios (Proposal R8.27)', () => {
+  deepEqual(
+    scenarios
+      .filter((s) => s.realAi)
+      .map((s) => s.id)
+      .sort(),
+    ['dashboard-login-relay', 'login-command', 'login-volume', 'model-choice', 'runner-add-login'],
+  );
 });

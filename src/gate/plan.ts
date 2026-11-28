@@ -4,6 +4,7 @@ import type { GitHub } from '../host/github.ts';
 import { select } from '../select.ts';
 import { isExcluded } from '../types.ts';
 import type { MapEntry, Platform, RuleId, Scenario } from '../types.ts';
+import { releaseCheckReason } from '../run.ts';
 import type { WaitingRule } from '../run.ts';
 import { authorityCitations } from './citations.ts';
 import { decisionTable } from './decisions.ts';
@@ -16,7 +17,7 @@ export type PlanRequest =
   | { mode: 'delivered'; ref: IssueRef; preface?: Decision[] }
   | { mode: 'delivered-since'; since: string; preface?: Decision[] }
   | { mode: 'select'; rules: string[]; sections: string[] }
-  | { mode: 'all' };
+  | { mode: 'all'; realAi?: boolean };
 
 export const NOT_IN_MAP = 'not in coverage-map.json';
 
@@ -38,6 +39,16 @@ export interface Plan {
   since?: string;
   /** What the harness runs (`npm run e2e -- --plan`). */
   selection: { all: true } | { all: false; rules: RuleId[] };
+  /**
+   * Whether the run uses real AI: only an `--all` plan asked for with `--real-ai` (Proposal R8.27).
+   * The harness takes it from the plan; retests and rule or section runs never use real AI.
+   */
+  realAi: boolean;
+  /**
+   * Selected rules only real-AI smoke scenarios cover, left out because the run has no real AI.
+   * They are not in `selection.rules` and never a gap; nothing is filed for them.
+   */
+  notInMode: { id: RuleId; reason: string }[];
   waiting: WaitingRule[];
   excluded: { id: RuleId; reason: string }[];
   /** Selected ids the coverage map does not hold. */
@@ -73,6 +84,11 @@ async function openScopeCitations(gh: GitHub, entries: MapEntry[]): Promise<Map<
     }
   }
   return out;
+}
+
+/** The decision that an `--all` run without real AI cannot release (Proposal R8.16, R8.27). */
+export function releaseCheck(count: number): Decision {
+  return { subject: 'release check', decision: 'failed', reason: releaseCheckReason(count) };
 }
 
 export type PlanOutcome = { plan: Plan } | { usage: string[] };
@@ -171,6 +187,17 @@ export async function makePlan(
   }
 
   const all = request.mode === 'all';
+  const realAi = request.mode === 'all' && request.realAi === true;
+  // Rules only real-AI smoke scenarios cover are not run without real AI (Proposal R8.27).
+  const notInMode = select(
+    entries,
+    scenarios,
+    { all: false, rules: runnable.map((e) => e.id), sections: [] },
+    { realAi },
+  ).selected.notInMode;
+  const leftOutIds = new Set(notInMode.map((r) => r.id));
+  for (const r of notInMode) decisions.push({ subject: r.id, decision: 'not run in this mode', reason: r.reason });
+  runnable.splice(0, runnable.length, ...runnable.filter((e) => !leftOutIds.has(e.id)));
   const withSelectedBy = (gap: Gap): Gap => {
     const by = selectedBy.get(gap.id);
     return by ? { ...gap, selectedBy: by } : gap;
@@ -215,6 +242,7 @@ export async function makePlan(
     decision: coverage.passed ? 'passed' : 'failed',
     reason: `${coverage.covered}/${coverage.total} rules in coverage-map.json have a scenario on every required platform`,
   });
+  if (all && notInMode.length) decisions.push(releaseCheck(notInMode.length));
 
   const selection: Plan['selection'] = all ? { all: true } : { all: false, rules: runnable.map((e) => e.id) };
   const execute = selection.all || selection.rules.length > 0;
@@ -230,6 +258,8 @@ export async function makePlan(
     sources: covered,
     ...(request.mode === 'delivered-since' ? { since: request.since } : {}),
     selection,
+    realAi,
+    notInMode,
     waiting,
     excluded,
     unknown,

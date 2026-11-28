@@ -561,3 +561,50 @@ test('a gap selected by several delivered Issues names each of them; a bad selec
   equal(bad.failed, true);
   deepEqual(bad.output.filed, []);
 });
+
+test('not-in-mode rules are listed, never filed; an --all plan without real AI fails the release check, other runs do not', async () => {
+  const notInMode = [{ id: 'R3.1', reason: 'real-AI smoke rule (Proposal R8.27): runs only in a full run with real AI' }];
+  const retest = await report({ gh: gate(), env, plan: plan({ notInMode }), results: [], registry });
+  equal(retest.failed, false);
+  deepEqual(retest.output.filed, []);
+  match(retest.output.summary, /\| R3\.1 \| not run in this mode, listed only \| real-AI smoke rule/);
+  equal(/release check/.test(retest.output.summary), false);
+
+  const all = await report({ gh: gate(), env, plan: plan({ selection: { all: true }, notInMode }), results: [], registry });
+  equal(all.failed, true);
+  deepEqual(all.output.filed, []);
+  match(all.output.summary, /\| release check \| failed \| 1 real-AI smoke rule is not run without real AI/);
+
+  const real = await report({
+    gh: gate(),
+    env,
+    plan: plan({ selection: { all: true }, realAi: true, notInMode: [] }),
+    results: [],
+    registry,
+  });
+  equal(real.failed, false);
+});
+
+test('a plan or result written before the real-AI mode reads as without real AI; bad mode fields make it unusable', async () => {
+  const old = await report({
+    gh: gate(),
+    env,
+    plan: plan({ selection: { all: true } }),
+    results: [{ path: 'r.json', text: result('linux', 'h', {}) }],
+    registry,
+  });
+  equal(old.failed, false);
+  equal(old.output.decisions.find((d) => d.subject === 'r.json')?.decision, 'result used');
+  for (const over of [{ realAi: 'yes' }, { notInMode: [{ id: 'R3.1' }] }]) {
+    const bad = await report({ gh: gate(), env, plan: plan(over), results: [], registry });
+    equal(bad.output.decisions[0]?.decision, 'no plan', JSON.stringify(over));
+  }
+  const r = await report({
+    gh: gate(),
+    env,
+    plan: plan(),
+    results: [{ path: 'r.json', text: JSON.stringify({ meta: { platform: 'linux', realAi: 1 }, provisioning: [], scenarios: [], teardown: [] }) }],
+    registry,
+  });
+  match(r.output.summary, /\| r\.json \| no result \| meta\.realAi must be a boolean \|/);
+});

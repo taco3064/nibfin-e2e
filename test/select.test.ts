@@ -57,3 +57,40 @@ test('unknown or malformed rule ids and empty sections are errors', () => {
     );
   }
 });
+
+/** R1.1 only a scripted scenario covers, R1.2 only a real-AI one, R1.3 both. */
+const modeMap = [
+  { id: 'R1.1', platforms: ['linux' as const], scenarios: ['s'] },
+  { id: 'R1.2', platforms: ['linux' as const], scenarios: ['ai'] },
+  { id: 'R1.3', platforms: ['linux' as const], scenarios: ['s', 'ai'] },
+];
+const scripted = { id: 's', rules: ['R1.1', 'R1.3'], platforms: ['linux' as const], run: async () => passedOutcome };
+const realAi = { ...scripted, id: 'ai', rules: ['R1.2', 'R1.3'], realAi: true };
+const passedOutcome = { status: 'passed' as const, reason: 'ok' };
+
+test('without real AI the real-AI scenarios are left out and the rules only they declare are not run in this mode', () => {
+  const { selected } = select(modeMap, [scripted, realAi], { all: true });
+  deepEqual(
+    selected.scenarios.map((s) => s.id),
+    ['s'],
+  );
+  deepEqual(
+    selected.leftOut.map((s) => s.id),
+    ['ai'],
+  );
+  // R1.3 is also declared by the scripted scenario, so it still runs.
+  deepEqual(selected.notInMode, [
+    { id: 'R1.2', reason: 'real-AI smoke rule (Proposal R8.27): runs only in a full run with real AI' },
+  ]);
+  const one = select(modeMap, [scripted, realAi], { all: false, rules: ['R1.2'], sections: [] }).selected;
+  deepEqual([one.scenarios, one.notInMode.map((r) => r.id)], [[], ['R1.2']]);
+});
+
+test('with real AI every scenario runs and nothing is left out', () => {
+  const { selected } = select(modeMap, [scripted, realAi], { all: true }, { realAi: true });
+  deepEqual(
+    selected.scenarios.map((s) => s.id),
+    ['s', 'ai'],
+  );
+  deepEqual([selected.leftOut, selected.notInMode], [[], []]);
+});

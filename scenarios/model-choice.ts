@@ -95,6 +95,9 @@ export function modelChoice(kitFor: KitFor): Scenario {
     rules: ['R6.26', 'R6.27', 'R6.28', 'R7.2', 'R7.6'],
     platforms: ['linux'],
     requires: ['nibfin'],
+    // A real-AI smoke scenario (Proposal R8.27): the model comes from the CLI's init event and
+    // the override check from the line the agent run probes.
+    realAi: true,
     async run(ctx) {
       const kit = kitFor(ctx);
       const { execution, peer } = kit.sandbox;

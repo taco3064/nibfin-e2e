@@ -42,8 +42,10 @@ export const SETTLE_MS = 2 * 60_000;
 const COMMIT = /^[0-9a-f]{40}$/;
 
 export const USAGE = `usage: npm run e2e -- <selection> [--list | --uncovered | --gh-nibfin-commit <sha> [--budget-minutes <n>]]
-  selection: --all, or one or more of --rule R<section>.<n> and --section <n> (repeatable, union),
-             or --plan <path> (the gate's plan: its selection and waiting rules)
+  selection: --all [--real-ai], or one or more of --rule R<section>.<n> and --section <n> (repeatable, union),
+             or --plan <path> (the gate's plan: its selection, mode and waiting rules)
+  --real-ai             only with --all: also run the real-AI smoke scenarios with real Claude (Proposal R8.27);
+                        without it they are left out and their rules are listed as not run in this mode
   --list, --uncovered   report without running anything (default selection: --all)
   --budget-minutes <n>  the harness's final limit from its start (default ${DEFAULT_BUDGET_MINUTES}): provisioning and
                         scenarios stop ${TEARDOWN_RESERVE_MINUTES} min before it, teardown at it, and the result is written`;
@@ -68,6 +70,7 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
         rule: { type: 'string', multiple: true },
         section: { type: 'string', multiple: true },
         all: { type: 'boolean' },
+        'real-ai': { type: 'boolean' },
         list: { type: 'boolean' },
         uncovered: { type: 'boolean' },
         'gh-nibfin-commit': { type: 'string' },
@@ -89,6 +92,8 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
   if (planPath !== undefined && (values.all || hasSelection))
     usage.push('use either --plan or --all/--rule/--section, not both');
   if (values.list && values.uncovered) usage.push('use either --list or --uncovered, not both');
+  if (values['real-ai'] && !values.all)
+    usage.push('--real-ai needs --all: only a full run uses real AI (Proposal R8.27); retests and rule or section runs never do');
   const commit = values['gh-nibfin-commit'];
   const budgetArg = values['budget-minutes'];
   const budgetMinutes =
@@ -114,12 +119,13 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
 
   let selection: Selection = hasSelection ? { all: false, rules, sections } : { all: true };
   let waiting: WaitingRule[] = [];
+  let realAi = values['real-ai'] === true;
   if (planPath !== undefined) {
     const plan = readPlan(planPath, deps.readFile ?? ((path) => readFileSync(path, 'utf8')));
     if ('error' in plan) return fail('usage', [plan.error]);
-    ({ selection, waiting } = plan);
+    ({ selection, waiting, realAi } = plan);
   }
-  const { selected, errors } = select(map.entries, deps.scenarios, selection);
+  const { selected, errors } = select(map.entries, deps.scenarios, selection, { realAi });
   if (errors.length) return fail('usage', errors);
   const selectedRules = selected.entries.filter((e) => !('notE2e' in e)).map((e) => e.id);
 
@@ -127,8 +133,10 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     print({
       mode: 'list',
       selection,
-      rules: selectedRules,
+      realAi,
+      rules: selectedRules.filter((r) => !selected.notInMode.some((n) => n.id === r)),
       excluded: selected.excluded,
+      notInMode: selected.notInMode,
       scenarios: selected.scenarios.map(({ id, rules: r, platforms, requires }) => ({
         id,
         rules: r,
@@ -139,7 +147,11 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     return 0;
   }
   if (values.uncovered) {
-    print({ mode: 'uncovered', selection, coverage: computeCoverage(selected.entries, selected.scenarios) });
+    print({
+      mode: 'uncovered',
+      selection,
+      coverage: computeCoverage(selected.entries, [...selected.scenarios, ...selected.leftOut]),
+    });
     return 0;
   }
 
@@ -149,7 +161,7 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     selection,
     selected,
     steps: deps.steps,
-    target: { ghNibfinCommit: commit as string, platform: platform as NonNullable<typeof platform> },
+    target: { ghNibfinCommit: commit as string, platform: platform as NonNullable<typeof platform>, realAi },
     host: deps.host,
     log: (m) => deps.stderr(m + '\n'),
     now: deps.now,
@@ -172,18 +184,22 @@ function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((v) => typeof v === 'string');
 }
 
-/** Reads the selection and the waiting rules from the gate's plan; the selection is still validated by `select()`. */
+/**
+ * Reads the selection, the mode and the waiting rules from the gate's plan; the selection is
+ * still validated by `select()`. A plan without `realAi` (written before the field existed)
+ * reads as without real AI; real AI with a rule selection is invalid (Proposal R8.27).
+ */
 export function readPlan(
   path: string,
   readFile: (path: string) => string,
-): { selection: Selection; waiting: WaitingRule[] } | { error: string } {
+): { selection: Selection; waiting: WaitingRule[]; realAi: boolean } | { error: string } {
   let raw: unknown;
   try {
     raw = JSON.parse(readFile(path));
   } catch (error) {
     return { error: `--plan ${path}: cannot read: ${(error as Error).message}` };
   }
-  const plan = raw as { selection?: { all?: unknown; rules?: unknown }; waiting?: unknown } | null;
+  const plan = raw as { selection?: { all?: unknown; rules?: unknown }; waiting?: unknown; realAi?: unknown } | null;
   const sel = plan?.selection;
   let selection: Selection;
   if (sel?.all === true) selection = { all: true };
@@ -193,7 +209,11 @@ export function readPlan(
   if (!Array.isArray(w) || !w.every((x) => typeof x?.id === 'string' && isStringArray(x?.issues))) {
     return { error: `--plan ${path}: waiting must be a list of {"id","issues":[…]}` };
   }
-  return { selection, waiting: w.map((x: WaitingRule) => ({ id: x.id, issues: x.issues })) };
+  const real = plan?.realAi;
+  if (real !== undefined && typeof real !== 'boolean') return { error: `--plan ${path}: realAi must be true or false` };
+  if (real === true && !selection.all)
+    return { error: `--plan ${path}: realAi is only for an --all selection; retests and rule or section runs never use real AI` };
+  return { selection, waiting: w.map((x: WaitingRule) => ({ id: x.id, issues: x.issues })), realAi: real === true };
 }
 
 if (import.meta.main) {

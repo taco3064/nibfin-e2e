@@ -26,6 +26,12 @@ export type StepOutcome = Outcome & { facts?: Record<string, unknown> };
 export interface RunTarget {
   ghNibfinCommit: string;
   platform: Platform;
+  /**
+   * Whether this is a full run with real AI (Proposal R8.27): the real-AI smoke scenarios run,
+   * and the steps and scenarios that run their Jobs on Claude switch the Runners for them.
+   * Otherwise every sandbox Runner stays on the test-only `scripted` provider (Proposal R8.26).
+   */
+  realAi: boolean;
 }
 
 /** What a scenario may pass to a child: stdin and extra variables (never `GH_TOKEN` or `E2E_*`). */
@@ -112,6 +118,12 @@ export interface Scenario {
    * awaited together; every other scenario runs alone. Defaults to off.
    */
   concurrent?: boolean;
+  /**
+   * Needs the real CLI (Proposal R8.27): a real-AI smoke scenario, which runs only in a full
+   * run with real AI. Every other run leaves it out and reports the rules only such scenarios
+   * cover as not run in this mode. Defaults to off.
+   */
+  realAi?: boolean;
   run(ctx: RunContext): Promise<Outcome>;
 }
 

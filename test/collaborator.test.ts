@@ -212,7 +212,7 @@ test('the collaborator step is blocked when nibfin failed, and its scenarios fai
     scenarios: collaboratorScenarios.filter((s) => s.rules.includes(id)).map((s) => s.id),
   }));
   const { selected } = select(entries, collaboratorScenarios, { all: true });
-  const target: RunTarget = { ghNibfinCommit: 'a'.repeat(40), platform: 'linux' };
+  const target: RunTarget = { ghNibfinCommit: 'a'.repeat(40), platform: 'linux', realAi: false };
   const r = await run({ selection: { all: true }, selected, steps, target, host: fakeHostContext, log: () => {} });
   deepEqual(
     r.provisioning.find((p) => p.id === 'collaborator'),
@@ -309,7 +309,7 @@ async function runCollaborator(rules: string[], host: typeof fakeHostContext) {
   }));
   const selection = { all: false as const, rules, sections: [] };
   const { selected } = select(entries, collaboratorScenarios, selection);
-  const target: RunTarget = { ghNibfinCommit: 'a'.repeat(40), platform: 'linux' };
+  const target: RunTarget = { ghNibfinCommit: 'a'.repeat(40), platform: 'linux', realAi: false };
   return run({
     selection,
     selected,

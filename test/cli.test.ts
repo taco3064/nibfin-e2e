@@ -244,3 +244,67 @@ test('the budget counts from the harness start: 220 min by default, or --budget-
   const given = await budgetCli(['--rule', 'R3.1', ...commit, '--budget-minutes', '40'], Date.now() - 11 * min);
   equal(given.json.scenarios[0].reason, 'not run: harness budget of 10 min ran out');
 });
+
+const smoke: Scenario = { ...scenarioA, realAi: true };
+
+async function modeCli(argv: string[], plan?: unknown) {
+  let stdout = '';
+  const code = await main(argv, {
+    loadMap: () => ({ entries: map, errors: [] }),
+    scenarios: [smoke, scenarioB],
+    steps: [],
+    host: fakeHostContext,
+    nodePlatform: 'linux',
+    stdout: (t) => (stdout += t),
+    stderr: () => {},
+    readFile: () => JSON.stringify(plan),
+  });
+  return { code, json: JSON.parse(stdout) };
+}
+
+test('--real-ai is only for --all; the plan carries the mode and real AI with a rule selection is invalid', async () => {
+  for (const argv of [['--rule', 'R3.1', '--real-ai', ...commit], ['--list', '--section', '3', '--real-ai']]) {
+    const r = await modeCli(argv);
+    equal(r.code, 2, argv.join(' '));
+    match(r.json.error.messages.join('\n'), /--real-ai needs --all/);
+  }
+  const bad = await modeCli(['--plan', 'plan.json', ...commit], {
+    selection: { all: false, rules: ['R3.1'] },
+    waiting: [],
+    realAi: true,
+  });
+  equal(bad.code, 2);
+  match(bad.json.error.messages.join('\n'), /realAi is only for an --all selection/);
+  const odd = await modeCli(['--plan', 'plan.json', ...commit], { selection: { all: true }, waiting: [], realAi: 'yes' });
+  match(odd.json.error.messages.join('\n'), /realAi must be true or false/);
+});
+
+test('--list shows the mode and the rules not run in it; a real-AI plan runs the real-AI scenarios', async () => {
+  const list = await modeCli(['--list']);
+  equal(list.json.realAi, false);
+  deepEqual(list.json.rules, ['R3.2', 'R5.13', 'R5.14']);
+  deepEqual(
+    list.json.notInMode.map((r: { id: string }) => r.id),
+    ['R3.1'],
+  );
+  deepEqual(
+    list.json.scenarios.map((s: { id: string }) => s.id),
+    ['b'],
+  );
+
+  const scripted = await modeCli(['--plan', 'plan.json', ...commit], { selection: { all: true }, waiting: [] });
+  equal(scripted.json.meta.realAi, false);
+  deepEqual(
+    scripted.json.scenarios.map((s: { id: string }) => s.id),
+    [],
+  );
+  match(scripted.json.gate.reasons.join('\n'), /1 real-AI smoke rule is not run without real AI/);
+
+  const real = await modeCli(['--plan', 'plan.json', ...commit], { selection: { all: true }, waiting: [], realAi: true });
+  equal(real.json.meta.realAi, true);
+  deepEqual(
+    real.json.scenarios.map((s: { id: string }) => s.id),
+    ['a'],
+  );
+  deepEqual(real.json.notInMode, []);
+});

@@ -201,6 +201,8 @@ export const loginCommand = defineScenario({
   id: 'login-command',
   rules: ['R5.34'],
   requires: ['nibfin'],
+  // A real-AI smoke scenario (Proposal R8.27): it drives the real CLI's login guide.
+  realAi: true,
   async run(ctx, secrets) {
     let snap: Snapshot;
     try {

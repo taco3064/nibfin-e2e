@@ -206,3 +206,18 @@ test('readResultFiles finds every json file recursively and reports an unreadabl
   deepEqual(readResultFiles(join('test', 'gate')), []);
   match(readResultFiles(join('test', 'no-such-dir'))[0]?.error ?? '', /cannot read the results directory/);
 });
+
+test('select --real-ai is only for --all', async () => {
+  for (const argv of [
+    ['select', '--rule', 'R3.1', '--real-ai'],
+    ['select', '--delivered', 'taco3064/nibfin-core#1', '--real-ai'],
+  ]) {
+    const r = await gate(argv);
+    equal(r.code, 2, argv.join(' '));
+    match(r.json.error.messages.join('\n'), /--real-ai needs --all/);
+  }
+  const all = await gate(['select', '--all', '--real-ai']);
+  equal(all.code, 0);
+  equal(all.json.realAi, true);
+  equal((await gate(['select', '--all'])).json.realAi, false);
+});
