@@ -161,6 +161,73 @@ export function judgedRunnerRow(rows: RunnerRow[], n: number): number {
   return -1;
 }
 
+/**
+ * The busy check on one read of the Runner rows: the row it judges (`judgedRunnerRow`, -1 when no
+ * row has both `#n` and busy) and whether that row has every part `readRunnerRow` looks for, so
+ * the check and its failure text judge by the same rules.
+ */
+export function busyRow(rows: RunnerRow[], n: number): { index: number; matched: boolean; misses: string[] } {
+  const index = judgedRunnerRow(rows, n);
+  if (index < 0) return { index, matched: false, misses: [`no row has both #${n} and busy`] };
+  const misses = readRunnerRow(rows[index] as RunnerRow, n).misses;
+  return { index, matched: misses.length === 0, misses };
+}
+
+/** One busy-check read: when it started and ended, the row it judged, and its verdict or the error it threw. */
+export interface JudgeRead {
+  startedAt: number;
+  endedAt: number;
+  /** The judged row's text; absent when no row had both `#n` and busy or the read threw. */
+  row?: string;
+  matched: boolean;
+  misses: string[];
+  /** The read's error, which counts as not seen. */
+  error?: string;
+}
+
+/** Reads the Runner rows once with `read` and judges them for `#n`, recording the read's start and end. Never throws. */
+export async function judgeRunnerRows(read: () => Promise<RunnerRow[]>, n: number, now: () => number): Promise<JudgeRead> {
+  const startedAt = now();
+  try {
+    const rows = await read();
+    const b = busyRow(rows, n);
+    return {
+      startedAt,
+      endedAt: now(),
+      ...(b.index < 0 ? {} : { row: (rows[b.index] as RunnerRow).text }),
+      matched: b.matched,
+      misses: b.misses,
+    };
+  } catch (e) {
+    return { startedAt, endedAt: now(), matched: false, misses: [], error: (e as Error).message };
+  }
+}
+
+/**
+ * Judges the Runner rows for `#n` at least once and until `ms` passed, `everyMs` apart, each time
+ * on a fresh read; every read is recorded in `reads` as it ends. `ms` is the time to the first
+ * read that matched, undefined when none did. The clock and sleep are injected so the window can
+ * be tested without real waiting.
+ */
+export async function busyWithin(o: {
+  read: () => Promise<RunnerRow[]>;
+  n: number;
+  ms: number;
+  everyMs: number;
+  reads: JudgeRead[];
+  now: () => number;
+  sleep: (ms: number) => Promise<unknown>;
+}): Promise<number | undefined> {
+  const from = o.now();
+  for (;;) {
+    const r = await judgeRunnerRows(o.read, o.n, o.now);
+    o.reads.push(r);
+    if (r.matched) return r.endedAt - from;
+    if (o.now() - from > o.ms) return undefined;
+    await o.sleep(o.everyMs);
+  }
+}
+
 /** One workflow run titled with the Issue, and its self-hosted job when it has one. */
 export interface ERunRecord {
   id: number;
@@ -351,6 +418,8 @@ export function runnerBusyMissed(o: {
   reloaded?: boolean;
   /** The error a busy-check read threw, which counted as not seen. */
   judgeError?: string;
+  /** Every busy-check read, in order, with its start, end and the row it judged. */
+  judgeReads?: JudgeRead[];
 }): string {
   const since = (at: number | undefined) => (at === undefined ? 'never' : `+${seconds(at - o.start.at)}`);
   const parts: string[] = [o.reloaded ? `the busy row was seen but the Runner view's document was reloaded` : 'not shown'];
@@ -367,8 +436,32 @@ export function runnerBusyMissed(o: {
   if (o.deadline) reads.push(`deadline read ${since(o.deadline.at)}`);
   if (o.last) reads.push(`check read ${since(o.last.at)}`);
   parts.push(`Runner view reads after the Job start: ${reads.join(', ')}`);
+  if (o.judgeReads) parts.push(`busy-check reads: ${describeJudgeReads(o.judgeReads, o.start.at)}`);
   parts.push(`E's run: ${describeERun(o.run, o.deadlineAt)}`);
   return parts.join('; ');
+}
+
+/**
+ * Each busy-check read as `+a–+b s after the Job start` with the row it judged and its verdict.
+ * At most `RUNNER_ROWS_MAX` are listed: the latest ones, which are nearest the deadline, with the
+ * count of earlier reads left out.
+ */
+function describeJudgeReads(reads: JudgeRead[], startAt: number): string {
+  if (!reads.length) return 'none';
+  const at = (t: number) => `${t - startAt >= 0 ? '+' : '-'}${(Math.abs(t - startAt) / 1000).toFixed(1)}`;
+  const shown = reads.slice(-RUNNER_ROWS_MAX);
+  const skipped = reads.length - shown.length;
+  const items = shown.map((r, i) => {
+    const when = `${at(r.startedAt)}–${at(r.endedAt)} s after the Job start`;
+    let verdict: string;
+    if (r.error !== undefined) verdict = `failed: ${r.error}`;
+    else if (r.matched) verdict = 'matched';
+    else verdict = `misses: ${r.misses.join(', ')}`;
+    const row = r.row === undefined ? '' : ` "${r.row.length > 300 ? `${r.row.slice(0, 300)}…` : r.row}"`;
+    return `[${skipped + i + 1}] ${when}${row} (${verdict})`;
+  });
+  const earlier = skipped ? `${skipped} earlier read(s) not listed … ` : '';
+  return `${reads.length} read(s): ${earlier}${items.join(' ')}`;
 }
 
 // ---- Quiet sandboxes -----------------------------------------------------------

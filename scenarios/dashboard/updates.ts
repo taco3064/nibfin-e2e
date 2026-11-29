@@ -25,12 +25,23 @@ import {
   ROW_TIME,
   RUNNER_ROW,
   runnerBusyMissed,
+  busyWithin,
+  judgeRunnerRows,
   SHAPE_STAGE,
   selectJobStart,
   describeLeftOut,
   jobStartMissing,
 } from './checks.ts';
-import type { ContainerStart, ERun, ERunRecord, ManualRefresh, PauseView, RunnerRead, ShownIssue } from './checks.ts';
+import type {
+  ContainerStart,
+  ERun,
+  ERunRecord,
+  JudgeRead,
+  ManualRefresh,
+  PauseView,
+  RunnerRead,
+  ShownIssue,
+} from './checks.ts';
 import {
   assertQuietSandboxes,
   FIXTURE_BODY,
@@ -59,6 +70,7 @@ import {
   openDashboard,
   openPage,
   podmanPs,
+  readRunnerRows,
   readUpdateMarker,
   sameDocument,
   selectRepo,
@@ -188,14 +200,7 @@ async function freshView(ctx: RunContext, secrets: Secrets, view: View, repo?: s
 async function runnerRead(ctx: RunContext, p: Page): Promise<RunnerRead> {
   const at = Date.now();
   try {
-    const rows = await p.locator(RUNNER_ROW).evaluateAll(
-      inPage((els, _arg: unknown, read) =>
-        (els as unknown as ReadElement[]).map((el) => {
-          const step = el.querySelectorAll('[aria-current="step"], [aria-current="true"]')[0];
-          return { text: read.text(el), stage: step ? read.text(step) : '' };
-        }),
-      ),
-    );
+    const rows = await readRunnerRows(p);
     return rows.length ? { at, rows } : { at, rows, excerpt: await runnerExcerpt(ctx, p) };
   } catch (e) {
     return { at, rows: undefined, error: (e as Error).message };
@@ -554,44 +559,35 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
     const start: ContainerStart = picked.start;
     const jobStart = Math.min(Date.now(), start.at);
     // Only a Runner row that holds #E: other rows, legends and E's own track may say "busy" or "Shape".
-    const busyWithE = async (p: Page = runner) => {
-      const row = p.locator(RUNNER_ROW).filter({ hasText: issueRef(issue.number) }).filter({ hasText: BUSY_WORD }).last();
-      if (!(await row.count())) return false;
-      const t = await visibleText(row);
-      const stage =
-        (await visibleText(row.locator('[aria-current="step"], [aria-current="true"]')).catch(() => '')) || t;
-      return SHAPE_STAGE.test(stage) && ROW_TIME.test(t);
-    };
+    // Every judge reads all rows and their stages in one non-waiting read, so a row without a
+    // stage element never stalls it for the page timeout, and judges the row it just read.
+    const readRows = (p: Page) => () => readRunnerRows(p);
     // A live Runner view learns of the Job from podman events (R9.23), so its 20 s count from
     // the container start alone; it is watched while the repo view waits for E to be listed.
     // When the window ends unseen, the view and E's run are read at once, so a failure shows
     // what the page held at the deadline rather than after the repo-view checks (R1.14).
     const runnerDeadline = jobStart + 20_000;
     const runsSince = from - 5000;
-    let firstReadAt: number | undefined;
-    let lastJudgedAt: number | undefined;
-    const timedBusy = async () => {
-      firstReadAt ??= Date.now();
-      try {
-        return await busyWithE();
-      } finally {
-        lastJudgedAt = Date.now();
-      }
-    };
-    type Missed = { ms: undefined; deadline: RunnerRead; run: ERun; judgeError?: string };
-    const atDeadline = async (judgeError?: string): Promise<Missed> => ({
+    // Each judge read with its start, end and the row it judged; a thrown read counts as not
+    // seen and is kept with its message, so a failure shows when each read ran and what it saw.
+    const judgeReads: JudgeRead[] = [];
+    type Missed = { ms: undefined; deadline: RunnerRead; run: ERun };
+    const atDeadline = async (): Promise<Missed> => ({
       ms: undefined,
       deadline: await runnerRead(ctx, runner),
       run: await readERun(ctx, issue.number, runsSince),
-      ...(judgeError === undefined ? {} : { judgeError }),
     });
-    // A thrown read counts as not seen, as before; its message is kept for the failure.
     const runnerBusy: Promise<{ ms: number } | Missed> =
       markers.runner === 'live'
-        ? seenWithin(runner, timedBusy, Math.max(0, runnerDeadline - Date.now())).then<{ ms: number } | Missed, Missed>(
-            (ms) => (ms === undefined ? atDeadline() : { ms }),
-            (e: Error) => atDeadline(e.message),
-          )
+        ? busyWithin({
+            read: readRows(runner),
+            n: issue.number,
+            ms: Math.max(0, runnerDeadline - Date.now()),
+            everyMs: 1000,
+            reads: judgeReads,
+            now: Date.now,
+            sleep,
+          }).then<{ ms: number } | Missed>((ms) => (ms === undefined ? atDeadline() : { ms }))
         : Promise.resolve({ ms: 0 });
     const listedNow = async () => (await issueElement(repoPage, issue.title).count().catch(() => 0)) > 0;
     // What the view showed when E is missing, naming its marker and timing (R1.14).
@@ -718,15 +714,15 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
             issue: issue.number,
             start,
             execution: exec,
-            firstReadAt,
-            lastJudgedAt,
+            firstReadAt: judgeReads[0]?.startedAt,
+            lastJudgedAt: judgeReads.at(-1)?.endedAt,
+            judgeReads,
             deadline: missed?.deadline,
             last,
             // The later read knows any completion time; the deadline's read stands in when it failed.
             run: run.error !== undefined && missed ? missed.run : run,
             deadlineAt: runnerDeadline,
             reloaded,
-            judgeError: missed?.judgeError,
           }),
         );
       }
@@ -744,8 +740,8 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
         .last()
         .waitFor({ state: 'attached', timeout: DRAW_MS })
         .catch(() => {});
-      const readAt = Date.now();
-      if (!(await busyWithE(runnerPage))) {
+      const judged = await judgeRunnerRows(readRows(runnerPage), issue.number, Date.now);
+      if (!judged.matched) {
         const read = await runnerRead(ctx, runnerPage);
         fail(
           'R9.5',
@@ -754,7 +750,8 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
             issue: issue.number,
             start,
             execution: exec,
-            firstReadAt: readAt,
+            firstReadAt: judged.startedAt,
+            judgeReads: [judged],
             deadline: read,
             run: await readERun(ctx, issue.number, runsSince),
             deadlineAt: read.at,
@@ -808,7 +805,10 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
     const runnerRows = (p: Page) =>
       p.locator('li, [role="listitem"], [role="row"], article, section').filter({ hasText: busyRunner });
     const idle = async (p: Page = runner) => {
-      const row = await visibleText(runnerRows(p).last()).catch(() => '');
+      // One non-waiting read of the Runner's rows, so an absent row never stalls a poll.
+      const row = await visibleTexts(runnerRows(p))
+        .then((t) => t.at(-1) ?? '')
+        .catch(() => '');
       return /\bidle\b/i.test(row) && !new RegExp(`#${issue.number}\\b`).test(row);
     };
     if (markers.runner === 'live') {

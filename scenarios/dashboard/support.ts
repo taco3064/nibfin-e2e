@@ -20,11 +20,12 @@ import {
   parseJobStarts,
   parseSessionUrl,
   redact,
+  RUNNER_ROW,
   sameRepo,
   shownState,
   updateMarkerState,
 } from './checks.ts';
-import type { ContainerStart, FormField, LabelEvent, Reply, ResolutionState, SessionUrl } from './checks.ts';
+import type { ContainerStart, FormField, LabelEvent, Reply, ResolutionState, RunnerRow, SessionUrl } from './checks.ts';
 import { sleep, until } from './github.ts';
 import { inPage, visibleText, visibleTexts } from './visible-text.ts';
 import type { ReadElement } from './visible-text.ts';
@@ -337,6 +338,23 @@ export async function openDashboard(
 /** The text the page body shows (see `pageReader`), or '' when it cannot be read. */
 export async function bodyText(page: Page): Promise<string> {
   return visibleText(page.locator('body')).catch(() => '');
+}
+
+/**
+ * Every element the Runner-busy check may take as a Runner row (`RUNNER_ROW`), in document
+ * order: its visible text and the text of its first `aria-current` step ('' when it has none).
+ * One `evaluateAll`, so it never waits for a row or a step element to appear; it throws only
+ * when the page cannot be evaluated.
+ */
+export function readRunnerRows(p: Page): Promise<RunnerRow[]> {
+  return p.locator(RUNNER_ROW).evaluateAll(
+    inPage((els, _arg: unknown, read) =>
+      (els as unknown as ReadElement[]).map((el) => {
+        const step = el.querySelectorAll('[aria-current="step"], [aria-current="true"]')[0];
+        return { text: read.text(el), stage: step ? read.text(step) : '' };
+      }),
+    ),
+  );
 }
 
 /** The minimal DOM the Issue selector engine reads; the project has no DOM typings. */
