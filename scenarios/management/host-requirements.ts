@@ -12,7 +12,8 @@ import type { Registration } from '../lib/github.ts';
 import type { Kit, KitFor } from '../lib/kit.ts';
 import { IMAGE } from '../lib/observed-facts.ts';
 import type { ObservedFacts } from '../lib/observed.ts';
-import { CLAUDE_VOLUME } from '../lib/volume.ts';
+import type { SandboxProvider } from '../lib/runner-env.ts';
+import { homeVolume } from '../lib/volume.ts';
 import { newEnabledUnits } from './runner-add-setup.ts';
 
 /** The host reads the checks make; tests replace them. Nothing here writes or follows a symlink. */
@@ -219,9 +220,13 @@ const tryExec = async (kit: Kit, argv: string[]) => {
 
 const list = (xs: string[], none = 'none') => (xs.length ? xs.join(', ') : none);
 
+const isProvider = (p: unknown): p is SandboxProvider => p === 'scripted' || p === 'claude';
+
 /**
  * Proposal R5.9: the host needs only the official GitHub Runner, Podman and a CLI login; it
- * does not install Core, and every Job runs the Core inside the Nibfin image. Reads the host
+ * does not install Core, and every Job runs the Core inside the Nibfin image. The login checks
+ * expect the home volume of the provider the observed Jobs ran on; the Claude CLI login itself is
+ * checked only when they ran on Claude, in a run with real AI (Proposal R8.27). Reads the host
  * (systemd, /proc, /sys/fs/cgroup, files and lstat metadata) and GitHub; writes nothing and
  * runs no runner binary.
  */
@@ -371,23 +376,48 @@ export function hostRequirements(kitFor: KitFor, fs: HostFs = hostFs, home: stri
       );
 
       // 3. CLI login in a Podman volume.
+      // The Jobs mount the home volume of the provider they ran on: `scripted` on a normal run,
+      // Claude in a run with real AI. Only a Claude Job has a CLI login to check (Proposal R8.27).
       const mounts = f.projection?.mounts ?? [];
-      const inspected = await tryExec(kit, ['podman', 'volume', 'inspect', CLAUDE_VOLUME]);
-      c.hold(
-        'R5.9',
-        `the Shape Job mounts the Podman volume ${CLAUDE_VOLUME}`,
-        mountsVolume(mounts, CLAUDE_VOLUME),
-        list(mounts.map((x) => `${x.source}:${x.destination}`)),
-      );
-      c.hold('R5.9', `podman volume inspect ${CLAUDE_VOLUME} exits 0`, inspected.code === 0, `exit ${inspected.code}`);
-      c.hold(
-        'R5.9',
-        'the login volume holds the CLI login',
-        f.loginAfter?.exists === true && f.loginAfter.hasToken === true,
-        f.loginAfter
-          ? `settings.json ${f.loginAfter.exists ? 'exists' : 'missing'}, token ${f.loginAfter.hasToken ? 'set' : 'unset'}`
-          : 'no login facts',
-      );
+      const provider = isProvider(f.provider) ? f.provider : undefined;
+      let volumeNote = 'volume unknown (no provider)';
+      let notExercised = '';
+      if (provider === undefined) {
+        c.hold(
+          'R5.9',
+          'the observed-job facts name the provider the Jobs ran on',
+          false,
+          `no provider in the observed-job facts (${f.provider === undefined ? 'absent' : JSON.stringify(f.provider)})`,
+        );
+      } else {
+        const volume = homeVolume(provider);
+        volumeNote = `volume ${volume} (${provider})`;
+        const inspected = await tryExec(kit, ['podman', 'volume', 'inspect', volume]);
+        c.hold(
+          'R5.9',
+          `the Shape Job mounts the Podman volume ${volume}`,
+          mountsVolume(mounts, volume),
+          `expected ${volume} for provider ${provider}; mounts: ${list(mounts.map((x) => `${x.source}:${x.destination}`))}`,
+        );
+        c.hold(
+          'R5.9',
+          `podman volume inspect ${volume} exits 0`,
+          inspected.code === 0,
+          `exit ${inspected.code} (provider ${provider})`,
+        );
+        if (provider === 'claude') {
+          c.hold(
+            'R5.9',
+            'the login volume holds the Claude CLI login',
+            f.loginAfter?.exists === true && f.loginAfter.hasToken === true,
+            f.loginAfter
+              ? `settings.json ${f.loginAfter.exists ? 'exists' : 'missing'}, token ${f.loginAfter.hasToken ? 'set' : 'unset'}`
+              : 'no login facts',
+          );
+        } else {
+          notExercised = `R5.9: the login volume holds the Claude CLI login: not exercised: the observed Jobs ran on ${provider}, not Claude (Proposal R8.27); `;
+        }
+      }
       const cliPaths = [
         join(home, '.claude'),
         join(home, '.claude.json'),
@@ -448,7 +478,7 @@ export function hostRequirements(kitFor: KitFor, fs: HostFs = hostFs, home: stri
       );
 
       return c.outcome(
-        `runner roots ${list(local.map((l) => l.root))}, version ${list([...versions])}; volume ${CLAUDE_VOLUME}; ${binDirs.length} program and ${pkgDirs.length} package directories checked. `,
+        `runner roots ${list(local.map((l) => l.root))}, version ${list([...versions])}; ${volumeNote}; ${binDirs.length} program and ${pkgDirs.length} package directories checked. ${notExercised}`,
       );
     },
   };

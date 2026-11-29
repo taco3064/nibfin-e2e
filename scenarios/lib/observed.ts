@@ -32,11 +32,14 @@ import type { LoginFacts, VolumeFile, VolumeInfo } from './volume.ts';
 import { DEADLINE, remoteWait } from './waits.ts';
 import { runnerCount } from './github.ts';
 import { setRunnerProvider } from './runner-env.ts';
+import type { SandboxProvider } from './runner-env.ts';
 import { slotsOf } from './runners.ts';
 
 /** What the observed-job step saw; scenarios read it through `facts('observed-job')`. */
 export interface ObservedFacts {
   repo: string;
+  /** The provider every fixture Job ran on: `scripted`, or Claude in a run with real AI (Proposal R8.27). */
+  provider: SandboxProvider;
   issue?: number;
   /** The Shape container's inspect projection. */
   projection?: Projection;
@@ -164,10 +167,10 @@ export function jobImagesOf(watch: Pick<Watch, 'events' | 'projections'>): strin
  * back fails the step.
  */
 export async function runObservedJob(kit: Kit, opts: { realAi?: boolean } = {}): Promise<StepOutcome> {
-  if (!opts.realAi) return observe(kit, async () => {});
+  if (!opts.realAi) return observe(kit, 'scripted', async () => {});
   const slots = slotsOf(runnerCount(kit.facts));
   let switched = false;
-  const out = await observe(kit, async () => {
+  const out = await observe(kit, 'claude', async () => {
     switched = true;
     await setRunnerProvider(kit, 'claude', slots);
   });
@@ -181,9 +184,9 @@ export async function runObservedJob(kit: Kit, opts: { realAi?: boolean } = {}):
   }
 }
 
-async function observe(kit: Kit, afterPrepare: () => Promise<void>): Promise<StepOutcome> {
+async function observe(kit: Kit, provider: SandboxProvider, afterPrepare: () => Promise<void>): Promise<StepOutcome> {
   const repo = kit.sandbox.execution;
-  const facts: ObservedFacts = { repo };
+  const facts: ObservedFacts = { repo, provider };
   // Facts hold agent-written text (the probe block, branch paths, log lines), which GitHub
   // does not mask; every string is redacted before it leaves the step (Proposal R3.49).
   let watch: Watch | undefined;

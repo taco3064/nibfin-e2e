@@ -307,6 +307,7 @@ function scenario(fs: HostFs, opts: { observed?: Record<string, unknown>; releas
   );
   const observed = {
     repo: EXEC,
+    provider: 'claude',
     projection: {
       imageName: REF,
       memory: 1,
@@ -340,7 +341,9 @@ test('host-requirements passes on a host with only the Runner, Podman and the lo
   const { h, asked, run } = scenario(host());
   const out = await run();
   equal(out.status, 'passed', out.reason);
-  match(out.reason, /runner roots \/h\/runners\/r1, \/h\/runners\/r2, version 2\.338\.2; volume nibfin-home-claude/);
+  match(out.reason, /runner roots \/h\/runners\/r1, \/h\/runners\/r2, version 2\.338\.2; volume nibfin-home-claude \(claude\)/);
+  match(out.reason, /the login volume holds the Claude CLI login \(settings\.json exists, token set\)/);
+  ok(!/not exercised/.test(out.reason), out.reason);
   deepEqual(asked, ['/repos/actions/runner/releases/tags/v2.338.2']);
   // Only reads: no runner binary runs and nothing is written.
   ok(h.calls.every((c) => !/Runner\.|config\.sh|run\.sh/.test(c.argv.join(' '))));
@@ -419,4 +422,76 @@ test('host-requirements fails at once when the host state before runner add lack
   equal(out.status, 'failed');
   match(out.reason, /R5\.9: the host state before runner add has a read time/);
   equal(h.calls.length, 0);
+});
+
+const projection = (source: string) => ({
+  imageName: REF,
+  memory: 1,
+  nanoCpus: 1,
+  cpuQuota: 0,
+  pidsLimit: 1,
+  mounts: [
+    { source, destination: '/nibfin/home' },
+    { source: 'nibfin-tools', destination: '/opt/tools' },
+  ],
+});
+
+const noToken = {
+  exists: false,
+  hasToken: false,
+  enableAllProjectMcpServers: undefined,
+  sandboxEnabled: undefined,
+  keys: [],
+};
+
+test('host-requirements on scripted expects the scripted home volume and does not exercise the Claude login', async () => {
+  const { h, run } = scenario(host(), {
+    observed: { provider: 'scripted', projection: projection('nibfin-home-scripted'), loginAfter: noToken },
+  });
+  const out = await run();
+  equal(out.status, 'passed', out.reason);
+  match(out.reason, /volume nibfin-home-scripted \(scripted\)/);
+  match(out.reason, /R5\.9: the Shape Job mounts the Podman volume nibfin-home-scripted/);
+  match(
+    out.reason,
+    /R5\.9: the login volume holds the Claude CLI login: not exercised: the observed Jobs ran on scripted, not Claude \(Proposal R8\.27\)/,
+  );
+  // The not-exercised check is named once and never reported as held.
+  equal(out.reason.match(/holds the Claude CLI login/g)?.length, 1);
+  // The host-CLI checks still run.
+  match(out.reason, /no Job mount comes from a host CLI home/);
+  match(out.reason, /no CLI credential or config file appeared or changed on the host after runner add/);
+  const inspects = h.calls.filter((c) => c.argv[0] === 'podman' && c.argv[1] === 'volume').map((c) => c.argv.join(' '));
+  deepEqual(inspects, ['podman volume inspect nibfin-home-scripted']);
+});
+
+test('host-requirements on scripted fails naming the expected volume, its provider and the observed mounts', async () => {
+  const out = await scenario(host(), {
+    observed: { provider: 'scripted', projection: projection('nibfin-home-claude'), loginAfter: noToken },
+  }).run();
+  equal(out.status, 'failed');
+  match(
+    out.reason,
+    /R5\.9: the Shape Job mounts the Podman volume nibfin-home-scripted \(observed: expected nibfin-home-scripted for provider scripted; mounts: nibfin-home-claude:\/nibfin\/home, nibfin-tools:\/opt\/tools\)/,
+  );
+  match(out.reason, /not exercised: the observed Jobs ran on scripted/);
+});
+
+test('host-requirements on Claude fails when the login volume holds no token', async () => {
+  const out = await scenario(host(), { observed: { loginAfter: noToken } }).run();
+  equal(out.status, 'failed');
+  match(out.reason, /R5\.9: the login volume holds the Claude CLI login \(observed: settings\.json missing, token unset\)/);
+});
+
+test('host-requirements fails naming a missing provider and still runs the host-CLI checks', async () => {
+  const { h, run } = scenario(host(), { observed: { provider: undefined } });
+  const out = await run();
+  equal(out.status, 'failed');
+  match(out.reason, /volume unknown \(no provider\)/);
+  match(
+    out.reason,
+    /R5\.9: the observed-job facts name the provider the Jobs ran on \(observed: no provider in the observed-job facts \(absent\)\)/,
+  );
+  ok(!h.calls.some((c) => c.argv[0] === 'podman' && c.argv[1] === 'volume'));
+  ok(!/holds the Claude CLI login/.test(out.reason), out.reason);
 });

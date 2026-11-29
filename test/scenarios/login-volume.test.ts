@@ -45,6 +45,7 @@ const job = (stage: string, id: string, p: Projection | null = projection([homeM
 function facts(over: Partial<ObservedFacts> = {}): ObservedFacts {
   return {
     repo: EXEC,
+    provider: 'claude',
     probe: { home: ['/home/nibfin'], claude_config_dir: ['unset'] },
     loginAfter: LOGIN,
     loginAfterJobs: LOGIN,
