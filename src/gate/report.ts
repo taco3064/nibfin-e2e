@@ -6,6 +6,8 @@ import { decisionTable } from './decisions.ts';
 import type { Decision } from './decisions.ts';
 import { cap, fence, fileSubject, filingContext, MAX_BODY } from './file.ts';
 import type { Filed, Subject } from './file.ts';
+import { isRetestRun, laterRetest } from './delivery-retest.ts';
+import type { LaterRetest } from './delivery-retest.ts';
 import { NOT_IN_MAP, releaseCheck } from './plan.ts';
 import type { Gap } from './plan.ts';
 
@@ -403,6 +405,49 @@ function cancelled(job: Job, leg: boolean): boolean {
   return leg ? (job.steps ?? []).some((s) => s.conclusion === 'cancelled') : job.conclusion === 'cancelled';
 }
 
+interface RunInfo {
+  created_at?: string;
+  run_attempt?: number;
+  run_started_at?: string;
+  display_title?: string;
+}
+
+/**
+ * Whether a job that left no usable result was interrupted by a later delivery's retest, which is
+ * not a failure (Proposal R8.28). All three must hold: GitHub records the job as cancelled, this
+ * run is a retest, and a later retest run was created after this run's current attempt started.
+ * Anything short of that is filed as a failure (Proposal R8.20); a cancelled job that is filed
+ * names the missing condition, and a failed read keeps its original error (Proposal R1.14).
+ */
+async function deliveryInterruption(
+  run: RunInfo,
+  job: Job,
+  leg: boolean,
+  since: string,
+  later: () => Promise<LaterRetest | null>,
+  link: (r: LaterRetest) => string,
+): Promise<{ skip: true; reason: string } | { skip: false; missing?: string }> {
+  if (!cancelled(job, leg)) return { skip: false };
+  if (!isRetestRun(run))
+    return { skip: false, missing: `not a retest run (its run name does not start with \`e2e · retest \`)` };
+  let found: LaterRetest | null;
+  try {
+    found = await later();
+  } catch (error) {
+    return { skip: false, missing: `later retest runs could not be read: ${cap((error as Error).message, 300)}` };
+  }
+  if (!found) return { skip: false, missing: `no later retest run for a delivery was found created after ${since}` };
+  const how = leg
+    ? (job.steps ?? [])
+        .filter((s) => s.conclusion === 'cancelled')
+        .map((s) => `${cap(s.name ?? 'unnamed step', 200)}: cancelled`)
+        .join(', ')
+    : 'conclusion cancelled';
+  return { skip: true, reason: `${how}; no usable result; later retest run ${link(found)} (Proposal R8.28)` };
+}
+
+const DELIVERY_INTERRUPTED = 'interrupted by a delivery, not filed';
+
 /** Turns a run's results, its jobs and its plan into `request` Issues, and reports every decision. */
 export async function report(input: ReportInput): Promise<{ output: ReportOutput; failed: boolean }> {
   const { gh, env, registry, leg } = input;
@@ -424,11 +469,21 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
     else plan = view;
   }
 
-  const { data: run } = await gh.rest<{ created_at?: string; run_attempt?: number }>(
-    'GET',
-    `/repos/${E2E_REPO}/actions/runs/${env.runId}`,
-  );
+  const { data: run } = await gh.rest<RunInfo>('GET', `/repos/${E2E_REPO}/actions/runs/${env.runId}`);
   if (typeof run.created_at !== 'string') throw new Error(`GitHub GET run ${env.runId}: no created_at`);
+  // A re-run attempt starts later than the run was created; only retests created after the
+  // current attempt started can have cancelled it.
+  const since =
+    typeof run.run_started_at === 'string' && !Number.isNaN(Date.parse(run.run_started_at))
+      ? run.run_started_at
+      : run.created_at;
+  // Read at most once per report, and only when a cancelled retest job needs it.
+  let laterRead: Promise<LaterRetest | null> | undefined;
+  const later = () => (laterRead ??= laterRetest(gh, env.runId, since));
+  const laterLink = (r: LaterRetest) => r.htmlUrl ?? `${env.serverUrl}/${E2E_REPO}/actions/runs/${r.id}`;
+  const interruption = (job: Job, legMode: boolean) =>
+    deliveryInterruption(run, job, legMode, since, later, laterLink);
+  const filedAnyway = (missing?: string) => (missing ? `; cancelled but filed: ${missing}` : '');
   const allJobs = await gh.list<Job>(`/repos/${E2E_REPO}/actions/runs/${env.runId}/jobs?filter=latest`, 'jobs');
   const jobs = allJobs.filter((j) => j.status === 'completed');
   // Any status: a leg's own job is still in progress when its final step files.
@@ -544,6 +599,7 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
   if (!leg) {
     // A complete result explains its job's ending. An interrupted one does so only when the job was
     // cancelled (Proposal R8.28); otherwise the harness stopped on its own and the job is filed too.
+    // A job with no usable result is filed unless a later delivery's retest cancelled it (R8.28).
     const complete = new Set(usable.filter((r) => !r.interrupted).map((r) => r.runner));
     const partial = new Map(usable.filter((r) => r.interrupted).map((r) => [r.runner, r]));
     for (const job of jobs) {
@@ -552,6 +608,19 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
       if (runner !== null && complete.has(runner)) continue;
       const left = runner === null ? undefined : partial.get(runner);
       if (left && cancelled(job, false)) continue;
+      let missing: string | undefined;
+      if (!left) {
+        const check = await interruption(job, false);
+        if (check.skip) {
+          decisions.push({
+            subject: `Job failed: ${cap(job.name ?? 'unnamed job', 200).replace(/\s+/g, ' ')}`,
+            decision: DELIVERY_INTERRUPTED,
+            reason: check.reason,
+          });
+          continue;
+        }
+        missing = check.missing;
+      }
       const steps = (job.steps ?? [])
         .filter((s) => s.conclusion !== 'success' && s.conclusion !== 'skipped')
         .map((s) => `${s.name ?? 'unnamed step'}: ${s.conclusion ?? 'no conclusion'}`);
@@ -565,12 +634,13 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
         decision: 'failure: request',
         reason: left
           ? `conclusion ${job.conclusion}; runner ${runner} left an interrupted result`
-          : `conclusion ${job.conclusion}; no result from runner ${job.runner_name ?? 'none'}`,
+          : `conclusion ${job.conclusion}; no result from runner ${job.runner_name ?? 'none'}${filedAnyway(missing)}`,
       });
     }
   } else {
     // The leg's job is filed when it left no usable result, or only an interrupted one while none
     // of its steps ended cancelled: then the harness stopped on its own (Proposal R8.20, R8.28).
+    // A leg with no usable result is not filed when a later delivery's retest cancelled it (R8.28).
     const own = jobOf(leg.runner);
     const left = usable.some((r) => !r.interrupted) ? undefined : usable.find((r) => r.interrupted);
     if (usable.length === 0 || left) {
@@ -588,12 +658,17 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
           'Steps that did not succeed so far',
           badSteps(own),
         );
-        subjects.push(subject);
-        decisions.push({
-          subject: subject.title,
-          decision: 'failure: request',
-          reason: `no usable result from runner ${leg.runner}`,
-        });
+        const check = await interruption(own, true);
+        if (check.skip) {
+          decisions.push({ subject: subject.title, decision: DELIVERY_INTERRUPTED, reason: check.reason });
+        } else {
+          subjects.push(subject);
+          decisions.push({
+            subject: subject.title,
+            decision: 'failure: request',
+            reason: `no usable result from runner ${leg.runner}${filedAnyway(check.missing)}`,
+          });
+        }
       } else if (!cancelled(own, true)) {
         const steps = badSteps(own);
         const subject = jobFailed(
