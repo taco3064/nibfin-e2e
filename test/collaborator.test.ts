@@ -358,7 +358,6 @@ test('the collaborator step is blocked when nibfin failed, and its scenarios fai
 });
 
 /**
-/**
  * What the fake collaborator `runner add` does to GitHub: 'a' registers a new id with the
  * collaborator's label; 'b-labelled' replaces the Owner's id 1 with a new id of the same name
  * and the collaborator's label; 'b-unlabelled' adds a new id with the Owner's name and label;
