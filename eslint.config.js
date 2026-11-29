@@ -40,7 +40,6 @@ export default tseslint.config(
       // The reader itself.
       'scenarios/dashboard/visible-text.ts',
       // Not yet moved onto the reader; the change that moves a file removes its line.
-      'scenarios/dashboard/views.ts',
       'scenarios/dashboard/resolution.ts',
       'scenarios/dashboard/operations.ts',
       'scenarios/dashboard/login-relay.ts',

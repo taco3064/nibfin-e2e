@@ -48,6 +48,8 @@ import {
 } from './support.ts';
 import type { AutoShown, Dashboard, Secrets, View } from './support.ts';
 import { READ_ONLY_REPO, REPO_OPERATION, repoOperation } from './operations.ts';
+import { inPage, visibleText, visibleTexts } from './visible-text.ts';
+import type { ReadElement } from './visible-text.ts';
 
 const num = (i: Issue) => `#${i.number}`;
 const hasNumber = (text: string, i: Issue) => new RegExp(`#${i.number}\\b`).test(text);
@@ -112,7 +114,7 @@ export async function runStrip(el: Locator, wait: RunStripWait = RUN_STRIP_WAIT)
       if (count > 0) return { controls: count, loading: false };
       const busy =
         (await el.locator('[aria-busy="true"]').count()) > 0 || (await el.getAttribute('aria-busy')) === 'true';
-      const text = await el.innerText();
+      const text = await visibleText(el);
       // Count again: the strip may have swapped from loading to its controls during the
       // loading reads, which would otherwise read as finished with no control.
       const again = await controls.count();
@@ -151,7 +153,7 @@ export function stripNotRead(s: Pick<RunStrip, 'state' | 'waitedMs' | 'strip'>):
  */
 export async function issueFeatures(el: Locator, issue: Issue, strip?: RunStrip): Promise<Record<string, boolean>> {
   const runs = strip ?? (await runStrip(el));
-  const text = await el.innerText();
+  const text = await visibleText(el);
   return {
     track: /shape/i.test(text) && /deliver/i.test(text) && /done/i.test(text),
     runs: runs.state === 'shown',
@@ -234,13 +236,13 @@ async function tileRegion(page: Page, name: string, title: RegExp): Promise<Loca
   const tile = page.getByRole('region', { name: title }).first();
   if (!(await tile.count())) {
     const group = page.getByRole('group', { name: /summary/i }).first();
-    const seen = (await group.count()) ? await group.innerText().catch(() => '') : await bodyText(page);
+    const seen = (await group.count()) ? await visibleText(group).catch(() => '') : await bodyText(page);
     fail('R9.1', `a ${name} summary tile`, `none (summary: ${quote(seen)})`);
   }
   return tile;
 }
 
-const tileText = (tile: Locator) => until(() => tile.innerText().catch(() => ''), hasCount, 30_000, 1000);
+const tileText = (tile: Locator) => until(() => visibleText(tile).catch(() => ''), hasCount, 30_000, 1000);
 
 /** The Issue hrefs the page currently shows. */
 const visibleHrefs = async (page: Page) =>
@@ -252,15 +254,57 @@ const visibleHrefs = async (page: Page) =>
   );
 
 /**
- * The conclusion one run row shows, read from the row's text parts (each text node, the link's
- * label and href). The parts are joined with spaces, so a conclusion badge directly followed by
- * the start time or repository (`success` then `28 Nov 2026`) still matches as a whole word.
+ * The conclusion one run row shows, read from the row's text parts (`runRowParts`: the row's
+ * shown text, the link's label and href). The parts are joined with spaces, so a conclusion
+ * badge directly followed by the start time or repository (`success` then `28 Nov 2026`) still
+ * matches as a whole word.
  * A row with no conclusion word is `unknown:` with the end of its text, so the R9.1 failure
  * names what the row showed.
  */
 export function runConclusion(parts: string[]): string {
   const text = parts.join(' ').replace(/\s+/g, ' ').trim();
   return CONCLUSIONS.find(([, re]) => re.test(text))?.[0] ?? `unknown:${text.slice(-80)}`;
+}
+
+/** A control's accessible name as the reader gives it: its aria-label, else the text it shows. */
+const controlName = inPage((e, _a: unknown, read) => read.label(e as ReadElement));
+
+/**
+ * The text parts of each run link's row, for `runConclusion`: the row's shown text (the closest
+ * list item or table row around the link, else the link), the link's aria-label and its href.
+ * The reader puts a space at every element boundary, so a conclusion badge directly followed by
+ * the start time or repository in another element (`success` then `28 Nov 2026`) stays a word
+ * of its own, and hidden text is left out.
+ */
+export function runRowParts(links: Locator): Promise<string[][]> {
+  return links.evaluateAll(
+    inPage((els, _a: unknown, read) =>
+      (els as ReadElement[]).map((e) => [
+        read.text(e.closest('li, tr, [role="row"], [role="listitem"]') ?? e),
+        e.getAttribute('aria-label') ?? '',
+        e.getAttribute('href') ?? '',
+      ]),
+    ),
+  );
+}
+
+/**
+ * The text pieces under `l`'s first element, each the shown text of one element that holds
+ * text of its own (the root included), in document order. Text in one paragraph stays one piece
+ * (`Waiting on #1 A #9 P`, followed by the pieces of its links), while a heading and the list
+ * after it are separate pieces, the way the page draws them on separate lines; elements not shown
+ * are left out.
+ */
+export function textPieces(l: Locator): Promise<string[]> {
+  return l.first().evaluate(
+    inPage((root, _a: unknown, read) => {
+      const r = root as ReadElement;
+      return [r, ...Array.from(r.querySelectorAll('*'))]
+        .filter((e) => read.shown(e) && read.ownText(e))
+        .map((e) => read.text(e))
+        .filter(Boolean);
+    }),
+  );
 }
 
 /** An Issue's run strip and, when it could be opened, what its run list showed. */
@@ -276,42 +320,19 @@ interface StripView {
 /**
  * Conclusions of the runs an Issue's run strip lists, read from each run row's text or label,
  * with the strip control's name and the dialog's notes (which may say the list is partial).
- * Each text node of the row is its own part, so the text of adjacent elements (a conclusion
- * badge and the start time after it) never merges into one word. Nothing is clicked and no
- * conclusions are read when `stripNotRead` names a reason.
+ * Each row is read through the shared reader (`runRowParts`), so the text of adjacent elements
+ * (a conclusion badge and the start time after it) never merges into one word. Nothing is
+ * clicked and no conclusions are read when `stripNotRead` names a reason.
  */
 async function stripConclusions(page: Page, el: Locator): Promise<StripView> {
   const strip = await runStrip(el);
   const control = strip.strip;
   if (stripNotRead(strip) !== undefined || !control) return { strip };
-  const name = (await control.getAttribute('aria-label')) || (await control.innerText().catch(() => ''));
+  const name = await control.evaluate(controlName).catch(() => '');
   await control.click();
   const links = await runListShown(page);
   const notes = await dialogNotes(page);
-  const rows = await links.evaluateAll((els) => {
-    interface DomNode {
-      nodeType: number;
-      textContent: string | null;
-      childNodes: ArrayLike<DomNode>;
-    }
-    interface El extends DomNode {
-      closest(s: string): El | null;
-      getAttribute(name: string): string | null;
-    }
-    const texts = (n: DomNode, out: string[]): string[] => {
-      if (n.nodeType === 3) {
-        if ((n.textContent ?? '').trim()) out.push(n.textContent ?? '');
-      } else if (n.nodeType === 1) {
-        for (const c of Array.from(n.childNodes)) texts(c, out);
-      }
-      return out;
-    };
-    return (els as unknown as El[]).map((e) => [
-      ...texts(e.closest('li, tr, [role="row"], [role="listitem"]') ?? e, []),
-      e.getAttribute('aria-label') ?? '',
-      e.getAttribute('href') ?? '',
-    ]);
-  });
+  const rows = await runRowParts(links);
   await closeDialog(page);
   await page.keyboard.press('Escape');
   return { strip, conclusions: rows.map(runConclusion), name, notes };
@@ -327,31 +348,21 @@ async function dialogNotes(page: Page): Promise<string[]> {
   const dlg = page.getByRole('dialog').last();
   if (!(await dlg.count())) return [];
   return dlg
-    .evaluate((root) => {
-      interface DomNode {
-        nodeType: number;
-        textContent: string | null;
-      }
-      interface El extends DomNode {
-        childNodes: ArrayLike<DomNode>;
-        getAttribute(name: string): string | null;
-        closest(s: string): El | null;
-        querySelectorAll(s: string): ArrayLike<El>;
-      }
-      const r = root as unknown as El;
-      const described = (r.getAttribute('aria-describedby') ?? '').split(/\s+/).filter(Boolean);
-      const ROWS = 'li, tr, [role="row"], [role="listitem"], a[href*="/actions/runs/"]';
-      const skip = (e: El) =>
-        e.closest('h1, h2, h3, h4, h5, h6, [role="heading"]') !== null ||
-        e.closest(ROWS) !== null ||
-        described.some((id) => e.closest(`[id="${id}"]`) !== null);
-      const ownText = (e: El) =>
-        Array.from(e.childNodes).some((n) => n.nodeType === 3 && (n.textContent ?? '').trim() !== '');
-      return Array.from(r.querySelectorAll('*'))
-        .filter((e) => ownText(e) && !skip(e))
-        .map((e) => (e.textContent ?? '').trim())
-        .filter(Boolean);
-    })
+    .evaluate(
+      inPage((root, _a: unknown, read) => {
+        const r = root as ReadElement;
+        const described = (r.getAttribute('aria-describedby') ?? '').split(/\s+/).filter(Boolean);
+        const ROWS = 'li, tr, [role="row"], [role="listitem"], a[href*="/actions/runs/"]';
+        const skip = (e: ReadElement) =>
+          e.closest('h1, h2, h3, h4, h5, h6, [role="heading"]') !== null ||
+          e.closest(ROWS) !== null ||
+          described.some((id) => e.closest(`[id="${id}"]`) !== null);
+        return Array.from(r.querySelectorAll('*'))
+          .filter((e) => read.ownText(e) && !skip(e))
+          .map((e) => read.text(e))
+          .filter(Boolean);
+      }),
+    )
     .catch(() => []);
 }
 
@@ -562,7 +573,7 @@ async function personView(page: Page, ctx: RunContext, f: Fixtures, notes: strin
           false,
           'R9.19',
           `fixture ${k} to offer its ${name}`,
-          `missing${name === 'runs' ? ` (${runsMissing(strip)})` : ''}; element text: ${quote(await el.innerText())}`,
+          `missing${name === 'runs' ? ` (${runsMissing(strip)})` : ''}; element text: ${quote(await visibleText(el))}`,
         );
     Object.assign(features, feats);
     const cur = await currentStage(el);
@@ -572,25 +583,30 @@ async function personView(page: Page, ctx: RunContext, f: Fixtures, notes: strin
       `fixture ${k}'s track at ${stage} (labels only)`,
       String(cur),
     );
-    const t = await el.innerText();
+    const t = await visibleText(el);
     if (f[k].labels.includes('pause')) check(/\bpaused?\b/i.test(t), 'R9.2', `a pause marker on fixture ${k}`, 'none');
     if (f[k].labels.includes('pending'))
       check(/\bpending\b/i.test(t), 'R9.2', `a pending marker on fixture ${k}`, 'none');
   }
-  const waitingB = await (await mustIssue(page, f.B, 'R9.2', 'person view')).innerText();
+  const elB = await mustIssue(page, f.B, 'R9.2', 'person view');
+  const waitingB = await visibleText(elB);
   check(
     /waiting on/i.test(waitingB) && hasNumber(waitingB, f.A) && hasNumber(waitingB, f.P),
     'R9.2',
     `B "Waiting on" ${num(f.A)} and ${num(f.P)}`,
     waitingB.slice(0, 200),
   );
+  // C is judged per piece of text, so only a "Waiting on" that lists C itself counts, not a #C
+  // shown elsewhere in B after it.
+  const cWaiting = new RegExp(`waiting on.*#${f.C.number}\\b`, 'i');
+  const cPiece = (await textPieces(elB)).find((t) => cWaiting.test(t));
   check(
-    !new RegExp(`waiting on[^\\n]*#${f.C.number}\\b`, 'i').test(waitingB),
+    cPiece === undefined,
     'R9.2',
     'the closed blocker C not as Waiting on',
-    waitingB.slice(0, 200),
+    `${cPiece === undefined ? '' : `${quote(cPiece)} in `}${waitingB.slice(0, 200)}`,
   );
-  const waitingF = await (await mustIssue(page, f.F, 'R9.2', 'person view')).innerText();
+  const waitingF = await visibleText(await mustIssue(page, f.F, 'R9.2', 'person view'));
   check(
     /waiting on/i.test(waitingF) && hasNumber(waitingF, f.A),
     'R9.2',
@@ -694,10 +710,7 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
       );
     await reaches(light.first(), 'attached', DRAW_WAIT_MS);
     check(await light.count(), 'R9.4', `a ${label} health light with an icon or text`, 'none');
-    const t = `${await light
-      .last()
-      .innerText()
-      .catch(() => '')} ${(await light.last().getAttribute('aria-label')) ?? ''} ${await light
+    const t = `${await visibleText(light.last()).catch(() => '')} ${(await light.last().getAttribute('aria-label')) ?? ''} ${await light
       .last()
       .locator('[aria-label]')
       .evaluateAll((els) => els.map((e) => e.getAttribute('aria-label')).join(' '))
@@ -823,7 +836,11 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
     const values = await d
       .getByRole('textbox')
       .or(d.getByRole('combobox'))
-      .evaluateAll((els) => els.map((e) => (e as unknown as { value?: string }).value ?? e.textContent ?? ''));
+      .evaluateAll(
+        inPage((els, _a: unknown, read) =>
+          (els as ReadElement[]).map((e) => (e as unknown as { value?: string }).value ?? read.text(e)),
+        ),
+      );
     check(
       values.some((v) => v.includes(repo)),
       'R9.15',
@@ -911,20 +928,20 @@ async function runnerView(page: Page, ctx: RunContext, notes: string[]) {
     .or(page.getByRole('img', { name: /memory/i }));
   await reaches(gauge.first(), 'attached', DRAW_WAIT_MS);
   check(await gauge.count(), 'R9.5', 'a memory gauge', 'none');
-  const gaugeText = `${(await gauge.first().getAttribute('aria-valuenow')) ?? ''} ${(await gauge.first().getAttribute('aria-label')) ?? ''} ${await gauge
-    .first()
-    .innerText()
-    .catch(() => '')}`;
+  const gaugeText = `${(await gauge.first().getAttribute('aria-valuenow')) ?? ''} ${(await gauge.first().getAttribute('aria-label')) ?? ''} ${await visibleText(gauge.first()).catch(() => '')}`;
   check(/\d/.test(gaugeText) || /memory[^.]{0,30}\d/i.test(text), 'R9.5', 'a memory value on the gauge', gaugeText);
   check(/24\s*h|24 hours|last day/i.test(text), 'R9.5', 'a 24-hour busy timeline per Runner', 'none');
   notes.push(`Runner view: ${regs.length} Runners, gauge, timeline area, add/remove/login`);
 }
 
-/** Date and time texts in one view of a page. */
+/**
+ * Date and time texts in one view of a page: the `time` elements, `title` attributes and the
+ * body's text pieces, so a date drawn in its own element is found without the whole page text.
+ */
 async function datesOn(page: Page): Promise<string[]> {
-  const times = await page.locator('time').allInnerTexts();
+  const times = await visibleTexts(page.locator('time'));
   const titles = await page.locator('[title]').evaluateAll((els) => els.map((e) => e.getAttribute('title') ?? ''));
-  return dateTexts([...times, ...titles, ...(await page.locator('body').innerText()).split('\n')]);
+  return dateTexts([...times, ...titles, ...(await textPieces(page.locator('body')))]);
 }
 
 /** Opens one page per context, each on its own server, then reads each view on all pages at the same moment. */
