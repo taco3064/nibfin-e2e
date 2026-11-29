@@ -53,8 +53,12 @@ export function createProber(ctx: RunContext, clock: Clock = realClock) {
     return { sha: data.commit.sha, tree: data.commit.commit.tree.sha };
   }
 
-  async function readMain(file: string): Promise<string> {
-    const { data } = await gh.rest<{ content: string }>('GET', `${r}/contents/${path(file)}?ref=main`);
+  /** A file of the execution repository at `ref` (main unless given), read with the run's client. */
+  async function readMain(file: string, ref = 'main'): Promise<string> {
+    const { data } = await gh.rest<{ content: string }>(
+      'GET',
+      `${r}/contents/${path(file)}?ref=${encodeURIComponent(ref)}`,
+    );
     return Buffer.from(data.content, 'base64').toString('utf8');
   }
 
@@ -168,5 +172,5 @@ export function createProber(ctx: RunContext, clock: Clock = realClock) {
     }
   }
 
-  return { probe, cancelActive, main };
+  return { probe, cancelActive, main, read: readMain };
 }

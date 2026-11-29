@@ -2,11 +2,13 @@ import { join } from 'node:path';
 import type { ExecResult } from '../../src/host/exec.ts';
 import type { PeerStat } from '../../src/host/peer.ts';
 import type { RunContext } from '../../src/types.ts';
+import { message as redacted } from '../lib/check.ts';
+import { mainDigest } from '../lib/image.ts';
 import { providerOf } from '../lib/runner-env.ts';
 import { createProber } from './hook.ts';
 import type { ProbeResult } from './hook.ts';
-import { parseRegistrationComment } from './parse.ts';
-import type { Job, RegistrationComment } from './parse.ts';
+import { IMAGE_REFERENCE, parseRegistrationComment, peerImages, pinnedDigest } from './parse.ts';
+import type { Compared, Job, PeerImages, RegistrationComment } from './parse.ts';
 import {
   comments,
   deployKeys,
@@ -67,6 +69,8 @@ export interface PrivateResult {
   /** The dedicated deploy key on the host, read after `runner add` and before `runner remove`. */
   keyOnHost: KeyOnHost;
   probe: ProbeResult;
+  /** What a refused probe is judged against, read before `runner remove` clears the hook. */
+  compared?: Compared;
   remove: ExecResult;
   afterRemove: { runners: Registration[]; keys: DeployKey[] };
   local: LocalState;
@@ -320,8 +324,48 @@ export function publicRemoval(ctx: RunContext): Promise<Removed> {
   })());
 }
 
+/**
+ * What a refusal of the official Job on main is judged against (Proposal R6.8): main's
+ * pinned digest (the init digest when main cannot be read), GHCR `:main` now, and the image
+ * references in the collaborator's hook directory or `runner add` output. No read throws.
+ */
+async function compare(
+  ctx: RunContext,
+  read: (file: string, ref: string) => Promise<string>,
+  mainSha: string,
+  reg: Registered,
+  fetchFn: typeof fetch,
+): Promise<Compared> {
+  let pinned: Compared['pinned'];
+  try {
+    pinned = { digest: pinnedDigest(await read('.github/workflows/nibfin-job.yml', mainSha)), source: 'main' };
+  } catch (error) {
+    const init = ctx.facts('nibfin')?.imageDigest;
+    pinned =
+      typeof init === 'string'
+        ? { digest: init, source: 'init', note: redacted(error) }
+        : { error: `reading main's nibfin-job.yml failed: ${redacted(error)}; init recorded no digest` };
+  }
+  let latest: Compared['latest'];
+  try {
+    latest = { digest: await mainDigest(fetchFn) };
+  } catch (error) {
+    latest = { error: redacted(error) };
+  }
+  const peer = ctx.peer();
+  const hookDir = join(peer.dataHome, 'nibfin', 'hook');
+  let images: PeerImages;
+  try {
+    // -o prints only the matched references, never the files' contents.
+    images = peerImages(await peer.run(['grep', '-rhoE', IMAGE_REFERENCE, '--', hookDir]), reg.command, hookDir);
+  } catch (error) {
+    images = { unobserved: redacted(error) };
+  }
+  return { pinned, latest, peer: images };
+}
+
 /** Registration, a hook probe and removal while the execution sandbox is private, once per run. */
-export function privatePhase(ctx: RunContext): Promise<PrivateResult> {
+export function privatePhase(ctx: RunContext, fetchFn: typeof fetch = fetch): Promise<PrivateResult> {
   const m = memo(ctx);
   return (m.private ??= (async () => {
     if (m.registration) {
@@ -345,6 +389,8 @@ export function privatePhase(ctx: RunContext): Promise<PrivateResult> {
         const mainSha = (await prober.main()).sha;
         const key = await keyOnHost(ctx, reg.deployKeyDir);
         const probe = await prober.probe('main');
+        const compared =
+          probe.classified.kind === 'refused' ? await compare(ctx, prober.read, mainSha, reg, fetchFn) : undefined;
         const remove = await peer.ghNibfin(['runner', 'remove', 'claude', '--yes']);
         const afterRemove = { runners: await registrations(gh, repo), keys: await deployKeys(gh, repo) };
         const local = await localState(ctx);
@@ -355,6 +401,7 @@ export function privatePhase(ctx: RunContext): Promise<PrivateResult> {
           mainSha,
           keyOnHost: key,
           probe,
+          compared,
           remove,
           afterRemove,
           local,
