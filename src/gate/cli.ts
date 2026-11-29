@@ -11,7 +11,8 @@ import { select } from '../select.ts';
 import type { MapEntry, ProvisioningStep, Scenario } from '../types.ts';
 import type { SourceFile } from './changes.ts';
 import { parseIssueRef } from './impact.ts';
-import { lastRetestStart } from './retest.ts';
+import { walkInterrupted } from './interrupted.ts';
+import { retestHistory } from './retest.ts';
 import { makePlan } from './plan.ts';
 import type { PlanRequest } from './plan.ts';
 import { parseProposalEvent, proposalUpdated } from './proposal.ts';
@@ -146,9 +147,10 @@ export async function main(argv: string[], deps: GateDeps): Promise<number> {
     try {
       const client = selectGh();
       if (sinceLast && request.mode === 'delivered') {
-        const start = await lastRetestStart(client, deps.env.GITHUB_RUN_ID);
+        const history = await retestHistory(client, deps.env.GITHUB_RUN_ID);
+        const start = history.last;
         const ref = `${request.ref.repo}#${request.ref.number}`;
-        request = start
+        const plain: PlanRequest = start
           ? {
               mode: 'delivered-since',
               since: start,
@@ -170,6 +172,43 @@ export async function main(argv: string[], deps: GateDeps): Promise<number> {
                 },
               ],
             };
+        request = plain;
+        if (history.interrupted.length) {
+          // Interrupted retests: run what they left unfinished plus what was delivered since (Proposal R8.28).
+          const registry = { entries: map.entries, scenarios: deps.scenarios, steps: deps.steps };
+          const walk = await walkInterrupted(client, [...history.interrupted].reverse(), start, registry);
+          const preface = 'preface' in plain ? (plain.preface ?? []) : [];
+          if ('fallback' in walk) {
+            request = {
+              ...plain,
+              preface: [
+                ...preface,
+                {
+                  subject: 'interrupted retest',
+                  decision: 'fallback',
+                  reason: `${walk.fallback.run}: ${walk.fallback.cause}; planned as if no retest had been interrupted`,
+                },
+              ],
+            };
+          } else if (!walk.resume || walk.since === null) {
+            request = { ...plain, preface: [...preface, ...walk.decisions] };
+          } else {
+            const newest = walk.resume.runs[walk.resume.runs.length - 1];
+            request = {
+              mode: 'delivered-since',
+              since: walk.since,
+              resume: walk.resume,
+              preface: [
+                {
+                  subject: 'since',
+                  decision: walk.since,
+                  reason: `--since-last-retest for ${ref}: interrupted retest run ${newest} was queued then; what the interrupted runs left unfinished is added`,
+                },
+                ...walk.decisions,
+              ],
+            };
+          }
+        }
       }
       const out = await makePlan(client, map.entries, deps.scenarios, request, () => deps.sources());
       if ('usage' in out) return fail('usage', out.usage);
