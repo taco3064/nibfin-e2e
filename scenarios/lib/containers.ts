@@ -28,6 +28,10 @@ export interface Projection {
   credentialEnv: string[];
   runId?: string;
   runRepo?: string;
+  /** The Issue number the container's `LABEL_ISSUE` label names, when the label is set. */
+  issue?: string;
+  /** Podman's `State.StartedAt`, when shown. */
+  startedAt?: string;
 }
 
 /** Parses one `podman events --format json` line; other event kinds give undefined. */
@@ -50,12 +54,18 @@ export const CREDENTIAL_ENV = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLA
 const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
 const text = (v: unknown) => (typeof v === 'string' && v !== '' ? v : undefined);
 
-/** Projects one inspect document; every environment value except the two run ids is dropped (credential variables keep their name only). */
+/**
+ * Projects one inspect document; every environment value except the two run ids is dropped
+ * (credential variables keep their name only), and of the labels only the Issue label is kept.
+ */
 export function project(raw: unknown): Projection | undefined {
   const c = (Array.isArray(raw) ? raw[0] : raw) as Record<string, unknown> | undefined;
   if (!c || typeof c !== 'object') return undefined;
   const host = (c.HostConfig ?? {}) as Record<string, unknown>;
-  const config = (c.Config ?? {}) as { Env?: unknown };
+  const config = (c.Config ?? {}) as { Env?: unknown; Labels?: unknown };
+  const labels = (config.Labels && typeof config.Labels === 'object' ? config.Labels : {}) as Record<string, unknown>;
+  const issue = text(labels[LABEL_ISSUE]);
+  const startedAt = text(((c.State ?? {}) as Record<string, unknown>).StartedAt);
   const env = new Map<string, string>();
   const credentialEnv = new Set<string>();
   for (const kv of Array.isArray(config.Env) ? config.Env : []) {
@@ -85,6 +95,8 @@ export function project(raw: unknown): Projection | undefined {
     credentialEnv: [...credentialEnv].sort(),
     runId: env.get('NIBFIN_RUN_ID'),
     runRepo: env.get('NIBFIN_RUN_REPO'),
+    ...(issue ? { issue } : {}),
+    ...(startedAt ? { startedAt } : {}),
   };
 }
 
@@ -109,6 +121,11 @@ export interface Watch {
   died(n: number, deadlineMs: number, what: string): Promise<ContainerEvent>;
   /** Waits until each id has a `died` event. */
   diedAll(ids: string[], deadlineMs: number, what: string): Promise<void>;
+  /**
+   * Waits until each id has a `died` event or the deadline passes, and resolves with the ids
+   * still lacking one (empty when all ended). It still fails when the stream ends or `kit.signal` aborts.
+   */
+  diedBy(ids: string[], deadlineMs: number, what: string): Promise<string[]>;
   /** Resolves when the projection of the container is taken. */
   projection(id: string): Promise<Projection | undefined>;
   stop(): void;
@@ -159,7 +176,8 @@ export function watchJobContainers(
     for (const w of [...waiters]) w();
   });
 
-  const until = <T>(test: () => T | undefined, deadlineMs: number, what: string) =>
+  // At the deadline `onTimeout` gives the result, or the wait fails with a timeout naming `what`.
+  const until = <T>(test: () => T | undefined, deadlineMs: number, what: string, onTimeout?: () => T) =>
     new Promise<T>((resolve, reject) => {
       const check = () => {
         const got = test();
@@ -167,7 +185,12 @@ export function watchJobContainers(
         if (ended) return done(() => reject(new Error(`${ended} while waiting for ${what}`)));
       };
       const timer = setTimeout(
-        () => done(() => reject(new Error(`timed out after ${Math.round(deadlineMs / 1000)} s waiting for ${what}`))),
+        () =>
+          done(() =>
+            onTimeout
+              ? resolve(onTimeout())
+              : reject(new Error(`timed out after ${Math.round(deadlineMs / 1000)} s waiting for ${what}`)),
+          ),
         deadlineMs,
       );
       const onAbort = () => done(() => reject(abortError(kit.signal)));
@@ -182,6 +205,8 @@ export function watchJobContainers(
       waiters.add(check);
       check();
     });
+  const alive = (ids: string[]) =>
+    ids.filter((id) => !events.some((e) => e.kind === 'died' && (e.id.startsWith(id) || id.startsWith(e.id))));
   const nth = (kind: ContainerEvent['kind'], n: number) => () => events.filter((e) => e.kind === kind)[n - 1];
 
   return {
@@ -190,10 +215,15 @@ export function watchJobContainers(
     started: (n, ms, what) => until(nth('start', n), ms, what),
     died: (n, ms, what) => until(nth('died', n), ms, what),
     diedAll: async (ids, ms, what) => {
-      const left = () =>
-        ids.filter((id) => !events.some((e) => e.kind === 'died' && (e.id.startsWith(id) || id.startsWith(e.id))));
-      await until(() => (left().length ? undefined : true), ms, `${what} (${ids.length} container(s))`);
+      await until(() => (alive(ids).length ? undefined : true), ms, `${what} (${ids.length} container(s))`);
     },
+    diedBy: (ids, ms, what) =>
+      until(
+        () => (alive(ids).length ? undefined : []),
+        ms,
+        `${what} (${ids.length} container(s))`,
+        () => alive(ids),
+      ),
     projection: (id) => pending.get(id) ?? Promise.resolve(projections.get(id)),
     stop: () => {
       ended ??= 'the watch was stopped';

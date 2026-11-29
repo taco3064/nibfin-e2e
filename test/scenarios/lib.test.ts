@@ -293,3 +293,22 @@ test('a container watch and a remote wait end with the abort reason when the run
   await rejects(w.died(1, 1000, 'Review'), /harness budget of 190 min ran out/);
   w.stop();
 });
+
+test('the projection keeps the Issue label and the start time, and leaves them out when absent', () => {
+  const raw = [
+    {
+      Config: {
+        Env: ['NIBFIN_GITHUB_TOKEN=' + TOKEN, 'NIBFIN_RUN_ID=42', 'NIBFIN_RUN_REPO=o/exec'],
+        Labels: { 'io.github.taco3064.nibfin.repo': 'o/exec', 'io.github.taco3064.nibfin.issue': '7', other: TOKEN },
+      },
+      State: { StartedAt: '2026-11-29T10:00:00.123456789Z', Status: 'running' },
+    },
+  ];
+  const p = project(raw);
+  equal(p?.issue, '7');
+  equal(p?.startedAt, '2026-11-29T10:00:00.123456789Z');
+  equal(JSON.stringify(p).includes(TOKEN), false);
+  const bare = project([{ Config: { Labels: { 'io.github.taco3064.nibfin.issue': '' } }, State: {} }]);
+  equal(bare !== undefined && 'issue' in bare, false);
+  equal(bare !== undefined && 'startedAt' in bare, false);
+});
