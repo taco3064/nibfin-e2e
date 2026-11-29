@@ -60,13 +60,17 @@ export async function runFirstJob(
     pause?: boolean;
     pauseWhenShaped?: boolean;
     onOpen?: (issue: number) => void;
+    /** Called once when the first Job container started (after `pause` was added, with `pause`). */
+    onStarted?: () => void;
   },
 ): Promise<FirstJob> {
   if (opts.pause && opts.pauseWhenShaped) throw new Error('runFirstJob: pause and pauseWhenShaped cannot be combined');
   const issue = await openFixture(kit, repo, opts.title, TASK_BODY);
   opts.onOpen?.(issue);
   const watch = watchJobContainers(kit, repo, issue, async (_e, index) => {
-    if (opts.pause && index === 0) await addLabel(kit, repo, issue, 'pause');
+    if (index !== 0) return;
+    if (opts.pause) await addLabel(kit, repo, issue, 'pause');
+    opts.onStarted?.();
   });
   let over = false;
   try {
