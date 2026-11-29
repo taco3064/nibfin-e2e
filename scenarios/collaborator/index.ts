@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import type { Outcome, Scenario } from '../../src/types.ts';
+import type { Outcome, RunContext, Scenario } from '../../src/types.ts';
 import { precondition, redact } from '../lib/check.ts';
 import { createProber } from './hook.ts';
 import type { ProbeCase, ProbeResult } from './hook.ts';
@@ -7,7 +7,15 @@ import { hasLabel, message, registrations } from './observe.ts';
 import type { Registration } from './observe.ts';
 import type { ExecResult } from '../../src/host/exec.ts';
 import { checkStatus, keyBody, parseRequestBody, refusalProblem, requestIssueCount } from './parse.ts';
-import { labelList, privatePhase, publicRegistration, publicRemoval, retire } from './phases.ts';
+import {
+  enterScenario,
+  labelList,
+  privatePhase,
+  publicRegistration,
+  publicRemoval,
+  retire,
+  takeOwnerChanges,
+} from './phases.ts';
 import type { Collision, LocalState, Registered, TakeOver } from './phases.ts';
 
 const TEN_MINUTES = 10 * 60_000;
@@ -388,23 +396,44 @@ export const collaboratorPrivate: Scenario = {
 const all = [collaboratorRegister, collaboratorStatus, collaboratorHook, collaboratorRemove, collaboratorPrivate];
 const ids = new Set(all.map((s) => s.id));
 
+/** Appends `reason` to an outcome as a failure, keeping the scenario's own problems first. */
+const failWith = (out: Outcome, reason: string): Outcome => ({
+  status: 'failed',
+  reason: out.status === 'passed' ? reason : `${out.reason}; ${reason}`,
+});
+
+/** Fails the outcome with the Owner slot changes found since the last call, if any (Proposal R8.19). */
+function ownerChecked(ctx: RunContext, out: Outcome): Outcome {
+  const changes = takeOwnerChanges(ctx);
+  if (!changes.length) return out;
+  return failWith(
+    out,
+    `run state: the Owner's Runners changed during the collaborator scenarios (Proposal R8.19): ${changes.join('; ')}; next step: fix the named step's cause (a gh-nibfin defect goes to the CLI's repository)`,
+  );
+}
+
 /**
- * The last collaborator scenario a run starts, in any selection, retires the collaborator's
- * Runner afterwards (`retire`), so no registration of it is left for the later scenarios and
- * the Owner's slots claude-1 … claude-<count> are registered and online. A retirement that
- * leaves something, or a failed restore of the Owner's slots, fails that scenario with the
- * setup reason; a restore that succeeded keeps its status and names each slot's cause.
+ * Every collaborator scenario fails as run state when one of its steps changed an Owner
+ * Runner slot (see `checkOwner`), keeping its own problems. The last collaborator scenario a
+ * run starts, in any selection, retires the collaborator's Runner afterwards (`retire`), so
+ * no registration of it is left for the later scenarios and the Owner's slots claude-1 …
+ * claude-<count> are registered and online; a change found at `retire` fails it the same way.
+ * A retirement that leaves something, or a failed restore of the Owner's slots, fails that
+ * scenario with the setup reason; a restore that succeeded keeps its status and names each
+ * slot's cause.
  */
 export function retiring(s: Scenario): Scenario {
   return {
     ...s,
     async run(ctx) {
+      enterScenario(ctx, s.id);
       let out: Outcome;
       try {
         out = await s.run(ctx);
       } catch (error) {
         out = { status: 'failed', reason: message(error) };
       }
+      out = ownerChecked(ctx, out);
       if (ctx.upcoming().some((id) => ids.has(id))) return out;
       let left: string[];
       let notes: string[] = [];
@@ -413,6 +442,7 @@ export function retiring(s: Scenario): Scenario {
       } catch (error) {
         left = [message(error)];
       }
+      out = ownerChecked(ctx, out);
       const restored = notes.length
         ? `setup: restored the Owner's Runner slots after the collaborator scenarios: ${notes.join('; ')}`
         : '';
@@ -423,7 +453,7 @@ export function retiring(s: Scenario): Scenario {
       ]
         .filter(Boolean)
         .join('; ');
-      return { status: 'failed', reason: out.status === 'passed' ? reason : `${out.reason}; ${reason}` };
+      return failWith(out, reason);
     },
   };
 }
