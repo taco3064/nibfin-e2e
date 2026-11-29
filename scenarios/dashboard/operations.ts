@@ -379,8 +379,60 @@ async function dialogText(d: Locator): Promise<string> {
   return (await bounded(d.innerText({ timeout: STATE_READ_MS }), STATE_READ_MS)) ?? '';
 }
 
+/** Text the dialog shows at the end of a step: every `has` pattern matches and `not`, when given, does not. */
+type DialogEnd = { has: RegExp[]; not?: RegExp };
+
+const endsIn = (text: string, ends: DialogEnd[]) =>
+  ends.some((e) => e.has.every((r) => r.test(text)) && !(e.not?.test(text) ?? false));
+
+/**
+ * Waits, with one bounded Playwright wait (`page.waitForFunction`), until the dialog's
+ * `innerText` shows one of `ends` or the dialog element leaves the page, then reads the
+ * dialog's text once. The wait matches `innerText`, the same text the caller then reads and
+ * classifies: the Dashboard puts no whitespace between adjacent elements, so their raw
+ * `textContent` runs words together and word-boundary patterns would miss them. `left` is true
+ * when the dialog element left the page (closed or replaced) or could not be found.
+ */
+async function waitForDialogText(d: Locator, ends: DialogEnd[], timeoutMs: number): Promise<{ text: string; left: boolean }> {
+  const el = await d.elementHandle({ timeout: STATE_READ_MS }).catch(() => null);
+  if (!el) return { text: await dialogText(d), left: true };
+  // Regular expressions cannot cross into the page, so each goes as its source and flags.
+  type Source = [string, string];
+  const sources: { has: Source[]; not: Source | null }[] = ends.map((e) => ({
+    has: e.has.map((r): Source => [r.source, r.flags]),
+    not: e.not ? [e.not.source, e.not.flags] : null,
+  }));
+  try {
+    await d
+      .page()
+      .waitForFunction(
+        ([node, list]: readonly [unknown, typeof sources]) => {
+          const dlg = node as { isConnected: boolean; innerText: string };
+          if (!dlg.isConnected) return true;
+          const t = dlg.innerText;
+          return list.some(
+            (e) => e.has.every(([s, f]) => new RegExp(s, f).test(t)) && !(e.not && new RegExp(e.not[0], e.not[1]).test(t)),
+          );
+        },
+        [el, sources] as const,
+        { timeout: timeoutMs },
+      )
+      .catch(() => {});
+    const left = !(await bounded(el.evaluate((node) => node.isConnected), STATE_READ_MS));
+    return { text: await dialogText(d), left };
+  } finally {
+    await el.dispose().catch(() => {});
+  }
+}
+
 /** The last part of a dialog text for a failure message, or a note that it could not be read. */
 const tail = (t: string) => (t ? t.slice(-400) : 'the dialog text could not be read');
+
+/** A read-back with nothing still applying, and a failure with a cause code. */
+const READ_BACK_END: DialogEnd = { has: [READ_BACK], not: APPLYING };
+const FAILED_END: DialogEnd = { has: [CAUSE_CODE, FAILED] };
+/** The ends of the progress step after Confirm: an item not confirmed (R9.22), a read-back, a failure. */
+const PROGRESS_ENDS: DialogEnd[] = [{ has: [NOT_CONFIRMED] }, READ_BACK_END, FAILED_END];
 
 /**
  * Preview → confirm → progress → read-back; returns the dialog's final text (Proposal R9.21,
@@ -389,9 +441,9 @@ const tail = (t: string) => (t ? t.slice(-400) : 'the dialog text could not be r
  *
  * After Confirm it waits, with one bounded Playwright wait, until the dialog shows one of the
  * end states: an item not confirmed by read-back (fails R9.22), a read-back with nothing still
- * applying (passes), or a cause code with "failed" or "error" (fails `rule`). The end state is
- * then taken from the same text matches the wait used. When none appears in time it fails
- * `rule` naming the dialog text at the deadline (R1.14).
+ * applying (passes), or a cause code with "failed" or "error" (fails `rule`); see
+ * {@link waitForDialogText}. When none appears in time it fails `rule` naming the dialog text at
+ * the deadline, and whether the dialog closed or was replaced (R1.14).
  */
 export async function confirmedRun(
   page: Page,
@@ -403,23 +455,12 @@ export async function confirmedRun(
   const clicked = await clickPreview(d, rule, `the ${what} dialog`);
   const confirm = await awaitConfirm(page, d, { rule, what, ...clicked, timeoutMs: opts.confirmMs });
   await confirm.click();
-  const notConfirmed = d.filter({ hasText: NOT_CONFIRMED });
-  const readBack = d.filter({ hasText: READ_BACK, hasNotText: APPLYING });
-  const failed = d.filter({ hasText: CAUSE_CODE }).filter({ hasText: FAILED });
-  const ended = await notConfirmed
-    .or(readBack)
-    .or(failed)
-    .first()
-    .waitFor({ state: 'visible', timeout: opts.progressMs ?? PROGRESS_WAIT_MS })
-    .then(
-      () => true,
-      () => false,
-    );
-  const text = await dialogText(d);
-  if (ended && (await notConfirmed.isVisible())) fail('R9.22', `every ${what} item confirmed by read-back`, tail(text));
-  if (ended && (await readBack.isVisible())) return text;
-  if (ended && (await failed.isVisible())) fail(rule, `${what} to apply`, tail(text));
-  return fail(rule, `${what} to reach the read-back step`, tail(text));
+  const { text, left } = await waitForDialogText(d, PROGRESS_ENDS, opts.progressMs ?? PROGRESS_WAIT_MS);
+  if (NOT_CONFIRMED.test(text)) fail('R9.22', `every ${what} item confirmed by read-back`, tail(text));
+  if (endsIn(text, [READ_BACK_END])) return text;
+  if (endsIn(text, [FAILED_END])) fail(rule, `${what} to apply`, tail(text));
+  const gone = left ? '; the dialog closed or was replaced while waiting' : '';
+  return fail(rule, `${what} to reach the read-back step`, tail(text) + gone);
 }
 
 /**
@@ -532,13 +573,7 @@ async function failedPlan(page: Page, ctx: RunContext, notes: string[]) {
   const d = await dialog(page);
   await (await mustButton(d, PREVIEW, 'R9.21', 'the init dialog')).click();
   // Wait up to 120 s for a cause code or failure wording; the checks below then name the text at the deadline.
-  await d
-    .filter({ hasText: CAUSE_CODE })
-    .or(d.filter({ hasText: /\bfail|error\b/i }))
-    .first()
-    .waitFor({ state: 'visible', timeout: 120_000 })
-    .catch(() => {});
-  const text = await dialogText(d);
+  const { text } = await waitForDialogText(d, [{ has: [CAUSE_CODE] }, { has: [/\bfail|error\b/i] }], 120_000);
   const head = text ? text.slice(0, 300) : 'the dialog text could not be read';
   check(CAUSE_CODE.test(text), 'R9.21', 'a failure to show its reason code', head);
   check(NEXT_STEP.test(text), 'R9.21', 'a failure to show the next step', head);

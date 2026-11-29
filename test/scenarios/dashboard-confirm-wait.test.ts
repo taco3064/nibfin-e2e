@@ -254,7 +254,7 @@ test('confirmedRun fails within its bound naming the dialog text when the read-b
   const d = await dialogWithProgress('', null);
   const started = Date.now();
   await rejects(confirmedRun(thePage(), d, 'R9.21', 'runner add', { confirmMs: 2000, progressMs: 500 }), (error: Error) => {
-    match(error.message, /^R9\.21: expected runner add to reach the read-back step; observed .*Applying…/);
+    match(error.message, /^R9\.21: expected runner add to reach the read-back step; observed [\s\S]*Applying…/);
     ok(!NOT_RAW.test(error.message), error.message);
     return true;
   });
@@ -266,7 +266,7 @@ test('confirmedRun fails R9.22 when the read-back marks an item not confirmed', 
   if (skipped) return t.skip(skipped);
   const d = await dialogWithProgress('<p>Read back: runner claude-1 not confirmed</p>', 100);
   await rejects(confirmedRun(thePage(), d, 'R9.21', 'runner add', { confirmMs: 2000, progressMs: 5000 }), (error: Error) => {
-    match(error.message, /^R9\.22: expected every runner add item confirmed by read-back; observed .*not confirmed/);
+    match(error.message, /^R9\.22: expected every runner add item confirmed by read-back; observed [\s\S]*not confirmed/);
     return true;
   });
 });
@@ -275,7 +275,7 @@ test('confirmedRun fails the rule naming the cause code when applying fails', as
   if (skipped) return t.skip(skipped);
   const d = await dialogWithProgress('<p>Runner add failed: registration_denied</p><p>Next step: ask an admin</p>', 100);
   await rejects(confirmedRun(thePage(), d, 'R9.21', 'runner add', { confirmMs: 2000, progressMs: 5000 }), (error: Error) => {
-    match(error.message, /^R9\.21: expected runner add to apply; observed .*registration_denied/);
+    match(error.message, /^R9\.21: expected runner add to apply; observed [\s\S]*registration_denied/);
     return true;
   });
 });
