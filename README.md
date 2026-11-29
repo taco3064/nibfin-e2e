@@ -136,6 +136,24 @@ requests with the rules. A wait of the issue-fixture kit also fails as soon as t
 show its goal is out of reach (`gave up waiting for …`), and after 20 minutes
 without sandbox activity (`no sandbox activity for N min while waiting for …`).
 
+`--result <path>` writes the result to `<path>` instead of stdout, and a stderr line names
+the path. The harness writes a checkpoint before the first step and after each provisioning
+step, scenario and teardown that finishes, then the final result. Each write goes to
+`<path>.tmp` and is renamed onto `<path>`, so the file always holds one whole result. A
+checkpoint is marked `interrupted` with the reason `the run did not reach its end`, so a
+harness that stops early for any reason (cancelled, killed, crashed) leaves the last finished
+state. The first `SIGINT` or `SIGTERM` interrupts the run through the same run-wide abort the
+budget uses. The harness then writes the result so far, marked `interrupted by <signal>`,
+starts no teardown (the next round's sandbox reset owns that state, R8.19) and exits `1`. A
+second signal exits at once.
+
+An `interrupted` result has `interrupted: { reason, notRun: { provisioning, scenarios,
+teardown } }`. Its `provisioning`, `scenarios` and `teardown` hold only what finished;
+waiting scenarios count, since they are known up front. Everything else selected on the
+platform is listed in `notRun`, including a scenario cut off mid-run, and is never marked
+`failed`. An interrupted `--all` result fails its gate with `run interrupted: …; N scenarios
+not run`. A complete result has no `interrupted` field.
+
 ## Gate
 
 `npm run gate -- <subcommand>` decides what to rerun and files `request` Issues
@@ -170,6 +188,18 @@ writes no file.
   leg's result is listed, with its rules and actual result, in that scenario's
   `Scenario failed` request instead of its own (Proposal R8.20); otherwise it is
   filed on its own.
+- An `interrupted` result is a usable result in both `report` and `report --leg`
+  (Proposal R8.28). Its recorded failures are filed with the same titles, grouping,
+  dedup and Origin-chain comments as any other. The steps, scenarios and teardowns it
+  did not finish are listed as `not run: interrupted, not filed`: never a failure, never
+  a coverage gap. The `result used` decision gives the interruption's reason and the job's
+  state. Whether `Job failed: <job>` is also filed depends on GitHub's record of the job,
+  never on the result. In the final report it is left out only when the job's conclusion
+  is `cancelled`. In leg mode, where the job has no conclusion yet, it is left out only
+  when one of the job's ended steps is `cancelled`. A `failure` or `timed_out` job, for
+  example a crashed harness or a budget that did not hold, still files `Job failed`; its
+  body says the harness did not reach its end and how many scenarios did not run. A
+  cancelled leg whose interrupted result recorded no failure files nothing.
 - `report --leg --results <dir>`: the final step of one `run` leg, so that
   leg's failures are filed when it ends instead of after the other leg. It needs
   `RUNNER_NAME` and takes no `--plan`. It files the root failures of the leg's
@@ -180,6 +210,11 @@ writes no file.
   legs and files whatever the legs did not (a leg whose step did not run or
   crashed, a job that never reached it). It exits `1` only for the leg's own
   failures or a failed filing.
+- `select --delivered <owner/repo>#<n> --since-last-retest` plans every Issue delivered
+  since the newest completed retest run of `e2e.yml` that was not cancelled. A retest
+  interrupted by a new delivery ends `cancelled`, so the next round starts from the
+  interrupted round's own baseline: the interrupted round's deliveries plus the new one
+  (Proposal R8.28).
 - `proposal-updated`: reads the `repository_dispatch` event (`client_payload`:
   `page_id`, `block_ids`, ISO-8601 `timestamp`) and creates or comments on the
   open request titled `Proposal updated`, whose body keeps the earliest and latest
@@ -206,6 +241,28 @@ or unusable, or the whole-map coverage check or the release check (real-AI smoke
 not run) failed in an `--all` run, `0` otherwise. Not-in-mode rules are listed only. In other runs (`--delivered`, `--rule`, `--section`) unselected gaps
 are only listed, and the coverage check row notes that it does not fail the run. The harness
 never reads `NIBFIN_GITHUB_TOKEN` and drops it from every child's environment.
+
+### Owner maintenance change: interrupted runs
+
+`.github/workflows/e2e.yml` is a protected path, so this part of Proposal R8.28 is applied
+by the Owner in a maintenance PR:
+
+1. In the `run` job's `Run the harness` step, replace the `> result.json` redirect with
+   `--result result.json`:
+
+   ```sh
+   npm run --silent e2e -- --plan gate/plan.json --gh-nibfin-commit "$COMMIT" --result result.json
+   ```
+
+   Actions sends a cancelled step's `SIGINT` and `SIGTERM` only to the step's shell, which
+   does not pass them to `npm` or the harness. Until this change lands, a cancelled Linux
+   leg therefore leaves an empty `result.json` and still files `Job failed`. With it,
+   `result.json` always holds the last checkpoint. The upload and `File this leg's
+   requests` steps copy only `result.json`, never `result.json.tmp`.
+
+2. Let an `issue-delivered` run cancel a running retest, while manual `workflow_dispatch`
+   runs and `proposal-updated` runs are neither cancelled nor cancel others. This is the
+   workflow's `concurrency` and is the part that actually interrupts retests.
 
 ## Host provisioning
 
