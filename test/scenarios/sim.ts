@@ -41,6 +41,17 @@ export interface JobPlan {
    * stage Job) keeps the container id: the container reports a run that is not its own.
    */
   reportsRunId?: string;
+  /**
+   * The run's head commit is fixed only this long (fake-clock ms) after the container started:
+   * until then the run is not listed, its GET answers 404 and its Jobs list holds no local Job.
+   * Its `head_sha` (unless `headSha` is given) is main's head commit when the run is first read
+   * after that time, so a write to main in between becomes its head commit.
+   */
+  runCreatedAfterMs?: number;
+  /** The run's own `head_sha` (its GET and the runs listing), when it differs from its stage Job's. */
+  runHeadSha?: string;
+  /** The run's GET answers only once this settles, so a test can hold the read of the run. */
+  runReadHold?: Promise<void>;
 }
 
 /** A workflow run the simulated runs listing serves besides the fixture Jobs' runs. */
@@ -68,18 +79,20 @@ export async function until(cond: () => boolean, what = 'the expected point') {
  * The fake host and GitHub with a simulated Nibfin: every fixture Issue opened gets one
  * Job container (start, then died) whose run, log, labels and comments `plan` returns.
  * `timeline` records, in order, `main <commit>` for each update of main, `open <n>`,
- * `start <n>` and `died <n>` for each fixture Issue, with the number of open Issues at
+ * `start <n>` and `died <n>` for each fixture Issue, `run <n>` each time its run is read (its GET, or its
+ * Jobs list holding its local Job), with the number of open Issues at
  * each start in `openAtStart`. `GET /repos/{r}/actions/runs` lists one stage run per Job
  * (titled `Nibfin · <repo>#<n> · scope`, created when its container started) plus `extraRuns`,
  * newest first and honouring `created>=`; `GET /repos/{r}/actions/runs/{id}` serves one of
- * those runs' `display_title`; `GET /repos/{r}/issues/{n}` adds the Issue's `created_at`.
+ * those runs' `display_title` and `head_sha`; `GET /repos/{r}/issues/{n}` adds the Issue's `created_at`.
  * `runListings` counts the runs listings served.
  */
 export function simulate(
   plan: (repo: string, issue: number) => JobPlan,
   extra: { respond?: (argv: string[], o: ExecOptions) => Partial<ExecResult> | undefined; runners?: number } = {},
 ) {
-  const runs = new Map<string, { repo: string; issue: number; plan: JobPlan; headSha: string; createdAt: number }>();
+  type SimRun = { repo: string; issue: number; plan: JobPlan; headSha: string; createdAt: number; lateSha?: string };
+  const runs = new Map<string, SimRun>();
   const extraRuns: ListedRun[] = [];
   const openedAt = new Map<string, number>();
   let runListings = 0;
@@ -116,6 +129,19 @@ export function simulate(
   /** The first fixture Job run under `id` (its own, or the one its container reports via runId). */
   const runOf = (id: string) => [...runs].find(([c, r]) => (r.plan.runId ?? c) === id)?.[1];
   const titleOf = (r: { repo: string; issue: number }) => `Nibfin · ${r.repo}#${r.issue} · scope`;
+  /** Whether the run exists on GitHub yet; a late run's head commit is fixed on its first read after it exists. */
+  const exists = (r: SimRun) => {
+    if (r.plan.runCreatedAfterMs === undefined) return true;
+    if (h.kit.now() < r.createdAt + r.plan.runCreatedAfterMs) return false;
+    r.lateSha ??= h.repo(r.repo).branches.get('main') ?? '';
+    return true;
+  };
+  /** The run's head commit: the plan's, else main's when the run was fixed. */
+  const headOf = (r: SimRun) => r.plan.headSha ?? r.lateSha ?? r.headSha;
+  /** The run's own head commit, as its GET and the runs listing name it. */
+  const runHeadOf = (r: SimRun) => r.plan.runHeadSha ?? headOf(r);
+  /** When the run was created, as GitHub lists it. */
+  const createdOf = (r: SimRun) => r.createdAt + (r.plan.runCreatedAfterMs ?? 0);
   const fetchFn: typeof fetch = async (input, init) => {
     for (let i = later.length - 1; i >= 0; i--)
       if ((later[i]?.at ?? Infinity) <= h.kit.now()) later.splice(i, 1)[0]?.show();
@@ -128,8 +154,9 @@ export function simulate(
     if (m) {
       const id = m[1] as string;
       const own = runOf(id);
-      if (own && h.kit.now() < own.createdAt + (own.plan.jobsListedAfterMs ?? 0))
+      if (own && (!exists(own) || h.kit.now() < own.createdAt + (own.plan.jobsListedAfterMs ?? 0)))
         return new Response(JSON.stringify({ total_count: 1, jobs: [ROUTE_JOB] }));
+      if (own) timeline.push(`run ${own.issue}`);
       // Every container that reports this run id; without a runId override that is only the one container whose id it is.
       const shared = [...runs].filter(([c, r]) => r.plan.runId === id || (c === id && r.plan.runId === undefined));
       if ([...runs.values()].some((r) => r.plan.runId === id))
@@ -143,7 +170,7 @@ export function simulate(
                 name: 'stage',
                 runner_name: r.plan.runner ?? 'myhost-1a2b3c4d-claude-1',
                 status: 'completed',
-                head_sha: r.plan.headSha ?? r.headSha,
+                head_sha: headOf(r),
               })),
             ],
           }),
@@ -159,7 +186,7 @@ export function simulate(
               name: 'stage',
               runner_name: run?.plan.runner ?? 'myhost-1a2b3c4d-claude-1',
               status: 'completed',
-              head_sha: run?.plan.headSha ?? run?.headSha ?? '',
+              head_sha: run ? headOf(run) : '',
             },
           ],
         }),
@@ -170,10 +197,17 @@ export function simulate(
     if (method === 'GET' && single) {
       const id = single[1] as string;
       const own = runOf(id);
-      const title = own ? titleOf(own) : extraRuns.find((r) => String(r.id) === id)?.display_title;
-      return title === undefined
+      await own?.plan.runReadHold;
+      const listedRun = extraRuns.find((r) => String(r.id) === id);
+      const found = own
+        ? exists(own)
+          ? { title: titleOf(own), sha: runHeadOf(own) }
+          : undefined
+        : listedRun && { title: listedRun.display_title, sha: listedRun.head_sha };
+      if (own && found) timeline.push(`run ${own.issue}`);
+      return found === undefined
         ? new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 })
-        : new Response(JSON.stringify({ id: Number(id), display_title: title }));
+        : new Response(JSON.stringify({ id: Number(id), display_title: found.title, head_sha: found.sha }));
     }
     if (method === 'GET' && /^\/repos\/[^/]+\/[^/]+\/actions\/runs$/.test(url.pathname)) {
       runListings++;
@@ -181,12 +215,12 @@ export function simulate(
       const byId = new Map<string, ListedRun>();
       for (const [c, r] of runs) {
         const id = r.plan.runId ?? c;
-        if (r.plan.unlisted || byId.has(id) || h.kit.now() < r.createdAt + (r.plan.listedAfterMs ?? 0)) continue;
+        if (r.plan.unlisted || byId.has(id) || !exists(r) || h.kit.now() < r.createdAt + (r.plan.listedAfterMs ?? 0)) continue;
         byId.set(id, {
           id: Number(id),
           display_title: titleOf(r),
-          created_at: iso(r.createdAt),
-          head_sha: r.plan.headSha ?? r.headSha,
+          created_at: iso(createdOf(r)),
+          head_sha: runHeadOf(r),
         });
       }
       const all = [...byId.values(), ...extraRuns]

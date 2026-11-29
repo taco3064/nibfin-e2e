@@ -61,7 +61,7 @@ test('config-rejections: with one Runner, the cases run one at a time', async ()
     );
 });
 
-test('config-rejections: each case is written in CASES order, after the previous Job started, and its Job runs on it', async () => {
+test("config-rejections: each case is written in CASES order, after the previous attempt's run was read, and its Job runs on it", async () => {
   const sim = simulate(() => REJECTED, { runners: 4 });
   const out = await configRejections(() => sim.kit).run(ctxFor());
   equal(out.status, 'passed', out.reason);
@@ -76,8 +76,11 @@ test('config-rejections: each case is written in CASES order, after the previous
     equal(tree?.get('.nibfin.json')?.content, config && 'content' in config ? config.content : undefined);
     const at = sim.timeline.indexOf(`main ${writes[i]}`);
     ok(at < sim.timeline.indexOf(`open ${opens[i]}`), `case ${i} was opened before its write`);
-    if (i > 0)
-      ok(at > sim.timeline.indexOf(`start ${opens[i - 1]}`), `case ${i} was written before case ${i - 1}'s Job started`);
+    if (i > 0) {
+      const read = sim.timeline.indexOf(`run ${opens[i - 1]}`);
+      ok(read > sim.timeline.indexOf(`start ${opens[i - 1]}`), `case ${i - 1}'s run was read before its Job started`);
+      ok(at > read, `case ${i} was written before case ${i - 1}'s run was read: ${sim.timeline.join(', ')}`);
+    }
     const run = [...sim.runs.values()][i];
     equal(run?.headSha, writes[i]);
   });
@@ -210,8 +213,8 @@ test(`config-rejections: two cases whose Jobs share one run on every attempt are
                 a + 1,
                 x.issue,
                 '9001 from its container',
-                'unknown',
-                `its head commit could not be read \\(this case's commit is ${esc(commitOf(sim, x.issue))}\\): .*expected one Job on a local Runner`,
+                esc(of(sim.timeline, 'main')[0] as string),
+                `its head commit holds the \\.nibfin\\.json of case '${CASES[0]?.name}', which was already judged \\(this case's commit is ${esc(commitOf(sim, x.issue))}\\)`,
               )
             : entry(a + 1, x.issue, 'unknown', 'unknown', '') +
                 `the container's run 9001 is titled "Nibfin · o/exec#${owner} · scope", not an agent stage of o/exec#${x.issue}, and its run could not be found from the Issue's runs`,
@@ -370,7 +373,8 @@ test('config-rejections: a Job whose container is gone and whose run is never li
 test('config-rejections: a Job on a commit no case wrote, or whose commit cannot be read, is retried, then reported as run state', async () => {
   const { sim, attempts } = byAttempt((name) => {
     if (name === 'JSON syntax error') return { ...REJECTED, headSha: 'f'.repeat(40) };
-    if (name === 'removed writerBackend') return { ...REJECTED, runner: 'GitHub Actions 9' };
+    // Neither the run nor its stage Job names a head commit.
+    if (name === 'removed writerBackend') return { ...REJECTED, headSha: '' };
     return undefined;
   });
   const out = await configRejections(() => sim.kit).run(ctxFor());
@@ -385,8 +389,85 @@ test('config-rejections: a Job on a commit no case wrote, or whose commit cannot
   );
   match(
     fs[1] ?? '',
-    /^R7\.10: removed writerBackend: the case ran \(observed: run state: .*attempt 1: o\/exec#\d+ \(run \d+ from its container, head commit unknown\): its head commit could not be read \(this case's commit is \S+\): .*expected one Job on a local Runner/,
+    /^R7\.10: removed writerBackend: the case ran \(observed: run state: .*attempt 1: o\/exec#\d+ \(run \d+ from its container, head commit unknown\): its run's head commit could not be read \(this case's commit is \S+\): its run names no head commit, .*attempt 3: .*3 attempts were made\)$/,
   );
+});
+
+test("config-rejections: with every container gone and every run's head commit fixed after its container started, no later write takes over an earlier case's attempt", async () => {
+  // Each run exists, and its head commit is fixed from main, only 20 s after its container started:
+  // a case written once the previous container started would become that previous run's head commit.
+  // Each Job is held until the next attempt's Job started (the last one is not), so attempts overlap.
+  const { sim, attempts } = byAttempt((_name, _attempt, sim) => {
+    const started = sim.openAtStart.length;
+    const hold = until(() => sim.openAtStart.length > started + 1 || attempts.length >= CASES.length, 'the next Job to start');
+    return { ...REJECTED, gone: true, runCreatedAfterMs: 20_000, hold };
+  }, 4);
+  const out = await configRejections(() => sim.kit).run(ctxFor());
+  equal(out.status, 'passed', out.reason);
+  deepEqual(listed(out.reason), SEQUENTIAL);
+  // Every case was judged on its first attempt, on a run whose head commit is its own case's commit.
+  deepEqual(
+    attempts.map((x) => [x.name, x.attempt]),
+    CASES.map((k) => [k.name, 1]),
+  );
+  for (const r of sim.runs.values()) {
+    equal(r.lateSha, commitOf(sim, r.issue), `the run of ${r.issue} was fixed on another case's commit`);
+    const k = CASES.find((c) => c.name === caseOf(sim, r.issue));
+    const config = k?.files.find((f) => f.path === '.nibfin.json');
+    const tree = sim.fake.trees.get(sim.repo(EXEC).commits.get(r.lateSha ?? '')?.tree ?? '');
+    equal(tree?.get('.nibfin.json')?.content, config && 'content' in config ? config.content : undefined);
+  }
+  ok(Math.max(...sim.openAtStart) > 1, 'the attempts did not overlap');
+  ok(Math.max(...sim.openAtStart) <= 4, String(sim.openAtStart));
+  ok(sim.repo(EXEC).issues.every((i) => i.state === 'closed'));
+});
+
+test("config-rejections: with a container reporting its own run, the next case is written only after that run was read, not at the container's start", async () => {
+  let release = () => {};
+  const held = new Promise<void>((r) => (release = r));
+  const { sim, attempts } = byAttempt((_name, attempt) =>
+    attempts.length === 1 && attempt === 1 ? { ...REJECTED, runReadHold: held } : undefined,
+  4);
+  const run = configRejections(() => sim.kit).run(ctxFor());
+  await until(() => of(sim.timeline, 'start').length === 1, 'the first Job to start');
+  for (let t = 0; t < 200; t++) await tick();
+  // The first container started, but its run read is held: no further case is written or opened.
+  equal(of(sim.timeline, 'main').length, 1, sim.timeline.join(', '));
+  equal(of(sim.timeline, 'open').length, 1, sim.timeline.join(', '));
+  release();
+  const out = await run;
+  equal(out.status, 'passed', out.reason);
+  const [first, second] = of(sim.timeline, 'open');
+  ok(
+    sim.timeline.indexOf(`run ${first}`) < sim.timeline.indexOf(`main ${of(sim.timeline, 'main')[1]}`),
+    `case 1 was written before case 0's run was read: ${sim.timeline.join(', ')}`,
+  );
+  ok(sim.timeline.indexOf(`main ${of(sim.timeline, 'main')[1]}`) < sim.timeline.indexOf(`open ${second}`));
+});
+
+test('config-rejections: a head commit read with the run that differs from the one its stage Job names is unattributed, naming both commits', async () => {
+  const other = 'e'.repeat(40);
+  const { sim, attempts } = byAttempt((name) => (name === 'removed allowedDomains' ? { ...REJECTED, runHeadSha: other } : undefined));
+  const out = await configRejections(() => sim.kit).run(ctxFor());
+  equal(out.status, 'failed');
+  const fs = failures(out.reason);
+  equal(fs.length, 1, out.reason);
+  const f = fs[0] ?? '';
+  ok(f.startsWith('R7.4: removed allowedDomains: the case ran (observed: run state: '), f);
+  const mine = attempts.filter((x) => x.name === 'removed allowedDomains');
+  equal(mine.length, MAX_ATTEMPTS);
+  mine.forEach((x, a) => {
+    const own = esc(commitOf(sim, x.issue));
+    match(
+      f,
+      new RegExp(
+        entry(a + 1, x.issue, '\\d+ from its container', other, '') +
+          `its stage Job names head commit ${own}, not the head commit ${other} read with its run \\(this case's commit is ${own}\\)`,
+      ),
+    );
+  });
+  match(f, new RegExp(`no further attempt was made: ${MAX_ATTEMPTS} attempts were made\\)$`));
+  ok(!/R7\.4: removed allowedDomains: the (Issue gets pending|comment names|no agent ran)/.test(out.reason), out.reason);
 });
 
 test('config-rejections: with retries, no more attempts than Runners are in flight and each write follows the previous Job start', async () => {

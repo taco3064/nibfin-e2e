@@ -110,9 +110,10 @@ export const REJECTION_WAIT = DEADLINE.jobLog;
 const REJECTION_INTERVAL = 10_000;
 
 /**
- * The longest one attempt takes: its Job (DEADLINE.rejected), the lookup of its run when its
+ * The longest one attempt takes: its Job (DEADLINE.rejected), the one lookup of its run when its
  * container was gone before it could be inspected or reported another Issue's run, the wait for
- * its log, and the wait for its rejection (DEADLINE.jobLog each).
+ * its log, and the wait for its rejection (DEADLINE.jobLog each). The run is looked up while the
+ * Job runs, so the next case can be written once it is pinned, but it is still one lookup.
  */
 const ATTEMPT_BOUND = DEADLINE.rejected + 3 * DEADLINE.jobLog;
 
@@ -123,8 +124,9 @@ const ATTEMPT_BOUND = DEADLINE.rejected + 3 * DEADLINE.jobLog;
  * - `judged`: `holds` are case `caseIndex`'s checks, read on the attempt's Issue (`at` names
  *   that Issue, the run and the head commit);
  * - `unattributed`: the Job cannot be paired with a case not yet judged (its run or head
- *   commit is unknown, no case wrote that commit, or that case already has a verdict or another
- *   attempt is judging it), so it says nothing about any case and the attempt may be repeated;
+ *   commit is unknown, the head commit pinned with its run differs from the one its stage Job
+ *   names, no case wrote that commit, or that case already has a verdict or another attempt is
+ *   judging it), so it says nothing about any case and the attempt may be repeated;
  * - `failed`: the attempt itself failed (a timeout, an abort, a failed read), with the reason;
  *   `caseIndex` and `at` are set when it failed while judging the case it had claimed.
  */
@@ -147,7 +149,9 @@ function where(repo: string, n: number, run: FirstRun | undefined, sha: string |
 
 /**
  * Makes one attempt for case `k` on the commit already written for it (`commit`): opens its
- * fixture Issue, waits for its first Job and reads the commit that Job's run ran on. The Job
+ * fixture Issue, pins its first Job's run and that run's head commit from GitHub while the Job
+ * runs, and judges the attempt on that pinned run only; when the stage Job's log names another
+ * head commit, the Job is `unattributed`, naming both. The Job
  * read the `.nibfin.json` of that commit, so `claim` pairs it with the case that wrote it,
  * whichever case that is, and that case's checks are made on this attempt's Issue. Which commit
  * Nibfin's run uses is Nibfin's automatic workflow, which e2e does not judge, so a Job that
@@ -156,8 +160,9 @@ function where(repo: string, n: number, run: FirstRun | undefined, sha: string |
  * a comment naming the case's items, or an agent is seen to have run, up to REJECTION_WAIT after
  * the stage Job was seen completed and never past `workEndsAt`; the checks are made on the last
  * read, and a failing one names that read and when it was made. It never rejects, and always
- * closes the Issue it opened. `onStarted` is called once the Job container started, so the
- * caller may then write the next case.
+ * closes the Issue it opened. `onPinned` is called once, when the Job's run and its head commit
+ * were read from GitHub or could not be found, so the caller may then write the next case: no
+ * later write can change which run, or which head commit, this attempt is judged on.
  */
 async function runAttempt(
   kit: Kit,
@@ -165,7 +170,7 @@ async function runAttempt(
   k: RejectionCase,
   commit: string,
   claim: Claim,
-  onStarted: () => void,
+  onPinned: () => void,
   workEndsAt: number | undefined,
 ): Promise<Attempt> {
   let n: number | undefined;
@@ -179,18 +184,25 @@ async function runAttempt(
       deadlineMs: DEADLINE.rejected,
       stage: 'rejected',
       onOpen: (i) => (n = i),
-      onStarted,
+      onRun: () => onPinned(),
     });
     // A Job with a log was read as completed: the rejection wait counts from here.
     const completedAt = kit.now();
     n = job.issue;
-    const sha = job.log?.job.headSha || undefined;
+    // The head commit pinned with the run, read before the next case was written.
+    const sha = job.run ? job.headSha : undefined;
+    const logSha = job.log?.job.headSha || undefined;
     const at = where(repo, n, job.run, sha);
     if (!job.run) return { kind: 'unattributed', detail: `${at}: ${job.logError ?? 'its run is unknown'}` };
     if (!sha)
       return {
         kind: 'unattributed',
-        detail: `${at}: its head commit could not be read (this case's commit is ${commit}): ${job.logError ?? 'its stage Job names no head commit'}`,
+        detail: `${at}: its run's head commit could not be read (this case's commit is ${commit}): ${job.logError ?? 'its run names no head commit'}`,
+      };
+    if (logSha && logSha !== sha)
+      return {
+        kind: 'unattributed',
+        detail: `${at}: its stage Job names head commit ${logSha}, not the head commit ${sha} read with its run (this case's commit is ${commit})`,
       };
     // Claimed before any await, so two attempts whose Jobs ran on one commit never both judge its case.
     const c = claim(sha);
@@ -284,9 +296,11 @@ function readTime(r: RejectionRead, completedAt: number): string {
 /**
  * Runs every case with at most `limit` attempts in flight. The sandbox is quiesced once; then,
  * from a queue that starts in CASES order, each attempt writes its case's files to main and
- * opens its Issue. The next attempt is written only after the previous attempt's Job
- * container started (by then its checkout has fixed the commit it reads) or after that
- * attempt ended before starting.
+ * opens its Issue. The next attempt is written only after the previous attempt pinned its run
+ * (the run's id and head commit, read from GitHub; its container's start alone does not fix
+ * them) or after that attempt ended before pinning. So no write for a later case can change the
+ * run, or the head commit, an earlier attempt is judged on. Between two writes there is then
+ * that attempt's run lookup (at most DEADLINE.jobLog), not only its container start.
  *
  * Main's HEAD may not be what a run checks out, so a Job is attributed by the commit it
  * actually ran on: every written commit is recorded with its case, and a Job on the commit of
@@ -410,13 +424,13 @@ async function runCases(kit: Kit, repo: string, limit: number, workEndsAt?: numb
     }
     written.set(commit, i);
     onMain = i;
-    let started = () => {};
-    const start = new Promise<void>((resolve) => (started = resolve));
-    const task: Promise<void> = runAttempt(kit, repo, k, commit, claim, () => started(), workEndsAt)
+    let pinned = () => {};
+    const pin = new Promise<void>((resolve) => (pinned = resolve));
+    const task: Promise<void> = runAttempt(kit, repo, k, commit, claim, () => pinned(), workEndsAt)
       .then((result) => settle(i, result))
       .finally(() => inFlight.delete(task));
     inFlight.add(task);
-    await Promise.race([start, task]);
+    await Promise.race([pin, task]);
   }
   return holds;
 }
@@ -424,7 +438,8 @@ async function runCases(kit: Kit, repo: string, limit: number, workEndsAt?: numb
 /**
  * Proposal R7.1, R7.2, R7.4, R7.5, R7.7, R7.10: an invalid `.nibfin.json` rejects the Job with a
  * readable diagnostic. The cases' Jobs run together, never more than the Owner Runner count at
- * once. Each case is judged on a Job whose run's head commit that case wrote, so on the
+ * once; the next case is written only once the previous attempt pinned its run and head commit
+ * from GitHub. Each case is judged on a Job whose run's head commit that case wrote, so on the
  * `.nibfin.json` that Job read, whichever case's Issue started it; a Job that cannot be paired
  * so is retried, then reported as run state, since which commit Nibfin's run uses is not what
  * these rules judge.
