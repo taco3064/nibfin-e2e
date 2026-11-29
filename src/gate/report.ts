@@ -27,6 +27,8 @@ interface Entry {
   status: Status;
   reason: string;
   blockedBy?: string;
+  /** Scenarios only: the scenario whose failure in the same run left this one's precondition unmet. */
+  causedBy?: string;
   rules?: RuleId[];
 }
 
@@ -88,6 +90,9 @@ export function validateResult(path: string, text: string, registry: Registry): 
       const e: Entry = { id: item.id, status: item.status as Status, reason: item.reason };
       if (item.blockedBy !== undefined) e.blockedBy = item.blockedBy as string;
       if (withRules) {
+        if (item.causedBy !== undefined && (typeof item.causedBy !== 'string' || !scenarioIds.has(item.causedBy)))
+          return `${at}: causedBy is not a scenario`;
+        if (item.causedBy !== undefined) e.causedBy = item.causedBy;
         const rules = item.rules;
         if (!Array.isArray(rules) || !rules.every((r) => typeof r === 'string' && ruleIds.has(r)))
           return `${at}: rules must be coverage map ids`;
@@ -137,12 +142,43 @@ interface Job {
   steps?: { name?: string; conclusion?: string | null }[];
 }
 
+/** A scenario listed in another scenario's request: its precondition was not reached because that one failed. */
+interface Listed {
+  id: string;
+  rules: RuleId[];
+  reason: string;
+}
+
 interface Occurrence {
   platform: Platform;
   runner: string | null;
   job: string | null;
   reason: string;
   rules: RuleId[];
+  /** Scenarios of the same leg grouped under this scenario's failure (Proposal R8.20). */
+  listed?: Listed[];
+}
+
+/** A failed scenario the gate files: not blocked by a step, so it ran and failed on its own. */
+const filedFailure = (s: Entry | undefined): s is Entry => s !== undefined && s.status === 'failed' && !s.blockedBy;
+
+/**
+ * The scenario under whose request a failed scenario is listed: following `causedBy` within the
+ * same leg's result, as long as each cause is a different scenario that also failed and was not
+ * blocked, to one that names no cause. A cycle, a self-reference or a cause that passed, was
+ * waiting, was blocked or is absent makes the scenario its own root. The gate reads only the
+ * field the harness wrote; it never judges the reasons (Proposal R3.2, R8.20).
+ */
+function rootOf(s: Entry, byId: Map<string, Entry>): string {
+  const seen = new Set([s.id]);
+  let at = s;
+  while (at.causedBy !== undefined) {
+    const next = byId.get(at.causedBy);
+    if (!filedFailure(next) || seen.has(next.id)) return s.id;
+    seen.add(next.id);
+    at = next;
+  }
+  return at.id;
 }
 
 /**
@@ -246,6 +282,18 @@ function occurrencesBody(intro: string, occurrences: Occurrence[]): string {
       '',
       fence(cap(o.reason)),
       '',
+      ...(o.listed?.length
+        ? [
+            `These scenarios stopped with a precondition not reached because this scenario failed in the same run, so they are listed here instead of filed on their own (Proposal R8.20):`,
+            '',
+            ...o.listed.flatMap((l) => [
+              `- Scenario \`${l.id}\`, related rules: ${l.rules.length ? l.rules.join(', ') : 'none recorded'}; actual result:`,
+              '',
+              fence(cap(l.reason)),
+              '',
+            ]),
+          ]
+        : []),
     ].join('\n');
     if (parts.join('\n').length + section.length > MAX_BODY - 2000) omitted++;
     else parts.push(section);
@@ -358,9 +406,29 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
       if (p.status === 'failed' && !p.blockedBy)
         add(`Provisioning failed: ${p.id}`, { ...base, reason: p.reason, rules: rulesBlockedBy(r, p.id) });
     }
+    const byId = new Map<string, Entry>(r.scenarios.map((s) => [s.id, s]));
+    const listedUnder = new Map<string, Listed[]>();
     for (const s of r.scenarios) {
-      if (s.status === 'failed' && !s.blockedBy)
-        add(`Scenario failed: ${s.id}`, { ...base, reason: s.reason, rules: s.rules });
+      if (!filedFailure(s)) continue;
+      const root = rootOf(s, byId);
+      if (root === s.id) continue;
+      listedUnder.set(root, [...(listedUnder.get(root) ?? []), { id: s.id, rules: s.rules, reason: s.reason }]);
+      decisions.push({
+        subject: `scenario ${s.id} (${r.platform})`,
+        decision: `listed in Scenario failed: ${root}`,
+        reason: cap(s.reason, 200),
+      });
+    }
+    for (const s of r.scenarios) {
+      if (filedFailure(s) && rootOf(s, byId) === s.id) {
+        const listed = listedUnder.get(s.id);
+        const o: Occurrence = { ...base, reason: s.reason, rules: s.rules };
+        if (listed) {
+          o.listed = listed;
+          o.rules = [...new Set([...s.rules, ...listed.flatMap((l) => l.rules)])];
+        }
+        add(`Scenario failed: ${s.id}`, o);
+      }
       if (s.status === 'waiting')
         decisions.push({
           subject: `scenario ${s.id} (${r.platform})`,

@@ -608,3 +608,139 @@ test('a plan or result written before the real-AI mode reads as without real AI;
   });
   match(r.output.summary, /\| r\.json \| no result \| meta\.realAi must be a boolean \|/);
 });
+
+// The collaborator scenarios as the gate sees them: collaborator-status, -hook and -remove need the
+// registration collaborator-register makes in the same run (Proposal R8.20).
+const collab = {
+  entries: [
+    ...map,
+    { id: 'R5.60', platforms: ['linux'], scenarios: ['collaborator-register'] },
+    { id: 'R5.62', platforms: ['linux'], scenarios: ['collaborator-register'] },
+    { id: 'R5.63', platforms: ['linux'], scenarios: ['collaborator-remove'] },
+    { id: 'R5.64', platforms: ['linux'], scenarios: ['collaborator-status'] },
+    { id: 'R5.65', platforms: ['linux'], scenarios: ['collaborator-hook'] },
+    { id: 'R6.7', platforms: ['linux'], scenarios: ['collaborator-hook'] },
+  ] as typeof map,
+  scenarios: [
+    ...scenarios,
+    scenario('collaborator-register', ['R5.60', 'R5.62'], ['linux'], passed),
+    scenario('collaborator-status', ['R5.64'], ['linux'], passed),
+    scenario('collaborator-hook', ['R6.7', 'R5.65'], ['linux'], passed),
+    scenario('collaborator-remove', ['R5.63'], ['linux'], passed),
+  ],
+  steps,
+};
+const register = (status: string) => ({
+  id: 'collaborator-register',
+  rules: ['R5.60', 'R5.62'],
+  status,
+  reason: status === 'failed' ? 'R5.60: runner add registered nothing' : 'ok',
+});
+const dependents = [
+  { id: 'collaborator-status', rules: ['R5.64'], reason: 'precondition not reached: status needs nibfin-peer' },
+  { id: 'collaborator-hook', rules: ['R6.7', 'R5.65'], reason: 'precondition not reached: hook needs nibfin-peer' },
+  { id: 'collaborator-remove', rules: ['R5.63'], reason: 'precondition not reached: remove needs nibfin-peer' },
+].map((d) => ({ ...d, status: 'failed', causedBy: 'collaborator-register' }));
+
+test('a scenario whose named cause failed in the same leg is listed in that scenario request, with every id, rule and result', async () => {
+  const gh = gate([job('run (ubuntu-24.04)', null, 'host-l', 'in_progress')]);
+  const legResult = {
+    path: 'leg/result.json',
+    text: result('linux', 'host-l', {
+      scenarios: [register('failed'), ...dependents, { id: 'a', rules: ['R3.1'], status: 'failed', reason: 'own' }],
+    }),
+  };
+  const leg = await report({
+    gh,
+    env,
+    plan: { error: 'not read in leg mode' },
+    results: [legResult],
+    registry: collab,
+    leg: { runner: 'host-l' },
+  });
+  equal(leg.failed, true);
+  deepEqual(
+    leg.output.filed.map((f) => [f.title, f.decision]),
+    [
+      ['Scenario failed: collaborator-register', 'created'],
+      ['Scenario failed: a', 'created'],
+    ],
+  );
+  const body = gh.repo(E2E)[0]?.body ?? '';
+  match(body, /- Related rules: R5\.60, R5\.62, R5\.64, R6\.7, R5\.65, R5\.63\n/);
+  match(body, /```text\nR5\.60: runner add registered nothing\n```/);
+  match(body, /because this scenario failed in the same run.*\(Proposal R8\.20\)/);
+  for (const d of dependents) {
+    match(body, new RegExp(`- Scenario \`${d.id}\`, related rules: ${d.rules.join(', ').replace(/\./g, '\\.')}; actual result:`));
+    match(body, new RegExp(`\`\`\`text\n${d.reason}\n\`\`\``));
+  }
+  match(body, /<!-- nibfin-e2e:run 7 leg linux -->$/);
+  match(leg.output.summary, /scenario collaborator-hook \(linux\) \| listed in Scenario failed: collaborator-register \|/);
+
+  // The final report computes the same grouping and files nothing again.
+  gh.writes.splice(0);
+  const final = await report({ gh, env, plan: plan(), results: [legResult], registry: collab });
+  deepEqual(
+    final.output.filed.map((f) => [f.title, f.decision]),
+    [
+      ['Scenario failed: collaborator-register', 'already filed'],
+      ['Scenario failed: a', 'already filed'],
+    ],
+  );
+  deepEqual(gh.writes, []);
+});
+
+test('a scenario whose named cause passed, waited, is absent, was blocked or loops back is filed on its own', async () => {
+  const cases: Record<string, unknown>[][] = [
+    [register('passed'), ...dependents],
+    [register('waiting'), ...dependents],
+    dependents,
+    [{ ...register('failed'), blockedBy: 'nibfin' }, ...dependents],
+    [
+      { ...register('failed'), causedBy: 'collaborator-status' },
+      { ...dependents[0], causedBy: 'collaborator-register' },
+    ],
+    [{ ...dependents[0], causedBy: 'collaborator-status' }],
+  ];
+  const expected = [
+    dependents.map((d) => `Scenario failed: ${d.id}`),
+    dependents.map((d) => `Scenario failed: ${d.id}`),
+    dependents.map((d) => `Scenario failed: ${d.id}`),
+    dependents.map((d) => `Scenario failed: ${d.id}`),
+    ['Scenario failed: collaborator-register', 'Scenario failed: collaborator-status'],
+    ['Scenario failed: collaborator-status'],
+  ];
+  for (const [i, list] of cases.entries()) {
+    const gh = gate([job('linux', 'failure', 'host-l')]);
+    const text = result('linux', 'host-l', { scenarios: list });
+    const { output, failed } = await report({ gh, env, plan: plan(), results: [{ path: 'r.json', text }], registry: collab });
+    equal(failed, true);
+    deepEqual(
+      output.filed.map((f) => f.title),
+      expected[i],
+      text,
+    );
+    for (const issue of gh.repo(E2E)) equal(issue.body.includes('listed here instead of filed'), false, text);
+  }
+  // Without the field, as before.
+  const gh = gate([job('linux', 'failure', 'host-l')]);
+  const text = result('linux', 'host-l', {
+    scenarios: [register('failed'), ...dependents.map((d) => ({ id: d.id, rules: d.rules, status: d.status, reason: d.reason }))],
+  });
+  const { output } = await report({ gh, env, plan: plan(), results: [{ path: 'r.json', text }], registry: collab });
+  equal(output.filed.length, 4);
+});
+
+test('a causedBy that names no registry scenario, or is not a string, makes the result unusable', async () => {
+  for (const causedBy of ['ghost', 7, 'nibfin']) {
+    const gh = gate([job('linux', 'failure', 'host-l')]);
+    const text = result('linux', 'host-l', { scenarios: [register('failed'), { ...dependents[0], causedBy }] });
+    const { output } = await report({ gh, env, plan: plan(), results: [{ path: 'r.json', text }], registry: collab });
+    deepEqual(
+      output.filed.map((f) => f.title),
+      ['Job failed: linux'],
+    );
+    equal(output.decisions[0]?.decision, 'no result');
+    match(output.decisions[0]?.reason ?? '', /scenarios\[1\]: causedBy is not a scenario/);
+  }
+});

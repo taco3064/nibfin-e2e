@@ -114,7 +114,11 @@ every full run reports the release check as failed for that reason. The change:
 `--plan <path>` runs the selection of a gate plan (below) instead of
 `--all`/`--rule`/`--section`. A scenario whose selected rules are all waiting is
 reported `waiting` and not run. A step or scenario held back by a required step
-names it in `blockedBy`, and `meta.runner` records `RUNNER_NAME`.
+names it in `blockedBy`, and `meta.runner` records `RUNNER_NAME`. A scenario that
+stops with a precondition not reached because another scenario's product in the
+same run is missing names that scenario in `causedBy` (for example
+collaborator-status, -hook and -remove name collaborator-register, whose shared
+registration they need); the gate accepts it only as a registry scenario id.
 
 `--budget-minutes <n>` (default 220, below the 240-minute job timeout) bounds a
 run from the harness's start. Provisioning and scenarios stop 30 minutes before
@@ -161,7 +165,11 @@ writes no file.
   result) and the run's jobs, then files one request per root failure
   (`Scenario failed: <id>`, `Provisioning failed: <step>`,
   `Teardown failed: <step>`, merged across legs), per failed, cancelled or timed-out job without a
-  result (`Job failed: <job>`) and per plan gap (`Coverage gap: <rule>`).
+  result (`Job failed: <job>`) and per plan gap (`Coverage gap: <rule>`). A
+  failed scenario whose `causedBy` names a scenario that also failed in the same
+  leg's result is listed, with its rules and actual result, in that scenario's
+  `Scenario failed` request instead of its own (Proposal R8.20); otherwise it is
+  filed on its own.
 - `report --leg --results <dir>`: the final step of one `run` leg, so that
   leg's failures are filed when it ends instead of after the other leg. It needs
   `RUNNER_NAME` and takes no `--plan`. It files the root failures of the leg's
