@@ -28,7 +28,22 @@ export interface JobPlan {
    * container reporting that run id, so several Jobs can share one run.
    */
   runId?: string;
+  /** The run is left out of the repository's runs listing, as if GitHub had not listed it yet. */
+  unlisted?: boolean;
+  /** The run shows in the repository's runs listing only this long (fake-clock ms) after it was created. */
+  listedAfterMs?: number;
 }
+
+/** A workflow run the simulated runs listing serves besides the fixture Jobs' runs. */
+export interface ListedRun {
+  id: number;
+  display_title: string;
+  created_at: string;
+  head_sha: string;
+}
+
+/** The ISO time of a fake-clock instant, as GitHub writes `created_at`. */
+export const iso = (ms: number) => new Date(ms).toISOString().replace(/\.\d+Z$/, 'Z');
 
 const tick = () => new Promise((r) => setImmediate(r));
 export async function until(cond: () => boolean, what = 'the expected point') {
@@ -41,13 +56,19 @@ export async function until(cond: () => boolean, what = 'the expected point') {
  * Job container (start, then died) whose run, log, labels and comments `plan` returns.
  * `timeline` records, in order, `main <commit>` for each update of main, `open <n>`,
  * `start <n>` and `died <n>` for each fixture Issue, with the number of open Issues at
- * each start in `openAtStart`.
+ * each start in `openAtStart`. `GET /repos/{r}/actions/runs` lists one stage run per Job
+ * (titled `Nibfin · <repo>#<n> · scope`, created when its container started) plus `extraRuns`,
+ * newest first and honouring `created>=`; `GET /repos/{r}/issues/{n}` adds the Issue's
+ * `created_at`. `runListings` counts the runs listings served.
  */
 export function simulate(
   plan: (repo: string, issue: number) => JobPlan,
   extra: { respond?: (argv: string[], o: ExecOptions) => Partial<ExecResult> | undefined; runners?: number } = {},
 ) {
-  const runs = new Map<string, { repo: string; issue: number; plan: JobPlan; headSha: string }>();
+  const runs = new Map<string, { repo: string; issue: number; plan: JobPlan; headSha: string; createdAt: number }>();
+  const extraRuns: ListedRun[] = [];
+  const openedAt = new Map<string, number>();
+  let runListings = 0;
   const timeline: string[] = [];
   const openAtStart: number[] = [];
   let next = 0;
@@ -116,6 +137,35 @@ export function simulate(
         }),
       );
     }
+    const method = init?.method ?? 'GET';
+    if (method === 'GET' && /^\/repos\/[^/]+\/[^/]+\/actions\/runs$/.test(url.pathname)) {
+      runListings++;
+      const from = /^>=(.+)$/.exec(url.searchParams.get('created') ?? '')?.[1];
+      const byId = new Map<string, ListedRun>();
+      for (const [c, r] of runs) {
+        const id = r.plan.runId ?? c;
+        if (r.plan.unlisted || byId.has(id) || h.kit.now() < r.createdAt + (r.plan.listedAfterMs ?? 0)) continue;
+        byId.set(id, {
+          id: Number(id),
+          display_title: `Nibfin · ${r.repo}#${r.issue} · scope`,
+          created_at: iso(r.createdAt),
+          head_sha: r.plan.headSha ?? r.headSha,
+        });
+      }
+      const all = [...byId.values(), ...extraRuns]
+        .filter((r) => !from || Date.parse(r.created_at) >= Date.parse(from))
+        .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || b.id - a.id);
+      const page = Number(url.searchParams.get('page') ?? '1');
+      return new Response(JSON.stringify({ total_count: all.length, workflow_runs: page === 1 ? all : [] }));
+    }
+    const issueGet = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)$/.exec(url.pathname);
+    if (method === 'GET' && issueGet) {
+      const res = await original(input, init);
+      if (!res.ok) return res;
+      const at = openedAt.get(`${issueGet[1]}#${issueGet[2]}`);
+      const data = (await res.json()) as Record<string, unknown>;
+      return new Response(JSON.stringify(at === undefined ? data : { ...data, created_at: iso(at) }));
+    }
     m = /\/actions\/jobs\/(\d+)\/logs$/.exec(url.pathname);
     if (m) return new Response(runs.get(m[1] as string)?.plan.log ?? '');
     const res = await original(input, init);
@@ -126,6 +176,7 @@ export function simulate(
       const repo = created[1] as string;
       const { number } = (await res.clone().json()) as { number: number };
       timeline.push(`open ${number}`);
+      openedAt.set(`${repo}#${number}`, h.kit.now());
       started.push(runJob(repo, number, h.repo(repo).branches.get('main') ?? ''));
     }
     return res;
@@ -134,7 +185,7 @@ export function simulate(
     await until(() => h.events.watching(repo, number).length > 0, `a watch on ${repo}#${number}`);
     const p = plan(repo, number);
     const id = String(100 + ++next);
-    runs.set(id, { repo, issue: number, plan: p, headSha });
+    runs.set(id, { repo, issue: number, plan: p, headSha, createdAt: h.kit.now() });
     openAtStart.push(h.repo(repo).issues.filter((i) => i.state === 'open').length);
     timeline.push(`start ${number}`);
     h.events.emitFor(repo, number, JSON.stringify({ ID: id, Status: 'start' }));
@@ -158,7 +209,7 @@ export function simulate(
   };
   h.kit.github = createGitHub(() => 'tok', fetchFn);
   h.kit.fetch = fetchFn;
-  return { ...h, runs, timeline, openAtStart };
+  return { ...h, runs, timeline, openAtStart, extraRuns, runListings: () => runListings };
 }
 
 export function ctxFor(facts: Record<string, Record<string, unknown>> = {}): RunContext {
