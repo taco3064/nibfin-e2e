@@ -390,8 +390,10 @@ const ids = new Set(all.map((s) => s.id));
 
 /**
  * The last collaborator scenario a run starts, in any selection, retires the collaborator's
- * Runner afterwards (`retire`), so no registration of it is left for the later scenarios.
- * A retirement that leaves something fails that scenario with the reason.
+ * Runner afterwards (`retire`), so no registration of it is left for the later scenarios and
+ * the Owner's slots claude-1 … claude-<count> are registered and online. A retirement that
+ * leaves something, or a failed restore of the Owner's slots, fails that scenario with the
+ * setup reason; a restore that succeeded keeps its status and names each slot's cause.
  */
 export function retiring(s: Scenario): Scenario {
   return {
@@ -405,13 +407,22 @@ export function retiring(s: Scenario): Scenario {
       }
       if (ctx.upcoming().some((id) => ids.has(id))) return out;
       let left: string[];
+      let notes: string[] = [];
       try {
-        left = await retire(ctx);
+        ({ problems: left, notes } = await retire(ctx));
       } catch (error) {
         left = [message(error)];
       }
-      if (!left.length) return out;
-      const reason = `setup: the collaborator's Runner was not retired after the collaborator scenarios: ${left.join('; ')}`;
+      const restored = notes.length
+        ? `setup: restored the Owner's Runner slots after the collaborator scenarios: ${notes.join('; ')}`
+        : '';
+      if (!left.length) return restored ? { ...out, reason: `${out.reason}; ${restored}` } : out;
+      const reason = [
+        `setup: the collaborator's Runner was not retired after the collaborator scenarios: ${left.join('; ')}`,
+        restored,
+      ]
+        .filter(Boolean)
+        .join('; ');
       return { status: 'failed', reason: out.status === 'passed' ? reason : `${out.reason}; ${reason}` };
     },
   };

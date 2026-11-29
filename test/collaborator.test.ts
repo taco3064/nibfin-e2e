@@ -1,4 +1,6 @@
 import { deepEqual, equal, match, rejects, throws } from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import type { HostServices } from '../src/host/services.ts';
 import { createProvisioning } from '../src/provisioning.ts';
@@ -7,10 +9,10 @@ import { select } from '../src/select.ts';
 import type { GitHub } from '../src/host/github.ts';
 import type { PeerHandle } from '../src/host/peer.ts';
 import type { ProvisioningStep, RunContext, RunTarget } from '../src/types.ts';
-import { collaboratorScenarios } from '../scenarios/collaborator/index.ts';
+import { collaboratorScenarios, retiring } from '../scenarios/collaborator/index.ts';
 import { until } from '../scenarios/collaborator/observe.ts';
 import { mainDigest } from '../scenarios/lib/image.ts';
-import { classify, retire } from '../scenarios/collaborator/phases.ts';
+import { classify, publicRegistration, retire } from '../scenarios/collaborator/phases.ts';
 import {
   checkStatus,
   classifyJob,
@@ -28,6 +30,7 @@ import {
 import type { Job } from '../scenarios/collaborator/parse.ts';
 import { RUNNER_REQUEST_TITLE } from '../src/host/config.ts';
 import { fakeHostContext, step } from './fixtures.ts';
+import { testDataHome, writeSlotEnv } from './scenarios/kit.ts';
 
 const SHA = 'b'.repeat(40);
 const DIGEST = 'sha256:' + 'd'.repeat(64);
@@ -367,14 +370,33 @@ test('the collaborator step is blocked when nibfin failed, and its scenarios fai
 type AddEffect = 'a' | 'b-labelled' | 'b-unlabelled' | 'c' | 'c+a' | 'none';
 
 /**
- * A host with a collaborator whose `runner add` registers one online Runner; GitHub calls and peer
- * commands are recorded in order. `owner` names the Owner's registration id 1 and `add` picks
- * what `runner add` does to GitHub. With `registers: false`, `runner add` exits 0, registers
- * nothing and leaves no slot; with `request` as well, it leaves an open request Issue #7 and a
- * completed nibfin-runner-request.yml run 9001 that failed.
+ * A host with a collaborator whose `runner add` registers one online Runner; GitHub calls, peer
+ * commands and the Owner's commands are recorded in order. `owner` names the Owner's
+ * registration id 1 (by default its Runner slot claude-1, the one Runner the `nibfin` facts of
+ * `runCollaborator` record) and `add` picks what `runner add` does to GitHub. With
+ * `registers: false`, `runner add` exits 0, registers nothing and leaves no slot; with
+ * `request` as well, it leaves an open request Issue #7 and a completed
+ * nibfin-runner-request.yml run 9001 that failed. The collaborator's `runner remove` stops its
+ * Runners, so the registrations with its label go offline; with `loseOwner` it also drops the
+ * Owner's id 1 without any recorded cause. The Owner's `runner remove claude` drops the
+ * registrations named after its slots, and its `runner add claude --count <n>` registers
+ * host-1-claude-1 … <n> online with new ids (with `ownerAdd: 'wrong'`, claude-2 … <n+1>) and
+ * writes their `.env` with provider claude under the test data home.
  */
-function retireHost(options: { owner?: string; add?: AddEffect; registers?: boolean; request?: boolean } = {}) {
-  const ownerName = options.owner ?? 'owner-1';
+function retireHost(
+  options: {
+    owner?: string;
+    add?: AddEffect;
+    registers?: boolean;
+    request?: boolean;
+    loseOwner?: boolean;
+    ownerAdd?: 'slots' | 'wrong';
+  } = {},
+) {
+  const ownerName = options.owner ?? 'host-1-claude-1';
+  const dataHome = testDataHome();
+  writeSlotEnv(dataHome, 'claude-1', 'scripted');
+  let nextId = 10;
   const effect = options.add ?? 'a';
   const registers = options.registers ?? true;
   let requested = false;
@@ -457,6 +479,9 @@ function retireHost(options: { owner?: string; add?: AddEffect; registers?: bool
       if (args[0] === 'runner' && args[1] === 'remove') {
         if (!local) return { code: 1, stdout: '', stderr: 'no_runners: no claude Runner on this host' };
         local = 0;
+        runners = runners
+          .filter((r) => !(options.loseOwner && r.id === 1))
+          .map((r) => (r.labels.some((l) => l.name === 'nibfin-42') ? { ...r, status: 'offline' } : r));
         return { code: 0, stdout: '', stderr: '' };
       }
       return { code: 0, stdout: '{}', stderr: '' };
@@ -473,7 +498,30 @@ function retireHost(options: { owner?: string; add?: AddEffect; registers?: bool
     units: async () => [],
     github,
   };
-  const host = { ...fakeHostContext, github, peer: () => peer };
+  const ownerGhNibfin = async (args: string[]) => {
+    events.push(`owner gh nibfin ${args.join(' ')}`);
+    if (args[0] === 'runner' && args[1] === 'remove') {
+      runners = runners.filter((r) => !r.name.startsWith('host-1-claude-'));
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    if (args[0] === 'runner' && args[1] === 'add') {
+      const n = Number(args[args.indexOf('--count') + 1]);
+      for (let i = 1; i <= n; i++) {
+        const slot = `claude-${options.ownerAdd === 'wrong' ? i + 1 : i}`;
+        writeSlotEnv(dataHome, slot, 'claude');
+        runners = [...runners, reg(nextId++, `host-1-${slot}`, 'nibfin')];
+      }
+    }
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const host = {
+    ...fakeHostContext,
+    github,
+    peer: () => peer,
+    ghNibfin: ownerGhNibfin,
+    exec: async (argv: string[]) => (events.push(`exec ${argv.join(' ')}`), { code: 0, stdout: '', stderr: '' }),
+    browserEnv: () => ({ XDG_DATA_HOME: dataHome }),
+  };
   return { host, events, runners: () => runners };
 }
 
@@ -491,7 +539,10 @@ async function runCollaborator(rules: string[], host: typeof fakeHostContext, on
   return run({
     selection,
     selected,
-    steps: [step('collaborator', { status: 'passed', reason: 'ok' })],
+    steps: [
+      step('nibfin', { status: 'passed', reason: 'ok', facts: { runnerCount: 1 } }),
+      step('collaborator', { status: 'passed', reason: 'ok' }, undefined, { requires: ['nibfin'] }),
+    ],
     target,
     host,
     log: () => {},
@@ -515,9 +566,11 @@ test('a selection without the removal scenarios retires the collaborator once, a
   equal(status >= 0 && status < (removes[0] as number) && (removes[0] as number) < (deletes[0] as number), true);
   deepEqual(
     runners().map((x) => x.name),
-    ['owner-1'],
+    ['host-1-claude-1'],
   );
-  for (const s of r.scenarios) equal(/not retired/.test(s.reason), false);
+  // The Owner's slot stayed online, so no Owner command ran and no note was added.
+  equal(events.some((e) => e.startsWith('owner ')), false, events.join('\n'));
+  for (const s of r.scenarios) equal(/not retired|restored the Owner/.test(s.reason), false, s.reason);
 });
 
 test('a retirement that leaves a registration fails the last collaborator scenario with the reason', async () => {
@@ -538,7 +591,10 @@ test('a retirement that leaves a registration fails the last collaborator scenar
 
 test('no retirement when no collaborator phase started', async () => {
   // The fake host has no collaborator and no GitHub: touching either would throw.
-  deepEqual(await retire({ ...fakeHostContext, github: { ...fakeHostContext.github } } as unknown as RunContext), []);
+  deepEqual(await retire({ ...fakeHostContext, github: { ...fakeHostContext.github } } as unknown as RunContext), {
+    problems: [],
+    notes: [],
+  });
 });
 
 test("the collaborator's new slot is put on the scripted provider through the peer user, then restarted (R8.27)", async () => {
@@ -588,7 +644,7 @@ test('a runner add that exits 0 and registers nothing stops status, hook and rem
     match(s.reason, /registered no Runner with the collaborator's label nibfin-42/);
     match(s.reason, /collaborator-register reports the registration itself \(R5\.60\)/);
     match(s.reason, /runner add exited 0: Requested a Runner registration\nwaiting for the answer/);
-    match(s.reason, /registrations before: owner-1 \(online\); after: owner-1 \(online\)/);
+    match(s.reason, /registrations before: host-1-claude-1 \(online\); after: host-1-claude-1 \(online\)/);
     match(s.reason, /request Issue: #7 open\/none/);
     match(s.reason, /nibfin-runner-request\.yml run: 9001 failure/);
     match(s.reason, /registration answer comment: not found/);
@@ -676,7 +732,7 @@ test("a zero exit that registered nothing names the shared public registration a
       /the shared public registration made for collaborator-register ran runner add, which registered no Runner with the collaborator's label nibfin-42/,
     );
     match(s.reason, /runner add exited 0: waiting for the answer\ndone \(stdout\); warning: answer not decrypted \(stderr\)/);
-    match(s.reason, /after: owner-1 \(online\); request Issue: #7 closed\/completed/);
+    match(s.reason, /after: host-1-claude-1 \(online\); request Issue: #7 closed\/completed/);
     match(s.reason, /nibfin-runner-request\.yml run: 900 success; registration answer comment: not found$/);
   }
 });
@@ -773,19 +829,97 @@ test('a normal registration has no collision or take-over at R5.60', async () =>
   equal(/took over|has the name of the Owner|no new registration/.test(reason), false, reason);
 });
 
-test("clean-up deletes the collaborator's own registration and leaves a taken-over Owner registration in place", async () => {
-  const { host, events, runners } = retireHost({ owner: 'host-1-claude-1', add: 'c+a' });
+test("clean-up deletes the collaborator's own registration and leaves a taken-over Owner registration in place, then the Owner's CLI restores the slot", async () => {
+  const { host, events, runners } = retireHost({ add: 'c+a' });
   const out = await runCollaborator(['R5.57'], host);
+  // The harness deleted only the collaborator's own id; the Owner's runner remove did the rest.
   deepEqual(
     events.filter((e) => e.startsWith('DELETE')),
     ['DELETE /repos/o/exec/actions/runners/2'],
   );
   deepEqual(
-    runners().map((x) => x.id),
-    [1],
+    events.filter((e) => e.startsWith('owner ')),
+    ['owner gh nibfin runner remove claude --yes', 'owner gh nibfin runner add claude --count 1 --yes'],
+  );
+  deepEqual(
+    runners().map((x) => [x.id, x.name, x.status]),
+    [[10, 'host-1-claude-1', 'online']],
+  );
+  const reason = out.scenarios[0]?.reason ?? '';
+  equal(out.scenarios[0]?.status, 'failed');
+  match(
+    reason,
+    /not retired after the collaborator scenarios: registration host-1-claude-1 \(id 1\) was the Owner's before the collaborator's runner add \(labels nibfin\) and now carries nibfin-42 \(labels nibfin-42\): the collaborator took over an Owner registration; left in place/,
   );
   match(
+    reason,
+    /setup: restored the Owner's Runner slots after the collaborator scenarios: claude-1 was offline \(registration host-1-claude-1 is offline\): the collaborator's runner add \(public registration\) took over the Owner registration host-1-claude-1 \(id 1\): labels nibfin -> nibfin-42/,
+  );
+});
+
+test("a collision that cost the Owner's claude-1 is restored through the Owner's CLI on the scripted provider and named with both ids", async () => {
+  const { host, events, runners } = retireHost({ add: 'b-labelled' });
+  const out = await runCollaborator(['R5.57'], host);
+  // The collision's new id 3 carries the collaborator's label, so clean-up deletes it and claude-1 is gone.
+  deepEqual(
+    events.filter((e) => e.startsWith('DELETE') || e.startsWith('owner ') || e.startsWith('exec ')),
+    [
+      'DELETE /repos/o/exec/actions/runners/3',
+      'owner gh nibfin runner remove claude --yes',
+      'owner gh nibfin runner add claude --count 1 --yes',
+      'exec systemctl --user restart nibfin-runner-claude-1.service',
+    ],
+  );
+  deepEqual(
+    runners().map((x) => [x.name, x.status]),
+    [['host-1-claude-1', 'online']],
+  );
+  equal(readFileSync(join(host.browserEnv().XDG_DATA_HOME, 'nibfin', 'runners', 'claude-1', '.env'), 'utf8'), 'RUNNER_NAME=claude-1\nNIBFIN_PROVIDER=scripted\n');
+  const s = out.scenarios[0];
+  // The restore succeeded, so it only adds a note to the scenario's own reason.
+  equal(/not retired/.test(s?.reason ?? ''), false, s?.reason);
+  match(
+    s?.reason ?? '',
+    /; setup: restored the Owner's Runner slots after the collaborator scenarios: claude-1 was missing: the collaborator's runner add \(public registration\) collided with the Owner registration host-1-claude-1 \(id 1, labels nibfin\): new registration id 3 \(labels nibfin-42\), Owner id 1 no longer listed \(listed before the restore: none\)$/,
+  );
+});
+
+test('a passing last collaborator scenario keeps its status after a successful restore and gains the note', async () => {
+  const { host } = retireHost({ add: 'b-labelled' });
+  const wrapped = retiring({
+    id: 'collaborator-register',
+    rules: ['R5.57'],
+    platforms: ['linux'],
+    run: async (ctx) => (await publicRegistration(ctx), { status: 'passed', reason: 'registered' }),
+  });
+  const ctx = {
+    ...host,
+    target: { ghNibfinCommit: 'a'.repeat(40), platform: 'linux', realAi: false },
+    log: () => {},
+    facts: (id: string) => (id === 'nibfin' ? { runnerCount: 1 } : undefined),
+    defer: () => {},
+    upcoming: () => [],
+  } as unknown as RunContext;
+  const out = await wrapped.run(ctx);
+  equal(out.status, 'passed');
+  match(out.reason, /^registered; setup: restored the Owner's Runner slots after the collaborator scenarios: claude-1 was missing: the collaborator's runner add \(public registration\) collided with/);
+});
+
+test('a missing Owner slot with no recorded collision or take-over is restored and named as of unknown cause', async () => {
+  const { host } = retireHost({ loseOwner: true });
+  const out = await runCollaborator(['R5.57'], host);
+  match(
     out.scenarios[0]?.reason ?? '',
-    /not retired after the collaborator scenarios: registration host-1-claude-1 \(id 1\) was the Owner's before the collaborator's runner add \(labels nibfin\) and now carries nibfin-42 \(labels nibfin-42\): the collaborator took over an Owner registration; left in place/,
+    /setup: restored the Owner's Runner slots after the collaborator scenarios: claude-1 was missing: cause unknown: no collision or take-over of an Owner registration ending in -claude-1 was recorded; Owner registrations before the first collaborator runner add: host-1-claude-1/,
+  );
+});
+
+test("a restore that cannot reach exactly the Owner's slots fails the last collaborator scenario with the setup reason, naming the slots and what was listed", async () => {
+  const { host } = retireHost({ add: 'b-labelled', ownerAdd: 'wrong' });
+  const out = await runCollaborator(['R5.57'], host);
+  equal(out.scenarios[0]?.status, 'failed');
+  match(
+    out.scenarios[0]?.reason ?? '',
+    /setup: the collaborator's Runner was not retired after the collaborator scenarios: run state: restoring the Owner's Runner slots claude-1…claude-1 \(missing: claude-1; offline: none; listed: none\): o\/exec: expected exactly 1 runner registrations ending in -claude-1; saw host-1-claude-2 \(online\)/,
   );
 });
