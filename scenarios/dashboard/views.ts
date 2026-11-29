@@ -298,21 +298,24 @@ async function stripConclusions(page: Page, el: Locator): Promise<StripView> {
 }
 
 /**
- * The open run-list dialog's own texts: its leaf elements outside headings, the element its
- * `aria-describedby` names (the Issue title) and the run rows, so an Issue title that says
- * "not read" is never taken for a note.
+ * The open run-list dialog's own texts: the full text of each element that holds text of its
+ * own (so a note with an inline code or link part is read whole), outside headings, the
+ * element its `aria-describedby` names (the Issue title) and the run rows, so an Issue title
+ * that says "not read" is never taken for a note.
  */
 async function dialogNotes(page: Page): Promise<string[]> {
   const dlg = page.getByRole('dialog').last();
   if (!(await dlg.count())) return [];
   return dlg
     .evaluate((root) => {
-      interface El {
-        children: ArrayLike<El>;
+      interface DomNode {
+        nodeType: number;
         textContent: string | null;
+      }
+      interface El extends DomNode {
+        childNodes: ArrayLike<DomNode>;
         getAttribute(name: string): string | null;
         closest(s: string): El | null;
-        querySelector(s: string): El | null;
         querySelectorAll(s: string): ArrayLike<El>;
       }
       const r = root as unknown as El;
@@ -322,8 +325,10 @@ async function dialogNotes(page: Page): Promise<string[]> {
         e.closest('h1, h2, h3, h4, h5, h6, [role="heading"]') !== null ||
         e.closest(ROWS) !== null ||
         described.some((id) => e.closest(`[id="${id}"]`) !== null);
+      const ownText = (e: El) =>
+        Array.from(e.childNodes).some((n) => n.nodeType === 3 && (n.textContent ?? '').trim() !== '');
       return Array.from(r.querySelectorAll('*'))
-        .filter((e) => e.children.length === 0 && !skip(e))
+        .filter((e) => ownText(e) && !skip(e))
         .map((e) => (e.textContent ?? '').trim())
         .filter(Boolean);
     })
