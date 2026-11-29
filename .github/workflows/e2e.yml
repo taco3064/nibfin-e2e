@@ -105,7 +105,12 @@ jobs:
           if [[ ! "$ref" =~ ^[A-Za-z0-9._/-]+$ ]]; then
             echo "::error::gh_nibfin_ref has unsupported characters"; exit 2
           fi
-          commit=$(gh api "repos/taco3064/gh-nibfin/commits/$ref" --jq .sha)
+          # Any GitHub API error is retried 3 times before the step fails (Proposal R4.37).
+          commit=""
+          for attempt in 1 2 3 4; do
+            commit=$(gh api "repos/taco3064/gh-nibfin/commits/$ref" --jq .sha) && break
+            [[ $attempt -lt 4 ]] && sleep $((attempt * 10))
+          done
           [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not resolve $ref"; exit 2; }
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "gh-nibfin $ref -> $commit" >> "$GITHUB_STEP_SUMMARY"
