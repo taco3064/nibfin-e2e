@@ -72,7 +72,24 @@ export interface RunResult {
   notInMode: { id: RuleId; reason: string }[];
   coverage: Coverage;
   gate?: { passed: boolean; reasons: string[] };
+  /** Present only when the result is partial: the run stopped before its end (see `Interrupted`). */
+  interrupted?: Interrupted;
 }
+
+/**
+ * Why a result is partial, and what it leaves out. The result's `provisioning`, `scenarios` and
+ * `teardown` then hold only the work that had finished (waiting scenarios count, since they are
+ * known up front); every other selected step, scenario and teardown on this platform is listed
+ * here, never marked failed. Whether the run was cancelled is not said here: the gate reads that
+ * from the job's state (Proposal R8.28, R8.20).
+ */
+export interface Interrupted {
+  reason: string;
+  notRun: { provisioning: string[]; scenarios: string[]; teardown: string[] };
+}
+
+/** The `interrupted` reason of a checkpoint: the state so far, written while the run is still going. */
+export const CHECKPOINT_REASON = 'the run did not reach its end';
 
 export interface RunInput {
   selection: Selection;
@@ -100,6 +117,17 @@ export interface RunInput {
   budgetStart?: number;
   /** Called when a budget limit cut work or teardown off, so the caller can exit without waiting for it. */
   onLimit?: () => void;
+  /**
+   * Called with a checkpoint, a partial result marked with `CHECKPOINT_REASON`: once before the
+   * first step, then each time a provisioning step, a scenario or a teardown is recorded.
+   */
+  onProgress?: (partial: RunResult) => void;
+  /**
+   * When it aborts, the run stops: the run-wide signal aborts with its reason so in-flight work
+   * unwinds, no teardown runs, nothing that finishes afterwards is recorded, and `run` settles
+   * at once with the interrupted result.
+   */
+  interrupt?: AbortSignal;
 }
 
 /** What `attempt` keeps of an outcome; steps drop `causedBy` and scenarios drop `facts`. */
@@ -377,113 +405,11 @@ export async function run(input: RunInput): Promise<RunResult> {
 
   const provisioning: StepResult[] = [];
   const ran: ProvisioningStep[] = [];
-  for (const step of input.steps) {
-    if (!needed.has(step.id)) continue;
-    const blocked = blocker(step.requires ?? [], results);
-    let outcome: StepOutcome;
-    if (blocked) outcome = blocked;
-    else if (pastWork()) outcome = notRun();
-    else {
-      input.log(`provisioning ${step.id}`);
-      ran.push(step);
-      outcome = stepPlain(
-        await bounded(
-          `step ${step.id}`,
-          () => step.run(ctx),
-          `harness budget of ${workBudget} ran out during this step`,
-        ),
-      );
-      await runCleanups(cleanups, `step ${step.id}`, cleanupTimeoutMs, input.log);
-    }
-    const r = { id: step.id, ...outcome };
-    provisioning.push(r);
-    results.set(step.id, r);
-  }
-
-  const runScenario = async (s: Scenario, next: number): Promise<ScenarioResult> => {
-    let outcome: (ScenarioOutcome & { blockedBy?: string }) | undefined = blocker(s.requires ?? [], results);
-    if (!outcome && pastWork()) outcome = notRun();
-    if (!outcome) {
-      input.log(`scenario ${s.id}`);
-      const own: (() => Promise<unknown>)[] = [];
-      // The scenario's own signal follows the run-wide one and also aborts at its own time limit, which leaves the run-wide signal alone.
-      const ownAbort = new AbortController();
-      const startedAt = Date.now();
-      const limitMs = s.limitMs ?? DEFAULT_SCENARIO_LIMIT_MS;
-      // Each scenario records its own last line, so concurrent neighbours never see each other's.
-      const recorder = lastLineRecorder(input.log, startedAt);
-      const signal = AbortSignal.any([controller.signal, ownAbort.signal]);
-      // The scenario's work ends at whichever comes first: its own time limit or the run-wide work limit.
-      const endsAt = Math.min(startedAt + limitMs, workEndsAt ?? Infinity);
-      outcome = scenarioPlain(
-        await bounded(
-          `scenario ${s.id}`,
-          () => s.run(contextWith(own, () => next, endsAt, signal, recorder.log)),
-          `harness budget of ${workBudget} ran out during this scenario`,
-          {
-            endsAt: startedAt + limitMs,
-            own: ownAbort,
-            limitMs,
-            reason: () =>
-              `time limit of ${minutes(limitMs)} ran out during this scenario; ${recorder.describe()}. ` +
-              `The last line shows where it stopped; if its normal run needs longer, raise its limitMs.`,
-          },
-        ),
-      );
-      await runCleanups(own, `scenario ${s.id}`, cleanupTimeoutMs, input.log);
-    }
-    return { id: s.id, rules: s.rules, ...outcome };
-  };
   const ranResults = new Map<string, ScenarioResult>();
-  for (const [i, group] of groups.entries()) {
-    started = i + 1;
-    // A group of concurrent scenarios starts together.
-    for (const r of await Promise.all(group.map((s) => runScenario(s, i + 1)))) ranResults.set(r.id, r);
-  }
-  started = groups.length;
-  // Waiting scenarios are not run; results keep registry order.
-  const scenarios: ScenarioResult[] = onThisPlatform.map((s) => {
-    const w = waitingScenarios.get(s.id);
-    return w ? { id: s.id, rules: s.rules, ...w } : (ranResults.get(s.id) as ScenarioResult);
-  });
-
-  // Teardown is not stopped by the work limit's abort: it gets a signal of its own and is bounded only by the final limit.
   const teardown: TeardownResult[] = [];
-  const tearCleanups: (() => Promise<unknown>)[] = [];
-  const tearCtx = contextWith(tearCleanups, () => started, 'teardown', new AbortController().signal);
-  let cut = false;
-  for (const step of [...ran].reverse()) {
-    const fn = step.teardown;
-    if (!fn) continue;
-    if (finalAt !== undefined && (cut || Date.now() >= finalAt)) {
-      teardown.push({
-        id: step.id,
-        status: 'failed',
-        reason: `not run: the harness's final limit of ${finalBudget} ran out`,
-      });
-      continue;
-    }
-    input.log(`teardown ${step.id}`);
-    const work = (async () => {
-      const out = plain(await attempt(() => fn.call(step, tearCtx)));
-      await runCleanups(tearCleanups, `teardown ${step.id}`, cleanupTimeoutMs, input.log);
-      return out;
-    })();
-    const got = finalAt === undefined ? { value: await work } : await before(work, finalAt);
-    if (got) teardown.push({ id: step.id, ...got.value });
-    else {
-      cut = true;
-      input.log(`teardown ${step.id} did not finish before the harness's final limit of ${finalBudget}`);
-      input.onLimit?.();
-      teardown.push({
-        id: step.id,
-        status: 'failed',
-        reason: `did not finish before the harness's final limit of ${finalBudget}`,
-      });
-    }
-  }
+  /** Set once when `input.interrupt` aborts; from then on no checkpoint is reported and no teardown starts. */
+  let stopped: string | undefined;
 
-  const digest = provisioning.map((p) => p.facts?.imageDigest).find((d) => typeof d === 'string');
   const onPlatform = new Set(onThisPlatform.flatMap((s) => s.rules));
   const notInMode = new Set(selected.notInMode.map((r) => r.id));
   const rulesWithoutScenarioOnPlatform = selected.entries
@@ -492,33 +418,204 @@ export async function run(input: RunInput): Promise<RunResult> {
   // Real-AI scenarios left out in this mode still cover their rules: leaving them out is no gap.
   const coverage = computeCoverage(selected.entries, [...selected.scenarios, ...selected.leftOut]);
 
-  const result: RunResult = {
-    meta: {
-      ...target,
-      imageDigest: digest ?? null,
-      runner: input.runner ?? null,
-      mode: input.selection.all ? 'all' : 'select',
-      selection: input.selection,
-      startedAt,
-      finishedAt: '',
-    },
-    provisioning,
-    scenarios,
-    teardown,
-    rulesWithoutScenarioOnPlatform,
-    notInMode: selected.notInMode,
-    coverage,
-  };
-  if (input.selection.all) {
-    const reasons: string[] = [];
-    if (coverage.covered < coverage.total) {
-      reasons.push(`coverage is ${coverage.percent}% (${coverage.covered}/${coverage.total}); a release needs 100%`);
+  /**
+   * The result from the state so far. With `stop`, it is partial: it keeps only what finished and
+   * lists the rest as not run. The lists are copies, so later work never changes a built result.
+   */
+  const build = (stop?: string): RunResult => {
+    // Waiting scenarios are not run; results keep registry order.
+    const scenarios: ScenarioResult[] = [];
+    for (const s of onThisPlatform) {
+      const w = waitingScenarios.get(s.id);
+      const r = w ? { id: s.id, rules: s.rules, ...w } : ranResults.get(s.id);
+      if (r) scenarios.push(r);
     }
-    if (selected.notInMode.length) reasons.push(releaseCheckReason(selected.notInMode.length));
-    for (const s of scenarios) if (s.status !== 'passed') reasons.push(`scenario ${s.id} ${s.status}: ${s.reason}`);
-    for (const t of teardown) if (t.status !== 'passed') reasons.push(`teardown ${t.id} ${t.status}: ${t.reason}`);
-    result.gate = { passed: reasons.length === 0, reasons };
+    const digest = provisioning.map((p) => p.facts?.imageDigest).find((d) => typeof d === 'string');
+    const result: RunResult = {
+      meta: {
+        ...target,
+        imageDigest: digest ?? null,
+        runner: input.runner ?? null,
+        mode: input.selection.all ? 'all' : 'select',
+        selection: input.selection,
+        startedAt,
+        finishedAt: '',
+      },
+      provisioning: [...provisioning],
+      scenarios,
+      teardown: [...teardown],
+      rulesWithoutScenarioOnPlatform,
+      notInMode: selected.notInMode,
+      coverage,
+    };
+    if (stop !== undefined) {
+      const recorded = new Set(provisioning.map((p) => p.id));
+      const finished = new Set(scenarios.map((s) => s.id));
+      const torn = new Set(teardown.map((t) => t.id));
+      const started = new Set(ran.map((s) => s.id));
+      const steps = input.steps.filter((s) => needed.has(s.id));
+      result.interrupted = {
+        reason: stop,
+        notRun: {
+          provisioning: steps.filter((s) => !recorded.has(s.id)).map((s) => s.id),
+          scenarios: onThisPlatform.filter((s) => !finished.has(s.id)).map((s) => s.id),
+          // A step recorded without running (blocked, or past the work limit) never has a teardown to run.
+          teardown: steps
+            .filter((s) => s.teardown && !torn.has(s.id) && (started.has(s.id) || !recorded.has(s.id)))
+            .map((s) => s.id),
+        },
+      };
+    }
+    if (input.selection.all) {
+      const reasons: string[] = [];
+      if (result.interrupted) {
+        const n = result.interrupted.notRun.scenarios.length;
+        reasons.push(`run interrupted: ${stop}; ${n} scenario${n === 1 ? '' : 's'} not run`);
+      }
+      if (coverage.covered < coverage.total) {
+        reasons.push(`coverage is ${coverage.percent}% (${coverage.covered}/${coverage.total}); a release needs 100%`);
+      }
+      if (selected.notInMode.length) reasons.push(releaseCheckReason(selected.notInMode.length));
+      for (const s of scenarios) if (s.status !== 'passed') reasons.push(`scenario ${s.id} ${s.status}: ${s.reason}`);
+      for (const t of teardown) if (t.status !== 'passed') reasons.push(`teardown ${t.id} ${t.status}: ${t.reason}`);
+      result.gate = { passed: reasons.length === 0, reasons };
+    }
+    result.meta.finishedAt = now().toISOString();
+    return result;
+  };
+  const progress = () => {
+    if (stopped === undefined) input.onProgress?.(build(CHECKPOINT_REASON));
+  };
+
+  // An interruption settles the run at once with what finished; the work it cut off unwinds through the run-wide signal.
+  let settle: (r: RunResult) => void = () => {};
+  const interrupted = new Promise<RunResult>((resolve) => (settle = resolve));
+  const onInterrupt = () => {
+    if (stopped !== undefined) return;
+    const why: unknown = input.interrupt?.reason;
+    stopped = why instanceof Error ? why.message : String(why ?? 'interrupted');
+    input.log(`run interrupted: ${stopped}`);
+    if (!controller.signal.aborted) controller.abort(new Error(stopped));
+    settle(build(stopped));
+  };
+
+  const body = async (): Promise<RunResult> => {
+    progress();
+    for (const step of input.steps) {
+      if (!needed.has(step.id)) continue;
+      const blocked = blocker(step.requires ?? [], results);
+      let outcome: StepOutcome;
+      if (blocked) outcome = blocked;
+      else if (pastWork()) outcome = notRun();
+      else {
+        input.log(`provisioning ${step.id}`);
+        ran.push(step);
+        outcome = stepPlain(
+          await bounded(
+            `step ${step.id}`,
+            () => step.run(ctx),
+            `harness budget of ${workBudget} ran out during this step`,
+          ),
+        );
+        await runCleanups(cleanups, `step ${step.id}`, cleanupTimeoutMs, input.log);
+      }
+      const r = { id: step.id, ...outcome };
+      provisioning.push(r);
+      results.set(step.id, r);
+      progress();
+    }
+
+    const runScenario = async (s: Scenario, next: number): Promise<ScenarioResult> => {
+      let outcome: (ScenarioOutcome & { blockedBy?: string }) | undefined = blocker(s.requires ?? [], results);
+      if (!outcome && pastWork()) outcome = notRun();
+      if (!outcome) {
+        input.log(`scenario ${s.id}`);
+        const own: (() => Promise<unknown>)[] = [];
+        // The scenario's own signal follows the run-wide one and also aborts at its own time limit, which leaves the run-wide signal alone.
+        const ownAbort = new AbortController();
+        const startedAt = Date.now();
+        const limitMs = s.limitMs ?? DEFAULT_SCENARIO_LIMIT_MS;
+        // Each scenario records its own last line, so concurrent neighbours never see each other's.
+        const recorder = lastLineRecorder(input.log, startedAt);
+        const signal = AbortSignal.any([controller.signal, ownAbort.signal]);
+        // The scenario's work ends at whichever comes first: its own time limit or the run-wide work limit.
+        const endsAt = Math.min(startedAt + limitMs, workEndsAt ?? Infinity);
+        outcome = scenarioPlain(
+          await bounded(
+            `scenario ${s.id}`,
+            () => s.run(contextWith(own, () => next, endsAt, signal, recorder.log)),
+            `harness budget of ${workBudget} ran out during this scenario`,
+            {
+              endsAt: startedAt + limitMs,
+              own: ownAbort,
+              limitMs,
+              reason: () =>
+                `time limit of ${minutes(limitMs)} ran out during this scenario; ${recorder.describe()}. ` +
+                `The last line shows where it stopped; if its normal run needs longer, raise its limitMs.`,
+            },
+          ),
+        );
+        await runCleanups(own, `scenario ${s.id}`, cleanupTimeoutMs, input.log);
+      }
+      const r: ScenarioResult = { id: s.id, rules: s.rules, ...outcome };
+      // Recorded as it finishes, also inside a concurrent group, so a checkpoint keeps it.
+      ranResults.set(r.id, r);
+      progress();
+      return r;
+    };
+    for (const [i, group] of groups.entries()) {
+      started = i + 1;
+      // A group of concurrent scenarios starts together.
+      await Promise.all(group.map((s) => runScenario(s, i + 1)));
+    }
+    started = groups.length;
+
+    // Teardown is not stopped by the work limit's abort: it gets a signal of its own and is bounded only by the final limit.
+    // After an interruption no teardown starts: the next round's sandbox reset owns the sandbox state (Proposal R8.19).
+    const tearCleanups: (() => Promise<unknown>)[] = [];
+    const tearCtx = contextWith(tearCleanups, () => started, 'teardown', new AbortController().signal);
+    let cut = false;
+    for (const step of [...ran].reverse()) {
+      if (stopped !== undefined) break;
+      const fn = step.teardown;
+      if (!fn) continue;
+      if (finalAt !== undefined && (cut || Date.now() >= finalAt)) {
+        teardown.push({
+          id: step.id,
+          status: 'failed',
+          reason: `not run: the harness's final limit of ${finalBudget} ran out`,
+        });
+        progress();
+        continue;
+      }
+      input.log(`teardown ${step.id}`);
+      const work = (async () => {
+        const out = plain(await attempt(() => fn.call(step, tearCtx)));
+        await runCleanups(tearCleanups, `teardown ${step.id}`, cleanupTimeoutMs, input.log);
+        return out;
+      })();
+      const got = finalAt === undefined ? { value: await work } : await before(work, finalAt);
+      if (got) teardown.push({ id: step.id, ...got.value });
+      else {
+        cut = true;
+        input.log(`teardown ${step.id} did not finish before the harness's final limit of ${finalBudget}`);
+        input.onLimit?.();
+        teardown.push({
+          id: step.id,
+          status: 'failed',
+          reason: `did not finish before the harness's final limit of ${finalBudget}`,
+        });
+      }
+      progress();
+    }
+    return build();
+  };
+
+  if (input.interrupt?.aborted) onInterrupt();
+  else input.interrupt?.addEventListener('abort', onInterrupt, { once: true });
+  try {
+    return await Promise.race([body(), interrupted]);
+  } finally {
+    input.interrupt?.removeEventListener('abort', onInterrupt);
   }
-  result.meta.finishedAt = now().toISOString();
-  return result;
 }
