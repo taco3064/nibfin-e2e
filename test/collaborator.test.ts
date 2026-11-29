@@ -26,6 +26,7 @@ import {
   unsignedDigest,
 } from '../scenarios/collaborator/parse.ts';
 import type { Job } from '../scenarios/collaborator/parse.ts';
+import { RUNNER_REQUEST_TITLE } from '../src/host/config.ts';
 import { fakeHostContext, step } from './fixtures.ts';
 
 const SHA = 'b'.repeat(40);
@@ -587,4 +588,89 @@ test('a runner add that registers nothing and opened no request reports none for
   equal(status?.status, 'failed');
   match(status?.reason ?? '', /^precondition not reached: R5\.64 not reached: /);
   match(status?.reason ?? '', /request Issue: none; nibfin-runner-request\.yml run: none; registration answer comment: not found/);
+});
+
+/**
+ * A host whose collaborator `runner add` exits with `code` and prints `stdout` and `stderr` but
+ * registers nothing. With `seen`, the command also leaves a closed request Issue #7 and a
+ * completed, successful request run 900 for it, as GitHub would list them.
+ */
+function noRegistrationHost(code: number, stdout: string, stderr: string, seen: boolean) {
+  const { host, events } = retireHost();
+  const base = host.peer();
+  let added = false;
+  const now = new Date().toISOString();
+  const github: GitHub = {
+    ...host.github,
+    async list<T>(path: string, key?: string) {
+      if (seen && added && /\/issues\?state=all&creator=/.test(path))
+        return [
+          {
+            number: 7,
+            title: RUNNER_REQUEST_TITLE,
+            body: null,
+            state: 'closed',
+            state_reason: 'completed',
+            created_at: now,
+            user: { login: 'peer-login' },
+          },
+        ] as T[];
+      if (seen && added && /\/actions\/runs\?event=issues/.test(path))
+        return [
+          {
+            id: 900,
+            event: 'issues',
+            status: 'completed',
+            conclusion: 'success',
+            head_sha: SHA,
+            head_branch: 'main',
+            path: '.github/workflows/nibfin-runner-request.yml@refs/heads/main',
+            created_at: now,
+          },
+        ] as T[];
+      return host.github.list<T>(path, key);
+    },
+  };
+  const peer: PeerHandle = {
+    ...base,
+    github,
+    async ghNibfin(args) {
+      if (args[0] === 'runner' && args[1] === 'add') {
+        events.push(`peer gh nibfin ${args.join(' ')}`);
+        added = true;
+        return { code, stdout, stderr };
+      }
+      return base.ghNibfin(args);
+    },
+  };
+  return { host: { ...host, github, peer: () => peer }, events };
+}
+
+test("a zero exit that registered nothing names the shared public registration and quotes both of runner add's streams in status, hook and remove (R1.14)", async () => {
+  const { host, events } = noRegistrationHost(0, 'waiting for the answer\ndone', 'warning: answer not decrypted', true);
+  const r = await runCollaborator(['R5.64', 'R6.7', 'R5.63'], host, SHARED);
+  deepEqual(r.scenarios.map((s) => s.id).sort(), [...SHARED].sort());
+  equal(events.filter((e) => e.startsWith('peer gh nibfin runner add')).length, 1);
+  for (const s of r.scenarios) {
+    equal(s.status, 'failed', s.reason);
+    equal(s.reason.startsWith(`precondition not reached: ${OWN[s.id]} not reached: `), true, s.reason);
+    match(
+      s.reason,
+      /the shared public registration made for collaborator-register ran runner add, which registered no Runner with the collaborator's label nibfin-42/,
+    );
+    match(s.reason, /runner add exited 0: waiting for the answer\ndone \(stdout\); warning: answer not decrypted \(stderr\)/);
+    match(s.reason, /after: owner-1 \(online\); request Issue: #7 closed\/completed/);
+    match(s.reason, /nibfin-runner-request\.yml run: 900 success; registration answer comment: not found$/);
+  }
+});
+
+test('a nonzero exit that registered nothing gives its stderr and shows no request Issue or run', async () => {
+  const { host } = noRegistrationHost(1, '', 'request_failed: could not open the request Issue', false);
+  const r = await runCollaborator(['R5.64', 'R6.7', 'R5.63'], host, SHARED);
+  for (const s of r.scenarios) {
+    equal(s.status, 'failed', s.reason);
+    equal(s.reason.startsWith(`precondition not reached: ${OWN[s.id]} not reached: `), true, s.reason);
+    match(s.reason, /runner add exited 1: no output \(stdout\); request_failed: could not open the request Issue \(stderr\)/);
+    match(s.reason, /request Issue: none; nibfin-runner-request\.yml run: none; registration answer comment: not found/);
+  }
 });
