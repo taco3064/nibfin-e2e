@@ -1,7 +1,16 @@
-import { commitOnMain, createTree, mainHead, rulesets } from '../../src/host/sandbox.ts';
+import {
+  FORCE_AFTER_MS,
+  cancelRun,
+  commitOnMain,
+  createTree,
+  mainHead,
+  rulesets,
+  unfinishedRuns,
+} from '../../src/host/sandbox.ts';
 import type { TreeEntry } from '../../src/host/sandbox.ts';
 import { excerpt, redact } from './checks.ts';
-import { runningJobContainers, watchJobContainers } from './containers.ts';
+import { inspect, runningJobContainers, watchJobContainers } from './containers.ts';
+import type { Projection } from './containers.ts';
 import { baselineOf } from './kit.ts';
 import type { Kit } from './kit.ts';
 import { requireProvider } from './runner-env.ts';
@@ -74,15 +83,120 @@ async function closeOpenIssues(kit: Kit, repo: string): Promise<number[]> {
   return open.map((i) => i.number);
 }
 
-/** Waits, on a `podman events` stream opened before the list, for every running Job container of the repository to end. */
-async function waitForContainers(kit: Kit, repo: string): Promise<void> {
+/** What the timeout message says of one Job container still running at the quiesce deadline. */
+export interface RemainingContainer {
+  id: string;
+  /** The inspect projection; undefined when the container was already gone at inspect time. */
+  projection: Projection | undefined;
+  /** The workflow run's name and status as GitHub reports them, or why they could not be read. */
+  run: { name: string; status: string } | { error: string };
+}
+
+const pad = (n: number) => String(n).padStart(2, '0');
+
+/** A duration as `<h> h <m> min <s> s`, leaving out leading zero units. */
+function duration(ms: number): string {
+  const total = Math.max(0, Math.round(ms / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const sec = total % 60;
+  if (h) return `${h} h ${pad(m)} min ${pad(sec)} s`;
+  if (m) return `${m} min ${pad(sec)} s`;
+  return `${sec} s`;
+}
+
+/** One container's part of the quiesce timeout: id, Issue, run, the run's name and status, and running time. */
+export function describeRemaining(c: RemainingContainer, nowMs: number): string {
+  const id = c.id.slice(0, 12);
+  const p = c.projection;
+  if (!p) return `${id}: already gone when inspected`;
+  const issue = p.issue ? `Issue #${p.issue}` : 'Issue unread';
+  const run = p.runId && p.runRepo ? `run ${p.runId} of ${p.runRepo}` : 'run unread';
+  const stage = 'error' in c.run ? `run name and status unread: ${c.run.error}` : `"${c.run.name}" (${c.run.status})`;
+  const started = p.startedAt ? Date.parse(p.startedAt) : Number.NaN;
+  const running = Number.isFinite(started) ? `running ${duration(nowMs - started)}` : 'running time unread';
+  return `${id}: ${issue}, ${run}, ${stage}, ${running}`;
+}
+
+/** The full quiesce timeout message; the prefix is the one the quiesce wait always used. */
+export function quiesceTimeout(
+  repo: string,
+  deadlineMs: number,
+  remaining: RemainingContainer[],
+  cancelled: number[],
+  forced: number[],
+  nowMs: number,
+): string {
+  const ids = (list: number[]) => (list.length ? list.join(', ') : 'none');
+  return [
+    `timed out after ${Math.round(deadlineMs / 1000)} s waiting for the earlier Job containers of ${repo} to end (${remaining.length} container(s)): ${remaining.map((c) => describeRemaining(c, nowMs)).join('; ')}`,
+    `cancel requested for runs ${ids(cancelled)}`,
+    `force-cancel for ${ids(forced)}`,
+  ].join('; ');
+}
+
+/** Reads the name and status of the workflow run a container names; ids that cannot form an API path are not read. */
+async function readRun(kit: Kit, p: Projection | undefined): Promise<RemainingContainer['run']> {
+  if (!p?.runId || !p.runRepo) return { error: 'the container names no run' };
+  if (!/^\d+$/.test(p.runId) || !/^[\w.-]+\/[\w.-]+$/.test(p.runRepo))
+    return { error: 'the container names no valid run id and repository' };
+  try {
+    const { data } = await kit.github.rest<{ name?: unknown; status?: unknown }>(
+      'GET',
+      `/repos/${p.runRepo}/actions/runs/${p.runId}`,
+    );
+    return { name: String(data?.name ?? ''), status: String(data?.status ?? '') };
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/**
+ * Ends the work the closed Issues left behind, then waits for it. Closing an Issue does not stop
+ * a stage that is already running (Proposal R4.12, R4.13), so first every unfinished workflow run
+ * of the repository gets a cancel (a 409, the run already finished, is accepted), whether or not a
+ * Job container runs. Then, on a `podman events` stream opened before the list, it waits up to
+ * `deadlineMs` for every running Job container of the repository to end; once `forceAfterMs` has
+ * passed with containers left, the runs that ignored the plain cancel get one force-cancel. At
+ * the deadline it fails naming each remaining container's Issue, run, run name and status (the
+ * stage), and running time, and the runs it cancelled.
+ */
+export async function quiesceContainers(
+  kit: Kit,
+  repo: string,
+  deadlineMs: number = DEADLINE.quiesce,
+  forceAfterMs: number = FORCE_AFTER_MS,
+): Promise<void> {
+  const cancelled: number[] = [];
+  const forced: number[] = [];
+  for (const run of await unfinishedRuns(kit.github, repo)) {
+    await cancelRun(kit, repo, run, false);
+    cancelled.push(run.id);
+  }
+  const what = `the earlier Job containers of ${repo} to end`;
   const watch = watchJobContainers(kit, repo);
   try {
     const running = await runningJobContainers(kit.exec, repo);
-    if (running.length) {
-      kit.log(`${repo}: waiting for ${running.length} Job container(s) to end`);
-      await watch.diedAll(running, DEADLINE.quiesce, `the earlier Job containers of ${repo} to end`);
+    if (!running.length) return;
+    kit.log(`${repo}: waiting for ${running.length} Job container(s) to end`);
+    const first = Math.min(forceAfterMs, deadlineMs);
+    let left = await watch.diedBy(running, first, what);
+    if (left.length && deadlineMs > first) {
+      // Force-cancel once, only runs that ignored a plain cancel (GitHub reserves it for those).
+      for (const run of await unfinishedRuns(kit.github, repo)) {
+        if (!cancelled.includes(run.id)) continue;
+        await cancelRun(kit, repo, run, true);
+        forced.push(run.id);
+      }
+      left = await watch.diedBy(left, deadlineMs - first, what);
     }
+    if (!left.length) return;
+    const remaining: RemainingContainer[] = [];
+    for (const id of left) {
+      const projection = await inspect(kit.exec, id);
+      remaining.push({ id, projection, run: await readRun(kit, projection) });
+    }
+    throw new Error(redact(quiesceTimeout(repo, deadlineMs, remaining, cancelled, forced, kit.now()), kit.secrets()));
   } finally {
     watch.stop();
   }
@@ -164,7 +278,8 @@ export async function writeFixtureContent(
 
 /**
  * Puts the sandbox into a state that depends only on the arguments, in four phases that
- * each must succeed before the next: quiesce (no open Issue, no running Job container,
+ * each must succeed before the next: quiesce (no open Issue, the repository's unfinished workflow runs
+ * cancelled, no running Job container,
  * then a wait of up to DEADLINE.quiesce for every Runner the `nibfin` step added to be online and idle,
  * and every Runner's `.env` on the expected provider), clear settings (library variables and `e2e-` rulesets),
  * content (main = baseline + `files`), then the fixture ruleset. Every fixture runs it first.
@@ -181,7 +296,7 @@ export async function prepareFixture(kit: Kit, repo: string, state: FixtureState
   }
   // 1. Quiesce. The Runners register only on the execution sandbox, whatever `repo` is.
   await closeOpenIssues(kit, repo);
-  await waitForContainers(kit, repo);
+  await quiesceContainers(kit, repo);
   // A failure here names an earlier scenario's recorded loss of an Owner Runner, or a failed
   // restore, as run state (see `withRunnerHistory`).
   await withRunnerHistory(kit.github, async () => {

@@ -1,6 +1,15 @@
 import { deepEqual, equal, match, ok, rejects } from 'node:assert/strict';
 import { test } from 'node:test';
-import { approvalRuleset, clearLibraryVariables, prepareFixture } from '../../scenarios/lib/fixture.ts';
+import {
+  approvalRuleset,
+  clearLibraryVariables,
+  describeRemaining,
+  prepareFixture,
+  quiesceContainers,
+  quiesceTimeout,
+} from '../../scenarios/lib/fixture.ts';
+import { project } from '../../scenarios/lib/containers.ts';
+import type { Projection } from '../../scenarios/lib/containers.ts';
 import type { FixtureState } from '../../scenarios/lib/fixture.ts';
 import {
   localRunners,
@@ -495,4 +504,169 @@ test('prepareFixture after a recorded loss names the earlier scenario and step w
     /^Error: run state: an earlier scenario changed the Owner's Runners and no successful restore was recorded after it, so this scenario's checks were not reached: claude-1 after the public runner add in collaborator-register: .*this scenario's precondition: o\/exec: expected exactly 2 runner registrations ending in -claude-1, -claude-2/,
   );
   deepEqual(h.fake.writes, []);
+});
+
+/** An inspect document for a Job container, with only the fields the projection reads. */
+const inspectDoc = (o: { issue?: string; runId?: string; runRepo?: string; startedAt?: string }) =>
+  JSON.stringify([
+    {
+      ImageName: 'ghcr.io/taco3064/nibfin@sha256:abc',
+      Config: {
+        Env: [
+          'NIBFIN_GITHUB_TOKEN=sandbox-token-value',
+          ...(o.runId ? [`NIBFIN_RUN_ID=${o.runId}`] : []),
+          ...(o.runRepo ? [`NIBFIN_RUN_REPO=${o.runRepo}`] : []),
+        ],
+        Labels: {
+          'io.github.taco3064.nibfin.repo': EXEC,
+          ...(o.issue ? { 'io.github.taco3064.nibfin.issue': o.issue } : {}),
+        },
+      },
+      State: o.startedAt ? { StartedAt: o.startedAt } : {},
+    },
+  ]);
+
+const tick = async (h: ReturnType<typeof setup>) => {
+  for (let i = 0; i < 50 && !h.calls.some((c) => c.argv[1] === 'ps'); i++) await new Promise((r) => setImmediate(r));
+};
+
+test('the quiesce cancels the unfinished runs before it lists and waits for Job containers, accepting a 409', async () => {
+  let writesAtPs: string[] | undefined;
+  const h = setup({
+    respond: (argv) => {
+      if (argv[1] !== 'ps') return undefined;
+      writesAtPs = [...h.fake.writes];
+      return { stdout: 'abc123\n' };
+    },
+  });
+  h.repo(EXEC).issues.push({ number: 4, node_id: 'I4', state: 'open' });
+  h.repo(EXEC).runs.push(
+    { id: 11, name: 'Nibfin · o/exec#4 · route', status: 'queued' },
+    { id: 12, name: 'Nibfin · o/exec#4 · shape', status: 'in_progress' },
+    { id: 13, name: 'CI', status: 'completed' },
+  );
+  // Run 12 finishes while run 11's cancel is sent, so its own cancel answers 409.
+  h.fake.onCancel = (repo, id) => {
+    if (id === 11) (repo.runs.find((r) => r.id === 12) as { status: string }).status = 'completed';
+  };
+  const done = prepareFixture(h.kit, EXEC, { files: [] });
+  await tick(h);
+  h.events.emit(JSON.stringify({ Status: 'died', ID: 'abc123', Type: 'container' }));
+  await done;
+  const cancels = [
+    `POST /repos/${EXEC}/actions/runs/11/cancel`,
+    `POST /repos/${EXEC}/actions/runs/12/cancel`,
+  ];
+  deepEqual(
+    writesAtPs?.filter((w) => w.includes('/actions/runs/')),
+    cancels,
+  );
+  ok((writesAtPs ?? []).indexOf(`PATCH /repos/${EXEC}/issues/4`) < (writesAtPs ?? []).indexOf(cancels[0] as string));
+  ok(!h.fake.writes.some((w) => w.includes('/runs/13/') || w.includes('force-cancel')));
+  ok(h.logs.includes(`${EXEC}: cancel requested for workflow run 11 (Nibfin · o/exec#4 · route, queued)`), h.logs.join('\n'));
+  ok(
+    h.logs.some((l) =>
+      l.startsWith(`${EXEC}: cancel requested for workflow run 12 (Nibfin · o/exec#4 · shape, in_progress); GitHub answered 409: `),
+    ),
+    h.logs.join('\n'),
+  );
+});
+
+test('the quiesce sends no cancel when the repository has no unfinished run', async () => {
+  const h = setup();
+  h.repo(EXEC).runs.push({ id: 13, name: 'CI', status: 'completed' });
+  await prepareFixture(h.kit, EXEC, { files: [] });
+  ok(!h.fake.writes.some((w) => w.includes('/actions/runs/')), h.fake.writes.join('\n'));
+});
+
+test('a cancel GitHub answers with a status other than 409 fails the quiesce with GitHub\'s error', async () => {
+  const h = setup();
+  h.repo(EXEC).runs.push({ id: 11, name: 'a', status: 'queued' }, { id: 12, name: 'b', status: 'in_progress' });
+  // Run 12 disappears while run 11's cancel is sent, so its own cancel answers 404.
+  h.fake.onCancel = (repo, id) => {
+    if (id === 11) repo.runs = repo.runs.filter((r) => r.id !== 12);
+  };
+  await rejects(quiesceContainers(h.kit, EXEC, 50, 10), /POST \/repos\/o\/exec\/actions\/runs\/12\/cancel returned 404: Not Found/);
+  equal(h.calls.some((c) => c.argv[1] === 'ps'), false);
+});
+
+test('containers that end before the force interval get no force-cancel', async () => {
+  const h = setup({ respond: (argv) => (argv[1] === 'ps' ? { stdout: 'abc123\n' } : undefined) });
+  h.repo(EXEC).runs.push({ id: 11, name: 'Nibfin · o/exec#4 · shape', status: 'in_progress' });
+  const done = quiesceContainers(h.kit, EXEC, 5_000, 2_000);
+  await tick(h);
+  h.events.emit(JSON.stringify({ Status: 'died', ID: 'abc123', Type: 'container' }));
+  await done;
+  deepEqual(h.fake.writes, [`POST /repos/${EXEC}/actions/runs/11/cancel`]);
+});
+
+test('at the deadline the quiesce force-cancels once the runs that ignored the cancel and names each remaining container', async () => {
+  const started = Date.parse('2026-11-29T10:00:00.000000000Z');
+  const h = setup({
+    respond: (argv) => {
+      if (argv[1] === 'ps') return { stdout: 'abc123abc123abc123\ndef456\nfff789\nccc000\n' };
+      if (argv[1] !== 'container') return undefined;
+      const id = argv.at(-1);
+      if (id === 'abc123abc123abc123')
+        return {
+          stdout: inspectDoc({ issue: '7', runId: '11', runRepo: EXEC, startedAt: '2026-11-29T10:00:00.123456789Z' }),
+        };
+      if (id === 'fff789') return { stdout: inspectDoc({ runId: '99', runRepo: EXEC }) };
+      if (id === 'ccc000') return { stdout: inspectDoc({ issue: '8', runId: '11; rm', runRepo: EXEC }) };
+      return { code: 125, stderr: 'no such container' };
+    },
+  });
+  h.repo(EXEC).runs.push(
+    { id: 11, name: 'Nibfin · o/exec#7 · shape sandbox-token-value', status: 'in_progress' },
+    { id: 12, name: 'Nibfin · o/exec#7 · route', status: 'queued' },
+  );
+  // Run 12 obeys the plain cancel; run 11 ignores it.
+  h.fake.onCancel = (repo, id, force) => {
+    if (id === 12 && !force) (repo.runs.find((r) => r.id === 12) as { status: string }).status = 'completed';
+  };
+  const kit = { ...h.kit, now: () => started + (17 * 60 + 3) * 1000 };
+  const err = await quiesceContainers(kit, EXEC, 60, 20).catch((e: Error) => e.message);
+  deepEqual(
+    h.fake.writes.filter((w) => w.includes('/actions/runs/')),
+    [
+      `POST /repos/${EXEC}/actions/runs/12/cancel`,
+      `POST /repos/${EXEC}/actions/runs/11/cancel`,
+      `POST /repos/${EXEC}/actions/runs/11/force-cancel`,
+    ],
+  );
+  ok(h.logs.includes(`${EXEC}: force-cancel requested for workflow run 11 (Nibfin · o/exec#7 · shape sandbox-token-value, in_progress)`));
+  const msg = String(err);
+  ok(msg.startsWith(`timed out after 0 s waiting for the earlier Job containers of ${EXEC} to end (4 container(s)): `), msg);
+  ok(
+    msg.includes(`abc123abc123: Issue #7, run 11 of ${EXEC}, "Nibfin · o/exec#7 · shape [secret value removed by nibfin-e2e]" (in_progress), running 17 min 03 s`),
+    msg,
+  );
+  ok(msg.includes('def456: already gone when inspected'), msg);
+  match(msg, new RegExp(`fff789: Issue unread, run 99 of ${EXEC}, run name and status unread: .*404.*, running time unread`));
+  ok(msg.includes('ccc000: Issue #8, run 11; rm of o/exec, run name and status unread: the container names no valid run id and repository'), msg);
+  ok(msg.endsWith('; cancel requested for runs 12, 11; force-cancel for 11'), msg);
+  equal(msg.includes('sandbox-token-value'), false);
+  equal(h.events.open, 0);
+});
+
+test('describeRemaining marks every field it cannot read as unread', () => {
+  equal(
+    describeRemaining({ id: '0123456789abcdef', projection: project([{}]), run: { error: 'the container names no run' } }, 0),
+    '0123456789ab: Issue unread, run unread, run name and status unread: the container names no run, running time unread',
+  );
+  equal(
+    describeRemaining(
+      {
+        id: 'abc',
+        projection: { ...(project([{}]) as Projection), issue: '3', runId: '5', runRepo: 'o/r', startedAt: '1970-01-01T00:00:00Z' },
+        run: { name: 'Nibfin · o/r#3 · deliver', status: 'in_progress' },
+      },
+      2 * 3600_000 + 5_000,
+    ),
+    'abc: Issue #3, run 5 of o/r, "Nibfin · o/r#3 · deliver" (in_progress), running 2 h 00 min 05 s',
+  );
+  equal(
+    quiesceTimeout('o/r', 900_000, [], [], [], 0),
+    'timed out after 900 s waiting for the earlier Job containers of o/r to end (0 container(s)): ; cancel requested for runs none; force-cancel for none',
+  );
 });
