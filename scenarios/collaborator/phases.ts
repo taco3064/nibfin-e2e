@@ -118,7 +118,11 @@ export interface PrivateResult {
   mainSha: string;
   /** The dedicated deploy key on the host, read after `runner add` and before `runner remove`. */
   keyOnHost: KeyOnHost;
-  probe: ProbeResult;
+  /**
+   * The hook probe on main; undefined when the private runner add registered no Runner with the
+   * collaborator's label, since no Job could start on it and the probe would only wait out its deadline.
+   */
+  probe: ProbeResult | undefined;
   /** What a refused probe is judged against, read before `runner remove` clears the hook. */
   compared?: Compared;
   remove: ExecResult;
@@ -566,7 +570,11 @@ async function compare(
   return { pinned, latest, peer: images };
 }
 
-/** Registration, a hook probe and removal while the execution sandbox is private, once per run. */
+/**
+ * Registration, a hook probe and removal while the execution sandbox is private, once per run.
+ * The probe is skipped when the registration added no Runner with the collaborator's label;
+ * removal, its reads and the clean-up still run.
+ */
 export function privatePhase(ctx: RunContext, fetchFn: typeof fetch = fetch): Promise<PrivateResult> {
   const m = memo(ctx);
   return (m.private ??= (async () => {
@@ -590,9 +598,16 @@ export function privatePhase(ctx: RunContext, fetchFn: typeof fetch = fetch): Pr
         const { data } = await gh.rest<{ visibility?: string }>('GET', `/repos/${repo}`);
         const mainSha = (await prober.main()).sha;
         const key = await keyOnHost(ctx, reg.deployKeyDir);
-        const probe = await prober.probe('main');
-        const compared =
-          probe.classified.kind === 'refused' ? await compare(ctx, prober.read, mainSha, reg, fetchFn) : undefined;
+        let probe: ProbeResult | undefined;
+        let compared: Compared | undefined;
+        if (reg.added.length) {
+          probe = await prober.probe('main');
+          if (probe.classified.kind === 'refused') compared = await compare(ctx, prober.read, mainSha, reg, fetchFn);
+        } else {
+          ctx.log(
+            `the private runner add registered no Runner with nibfin-${peer.id}, so the hook probe on main is skipped`,
+          );
+        }
         // Read right before the command, so an Owner id gone after it points at runner remove.
         const beforeRemove = await registrations(gh, repo);
         const remove = await peer.ghNibfin(['runner', 'remove', 'claude', '--yes']);

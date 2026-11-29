@@ -1054,3 +1054,114 @@ test('a healthy collaborator run records no Owner change and only the restore th
     { kind: 'restored', text: "the Owner's slots were restored after collaborator-register (nothing was missing)" },
   ]);
 });
+
+/**
+ * `retireHost` with what the private phase reads: the execution sandbox reads back private, main
+ * is at SHA, and a probe on main dispatches run 123 whose Job ran on the collaborator's Runner
+ * peer-1 and was accepted for o/exec@SHA. Every probe dispatch and Job read is recorded.
+ */
+function privateHost(options: Parameters<typeof retireHost>[0] = {}) {
+  const { host, events, runners } = retireHost(options);
+  const base = host.github;
+  const github: GitHub = {
+    ...base,
+    async rest<T>(method: string, path: string, body?: unknown, allow?: number[]) {
+      if (method === 'GET' && path === '/repos/o/exec')
+        return (events.push(`${method} ${path}`), { status: 200, data: { visibility: 'private' } as T });
+      if (method === 'GET' && path === '/repos/o/exec/branches/main')
+        return (
+          events.push(`${method} ${path}`),
+          { status: 200, data: { commit: { sha: SHA, commit: { tree: { sha: 't'.repeat(40) } } } } as T }
+        );
+      if (method === 'POST' && path === '/repos/o/exec/issues')
+        return (events.push(`${method} ${path}`), { status: 201, data: { number: 5 } as T });
+      if (method === 'POST' && path.endsWith('/dispatches'))
+        return (events.push(`${method} ${path}`), { status: 200, data: { workflow_run_id: 123 } as T });
+      if (method === 'GET' && path === '/repos/o/exec/actions/runs/123')
+        return (events.push(`${method} ${path}`), { status: 200, data: { status: 'completed' } as T });
+      return base.rest<T>(method, path, body, allow);
+    },
+    async list<T>(path: string, key?: string) {
+      if (path.startsWith('/repos/o/exec/actions/runs/123/jobs')) {
+        events.push(`list ${path}`);
+        return [job({ id: 55, run_id: 123, labels: ['self-hosted', 'nibfin-42'], runner_name: 'peer-1' })] as T[];
+      }
+      return base.list<T>(path, key);
+    },
+    async download(path: string) {
+      events.push(`download ${path}`);
+      return { status: 200, text: ACCEPTED };
+    },
+  };
+  const peer: PeerHandle = { ...host.peer(), github };
+  return { host: { ...host, github, peer: () => peer }, events, runners };
+}
+
+const PRIVATE_NOT_REACHED =
+  "precondition not reached: R6.8, R5.63 (the collaborator's registration stays on GitHub after runner remove) not reached: collaborator-private's private runner add registered no Runner with the collaborator's label nibfin-42, so the hook probe on main was skipped";
+
+test('a private runner add that registers nothing skips the hook probe and still removes, reads and cleans up', async () => {
+  const { host, events } = privateHost({ registers: false, request: true });
+  const r = await runCollaborator(['R6.8'], host, ['collaborator-private']);
+  deepEqual(
+    r.scenarios.map((s) => s.id),
+    ['collaborator-private'],
+  );
+  // No probe: no target Issue, no dispatch, no run or Job read.
+  for (const e of events)
+    equal(/\/issues$|dispatches|actions\/runs\/123|\/jobs|download/.test(e), false, events.join('\n'));
+  const add = events.indexOf('peer gh nibfin runner add claude --count 1 --yes');
+  const main = events.indexOf('GET /repos/o/exec/branches/main');
+  const remove = events.indexOf('peer gh nibfin runner remove claude --yes');
+  equal(add >= 0 && add < main && main < remove, true, events.join('\n'));
+  // The R5.63 reads after the remove ran: its exit failure is in the reason.
+  match(r.scenarios[0]?.reason ?? '', /R5\.63: runner remove exited 1: no_runners/);
+});
+
+test('a private runner add that registers nothing names the missing registration after the failures of the checks that ran (R1.14)', async () => {
+  const { host } = privateHost({ registers: false, request: true });
+  const r = await runCollaborator(['R6.8'], host, ['collaborator-private']);
+  const s = r.scenarios[0];
+  equal(s?.status, 'failed');
+  const reason = s?.reason ?? '';
+  // Ordinary failures of the checks that ran come first, then the precondition.
+  match(reason, /^R5\.58: /);
+  const at = reason.indexOf(PRIVATE_NOT_REACHED);
+  equal(at > 0, true, reason);
+  const before = reason.slice(0, at);
+  match(before, /R5\.61: no deploy key nibfin-runner-peer-login on the execution sandbox/);
+  match(before, /R5\.60: no new registration with the collaborator's label/);
+  match(before, /R5\.63: runner remove exited 1: no_runners/);
+  match(before, /R5\.63: deploy key nibfin-runner-peer-login is gone from GitHub after runner remove/);
+  equal(/R6\.8: |R5\.63: registration /.test(reason), false, reason);
+  const after = reason.slice(at);
+  equal(/collaborator-register/.test(after), false, after);
+  match(after, /runner add exited 0: Requested a Runner registration\nwaiting for the answer \(stdout\); no output \(stderr\)/);
+  match(after, /registrations before: host-1-claude-1 \(online\); after: host-1-claude-1 \(online\)/);
+  match(after, /request Issue: #7 open\/none; nibfin-runner-request\.yml run: 9001 failure; registration answer comment: not found/);
+  match(after, /; take-overs and collisions: none$/);
+
+  // A take-over the private runner add recorded is named in place of none.
+  const taken = privateHost({ add: 'c' });
+  const t = await runCollaborator(['R6.8'], taken.host, ['collaborator-private']);
+  const text = t.scenarios[0]?.reason ?? '';
+  const from = text.indexOf(PRIVATE_NOT_REACHED);
+  equal(from > 0, true, text);
+  match(
+    text.slice(from),
+    /take-overs and collisions: the collaborator's runner add took over the Owner registration host-1-claude-1 \(id 1\): status online -> online, labels nibfin,nibfin-7 -> nibfin-42/,
+  );
+});
+
+test('a private runner add that registered the Runner probes main and judges R6.8 as before', async () => {
+  const { host, events } = privateHost();
+  const r = await runCollaborator(['R6.8'], host, ['collaborator-private']);
+  const reason = r.scenarios[0]?.reason ?? '';
+  const dispatch = events.indexOf('POST /repos/o/exec/actions/workflows/nibfin-shared-runner.yml/dispatches');
+  const remove = events.indexOf('peer gh nibfin runner remove claude --yes');
+  equal(dispatch >= 0 && dispatch < remove, true, events.join('\n'));
+  equal(events.includes('download /repos/o/exec/actions/jobs/55/logs'), true, events.join('\n'));
+  equal(reason.includes('precondition not reached'), false, reason);
+  // The probe was accepted for main, so no R6.8 problem; the registration stays after remove.
+  equal(/R6\.8: |R5\.63: registration /.test(reason), false, reason);
+});
