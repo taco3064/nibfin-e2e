@@ -13,6 +13,7 @@ import type { Comment } from '../lib/analysis.ts';
 import {
   autoProblem,
   buttonNamesFromAriaSnapshot,
+  buttonsFromAriaSnapshot,
   fieldsFromAriaSnapshot,
   missingButtonMessage,
   notInNibfinMarker,
@@ -25,7 +26,7 @@ import {
   shownState,
   updateMarkerState,
 } from './checks.ts';
-import type { ContainerStart, FormField, LabelEvent, Reply, ResolutionState, RunnerRow, SessionUrl } from './checks.ts';
+import type { ContainerStart, FormField, IssueRead, LabelEvent, Reply, ResolutionState, RunnerRow, SessionUrl } from './checks.ts';
 import { sleep, until } from './github.ts';
 import { inPage, visibleText, visibleTexts } from './visible-text.ts';
 import type { ReadElement } from './visible-text.ts';
@@ -476,6 +477,52 @@ export function registerIssueEngine(): Promise<void> {
  */
 export function issueElement(scope: Page | Locator, title: string): Locator {
   return scope.locator(`nibfin_issue=${JSON.stringify(title)}`);
+}
+
+/** A pause or resume control's accessible name (Proposal R9.19). */
+export const PAUSE_RESUME = /^(pause|resume)\b/i;
+
+/** What `readRepoIssues` saw of a repository's open Issues in the repo view. */
+export interface RepoIssuesRead {
+  /** The expected Issues whose own element is drawn, each with that element. */
+  drawn: { title: string; el: Locator }[];
+  /** The pause/resume controls inside the drawn Issues' elements; may match several. */
+  toggles: Locator;
+  /** The buttons of the first drawn elements, read only when no control was found. */
+  reads: IssueRead[];
+  /** How many drawn elements were not read for their buttons. */
+  unread: number;
+}
+
+/**
+ * Waits up to `drawMs` for any of the Issues titled `titles` to be drawn as its own element,
+ * then up to `toggleMs` for a pause or resume control inside those elements (a control may draw
+ * after its card). Every wait targets the first match, because Playwright's waits are strict and
+ * would otherwise fail as soon as two elements matched. When no control is found, the buttons of
+ * at most `maxRead` drawn elements are read, with their disabled state, so the caller can name
+ * them. Never throws, so the caller always reaches its own named failure.
+ */
+export async function readRepoIssues(
+  page: Page,
+  titles: string[],
+  opts: { drawMs: number; toggleMs: number; maxRead: number },
+): Promise<RepoIssuesRead> {
+  const each = titles.map((t) => issueElement(page, t));
+  const union = each.reduce((a, b) => a.or(b));
+  const toggles = union.getByRole('button', { name: PAUSE_RESUME });
+  const drawn: RepoIssuesRead['drawn'] = [];
+  if (!(await reaches(union.first(), 'attached', opts.drawMs))) return { drawn, toggles, reads: [], unread: 0 };
+  const found = await reaches(toggles.first(), 'attached', opts.toggleMs);
+  for (const [i, el] of each.entries())
+    if (((await bounded(el.count(), SHOWN_READ_MS)) ?? 0) > 0) drawn.push({ title: titles[i] as string, el: el.first() });
+  if (found) return { drawn, toggles, reads: [], unread: 0 };
+  const reads: IssueRead[] = [];
+  for (const d of drawn.slice(0, opts.maxRead))
+    reads.push({
+      title: d.title,
+      buttons: await d.el.ariaSnapshot({ timeout: SHOWN_READ_MS }).then(buttonsFromAriaSnapshot, () => undefined),
+    });
+  return { drawn, toggles, reads, unread: drawn.length - reads.length };
 }
 
 /** The stage the track marks current: aria-current, or "stage: X" text. */

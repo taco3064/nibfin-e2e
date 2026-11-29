@@ -780,10 +780,26 @@ export function fieldsFromAriaSnapshot(snapshot: string): FormField[] {
  * Trailing `[attr]` parts are ignored; a button line without a name reads `(unnamed)`.
  */
 export function buttonNamesFromAriaSnapshot(snapshot: string): string[] {
-  const out: string[] = [];
+  return buttonsFromAriaSnapshot(snapshot).map((b) => b.name);
+}
+
+/** A button read from an aria snapshot: its accessible name and whether the snapshot marks it disabled. */
+export interface SnapshotButton {
+  name: string;
+  disabled: boolean;
+}
+
+/**
+ * The `button` lines in a `Locator.ariaSnapshot()`, in order, each with its accessible name
+ * (`(unnamed)` when it has none) and whether its trailing `[attr]` parts include `disabled`.
+ */
+export function buttonsFromAriaSnapshot(snapshot: string): SnapshotButton[] {
+  const out: SnapshotButton[] = [];
   for (const line of snapshot.split('\n')) {
-    const m = /^\s*-\s+([a-z]+)(?:\s+"([^"]*)")?/.exec(line);
-    if (m?.[1] === 'button') out.push(m[2] ?? '(unnamed)');
+    const m = /^\s*-\s+([a-z]+)(?:\s+"([^"]*)")?((?:\s*\[[^\]]*\])*)/.exec(line);
+    if (m?.[1] !== 'button') continue;
+    const attrs = [...(m[3] ?? '').matchAll(/\[([^\]=]*)/g)].map((a) => (a[1] ?? '').trim());
+    out.push({ name: m[2] ?? '(unnamed)', disabled: attrs.includes('disabled') });
   }
   return out;
 }
@@ -870,6 +886,87 @@ function quotedNames(names: string[]): string {
     .join(', ');
   const more = names.length > SHOWN_MAX ? ` … and ${names.length - SHOWN_MAX} more` : '';
   return `${listed}${more}`;
+}
+
+// ---- Pause/resume below triage (Proposal R9.19, R9.20) --------------------------
+
+/** Page wording for a view that is still loading or that reports an error. */
+const STATUS_WORDING =
+  /\b(no data yet|loading|refreshing|error|failed|cannot|could not|unable|not found)\b/gi;
+const SNIPPET_MAX = 80;
+
+/**
+ * Up to `max` short excerpts (whitespace collapsed, about 80 characters each) of `text` around
+ * wording for loading or an error, in page order, without overlapping repeats.
+ */
+export function statusSnippets(text: string, max = 3): string[] {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  const out: string[] = [];
+  let covered = -1;
+  for (const m of flat.matchAll(STATUS_WORDING)) {
+    if (out.length >= max) break;
+    const at = m.index ?? 0;
+    if (at < covered) continue;
+    const start = Math.max(0, at - 20);
+    const end = Math.min(flat.length, start + SNIPPET_MAX);
+    out.push(flat.slice(start, end).trim());
+    covered = end;
+  }
+  return out;
+}
+
+/** What the below-triage check expected: the repository and its open Issues' titles. */
+export interface ExpectedIssues {
+  repo: string;
+  titles: string[];
+}
+
+/**
+ * The R9.20 failure when none of the repository's open Issues was drawn in the repo view:
+ * the titles expected, the wait, the repository the view shows as open and its
+ * not-using-Nibfin marker, and any loading or error excerpts from the page.
+ */
+export function issuesNotDrawnMessage(
+  expected: ExpectedIssues,
+  waitMs: number,
+  view: RepoViewState,
+  status: string[] | undefined,
+): string {
+  const text =
+    status === undefined
+      ? 'the page text could not be read'
+      : status.length
+        ? `loading or error text: ${status.map((t) => JSON.stringify(t)).join(', ')}`
+        : 'no loading or error text';
+  return `R9.20: expected the repo view of ${expected.repo} to draw its open Issues (${quotedNames(expected.titles)}) with pause or resume controls; observed none drawn within ${waitMs / 1000} s; ${repoViewState(view)}; ${text}`;
+}
+
+/** One drawn Issue element read for its buttons; `buttons` is undefined when they could not be read. */
+export interface IssueRead {
+  title: string;
+  buttons: SnapshotButton[] | undefined;
+}
+
+/** A drawn Issue's buttons as a failure states them: name and disabled or enabled, at most 15. */
+function buttonStates(buttons: SnapshotButton[] | undefined): string {
+  if (buttons === undefined) return 'buttons could not be read';
+  if (!buttons.length) return 'no buttons';
+  const listed = buttons
+    .slice(0, SHOWN_MAX)
+    .map((b) => `${quotedNames([b.name])} (${b.disabled ? 'disabled' : 'enabled'})`)
+    .join(', ');
+  const more = buttons.length > SHOWN_MAX ? ` … and ${buttons.length - SHOWN_MAX} more` : '';
+  return `buttons ${listed}${more}`;
+}
+
+/**
+ * The R9.20 failure when Issue elements were drawn but none had a pause or resume control:
+ * how many of the expected Issues were drawn, each element read with its title and its
+ * buttons (name and disabled or enabled), and how many drawn elements were left unread.
+ */
+export function noToggleMessage(expected: ExpectedIssues, drawn: number, reads: IssueRead[], unread: number): string {
+  const each = reads.map((r) => `${quotedNames([r.title])}: ${buttonStates(r.buttons)}`);
+  return `R9.20: expected the repo view of ${expected.repo} to draw its open Issues with pause or resume controls; observed ${drawn} of ${expected.titles.length} Issues drawn, none with a pause or resume control; ${each.join('; ')}; ${unread} drawn element(s) left unread`;
 }
 
 /** The buttons a scope showed, as a missing-button reason states them. */
