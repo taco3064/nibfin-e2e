@@ -71,6 +71,42 @@ import { issueFeatures } from './views.ts';
 /** R9.24 checks every 30–60 s; the tolerance covers the push to the browser and rendering. */
 const POLL_MS = 60_000;
 const TOLERANCE_MS = 30_000;
+/**
+ * How long a check waits for the page to draw what an action should make it show before it
+ * judges what the page holds; the page's default action timeout (`openPage`).
+ */
+const DRAW_MS = 15_000;
+
+/** `re` with the global flag, so every match counts. */
+const everyMatch = (re: RegExp) => new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`);
+
+/** The matches of `re` in `text` after whitespace runs are folded to one space, as `bodyText` folds them. */
+export function countMatches(text: string, re: RegExp): number {
+  return text.replace(/\s+/g, ' ').match(everyMatch(re))?.length ?? 0;
+}
+
+/**
+ * Waits up to `ms` for the page's text to hold more than `after` matches of `re`, so text that
+ * was already there before an action does not end the wait, then returns `bodyText`: the text
+ * the checks judge, read once the match appeared or at the deadline. Polls by interval, not by
+ * animation frame, so it also runs while the page clock is installed. Never throws on a timeout.
+ */
+export async function awaitText(page: Page, re: RegExp, ms: number, after = 0): Promise<string> {
+  const all = everyMatch(re);
+  await page
+    .waitForFunction(
+      ([source, flags, n]) => {
+        // Only what the in-page code uses; the project's types do not include the DOM.
+        const doc = (globalThis as unknown as { document: { body: { innerText: string } | null } }).document;
+        const text = (doc.body?.innerText ?? '').replace(/\s+/g, ' ');
+        return (text.match(new RegExp(source, flags))?.length ?? 0) > n;
+      },
+      [all.source, all.flags, after] as const,
+      { polling: 250, timeout: ms },
+    )
+    .catch(() => {});
+  return bodyText(page);
+}
 
 /**
  * A manual refresh. The page's own Refresh control when it has one; otherwise a fresh
@@ -90,8 +126,8 @@ async function refreshedBy(
 ): Promise<{ page: Page; method: ManualRefresh['method'] }> {
   const r = await button(page, /refresh/i);
   if (r) {
+    // No pause after the click: every caller waits for, or re-reads, the view until its own deadline.
     await r.click();
-    await sleep(3000);
     return { page, method: 'Refresh control' };
   }
   return { page: await freshView(ctx, secrets, view, repo), method: 'fresh view' };
@@ -145,7 +181,6 @@ async function freshView(ctx: RunContext, secrets: Secrets, view: View, repo?: s
   await openDashboard(page, dash);
   await gotoView(page, view);
   if (repo) await selectRepo(page, repo);
-  await sleep(3000);
   return page;
 }
 
@@ -715,6 +750,16 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
       const r = await refreshedBy(ctx, secrets, runner, 'runner');
       const refreshedAt = Date.now();
       runnerPage = r.page;
+      // Wait for a row with everything the busy check needs, so it does not judge a half-drawn view.
+      await runnerPage
+        .locator(RUNNER_ROW)
+        .filter({ hasText: issueRef(issue.number) })
+        .filter({ hasText: BUSY_WORD })
+        .filter({ hasText: SHAPE_STAGE })
+        .filter({ hasText: ROW_TIME })
+        .last()
+        .waitFor({ state: 'attached', timeout: DRAW_MS })
+        .catch(() => {});
       const readAt = Date.now();
       if (!(await busyWithE(runnerPage))) {
         const read = await runnerRead(ctx, runnerPage);
@@ -776,11 +821,11 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
     await gh.rest('POST', `/repos/${exec}/actions/runs/${(mine[0] as { id: number }).id}/cancel`, undefined, [409]);
     settled = true;
     // Only the row of the Runner that ran E: other rows, legends and the timeline may say "busy".
+    const runnerRows = (p: Page) =>
+      p.locator('li, [role="listitem"], [role="row"], article, section').filter({ hasText: busyRunner });
     const idle = async (p: Page = runner) => {
       const row = (
-        await p
-          .locator('li, [role="listitem"], [role="row"], article, section')
-          .filter({ hasText: busyRunner })
+        await runnerRows(p)
           .last()
           .innerText()
           .catch(() => '')
@@ -798,6 +843,12 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
     } else {
       await sleep(POLL_MS);
       const again = await refreshed(ctx, secrets, runner, 'runner');
+      // Wait for the Runner's row to be drawn as idle; the check below still judges the last row.
+      await runnerRows(again)
+        .filter({ hasText: /\bidle\b/i })
+        .last()
+        .waitFor({ state: 'attached', timeout: DRAW_MS })
+        .catch(() => {});
       check(
         await idle(again),
         'R9.5',
@@ -840,9 +891,14 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
       .locator('li, [role="listitem"], [role="row"], section, article')
       .filter({ hasText: rec.runner_name })
       .last();
+    await row.waitFor({ state: 'attached', timeout: DRAW_MS }).catch(() => {});
     check(await row.count(), 'R9.5', `a timeline row for Runner ${rec.runner_name}`, 'none');
-    const shown = await row
-      .locator('[title], [aria-label]')
+    const marks = row.locator('[title], [aria-label]');
+    await marks
+      .first()
+      .waitFor({ state: 'attached', timeout: DRAW_MS })
+      .catch(() => {});
+    const shown = await marks
       .evaluateAll((els) => els.map((e) => `${e.getAttribute('title') ?? ''} ${e.getAttribute('aria-label') ?? ''}`));
     check(
       intervalMatches(shown, rec.started_at, rec.completed_at),
@@ -894,12 +950,14 @@ async function failures(ctx: RunContext, secrets: Secrets, markers: Record<strin
     await openDashboard(page, dash);
     // A failed read. Only selected, not confirmed as open: the read of this repository fails
     // by design, and the check below judges the page text itself.
+    // Failure words the repo view already shows do not end the wait; only a new one does.
+    const FAIL_READ = /not found|failed|error|cannot|could not|unable/i;
     await gotoView(page, 'repo');
+    const failsBefore = countMatches(await bodyText(page), FAIL_READ);
     await selectRepo(page, 'taco3064/nibfin-e2e-no-such-repository-298', { confirm: false });
-    await sleep(5000);
-    const t = await bodyText(page);
+    const t = await awaitText(page, FAIL_READ, DRAW_MS, failsBefore);
     check(
-      /not found|failed|error|cannot|could not|unable/i.test(t),
+      FAIL_READ.test(t),
       'R9.34',
       'a failed read of a missing repository marked as a failure',
       t.slice(0, 300),
@@ -912,7 +970,9 @@ async function failures(ctx: RunContext, secrets: Secrets, markers: Record<strin
     );
 
     // A stopped server.
+    const OUTDATED = /outdated|stale|offline|disconnected|stopped|reconnect|not updating|lost/i;
     await gotoView(page, 'person');
+    const outdatedBefore = countMatches(await bodyText(page), OUTDATED);
     await dash.stop();
     stopped = true;
     // Only with nothing left on the port is a click guaranteed to reach no server.
@@ -920,14 +980,27 @@ async function failures(ctx: RunContext, secrets: Secrets, markers: Record<strin
       throw new Error(
         `harness: the Dashboard on 127.0.0.1:${dash.port} still accepts connections after it was stopped; nothing was clicked`,
       );
-    await sleep(15_000);
+    // Up to 15 s for the page to react: the Live marker gone from where the marker is read, and a
+    // new outdated mark; words the person view showed before the stop do not end the wait.
+    await Promise.all([
+      markers.person === 'live'
+        ? page
+            .locator('header, [role="banner"], main')
+            .getByText(/^\s*live\s*$/i)
+            .filter({ visible: true })
+            .first()
+            .waitFor({ state: 'detached', timeout: 15_000 })
+            .catch(() => {})
+        : undefined,
+      awaitText(page, OUTDATED, 15_000, outdatedBefore),
+    ]);
     if (markers.person === 'live') {
       const marker = await readUpdateMarker(page).catch(() => 'neither');
       check(marker !== 'live', 'R9.8', 'the header no longer Live after the server stopped', marker);
     }
     const after = await bodyText(page);
     check(
-      /outdated|stale|offline|disconnected|stopped|reconnect|not updating|lost/i.test(after),
+      OUTDATED.test(after),
       'R9.34',
       'the page to say its data may be outdated once updates stopped',
       after.slice(0, 300),
@@ -943,11 +1016,12 @@ async function failures(ctx: RunContext, secrets: Secrets, markers: Record<strin
       (await control.innerText().catch(() => '')) || (await control.getAttribute('aria-label').catch(() => '')) || '';
     const controlName = /^\s*resume/i.test(label) ? 'Resume' : 'Pause';
     if (await control.isEnabled()) {
+      const FAILED = /fail|error|could not|unable|not sent/i;
+      const failedBefore = countMatches(await bodyText(page), FAILED);
       await control.click();
-      await sleep(5000);
-      const r = await bodyText(page);
+      const r = await awaitText(page, FAILED, DRAW_MS, failedBefore);
       check(
-        /fail|error|could not|unable|not sent/i.test(r),
+        FAILED.test(r),
         'R9.34',
         `a ${controlName} click without a server shown as a failure`,
         r.slice(0, 300),
@@ -970,12 +1044,11 @@ async function failures(ctx: RunContext, secrets: Secrets, markers: Record<strin
       'D unchanged on GitHub (no pause, still pending)',
       `[${D.labels.join(', ')}]`,
     );
+    const STALE = /\b(stale|outdated|out of date|[2-9]\s?h(ours?)?\s+ago|1[0-9]{2}\s?m(in(utes?)?)?\s+ago)\b/i;
     await page.clock.install();
     const early = await bodyText(page);
     await page.clock.fastForward('02:00:00');
-    await sleep(2000);
-    const late = await bodyText(page);
-    const STALE = /\b(stale|outdated|out of date|[2-9]\s?h(ours?)?\s+ago|1[0-9]{2}\s?m(in(utes?)?)?\s+ago)\b/i;
+    const late = await awaitText(page, STALE, DRAW_MS, countMatches(early, STALE));
     check(
       late !== early &&
         STALE.test(late) &&
