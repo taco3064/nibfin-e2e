@@ -2,6 +2,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseStageTitle } from './analysis.ts';
 import { freeOfSecrets, redact } from './checks.ts';
+import { message } from './kit.ts';
 import type { Kit } from './kit.ts';
 import { runnerSlot } from './runners.ts';
 import { DEADLINE, remoteWait } from './waits.ts';
@@ -28,38 +29,59 @@ interface ApiJob {
   head_sha: string;
 }
 
+const EXPECT_ONE = 'expected one Job on a local Runner (a registration ending in -claude-<n>)';
+
 /**
- * The stage Job of a run: the one that ran on one of this host's Runners (route and
- * finish Jobs of a public execution repository run on GitHub-hosted runners).
+ * The Jobs of a run that ran on one of this host's Runners (route and finish Jobs of a public
+ * execution repository run on GitHub-hosted runners), and `seen`, every Job the run lists with
+ * its runner, as failure messages name them. It only reads and never fails on what it reads:
+ * a run may list no local Job yet.
  */
-export async function stageJob(kit: Kit, runRepo: string, runId: string): Promise<StageJob> {
+export async function localStageJobs(
+  kit: Kit,
+  runRepo: string,
+  runId: string,
+): Promise<{ local: StageJob[]; seen: string }> {
   const jobs = await kit.github.list<ApiJob>(
     `/repos/${runRepo}/actions/runs/${encodeURIComponent(runId)}/jobs`,
     'jobs',
   );
-  const local = jobs.filter((j) => j.runner_name && runnerSlot(j.runner_name));
+  const local = jobs
+    .filter((j) => j.runner_name && runnerSlot(j.runner_name))
+    .map((job) => ({
+      id: job.id,
+      name: job.name,
+      runnerName: job.runner_name as string,
+      slot: runnerSlot(job.runner_name as string) as string,
+      status: job.status,
+      conclusion: job.conclusion ?? null,
+      headSha: job.head_sha,
+    }));
+  const seen = jobs.map((j) => `${j.name} on ${j.runner_name ?? 'no runner'}`).join(', ') || 'none';
+  return { local, seen };
+}
+
+const notOne = (runRepo: string, runId: string, seen: string) => `${runRepo} run ${runId}: ${EXPECT_ONE}; saw ${seen}`;
+
+/**
+ * The stage Job of a run: the one that ran on one of this host's Runners. Throws naming the
+ * Jobs the run lists unless exactly one ran on a local Runner.
+ */
+export async function stageJob(kit: Kit, runRepo: string, runId: string): Promise<StageJob> {
+  const { local, seen } = await localStageJobs(kit, runRepo, runId);
   const [job] = local;
-  if (local.length !== 1 || !job) {
-    const seen = jobs.map((j) => `${j.name} on ${j.runner_name ?? 'no runner'}`).join(', ') || 'none';
-    throw new Error(
-      `${runRepo} run ${runId}: expected one Job on a local Runner (a registration ending in -claude-<n>); saw ${seen}`,
-    );
-  }
-  return {
-    id: job.id,
-    name: job.name,
-    runnerName: job.runner_name as string,
-    slot: runnerSlot(job.runner_name as string) as string,
-    status: job.status,
-    conclusion: job.conclusion ?? null,
-    headSha: job.head_sha,
-  };
+  if (local.length !== 1 || !job) throw new Error(notOne(runRepo, runId, seen));
+  return job;
 }
 
 /**
  * The stage Job's log, once the Job completed (its post steps finish shortly after the
- * container died), saved under `.e2e-work/logs/`. The text is checked for secret values
- * first: the saved copy never holds one (each is replaced), and `secretFound` says so.
+ * container died), saved under `.e2e-work/logs/`. The run's Jobs are re-read up to
+ * DEADLINE.jobLog: a run that lists no Job on a local Runner yet is not ready, as is a stage
+ * Job not yet completed; a run listing two local Jobs fails at once with stageJob's message.
+ * A timeout names the Jobs last read and when, counted from the start of the wait. The text
+ * is checked for secret values first: the saved copy never holds one (each is replaced), and
+ * `secretFound` says so.
  */
 export async function jobLog(
   kit: Kit,
@@ -67,10 +89,31 @@ export async function jobLog(
   runId: string,
   file: string,
 ): Promise<{ job: StageJob; text: string; secretFound: boolean }> {
-  const job = await remoteWait(kit, `the stage Job of run ${runId} to complete`, DEADLINE.jobLog, 10_000, async () => {
-    const j = await stageJob(kit, runRepo, runId);
-    return j.status === 'completed' ? j : undefined;
-  });
+  const began = kit.now();
+  let last: { local: StageJob[]; seen: string; at: number } | undefined;
+  let checkFailed = false;
+  let job: StageJob;
+  try {
+    job = await remoteWait(kit, `the stage Job of run ${runId} to complete`, DEADLINE.jobLog, 10_000, async () => {
+      try {
+        const read = await localStageJobs(kit, runRepo, runId);
+        last = { ...read, at: kit.now() - began };
+        if (read.local.length > 1) throw new Error(notOne(runRepo, runId, read.seen));
+        const [j] = read.local;
+        return j?.status === 'completed' ? j : undefined;
+      } catch (error) {
+        checkFailed = true;
+        throw error;
+      }
+    });
+  } catch (error) {
+    // Only the deadline gets the last read appended; an abort, a failed read or two local Jobs keep their own message.
+    if (checkFailed || kit.signal.aborted || !last) throw error;
+    const state = last.local[0] ? `its Job on a local Runner was ${last.local[0].status}` : EXPECT_ONE;
+    throw new Error(`${message(error)}; last read at ${Math.round(last.at / 1000)} s: ${state}; saw ${last.seen}`, {
+      cause: error,
+    });
+  }
   const { text } = await kit.github.download(`/repos/${runRepo}/actions/jobs/${job.id}/logs`);
   const dir = join(kit.workDir, 'logs');
   mkdirSync(dir, { recursive: true });

@@ -175,6 +175,61 @@ test('the stage Job is the one on a local Runner; its runner_name maps to a slot
   match(String(err), /expected one Job on a local Runner .*saw route on GitHub Actions 12, stage on otherhost-claude/);
 });
 
+/** A kit whose run 42 lists the Jobs `jobsAt(read)` gives on each read (counted from 1); the stage Job's log is `the log`. */
+async function jobsKit(jobsAt: (read: number) => { id: number; name: string; runner_name: string | null; status: string; head_sha: string }[]) {
+  const h = setup();
+  const original = h.fake.fetch;
+  let reads = 0;
+  h.kit.github = (await import('../../src/host/github.ts')).createGitHub(
+    () => 'tok',
+    async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/runs/42/jobs')) {
+        const jobs = jobsAt(++reads);
+        return new Response(JSON.stringify({ total_count: jobs.length, jobs }), { status: 200 });
+      }
+      if (url.pathname.endsWith('/jobs/2/logs')) return new Response('the log\n');
+      return original(input, init);
+    },
+  );
+  // Saved logs stay under the repository's ignored work directory.
+  mkdirSync('.e2e-work', { recursive: true });
+  return { kit: { ...h.kit, workDir: mkdtempSync(join('.e2e-work', 'joblog-test-')) }, reads: () => reads };
+}
+
+const ROUTE = { id: 1, name: 'route', runner_name: 'GitHub Actions 12', status: 'completed', head_sha: 'h1' };
+const STAGE = { id: 2, name: 'stage', runner_name: 'myhost-1a2b3c4d-claude-2', status: 'completed', head_sha: 'h1' };
+
+test('jobLog: a run that lists no Job on a local Runner yet is re-read until its stage Job shows, then that Job is returned', async () => {
+  const k = await jobsKit((read) => (read < 4 ? [ROUTE] : [ROUTE, STAGE]));
+  const got = await jobLog(k.kit, EXEC, '42', 'late');
+  equal(got.job.id, 2);
+  equal(got.job.slot, 'claude-2');
+  equal(got.text, 'the log\n');
+  equal(k.reads(), 4);
+});
+
+test('jobLog: a run listing two Jobs on local Runners fails at once with the stageJob message', async () => {
+  const k = await jobsKit(() => [ROUTE, STAGE, { ...STAGE, id: 3, runner_name: 'myhost-1a2b3c4d-claude-1' }]);
+  await rejects(
+    jobLog(k.kit, EXEC, '42', 'two'),
+    /^Error: o\/exec run 42: expected one Job on a local Runner \(a registration ending in -claude-<n>\); saw route on GitHub Actions 12, stage on myhost-1a2b3c4d-claude-2, stage on myhost-1a2b3c4d-claude-1$/,
+  );
+  equal(k.reads(), 1);
+});
+
+test('jobLog: a run that never lists a Job on a local Runner times out naming the Jobs last read and when', async () => {
+  const k = await jobsKit(() => [ROUTE]);
+  await rejects(
+    jobLog(k.kit, EXEC, '42', 'none'),
+    /^Error: timed out after 300 s waiting for the stage Job of run 42 to complete; last read at 300 s: expected one Job on a local Runner \(a registration ending in -claude-<n>\); saw route on GitHub Actions 12$/,
+  );
+  ok(k.reads() > 1);
+  // A stage Job that never completes names its last status.
+  const running = await jobsKit(() => [ROUTE, { ...STAGE, status: 'in_progress' }]);
+  await rejects(jobLog(running.kit, EXEC, '42', 'running'), /; last read at 300 s: its Job on a local Runner was in_progress; saw route/);
+});
+
 test('the probe script prints no environment value but the memory switch, and the last block is parsed', () => {
   equal(/\$\{?(NIBFIN|GH|GITHUB|CLAUDE_CODE_OAUTH)/.test(PROBE_SCRIPT), false);
   const text =

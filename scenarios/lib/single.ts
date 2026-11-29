@@ -1,11 +1,11 @@
-import { AGENT_STAGES, stageRuns } from './analysis.ts';
+import { AGENT_STAGES, parseStageTitle, stageRuns } from './analysis.ts';
 import type { Run } from './analysis.ts';
 import { watchJobContainers } from './containers.ts';
 import type { Projection } from './containers.ts';
 import { TASK_BODY } from './files.ts';
 import { addLabel, comments, issueState, labels, openFixture } from './fixture.ts';
 import type { Comment } from './fixture.ts';
-import { jobLog } from './joblog.ts';
+import { jobLog, localStageJobs } from './joblog.ts';
 import type { StageJob } from './joblog.ts';
 import { message } from './kit.ts';
 import type { Kit } from './kit.ts';
@@ -35,8 +35,9 @@ export interface FirstJob {
   /** The projection taken when the container started; undefined when it was already gone. */
   projection?: Projection;
   /**
-   * The first Job's run: from the projection when it names a run id, otherwise looked up from
-   * the Issue's stage runs (findStageRun); undefined when neither gave one.
+   * The first Job's run: from the projection when it names a run id whose title names an agent
+   * stage of this Issue, otherwise looked up from the Issue's stage runs (findStageRun);
+   * undefined when neither gave one.
    */
   run?: FirstRun;
   log?: { job: StageJob; text: string; secretFound: boolean };
@@ -55,8 +56,9 @@ const SHAPED_INTERVAL = 10_000;
 /**
  * Opens a fixture Issue and waits, on container events, for its first Job container to
  * start and end, then reads that Job's log. The Job's run comes from the container's
- * projection; only when the container was gone before it could be inspected is it looked up
- * from the Issue's stage runs (findStageRun). With `pause`, `pause` is added as soon as the
+ * projection when the run's title names an agent stage of this Issue; when the container was
+ * gone before it could be inspected, or its run is titled for another Issue or no agent stage
+ * (or its title cannot be read), it is looked up from the Issue's stage runs (findStageRun). With `pause`, `pause` is added as soon as the
  * container starts, so no later stage follows. With `pauseWhenShaped`, no `pause` is added
  * while the Shape runs: once the container started, the Issue's labels are re-read until it
  * shows `shaped` (the Shape was published), and only then is `pause` added, so no later
@@ -108,14 +110,18 @@ export async function runFirstJob(
     ]);
     const out: FirstJob = { issue, projection };
     if (seen) out.shaped = seen;
-    if (projection?.runId)
-      out.run = { id: projection.runId, repo: projection.runRepo ?? kit.sandbox.execution, from: 'container' };
+    const runRepo = projection?.runRepo ?? kit.sandbox.execution;
+    // Why the container's run is not used: undefined when it names an agent stage run of this Issue.
+    const notOwn = projection?.runId
+      ? await notOwnRun(kit, runRepo, projection.runId, repo, issue)
+      : 'the container was gone before it could be inspected';
+    if (projection?.runId && notOwn === undefined) out.run = { id: projection.runId, repo: runRepo, from: 'container' };
     else {
-      // Only when inspect found no run id: a short Job can end before its container is inspected.
+      // A short Job can end before its container is inspected, and a run id read from a container is used only for its own Issue.
       try {
         out.run = { ...(await findStageRun(kit, repo, issue)), from: 'issue runs' };
       } catch (error) {
-        out.logError = `the container was gone before it could be inspected, and its run could not be found from the Issue's runs: ${message(error)}`;
+        out.logError = `${notOwn}, and its run could not be found from the Issue's runs: ${message(error)}`;
       }
     }
     if (out.run) {
@@ -134,6 +140,32 @@ export async function runFirstJob(
   }
 }
 
+/**
+ * Why the run a Job container reported is not the run of an agent stage of `issueRepo#issue`,
+ * read from the run's title; undefined when it is. A failed read is a reason too.
+ */
+async function notOwnRun(
+  kit: Kit,
+  runRepo: string,
+  runId: string,
+  issueRepo: string,
+  issue: number,
+): Promise<string | undefined> {
+  let title: string;
+  try {
+    const { data } = await kit.github.rest<{ display_title?: string }>(
+      'GET',
+      `/repos/${runRepo}/actions/runs/${encodeURIComponent(runId)}`,
+    );
+    title = String(data.display_title ?? '');
+  } catch (error) {
+    return `the title of the container's run ${runId} could not be read (${message(error)})`;
+  }
+  const t = parseStageTitle(title);
+  if (t && t.repo === issueRepo && t.issue === issue && AGENT_STAGES.includes(t.stage)) return undefined;
+  return `the container's run ${runId} is titled ${JSON.stringify(title)}, not an agent stage of ${issueRepo}#${issue}`;
+}
+
 /** How often findStageRun re-lists the execution repository's runs. */
 const RUN_LOOKUP_INTERVAL = 10_000;
 
@@ -141,13 +173,15 @@ const RUN_LOOKUP_INTERVAL = 10_000;
 const filterTime = (iso: string) => new Date(Date.parse(iso)).toISOString().replace(/\.\d+Z$/, 'Z');
 
 /**
- * The first agent stage run of `issueRepo#issue`, for a Job whose container ended before it
- * could be inspected. Lists the execution repository's runs created at or after the Issue's
- * `created_at` (GitHub's own time, so the host clock does not matter) and keeps only the stage
- * runs titled for this repository and Issue (route and finish runs and every other Issue's runs
- * are left out); the oldest is the first Job's run. Re-lists every RUN_LOOKUP_INTERVAL up to
- * DEADLINE.jobLog, since a run can show in the listing late, then throws naming the Issue
- * and the titles it saw. It only reads.
+ * The first agent stage run of `issueRepo#issue` with its stage Job, for a Job whose container
+ * ended before it could be inspected or reported another Issue's run. Lists the execution
+ * repository's runs created at or after the Issue's `created_at` (GitHub's own time, so the
+ * host clock does not matter) and keeps only the agent stage runs titled for this repository and
+ * Issue (route and finish runs and every other Issue's runs are left out). Walking them oldest
+ * first, it returns the first whose Jobs list exactly one Job on a local Runner. Re-lists every
+ * RUN_LOOKUP_INTERVAL up to DEADLINE.jobLog, since a run, or its stage Job, can show late; then
+ * throws naming the Issue, every run seen by id and title, and the Jobs last read for each of
+ * this Issue's runs. It only reads.
  */
 export async function findStageRun(kit: Kit, issueRepo: string, issue: number): Promise<{ id: string; repo: string }> {
   const exec = kit.sandbox.execution;
@@ -155,7 +189,9 @@ export async function findStageRun(kit: Kit, issueRepo: string, issue: number): 
   if (!data.created_at || Number.isNaN(Date.parse(data.created_at)))
     throw new Error(`${issueRepo}#${issue} names no creation time`);
   const created = encodeURIComponent('>=' + filterTime(data.created_at));
-  let seen: string[] = [];
+  let seen: { id: number; display_title: string }[] = [];
+  /** The Jobs last read for each of this Issue's runs, by run id. */
+  const jobsSeen = new Map<number, string>();
   try {
     return await remoteWait(
       kit,
@@ -164,21 +200,32 @@ export async function findStageRun(kit: Kit, issueRepo: string, issue: number): 
       RUN_LOOKUP_INTERVAL,
       async () => {
         const runs = await kit.github.list<Omit<Run, 'repo'>>(`/repos/${exec}/actions/runs?created=${created}`, 'workflow_runs');
-        seen = runs.map((r) => r.display_title);
-        const [first] = stageRuns(
+        seen = runs;
+        const mine = stageRuns(
           runs.map((r) => ({ ...r, repo: exec })),
           exec,
           issueRepo,
           issue,
           AGENT_STAGES,
         );
-        return first ? { id: String(first.id), repo: exec } : undefined;
+        for (const r of mine) {
+          // A failed Jobs read of one run does not end the lookup; it is named if nothing is found.
+          const read = await localStageJobs(kit, exec, String(r.id)).catch((error: unknown) => ({
+            local: [],
+            seen: `Jobs could not be read (${message(error)})`,
+          }));
+          jobsSeen.set(r.id, read.seen);
+          if (read.local.length === 1) return { id: String(r.id), repo: exec };
+        }
+        return undefined;
       },
     );
   } catch (error) {
-    throw new Error(`${message(error)}; runs seen: ${seen.map((t) => JSON.stringify(t)).join(', ') || 'none'}`, {
-      cause: error,
+    const each = seen.map((r) => {
+      const jobs = jobsSeen.get(r.id);
+      return `run ${r.id} ${JSON.stringify(r.display_title)}${jobs === undefined ? '' : `: ${jobs}`}`;
     });
+    throw new Error(`${message(error)}; runs seen: ${each.join(', ') || 'none'}`, { cause: error });
   }
 }
 

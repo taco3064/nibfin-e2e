@@ -32,6 +32,15 @@ export interface JobPlan {
   unlisted?: boolean;
   /** The run shows in the repository's runs listing only this long (fake-clock ms) after it was created. */
   listedAfterMs?: number;
+  /** The run's Jobs list holds only its route Job, no Job on a local Runner, until this long (fake-clock ms) after it was created. */
+  jobsListedAfterMs?: number;
+  /** `labels` and `comments` show on the Issue only this long (fake-clock ms) after the container died; Infinity for never. */
+  resultsAfterMs?: number;
+  /**
+   * The run id the container reports in `NIBFIN_RUN_ID` while its own run (listed and holding its
+   * stage Job) keeps the container id: the container reports a run that is not its own.
+   */
+  reportsRunId?: string;
 }
 
 /** A workflow run the simulated runs listing serves besides the fixture Jobs' runs. */
@@ -40,7 +49,11 @@ export interface ListedRun {
   display_title: string;
   created_at: string;
   head_sha: string;
+  /** The Jobs its Jobs list serves; only a route Job on a GitHub-hosted runner unless given. */
+  jobs?: { id: number; name: string; runner_name: string | null; status: string; head_sha?: string }[];
 }
+
+const ROUTE_JOB = { id: 1, name: 'route', runner_name: 'GitHub Actions 1', status: 'completed' };
 
 /** The ISO time of a fake-clock instant, as GitHub writes `created_at`. */
 export const iso = (ms: number) => new Date(ms).toISOString().replace(/\.\d+Z$/, 'Z');
@@ -58,8 +71,9 @@ export async function until(cond: () => boolean, what = 'the expected point') {
  * `start <n>` and `died <n>` for each fixture Issue, with the number of open Issues at
  * each start in `openAtStart`. `GET /repos/{r}/actions/runs` lists one stage run per Job
  * (titled `Nibfin · <repo>#<n> · scope`, created when its container started) plus `extraRuns`,
- * newest first and honouring `created>=`; `GET /repos/{r}/issues/{n}` adds the Issue's
- * `created_at`. `runListings` counts the runs listings served.
+ * newest first and honouring `created>=`; `GET /repos/{r}/actions/runs/{id}` serves one of
+ * those runs' `display_title`; `GET /repos/{r}/issues/{n}` adds the Issue's `created_at`.
+ * `runListings` counts the runs listings served.
  */
 export function simulate(
   plan: (repo: string, issue: number) => JobPlan,
@@ -87,7 +101,7 @@ export function simulate(
                 NanoCpus: run.plan.memory === 0 ? 0 : 2e9,
                 PidsLimit: 2048,
               },
-              Config: { Env: [`NIBFIN_RUN_ID=${run.plan.runId ?? argv[3]}`, `NIBFIN_RUN_REPO=o/exec`] },
+              Config: { Env: [`NIBFIN_RUN_ID=${run.plan.reportsRunId ?? run.plan.runId ?? argv[3]}`, `NIBFIN_RUN_REPO=o/exec`] },
             },
           ]),
         };
@@ -97,11 +111,25 @@ export function simulate(
   });
   const original = h.fake.fetch;
   const started: Promise<void>[] = [];
+  /** Labels and comments a Job leaves after its container died, each shown once the fake clock reaches `at`. */
+  const later: { at: number; show: () => void }[] = [];
+  /** The first fixture Job run under `id` (its own, or the one its container reports via runId). */
+  const runOf = (id: string) => [...runs].find(([c, r]) => (r.plan.runId ?? c) === id)?.[1];
+  const titleOf = (r: { repo: string; issue: number }) => `Nibfin · ${r.repo}#${r.issue} · scope`;
   const fetchFn: typeof fetch = async (input, init) => {
+    for (let i = later.length - 1; i >= 0; i--)
+      if ((later[i]?.at ?? Infinity) <= h.kit.now()) later.splice(i, 1)[0]?.show();
     const url = new URL(String(input));
     let m = /\/actions\/runs\/(\d+)\/jobs$/.exec(url.pathname);
+    if (m && !runOf(m[1] as string)) {
+      const extra = extraRuns.find((r) => String(r.id) === m?.[1]);
+      if (extra) return new Response(JSON.stringify({ total_count: 1, jobs: extra.jobs ?? [ROUTE_JOB] }));
+    }
     if (m) {
       const id = m[1] as string;
+      const own = runOf(id);
+      if (own && h.kit.now() < own.createdAt + (own.plan.jobsListedAfterMs ?? 0))
+        return new Response(JSON.stringify({ total_count: 1, jobs: [ROUTE_JOB] }));
       // Every container that reports this run id; without a runId override that is only the one container whose id it is.
       const shared = [...runs].filter(([c, r]) => r.plan.runId === id || (c === id && r.plan.runId === undefined));
       if ([...runs.values()].some((r) => r.plan.runId === id))
@@ -138,6 +166,15 @@ export function simulate(
       );
     }
     const method = init?.method ?? 'GET';
+    const single = /^\/repos\/[^/]+\/[^/]+\/actions\/runs\/(\d+)$/.exec(url.pathname);
+    if (method === 'GET' && single) {
+      const id = single[1] as string;
+      const own = runOf(id);
+      const title = own ? titleOf(own) : extraRuns.find((r) => String(r.id) === id)?.display_title;
+      return title === undefined
+        ? new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 })
+        : new Response(JSON.stringify({ id: Number(id), display_title: title }));
+    }
     if (method === 'GET' && /^\/repos\/[^/]+\/[^/]+\/actions\/runs$/.test(url.pathname)) {
       runListings++;
       const from = /^>=(.+)$/.exec(url.searchParams.get('created') ?? '')?.[1];
@@ -147,7 +184,7 @@ export function simulate(
         if (r.plan.unlisted || byId.has(id) || h.kit.now() < r.createdAt + (r.plan.listedAfterMs ?? 0)) continue;
         byId.set(id, {
           id: Number(id),
-          display_title: `Nibfin · ${r.repo}#${r.issue} · scope`,
+          display_title: titleOf(r),
           created_at: iso(r.createdAt),
           head_sha: r.plan.headSha ?? r.headSha,
         });
@@ -192,11 +229,14 @@ export function simulate(
     await tick();
     p.during?.();
     await p.hold;
-    const issue = h.repo(repo).issues.find((i) => i.number === number);
-    if (issue) {
+    const show = () => {
+      const issue = h.repo(repo).issues.find((i) => i.number === number);
+      if (!issue) return;
       issue.labels = [...new Set([...(issue.labels ?? []), ...(p.labels ?? [])])];
       issue.comments = [...(issue.comments ?? []), ...(p.comments ?? [])];
-    }
+    };
+    if (p.resultsAfterMs === undefined) show();
+    else later.push({ at: h.kit.now() + p.resultsAfterMs, show });
     timeline.push(`died ${number}`);
     h.events.emitFor(repo, number, JSON.stringify({ ID: id, Status: 'died' }));
   }
