@@ -12,10 +12,14 @@ import {
   commandSchemaFrom,
   fail,
   fieldProblems,
+  issuesNotDrawnMessage,
+  noToggleMessage,
+  notInNibfinMarker,
   pauseResumePreconditions,
   sessionFrom,
   shownButtons,
   startsInWindow,
+  statusSnippets,
 } from './checks.ts';
 import type { SchemaInput } from './checks.ts';
 import { assertQuietSandboxes, blockedBy, ensureFixtures, readIssue, sleep, until } from './github.ts';
@@ -35,7 +39,9 @@ import {
   mustRepoButton,
   openDashboard,
   openPage,
+  openRepo,
   podmanPs,
+  readRepoIssues,
   selectRepo,
   startDashboard,
   waitForEntryView,
@@ -649,8 +655,12 @@ async function upgradeConfirmStep(page: Page, ctx: RunContext, notes: string[]) 
   notes.push(note);
 }
 
-/** The read-only repository must be below triage for the account (and have an open Issue); otherwise a precondition, not a product failure. */
-export async function readOnlyPrecondition(ctx: RunContext, opts: { openIssue?: boolean } = {}): Promise<void> {
+/**
+ * The read-only repository must be below triage for the account (and have an open Issue);
+ * otherwise a precondition, not a product failure. With `openIssue`, returns the titles of its
+ * open Issues (pull requests excluded); otherwise `[]`.
+ */
+export async function readOnlyPrecondition(ctx: RunContext, opts: { openIssue?: boolean } = {}): Promise<string[]> {
   const { data } = await ctx.github.rest<{ permissions?: Record<string, boolean>; open_issues_count: number }>(
     'GET',
     `/repos/${READ_ONLY_REPO}`,
@@ -665,13 +675,16 @@ export async function readOnlyPrecondition(ctx: RunContext, opts: { openIssue?: 
       `precondition: ${READ_ONLY_REPO} has ${data.open_issues_count} open Issues and PRs, more than ${READ_ONLY_MAX_OPEN}; pick a smaller repository. Nothing is asserted about the product`,
     );
   if (opts.openIssue) {
-    const { data: open } = await ctx.github.rest<{ pull_request?: unknown }[]>(
+    const { data: open } = await ctx.github.rest<{ title: string; pull_request?: unknown }[]>(
       'GET',
       `/repos/${READ_ONLY_REPO}/issues?state=open&per_page=100`,
     );
-    if (!open.some((i) => i.pull_request === undefined))
+    const titles = open.filter((i) => i.pull_request === undefined).map((i) => i.title);
+    if (!titles.length)
       throw new Error(`precondition: ${READ_ONLY_REPO} has no open Issue; nothing is asserted about the product`);
+    return titles;
   }
+  return [];
 }
 
 /** R9.21, R9.22 failure: a plan on a repository the account cannot administer shows a code and a next step. */
@@ -871,6 +884,15 @@ async function runnerCycleSteps(
 const confirmShown = async (page: Page) =>
   (await openDialogs(page).getByRole('button', { name: CONFIRM }).filter({ visible: true }).count()) > 0;
 
+/** How long the repo view may take to draw the read-only repository's open Issues. */
+const ISSUES_DRAW_MS = 60_000;
+/** How long a drawn Issue may take to draw its pause/resume control. */
+const TOGGLE_WAIT_MS = 15_000;
+/** How many drawn Issue elements a missing-control failure reads for their buttons. */
+const ISSUES_READ_MAX = 5;
+/** Bound on each read of the page for a failure's view state. */
+const VIEW_READ_MS = 2_000;
+
 /** R9.20: resume and pause F without confirmation; disabled below triage. */
 async function pauseResume(ctx: RunContext, secrets: Secrets, f: Fixtures, notes: string[]) {
   const gh = ctx.github;
@@ -926,15 +948,32 @@ async function pauseResume(ctx: RunContext, secrets: Secrets, f: Fixtures, notes
     check(paused.labels.includes('pause'), 'R9.20', 'pause to add pause on GitHub', `[${paused.labels.join(', ')}]`);
 
     // Below triage: disabled with an explanation. Writes nothing.
-    await readOnlyPrecondition(ctx, { openIssue: true });
+    // Only controls inside the repository's own Issue elements count, so a failure can tell
+    // Issues drawn without controls apart from no Issues drawn (R9.15, R9.19).
+    const titles = await readOnlyPrecondition(ctx, { openIssue: true });
     await gotoView(page, 'repo');
     await selectRepo(page, READ_ONLY_REPO);
-    const toggles = page.getByRole('button', { name: /^(pause|resume)\b/i });
-    await toggles
-      .first()
-      .waitFor({ state: 'attached', timeout: 60_000 })
-      .catch(() => fail('R9.20', `pause or resume controls on ${READ_ONLY_REPO}'s Issues`, 'none'));
+    const expected = { repo: READ_ONLY_REPO, titles };
+    const seen = await readRepoIssues(page, titles, {
+      drawMs: ISSUES_DRAW_MS,
+      toggleMs: TOGGLE_WAIT_MS,
+      maxRead: ISSUES_READ_MAX,
+    });
+    if (!seen.drawn.length) {
+      const open = await openRepo(page);
+      const text = await bounded(bodyText(page), VIEW_READ_MS);
+      throw new Error(
+        issuesNotDrawnMessage(
+          expected,
+          ISSUES_DRAW_MS,
+          { open, notInNibfin: notInNibfinMarker([text ?? '']) },
+          text === undefined ? undefined : statusSnippets(text),
+        ),
+      );
+    }
+    const toggles = seen.toggles;
     const n = await toggles.count();
+    if (!n) throw new Error(noToggleMessage(expected, seen.drawn.length, seen.reads, seen.unread));
     for (let i = 0; i < n; i++)
       check(
         await toggles.nth(i).isDisabled(),
