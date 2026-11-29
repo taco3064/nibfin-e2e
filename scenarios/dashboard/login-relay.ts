@@ -24,8 +24,9 @@ import {
   startDashboard,
   statusJson,
 } from './support.ts';
-import { dialogSegments, RUNNER_LOGIN, setField } from './operations.ts';
-import { visibleText } from './visible-text.ts';
+import { RUNNER_LOGIN, setField } from './operations.ts';
+import { inPage, visibleText } from './visible-text.ts';
+import type { ReadElement } from './visible-text.ts';
 
 /** Deliberately invalid: no authorization can happen, so no person is needed. */
 const BOGUS_CODE = 'nibfin-e2e-298-invalid-code';
@@ -79,6 +80,29 @@ async function shownUrl(d: Locator): Promise<string | undefined> {
     if (href?.startsWith('https://')) return href;
   }
   return /https:\/\/\S+/.exec(await visibleText(d).catch(() => ''))?.[0];
+}
+
+/**
+ * The dialog's visible text (see `visibleText`) with one line per outermost element holding text
+ * of its own (an element with such text inside it adds no line of its own), so a paragraph that
+ * reports an existing login can be quoted alone and no text is read twice.
+ */
+function dialogLines(d: Locator): Promise<string> {
+  return d.evaluate(
+    inPage((root, _arg: unknown, read) => {
+      const lines: string[] = [];
+      const visit = (e: ReadElement) => {
+        if (read.ownText(e)) {
+          const t = read.text(e);
+          if (t) lines.push(t);
+          return;
+        }
+        for (const c of Array.from(e.childNodes)) if (c.nodeType === 1) visit(c as ReadElement);
+      };
+      visit(root as ReadElement);
+      return lines.join('\n');
+    }),
+  );
 }
 
 /**
@@ -144,9 +168,7 @@ export async function relayedLoginUrl(d: Locator, waits = RELAY_WAITS): Promise<
   const waitedMs = Date.now() - waitedFrom;
   const { buttons, fields } = await snapshotOf(d);
   confirm ??= { kind: 'none', waitedMs, shown: buttons };
-  // One line per shown element with text of its own, so the reason can quote the single line
-  // that reports an existing login; its tail is whitespace-collapsed like the reader's text.
-  const text = (await dialogSegments(d).catch(() => [] as string[])).join('\n');
+  const text = await dialogLines(d).catch(() => '');
   fail(
     'R6.16',
     'the dialog to relay the URL the CLI printed',

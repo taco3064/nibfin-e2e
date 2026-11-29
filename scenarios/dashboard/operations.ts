@@ -305,7 +305,7 @@ async function dialogHeading(d: Locator): Promise<string | undefined> {
  * non-empty text node of its own, in document order. Each piece is one paragraph, item or label
  * as drawn, so a single one can be quoted; inline elements inside it belong to its text.
  */
-export function dialogSegments(d: Locator): Promise<string[]> {
+function dialogSegments(d: Locator): Promise<string[]> {
   return d.evaluate(
     inPage((root, _arg: unknown, read) => {
       const r = root as ReadElement;
