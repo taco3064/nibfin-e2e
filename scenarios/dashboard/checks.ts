@@ -343,7 +343,7 @@ export const withoutRequiredMark = (name: string) => name.replace(REQUIRED_MARK,
 
 /**
  * Differences between a dialog's fields and the command's schema inputs (Proposal R9.13).
- * A field counts as marked required when its element is (`required`, `aria-required`)
+ * A field counts as marked required when its element has `required` or `aria-required`,
  * or when its name shows a required mark such as "(required)". Fields are matched to
  * inputs by name without that mark; messages name the field as the dialog shows it.
  */
