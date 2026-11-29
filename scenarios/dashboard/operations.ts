@@ -216,7 +216,7 @@ export interface ConfirmWaitState {
   heading?: string;
   /** A button {@link CONFIRM} matches exists but is not visible. */
   confirmHidden: boolean;
-  /** Planning is still shown: a Cancel button and no confirm button, as the R9.6 check reads it. */
+  /** Planning is still shown at the deadline; see {@link stillPlanning}. */
   planning: boolean;
   /** The dialog line that shows an elapsed time, such as the item being checked. */
   checking?: string;
@@ -230,6 +230,16 @@ export interface ConfirmWaitState {
   excerpt: string;
   /** Time from the Preview click to the deadline. */
   elapsedMs: number;
+}
+
+/**
+ * Whether a dialog still shows planning at the confirm-step deadline: a Cancel button and no
+ * confirm button, as the R9.6 check reads planning, and either no preview row yet or a line with
+ * an elapsed time (the item being checked). A finished preview keeps its Cancel button too, so
+ * preview rows without an elapsed-time line count as a preview, not as planning.
+ */
+export function stillPlanning(s: { cancel: boolean; confirms: number; items: number; checking?: string }): boolean {
+  return s.cancel && !s.confirms && (!s.items || s.checking !== undefined);
 }
 
 const clip = (s: string, n: number) => {
@@ -325,14 +335,16 @@ async function readConfirmWaitState(
   const lines = text.split('\n');
   const failed = CAUSE_CODE.test(text) && FAILED.test(text);
   const nextStep = failed ? lines.find((l) => NEXT_STEP.test(l)) : undefined;
+  const checking = lines.find((l) => ELAPSED.test(l))?.replace(/\s+/g, ' ').trim();
+  const items = open ? ((await bounded(readPreviewItems(d), STATE_READ_MS)) ?? []) : [];
   return {
     open,
     headingBefore,
     heading: open ? await dialogHeading(d) : undefined,
     confirmHidden,
-    planning: Boolean(cancel) && !confirms,
-    checking: lines.find((l) => ELAPSED.test(l))?.replace(/\s+/g, ' ').trim(),
-    items: open ? ((await bounded(readPreviewItems(d), STATE_READ_MS)) ?? []) : [],
+    planning: stillPlanning({ cancel: Boolean(cancel), confirms, items: items.length, checking }),
+    checking,
+    items,
     code: failed ? CAUSE_CODE.exec(text)?.[0] : undefined,
     nextStep: nextStep?.replace(/\s+/g, ' ').trim(),
     buttons: open
