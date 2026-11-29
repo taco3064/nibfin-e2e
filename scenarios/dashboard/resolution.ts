@@ -3,8 +3,10 @@
 // their nibfin-script gives on the scripted provider (Proposal R8.26): two product-decision
 // fixtures (等你選擇; one decided by option, one in the person's own words, R4.51) and an Issue
 // whose Job Core refuses for an invalid `.nibfin.json` (需要你處理). 自動排除中 is watched for while each waits for its
-// record. Reported `waiting` until the stage and its Dashboard are delivered (R8.20).
-import type { ElementHandle, Locator, Page } from 'playwright-core';
+// record. Reported `waiting` until the stage and its Dashboard are delivered (R8.20). R9.56 is
+// judged on the sandbox fixtures: 「排除」 is enabled wherever pause/resume is; its below-triage
+// side is the shared R9.20 rule, verified by dashboard-operations.
+import type { Locator, Page } from 'playwright-core';
 import { throwIfAborted } from '../../src/abort.ts';
 import type { RunContext } from '../../src/types.ts';
 import { deleteFile, putFile, whoami } from '../lib/github.ts';
@@ -50,12 +52,11 @@ import {
 } from './checks.ts';
 import type { ResolutionState } from './checks.ts';
 import { sleep, until } from './github.ts';
-import { PREVIEW, READ_ONLY_REPO, readOnlyPrecondition } from './operations.ts';
+import { PREVIEW } from './operations.ts';
 import type { Secrets } from './support.ts';
 import { inPage, visibleText, visibleTexts } from './visible-text.ts';
 import type { ReadElement } from './visible-text.ts';
 import {
-  bodyText,
   button,
   closeDialog,
   defineScenario,
@@ -358,8 +359,8 @@ export async function awaitRecord(
  * come the failure reports (a snapshot and an Issue read, about 1 min), checkShown for three
  * fixtures (up to 90 s each), readAutoShown (a few reads), handleDialog (about 1.5 min), chooseDialog
  * for two fixtures (15 s + 30 s for the preview → confirm step (`REPLY_CONFIRM_MS`) + 120 s + 90 s
- * plus reads each), readOnlyRepair (up to 60 s plus reads) and the clean-up (pause, delete,
- * stopping the Dashboard): about 18 min, so 20 min leaves a margin of about 2 min.
+ * plus reads each) and the clean-up (pause, delete, stopping the Dashboard): about 17 min, so
+ * 20 min leaves a margin of about 3 min.
  */
 export const RECORD_RESERVE_MS = 20 * MIN;
 
@@ -1152,98 +1153,8 @@ async function replyControl(page: Page, d: Locator, c: Checks, where: string): P
   return undefined;
 }
 
-/** A visible dialog or alertdialog, the same match `closeDialog` uses. */
-const openDialogs = (page: Page): Locator => page.getByRole('dialog').or(page.getByRole('alertdialog'));
-/** The buttons that close a leftover dialog: those `closeDialog` clicks, plus the Chinese names `HANDLE_BUTTONS` accepts. */
-const DIALOG_CLOSE = /^\s*(close|cancel|done|dismiss|關閉|取消|完成)\s*$/i;
-/** How long one close attempt waits for a leftover dialog to hide. */
-const DIALOG_HIDE_MS = 5_000;
-/** At most this many stacked leftover dialogs are closed before the switch to the repo view. */
-const DIALOG_STACK = 3;
-/** At most this many top-level controls are named in a failure. */
-const CONTROLS_SHOWN = 40;
-/** Bound on each read of the page state for a failure, so a vanished page yields nothing instead of hanging. */
+/** Bound on each read of the dialog state, so a vanished page yields nothing instead of hanging. */
 const STATE_READ_MS = 2_000;
-
-/** A page function giving the text an element handle shows, read as `visibleText` reads a locator. */
-const readText = inPage((el, _arg: unknown, read) => read.text(el as ReadElement));
-
-/**
- * The last visible dialog and its text, or undefined when none is visible or it cannot be read.
- * `d` finds it by role; `el` pins its element, so a stacked dialog beneath it is not taken for
- * it once it closes.
- */
-async function visibleDialog(page: Page): Promise<{ d: Locator; el: ElementHandle; text: string } | undefined> {
-  const d = openDialogs(page).filter({ visible: true }).last();
-  if (!(await d.isVisible().catch(() => false))) return undefined;
-  const el = await d.elementHandle({ timeout: STATE_READ_MS }).catch(() => null);
-  if (!el) return undefined;
-  const text = await el.evaluate(readText).catch(() => undefined);
-  return text === undefined ? undefined : { d, el, text };
-}
-
-/**
- * Closes the dialogs earlier steps left open, last first: each one's Close, Cancel, Done or
- * Dismiss button (or 關閉, 取消, 完成), then Escape when it stays visible. `closed` holds the
- * texts of the dialogs that closed; `open`, the text of one that stays visible after both, at
- * which point it stops. Reads that fail count as no dialog, so a page in flux does not throw.
- */
-export async function clearLeftoverDialogs(page: Page): Promise<{ closed: string[]; open?: string }> {
-  const closed: string[] = [];
-  for (let i = 0; i < DIALOG_STACK; i++) {
-    const shown = await visibleDialog(page);
-    if (!shown) return { closed };
-    // An element removed from the page counts as hidden.
-    const hidden = () =>
-      shown.el.waitForElementState('hidden', { timeout: DIALOG_HIDE_MS }).then(
-        () => true,
-        () => false,
-      );
-    const close = shown.d.getByRole('button', { name: DIALOG_CLOSE });
-    let gone = false;
-    if (await close.count().catch(() => 0)) {
-      await close
-        .first()
-        .click({ timeout: DIALOG_HIDE_MS })
-        .catch(() => {});
-      gone = await hidden();
-    }
-    if (!gone) {
-      await page.keyboard.press('Escape').catch(() => {});
-      gone = await hidden();
-    }
-    if (!gone) return { closed, open: shown.text };
-    closed.push(shown.text);
-  }
-  const left = await visibleDialog(page);
-  return left ? { closed, open: left.text } : { closed };
-}
-
-/** The tabs, links and buttons in an aria snapshot, as `role "name"` or `role (unnamed)`, in order and once each. */
-export function viewControlsFromAriaSnapshot(snapshot: string): string[] {
-  const out = new Set<string>();
-  for (const line of snapshot.split('\n')) {
-    const m = /^\s*-\s+(tab|link|button)(?:\s+"([^"]*)")?(?=[\s:[]|$)/.exec(line);
-    if (!m) continue;
-    out.add(m[2] === undefined ? `${m[1]} (unnamed)` : `${m[1]} "${m[2]}"`);
-  }
-  return [...out];
-}
-
-/**
- * `url` without its fragment. The Dashboard session URL carries its session proof there
- * (`#proof=…`, R9.26), so it never enters a message.
- */
-export function withoutFragment(url: string): string {
-  try {
-    const u = new URL(url);
-    u.hash = '';
-    return u.toString();
-  } catch {
-    const i = url.indexOf('#');
-    return i < 0 ? url : url.slice(0, i);
-  }
-}
 
 /** `p`'s value, or `fallback` when it rejects or has not settled within `STATE_READ_MS`. */
 async function boundedRead<T>(p: Promise<T>, fallback: T): Promise<T> {
@@ -1252,101 +1163,6 @@ async function boundedRead<T>(p: Promise<T>, fallback: T): Promise<T> {
     timer = setTimeout(() => resolve(fallback), STATE_READ_MS);
   });
   return Promise.race([p.catch(() => fallback), timeout]).finally(() => clearTimeout(timer));
-}
-
-/**
- * What the page shows, for a failure: its URL without fragment, any open dialog's text, and
- * the top-level tabs, links and buttons by accessible name. Each read is bounded and none
- * throws, so a page whose session ended still yields a message.
- */
-export async function pageState(page: Page): Promise<string> {
-  const url = withoutFragment(page.url());
-  const shown = await boundedRead(visibleDialog(page), undefined);
-  const snapshot = await boundedRead(page.locator('body').ariaSnapshot({ timeout: STATE_READ_MS }), '');
-  const controls = viewControlsFromAriaSnapshot(snapshot);
-  const listed = controls.slice(0, CONTROLS_SHOWN).join(', ') + (controls.length > CONTROLS_SHOWN ? ', …' : '');
-  return [
-    `page: ${url}`,
-    shown ? `open dialog: ${quote(shown.text)}` : 'no dialog open',
-    `top-level controls: ${listed || 'none'}`,
-  ].join('; ');
-}
-
-const REPO_VIEW_NEXT =
-  'next step: rerun dashboard-resolution; if the repo view control stays missing with no dialog open, file a Dashboard finding as a new request';
-
-/**
- * Opens the repo view of `repo` for R9.56's below-triage half. Dialogs earlier steps left open
- * are closed first and named in the notes, since one that should have closed by itself could be
- * a Dashboard defect. A dialog that stays open, or a failed switch or repository selection, is
- * recorded as an R9.56 failure that keeps the original error first and adds what the page
- * showed and the next step; it returns false then, and true once the view is open. An abort
- * rethrows.
- */
-export async function openReadOnlyRepoView(
-  page: Page,
-  c: Checks,
-  repo: string,
-  signal?: AbortSignal,
-): Promise<boolean> {
-  const { closed, open } = await clearLeftoverDialogs(page);
-  for (const text of closed)
-    c.note(`a dialog from an earlier step was still open before the switch to the repo view of ${repo} and was closed: ${quote(text)}`);
-  if (open !== undefined) {
-    throwIfAborted(signal);
-    c.fail(
-      'R9.56',
-      `the below-triage half was not reached: a dialog stays open after Close and Escape before the switch to the repo view of ${repo}: ${quote(open)}; ${await pageState(page)}; ${REPO_VIEW_NEXT}`,
-    );
-    return false;
-  }
-  try {
-    await gotoView(page, 'repo');
-    await selectRepo(page, repo);
-    return true;
-  } catch (error) {
-    throwIfAborted(signal);
-    c.fail('R9.56', `${message(error)}; ${await pageState(page)}; ${REPO_VIEW_NEXT}`);
-    return false;
-  }
-}
-
-/** R9.56 below triage: every 「排除」 control on the read-only repository is disabled with a reason. */
-async function readOnlyRepair(page: Page, ctx: RunContext, c: Checks): Promise<void> {
-  try {
-    await readOnlyPrecondition(ctx);
-  } catch (error) {
-    c.fail('R9.56', message(error));
-    return;
-  }
-  if (!(await openReadOnlyRepoView(page, c, READ_ONLY_REPO, ctx.signal))) return;
-  await page
-    .getByRole('button', { name: /^(pause|resume)\b/i })
-    .first()
-    .waitFor({ state: 'attached', timeout: 60_000 })
-    .catch(() => {});
-  const controls = page.getByRole('button', { name: REPAIR });
-  const n = await controls.count();
-  if (!n) {
-    c.notExercised(
-      'R9.56',
-      `no Issue on ${READ_ONLY_REPO} shows a 「排除」 control (none has a resolution state), so the below-triage rule was not seen`,
-    );
-    return;
-  }
-  for (let i = 0; i < n; i++)
-    c.check(
-      'R9.56',
-      await controls.nth(i).isDisabled(),
-      `a 「排除」 control on ${READ_ONLY_REPO} is enabled below triage`,
-    );
-  const first = controls.first();
-  const why = `${await bodyText(page)} ${(await first.getAttribute('title')) ?? ''} ${(await first.getAttribute('aria-description')) ?? ''}`;
-  c.check(
-    'R9.56',
-    /triage|permission/i.test(why),
-    `the disabled 「排除」 on ${READ_ONLY_REPO} gives no reason naming triage or permission`,
-  );
 }
 
 /** R9.52's 自動排除中 part: reported not exercised when neither fixture was seen in it. */
@@ -1620,13 +1436,10 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
       }
     }
 
-    // R9.56: the sandbox half ran in openRepair; the below-triage half here.
-    throwIfAborted(ctx.signal);
-    try {
-      await readOnlyRepair(page, ctx, c);
-    } catch (error) {
-      failUnlessAborted(ctx.signal, c, 'R9.56', message(error));
-    }
+    // R9.56 is judged only in openRepair, on the sandbox fixtures: 「排除」 is enabled wherever
+    // pause/resume is. A 「排除」 control appears only on an Issue with a resolution record, which
+    // a repository Nibfin does not run on never has, so the below-triage side of the shared rule
+    // (R9.20) is verified by R9.20's checks in dashboard-operations on READ_ONLY_REPO.
     const reached = (f: Fixture) => {
       if (!f.record) return 'reached no finished record';
       const st = stateOfRecord(f.record);
