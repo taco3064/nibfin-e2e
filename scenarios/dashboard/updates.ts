@@ -2,22 +2,27 @@
 import type { Page } from 'playwright-core';
 import type { RunContext } from '../../src/types.ts';
 import {
+  afterManualRefresh,
   FIXTURE_E,
   check,
   describePauseView,
   fail,
   fixtureTitle,
   intervalMatches,
+  issueNotListed,
   MANUAL_PAUSE_POLL_MS,
   MANUAL_PAUSE_REFRESHES,
   MANUAL_PAUSE_WAIT_MS,
+  MANUAL_REFRESH_ATTEMPTS,
+  MANUAL_REFRESH_POLL_MS,
+  MANUAL_REFRESH_WAIT_MS,
   manualPauseMissed,
   pauseAfterManualRefresh,
   pauseAppeared,
   pausePreconditionProblem,
   startsInWindow,
 } from './checks.ts';
-import type { ManualRefresh, PauseView } from './checks.ts';
+import type { ManualRefresh, PauseView, ShownIssue } from './checks.ts';
 import {
   assertQuietSandboxes,
   FIXTURE_BODY,
@@ -90,6 +95,36 @@ async function headerText(page: Page): Promise<string> {
     .allInnerTexts()
     .then((t) => t.join(' '))
     .catch(() => '');
+}
+
+/**
+ * The Issues a view shows: each GitHub Issue link's number and the text of the nearest Issue
+ * element holding it (the candidates `issueElement` uses), once per number; undefined when
+ * the page cannot be read.
+ */
+async function shownIssues(page: Page): Promise<ShownIssue[] | undefined> {
+  // Only what the in-page code uses; the project's types do not include the DOM.
+  interface Link {
+    href: string;
+    textContent: string | null;
+    closest(s: string): { innerText: string } | null;
+  }
+  return page
+    .locator('a[href]')
+    .evaluateAll((els) => {
+      const SEL = 'li, article, [role="listitem"], [role="row"], [role="article"]';
+      const ISSUE = /^https:\/\/github\.com\/[^/?#]+\/[^/?#]+\/issues\/(\d+)(?=$|[?#])/;
+      const seen = new Map<number, string>();
+      for (const a of els as unknown as Link[]) {
+        const m = ISSUE.exec(a.href ?? '');
+        if (!m) continue;
+        const n = Number(m[1]);
+        if (seen.has(n)) continue;
+        seen.set(n, (a.closest(SEL)?.innerText || a.textContent || '').trim());
+      }
+      return Array.from(seen, ([number, title]) => ({ number, title }));
+    })
+    .catch(() => undefined);
 }
 
 /** A new server and page opened on a view; both are stopped when the scenario ends. */
@@ -326,10 +361,13 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
   try {
     // The run strip is read in the execution repo view, which lists every open Issue
     // without native search (R5.49), so E can appear there without the search index lag.
-    const person = (await openPage(ctx)).page;
-    await openDashboard(person, dashP);
-    await gotoView(person, 'repo');
-    await selectRepo(person, exec);
+    // A manual refresh may replace this page with a fresh view on the same repository.
+    let repoPage = (await openPage(ctx)).page;
+    await openDashboard(repoPage, dashP);
+    await gotoView(repoPage, 'repo');
+    await selectRepo(repoPage, exec);
+    // Read before E exists, so an unreadable marker (R9.8) fails with nothing created.
+    markers.repoLocal = await readUpdateMarker(repoPage);
     const runner = (await openPage(ctx)).page;
     await openDashboard(runner, dashR);
     await gotoView(runner, 'runner');
@@ -337,6 +375,7 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
 
     const from = Date.now();
     E = await createIssue(gh, exec, fixtureTitle('E'), FIXTURE_E.labels, await me(gh), FIXTURE_E_BODY);
+    const createdAt = Date.now();
     const first = await until(
       async () => watcher.starts().filter((s) => s.at >= from - 5000),
       (s) => s.length > 0,
@@ -374,37 +413,117 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
       markers.runner === 'live'
         ? seenWithin(runner, busyWithE, Math.max(0, jobStart + 20_000 - Date.now())).catch(() => undefined)
         : Promise.resolve(undefined);
-    // E reaches the repo view through GitHub (R9.24); its strip counts 20 s from the later
-    // of the Job start and E's first appearance, since an unlisted Issue cannot show a strip.
-    const listed = await seenWithin(
-      person,
-      async () => (await issueElement(person, issue.title).count()) > 0,
-      POLL_MS + TOLERANCE_MS,
-    );
-    check(
-      listed !== undefined,
-      'R9.24',
-      `E listed in the repo view within ${(POLL_MS + TOLERANCE_MS) / 1000} s`,
-      'not listed',
-    );
-    // seenWithin returns as soon as E is seen, so now is E's first appearance.
-    const startedAt = Math.max(jobStart, Date.now());
-    const inProgress = async () =>
-      /in progress|running|queued/i.test(
-        `${await issueElement(person, issue.title)
-          .innerText()
-          .catch(() => '')} ${await issueElement(person, issue.title)
-          .locator('[aria-label]')
-          .evaluateAll((els) => els.map((e) => e.getAttribute('aria-label')).join(' '))
-          .catch(() => '')}`,
+    const listedNow = async () => (await issueElement(repoPage, issue.title).count().catch(() => 0)) > 0;
+    // What the view showed when E is missing, naming its marker and timing (R1.14).
+    // A manual view passes what its last read showed; a Live view's Issues are read here.
+    const notListed = async (manual?: {
+      refreshes: ManualRefresh[];
+      waitedMs: number;
+      boundMs: number;
+      shown: ShownIssue[] | undefined;
+    }) =>
+      issueNotListed({
+        ...manual,
+        marker: markers.repoLocal as string,
+        markerAfter: await readUpdateMarker(repoPage).catch((e: Error) => `unreadable (${e.message})`),
+        header: await headerText(repoPage),
+        shown: manual ? manual.shown : await shownIssues(repoPage),
+        sinceCreatedMs: Date.now() - createdAt,
+        sinceJobStartMs: Date.now() - jobStart,
+      });
+    const repoLive = markers.repoLocal === 'live';
+    // One manual refresh-and-read sequence on the repo view, keeping the page it ends on.
+    const refreshRepoUntil = <T>(read: () => Promise<T>, seen: (v: T) => boolean, initial: T, attempts: number) =>
+      afterManualRefresh({
+        refresh: async () => {
+          const r = await refreshedBy(ctx, secrets, repoPage, 'repo', exec);
+          repoPage = r.page;
+          return r.method;
+        },
+        read,
+        seen,
+        initial,
+        since: createdAt,
+        boundMs: MANUAL_REFRESH_WAIT_MS,
+        everyMs: MANUAL_REFRESH_POLL_MS,
+        attempts,
+        now: Date.now,
+        sleep,
+      });
+    if (repoLive) {
+      // E reaches a Live repo view through GitHub (R9.24), without navigation.
+      const listed = await seenWithin(repoPage, listedNow, POLL_MS + TOLERANCE_MS);
+      if (listed === undefined)
+        fail(
+          'R9.24',
+          `E listed in the repo view (marked Live) within ${(POLL_MS + TOLERANCE_MS) / 1000} s, without navigation`,
+          await notListed(),
+        );
+    } else {
+      // A manual view is not expected to change without navigation (R9.8): refresh it first.
+      // The one retry uses the same method, so a Refresh control that does not re-read GitHub
+      // still fails here instead of being masked by a fresh view.
+      const outcome = await refreshRepoUntil(
+        async () => ({ listed: await listedNow(), shown: await shownIssues(repoPage) }),
+        (v) => v.listed,
+        { listed: false, shown: undefined as ShownIssue[] | undefined },
+        MANUAL_REFRESH_ATTEMPTS,
       );
-    const stripMs = await seenWithin(person, inProgress, Math.max(0, 20_000 - (Date.now() - startedAt)));
-    check(
-      stripMs !== undefined && (await sameDocument(person)),
-      'R9.23',
-      "E's run strip to show an in-progress run within 20 s of the Job start (or of E's first appearance, if later), without navigation",
-      'not shown',
-    );
+      if (!outcome.seen)
+        fail(
+          'R9.8',
+          `E listed in the repo view (marked manual) within ${MANUAL_REFRESH_WAIT_MS / 1000} s of a manual refresh (one more refresh allowed)`,
+          await notListed({
+            refreshes: outcome.refreshes,
+            waitedMs: outcome.waitedMs,
+            boundMs: MANUAL_REFRESH_WAIT_MS,
+            shown: outcome.last.shown,
+          }),
+        );
+      const k = outcome.refreshes.length;
+      const lastRefresh = outcome.refreshes[k - 1] as ManualRefresh;
+      notes.push(
+        `repo view is manual and listed E ${Math.round((Date.now() - createdAt - lastRefresh.atMs) / 1000)} s after refresh ${k} (${lastRefresh.method})`,
+      );
+    }
+    // E was just seen, so now is E's first appearance; its strip counts 20 s from the later
+    // of the Job start and that appearance, since an unlisted Issue cannot show a strip.
+    const startedAt = Math.max(jobStart, Date.now());
+    const elementText = async (p: Page) =>
+      `${await issueElement(p, issue.title)
+        .innerText()
+        .catch(() => '')} ${await issueElement(p, issue.title)
+        .locator('[aria-label]')
+        .evaluateAll((els) => els.map((e) => e.getAttribute('aria-label')).join(' '))
+        .catch(() => '')}`;
+    const inProgress = async (p: Page) => /in progress|running|queued/i.test(await elementText(p));
+    let stripMs: number;
+    if (repoLive) {
+      const ms = await seenWithin(repoPage, () => inProgress(repoPage), Math.max(0, 20_000 - (Date.now() - startedAt)));
+      check(
+        ms !== undefined && (await sameDocument(repoPage)),
+        'R9.23',
+        "E's run strip to show an in-progress run within 20 s of the Job start (or of E's first appearance, if later), without navigation",
+        'not shown',
+      );
+      stripMs = ms as number;
+    } else if (await inProgress(repoPage)) {
+      stripMs = Date.now() - startedAt;
+    } else {
+      // The just-refreshed manual page may predate the run; one more refresh with the same
+      // method is allowed. Judged under R9.2 after a refresh, not as an update without navigation.
+      const strip = await refreshRepoUntil(() => inProgress(repoPage), (v) => v, false, 1);
+      if (!strip.seen) {
+        const r = strip.refreshes[0] as ManualRefresh;
+        const t = (await elementText(repoPage)).replace(/\s+/g, ' ').trim();
+        fail(
+          'R9.2',
+          "E's run strip to show an in-progress run after a manual refresh of the repo view (marked manual)",
+          `not shown after ${r.method} at +${Math.round(r.atMs / 1000)} s after E was created and ${Math.round(strip.waitedMs / 1000)} s of reads; E's element: "${t.length > 200 ? `${t.slice(0, 200)}…` : t}"`,
+        );
+      }
+      stripMs = Date.now() - startedAt;
+    }
     // The page the Runner view is read on: the live page, or a manually refreshed one.
     let runnerPage = runner;
     if (markers.runner === 'live') {
@@ -429,12 +548,12 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
     const inRunner = issueElement(runnerPage, issue.title);
     check(await inRunner.count(), 'R9.2', `E's Issue element in the Runner view while busy`, 'only other text');
     const runnerFeatures = await issueFeatures(inRunner, issue);
-    const personFeatures = await issueFeatures(issueElement(person, issue.title), issue);
+    const repoFeatures = await issueFeatures(issueElement(repoPage, issue.title), issue);
     check(
-      JSON.stringify(runnerFeatures) === JSON.stringify(personFeatures),
+      JSON.stringify(runnerFeatures) === JSON.stringify(repoFeatures),
       'R9.2',
       'the same Issue element in the repo and Runner views',
-      JSON.stringify({ repoFeatures: personFeatures, runnerFeatures }),
+      JSON.stringify({ repoFeatures, runnerFeatures }),
     );
 
     // Back to idle: find E's run with a self-hosted job, pause E (no redispatch) and cancel that one run.
@@ -505,7 +624,7 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
       );
     }
     notes.push(
-      `E's Job: run strip in progress after ${Math.round((stripMs as number) / 1000)} s, Runner busy then idle, one local Job`,
+      `E's Job: run strip in progress after ${Math.round(stripMs / 1000)} s${repoLive ? '' : ' (manual repo view, after a refresh)'}, Runner busy then idle, one local Job`,
     );
 
     // R9.5 timeline from the job record.
