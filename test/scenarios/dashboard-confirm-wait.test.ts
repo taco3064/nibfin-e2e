@@ -2,6 +2,8 @@
 // Preview, the failure names the dialog's state (closed or replaced, planning failure, still
 // planning, an unmatched confirm wording, all No change needed, changed items without a confirm
 // step) instead of Playwright's raw timeout; the preview items are read only to name that state.
+// The upgrade step alone notes, instead of failing, a preview whose items are all No change
+// needed with no confirm step, which R9.21 leaves open; runner add and remove still fail on it.
 // After Confirm, a read-back that draws late still passes, and one that never comes fails within
 // its bound naming the dialog text (R9.21, R9.22, R1.14).
 import { equal, match, ok, rejects } from 'node:assert/strict';
@@ -11,7 +13,14 @@ import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import type { BrowserContext, Page } from 'playwright-core';
-import { awaitConfirm, confirmedRun, describeConfirmWait, stillPlanning } from '../../scenarios/dashboard/operations.ts';
+import {
+  awaitConfirm,
+  confirmWaitKind,
+  confirmedRun,
+  describeConfirmWait,
+  stillPlanning,
+  upgradeConfirmOrNothingToChange,
+} from '../../scenarios/dashboard/operations.ts';
 import type { ConfirmWaitState, PreviewItem } from '../../scenarios/dashboard/operations.ts';
 import { browserLaunchOptions } from '../../scenarios/dashboard/support.ts';
 import { childEnv } from '../../src/host/exec.ts';
@@ -101,6 +110,19 @@ test('nothing read, or planning with no item, ends with a bounded excerpt of the
   ok(r.observed.length < 700, `bounded: ${r.observed.length}`);
   match(describeConfirmWait(state({ planning: true, excerpt: 'Preparing' }), 'R9.21').observed, /no item with an elapsed time shown, 0 items checked; .*; dialog: Preparing$/);
   ok(!describeConfirmWait(state({ items: [inPlace], excerpt: 'Preparing' }), 'R9.21').observed.includes('dialog:'));
+});
+
+test('confirmWaitKind takes all No change needed only from an open, finished preview with no changed item', () => {
+  equal(confirmWaitKind(state({ items: [inPlace, inPlace], buttons: ['Close'] })), 'nothingToChange');
+  equal(confirmWaitKind(state({ items: [inPlace, changed] })), 'changedNoConfirm');
+  equal(confirmWaitKind(state({ items: [inPlace], planning: true })), 'planning');
+  equal(confirmWaitKind(state({ items: [inPlace], code: 'plan_failed' })), 'failure');
+  equal(confirmWaitKind(state({ items: [inPlace], heading: 'Something went wrong' })), 'replaced');
+  equal(confirmWaitKind(state({ items: [inPlace], open: false })), 'closed');
+  equal(confirmWaitKind(state({ items: [inPlace], open: undefined })), 'unreadable');
+  equal(confirmWaitKind(state({ items: [] })), 'nothing');
+  equal(confirmWaitKind(state({ items: [changed], buttons: ['Cancel', 'Execute'] })), 'unmatched');
+  equal(confirmWaitKind(state({ items: [inPlace], buttons: ['Cancel', 'Execute'] })), 'nothingToChange');
 });
 
 let context: BrowserContext | undefined;
@@ -218,7 +240,7 @@ test('a planning failure quotes the paragraph with the next step, not the whole 
   );
 });
 
-test('the upgrade preview wait fails R9.21 for a finished preview with all items No change needed', async (t) => {
+test('awaitConfirm fails R9.21 for a finished preview with all items No change needed', async (t) => {
   if (skipped) return t.skip(skipped);
   const d = await dialogWithPreview(
     '<ul><li data-item="a"><span>create label nibfin:shape</span><span data-badge="no-change">No change needed</span></li></ul><button>Cancel</button>',
@@ -346,4 +368,85 @@ test('confirmedRun does not take read-back wording in hidden text for the read-b
   });
   const took = Date.now() - started;
   ok(took < 5000, `bounded: ${took} ms`);
+});
+
+const ALL_IN_PLACE =
+  '<ul><li data-item="a"><span>create label nibfin:shape</span><span data-badge="no-change">No change needed</span></li>' +
+  '<li data-item="b"><span>create label nibfin:deliver</span><span data-badge="no-change">No change needed</span></li></ul>' +
+  '<button>Close</button>';
+
+test('the upgrade step notes, without failing, a preview with all items No change needed and only Close', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const d = await dialogWithPreview(ALL_IN_PLACE);
+  await d.getByRole('button', { name: 'Preview' }).click();
+  const note = await upgradeConfirmOrNothingToChange(thePage(), d, {
+    ...PLANNING_WAIT,
+    clickedAt: Date.now(),
+    headingBefore: 'Runner add',
+  });
+  match(
+    note,
+    /^upgrade confirm step not judged \(R9\.21\): the preview listed all 2 items No change needed \(不需變更\) and no confirm step, so nothing would change; buttons shown: "Close"; closed without confirming$/,
+  );
+});
+
+test('the upgrade step fails R9.21 for a preview with a changed item and no confirm step', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const d = await dialogWithPreview(
+    '<ul><li data-item="a"><span>update a</span><p data-slot="transition">v1 to v2</p></li></ul><button>Cancel</button>',
+  );
+  await d.getByRole('button', { name: 'Preview' }).click();
+  await rejects(
+    upgradeConfirmOrNothingToChange(thePage(), d, { ...PLANNING_WAIT, clickedAt: Date.now(), headingBefore: 'Runner add' }),
+    (error: Error) => {
+      match(
+        error.message,
+        /^R9\.21: expected a confirm step in upgrade; observed a preview with 1 items to change and 0 No change needed but no confirm step; this is a gh-nibfin Dashboard defect; /,
+      );
+      return true;
+    },
+  );
+});
+
+test('the upgrade step fails R9.21 with the same text while planning is still shown or after the dialog closed', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const wait = () => ({ ...PLANNING_WAIT, clickedAt: Date.now(), headingBefore: 'Runner add' });
+  let d = await dialogWithPreview('<p>Checking image (3 s)</p><button>Cancel</button>');
+  await d.getByRole('button', { name: 'Preview' }).click();
+  await rejects(upgradeConfirmOrNothingToChange(thePage(), d, wait()), (error: Error) => {
+    match(error.message, /^R9\.21: expected a confirm step in upgrade; observed still planning at the deadline: /);
+    return true;
+  });
+  d = await dialogWithPreview(null);
+  await d.getByRole('button', { name: 'Preview' }).click();
+  await rejects(upgradeConfirmOrNothingToChange(thePage(), d, wait()), (error: Error) => {
+    match(error.message, /^R9\.21: expected a confirm step in upgrade; observed the dialog closed; /);
+    return true;
+  });
+});
+
+test('the upgrade step reaches the confirm step when Preview shows Confirm, without clicking it', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const d = await dialogWithProgress('<p>Read back: confirmed</p>', 0);
+  await d.getByRole('button', { name: 'Preview' }).click();
+  const note = await upgradeConfirmOrNothingToChange(thePage(), d, {
+    ...PLANNING_WAIT,
+    timeoutMs: 2000,
+    clickedAt: Date.now(),
+    headingBefore: 'Runner add',
+  });
+  equal(note, 'upgrade reaches the confirm step after Preview (closed without confirming)');
+  equal(await d.getByText('Applying…').count(), 0);
+});
+
+test('confirmedRun still fails R9.21 for a preview with all items No change needed', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const d = await dialogWithPreview(ALL_IN_PLACE);
+  await rejects(confirmedRun(thePage(), d, 'R9.21', 'runner remove', { confirmMs: 300 }), (error: Error) => {
+    match(
+      error.message,
+      /^R9\.21: expected a confirm step in runner remove; observed a preview with all 2 items No change needed and no confirm step; /,
+    );
+    return true;
+  });
 });

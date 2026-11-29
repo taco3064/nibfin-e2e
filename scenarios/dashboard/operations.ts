@@ -233,6 +233,46 @@ const clip = (s: string, n: number) => {
   return t.length > n ? `${t.slice(0, n - 1)}…` : t;
 };
 
+/** The state a dialog was in when its confirm step did not appear after Preview; see {@link confirmWaitKind}. */
+export type ConfirmWaitKind =
+  | 'unreadable'
+  | 'closed'
+  | 'replaced'
+  | 'failure'
+  | 'planning'
+  | 'unmatched'
+  | 'nothingToChange'
+  | 'changedNoConfirm'
+  | 'nothing';
+
+/** The buttons a dialog shows that look like a confirm step but {@link CONFIRM} does not match. */
+function confirmLikeButtons(s: ConfirmWaitState): string[] {
+  return (s.buttons ?? []).filter(
+    (b) => b !== '(unnamed)' && !CONFIRM.test(b) && !PREVIEW.test(b) && !NOT_CONFIRM.test(b),
+  );
+}
+
+/**
+ * Classifies the dialog's state when its confirm step did not appear after Preview, taking the
+ * first that applies: unreadable, closed, replaced (a different heading than before Preview), a
+ * planning failure, still planning, a confirm-like button {@link CONFIRM} does not match (only
+ * with changed items), a preview whose items are all No change needed, changed items with no
+ * confirm step, and nothing read. {@link describeConfirmWait} names the same state, so a caller
+ * that accepts one kind and the failure text can never disagree about the dialog.
+ */
+export function confirmWaitKind(s: ConfirmWaitState): ConfirmWaitKind {
+  const changed = s.items.some((i) => !i.noChange);
+  if (s.open === undefined) return 'unreadable';
+  if (!s.open) return 'closed';
+  if (s.headingBefore !== undefined && s.heading !== undefined && s.headingBefore !== s.heading) return 'replaced';
+  if (s.code !== undefined) return 'failure';
+  if (s.planning) return 'planning';
+  if (changed && confirmLikeButtons(s).length) return 'unmatched';
+  if (s.items.length && !changed) return 'nothingToChange';
+  if (changed) return 'changedNoConfirm';
+  return 'nothing';
+}
+
 /**
  * Names the state a dialog was in when its confirm step did not appear after Preview, so the
  * failure tells a Dashboard fault, a harness misreading and slow planning apart (R9.21, R1.14).
@@ -252,28 +292,39 @@ export function describeConfirmWait(
   const quote = (t: string | undefined, n = 80) => (t === undefined ? 'none' : `"${clip(t, n)}"`);
   let state: string;
   let withExcerpt = false;
-  const candidates = (s.buttons ?? []).filter(
-    (b) => b !== '(unnamed)' && !CONFIRM.test(b) && !PREVIEW.test(b) && !NOT_CONFIRM.test(b),
-  );
-  if (s.open === undefined) state = 'whether a dialog is still open could not be read';
-  else if (!s.open) state = 'the dialog closed';
-  else if (s.headingBefore !== undefined && s.heading !== undefined && s.headingBefore !== s.heading)
-    state = `the dialog was replaced: heading ${quote(s.headingBefore)} → ${quote(s.heading)}`;
-  else if (s.code !== undefined)
-    state = `a planning failure with code ${s.code}; next step: ${s.nextStep === undefined ? 'none shown' : quote(s.nextStep, 160)}; this is a gh-nibfin Dashboard fault`;
-  else if (s.planning) {
-    withExcerpt = !s.items.length;
-    const checking =
-      s.checking === undefined ? 'no item with an elapsed time shown' : `checking ${quote(s.checking, 120)}`;
-    state = `still planning at the deadline: ${checking}, ${s.items.length} items checked`;
-  } else if (changed && candidates.length)
-    state = `a confirm-like button that CONFIRM ${CONFIRM} does not match: ${quote(candidates[0], 40)}`;
-  else if (s.items.length && !changed) state = `a preview with all ${s.items.length} items No change needed and no confirm step`;
-  else if (changed)
-    state = `a preview with ${changed} items to change and ${inPlace} No change needed but no confirm step; this is a gh-nibfin Dashboard defect`;
-  else {
-    state = 'no planning, no failure and no preview item shown';
-    withExcerpt = true;
+  switch (confirmWaitKind(s)) {
+    case 'unreadable':
+      state = 'whether a dialog is still open could not be read';
+      break;
+    case 'closed':
+      state = 'the dialog closed';
+      break;
+    case 'replaced':
+      state = `the dialog was replaced: heading ${quote(s.headingBefore)} → ${quote(s.heading)}`;
+      break;
+    case 'failure':
+      state = `a planning failure with code ${s.code}; next step: ${s.nextStep === undefined ? 'none shown' : quote(s.nextStep, 160)}; this is a gh-nibfin Dashboard fault`;
+      break;
+    case 'planning': {
+      withExcerpt = !s.items.length;
+      const checking =
+        s.checking === undefined ? 'no item with an elapsed time shown' : `checking ${quote(s.checking, 120)}`;
+      state = `still planning at the deadline: ${checking}, ${s.items.length} items checked`;
+      break;
+    }
+    case 'unmatched':
+      state = `a confirm-like button that CONFIRM ${CONFIRM} does not match: ${quote(confirmLikeButtons(s)[0], 40)}`;
+      break;
+    case 'nothingToChange':
+      state = `a preview with all ${s.items.length} items No change needed and no confirm step`;
+      break;
+    case 'changedNoConfirm':
+      state = `a preview with ${changed} items to change and ${inPlace} No change needed but no confirm step; this is a gh-nibfin Dashboard defect`;
+      break;
+    case 'nothing':
+      state = 'no planning, no failure and no preview item shown';
+      withExcerpt = true;
+      break;
   }
   const details = [
     `heading ${quote(s.heading)}`,
@@ -368,22 +419,55 @@ export interface ConfirmWait {
 }
 
 /**
- * Waits for the dialog's confirm button after Preview (R9.21) and returns it. When none is
- * visible by the deadline, fails `<rule>: expected a confirm step in <what>; observed <state>`
- * naming what the dialog showed (see {@link describeConfirmWait}) instead of Playwright's raw
- * timeout.
+ * Waits for the dialog's confirm button after Preview (R9.21). Returns the button when it is
+ * visible by the deadline (180 s unless `timeoutMs` says otherwise), or else the dialog's state
+ * read at the deadline, without failing.
  */
-export async function awaitConfirm(page: Page, d: Locator, w: ConfirmWait): Promise<Locator> {
+export async function waitForConfirm(
+  page: Page,
+  d: Locator,
+  w: ConfirmWait,
+): Promise<{ confirm: Locator } | { state: ConfirmWaitState }> {
   const confirm = d.getByRole('button', { name: CONFIRM }).first();
   const shown = await confirm.waitFor({ state: 'visible', timeout: w.timeoutMs ?? CONFIRM_WAIT_MS }).then(
     () => true,
     () => false,
   );
-  if (!shown) {
-    const r = describeConfirmWait(await readConfirmWaitState(page, d, w.headingBefore, w.clickedAt), w.rule);
-    fail(r.rule, `a confirm step in ${w.what}`, r.observed);
-  }
-  return confirm;
+  if (shown) return { confirm };
+  return { state: await readConfirmWaitState(page, d, w.headingBefore, w.clickedAt) };
+}
+
+/** Fails `<rule>: expected a confirm step in <what>; observed <state>` (see {@link describeConfirmWait}). */
+function failConfirmWait(s: ConfirmWaitState, w: ConfirmWait): never {
+  const r = describeConfirmWait(s, w.rule);
+  return fail(r.rule, `a confirm step in ${w.what}`, r.observed);
+}
+
+/**
+ * Waits for the dialog's confirm button after Preview (R9.21) and returns it. When none is
+ * visible by the deadline, fails `<rule>: expected a confirm step in <what>; observed <state>`
+ * naming what the dialog showed (see {@link describeConfirmWait}) instead of Playwright's raw
+ * timeout. A preview whose items are all No change needed fails too.
+ */
+export async function awaitConfirm(page: Page, d: Locator, w: ConfirmWait): Promise<Locator> {
+  const r = await waitForConfirm(page, d, w);
+  if ('state' in r) failConfirmWait(r.state, w);
+  return r.confirm;
+}
+
+/**
+ * After the upgrade dialog's Preview click, waits for its confirm step (R9.21) and returns the
+ * scenario note; it never clicks Confirm. R9.21 does not say whether a confirm step must appear
+ * when every item is already No change needed (不需變更), so that state, read at the end of the
+ * full wait, is noted as not judged with its item count and buttons. Every other state without a
+ * confirm button fails as {@link awaitConfirm} does. The preview items only classify the state;
+ * they are not judged.
+ */
+export async function upgradeConfirmOrNothingToChange(page: Page, d: Locator, w: ConfirmWait): Promise<string> {
+  const r = await waitForConfirm(page, d, w);
+  if ('confirm' in r) return `${w.what} reaches the confirm step after Preview (closed without confirming)`;
+  if (confirmWaitKind(r.state) !== 'nothingToChange') failConfirmWait(r.state, w);
+  return `${w.what} confirm step not judged (${w.rule}): the preview listed all ${r.state.items.length} items No change needed (不需變更) and no confirm step, so nothing would change; ${shownButtons(r.state.buttons)}; closed without confirming`;
 }
 
 /** Clicks the dialog's Preview button and returns the heading read just before and the click time. */
@@ -549,9 +633,10 @@ async function commandDialogs(page: Page, ctx: RunContext, schema: Map<string, S
 }
 
 /**
- * R9.21: Upgrade on the execution sandbox goes from Preview to its confirm step. The dialog is
- * then closed without confirming, so Upgrade is never applied; what the preview shows is not
- * judged.
+ * R9.21: Upgrade on the execution sandbox goes from Preview to its confirm step. A preview that
+ * lists every item as No change needed and offers no confirm step is noted as not judged, since
+ * R9.21 leaves that case open; see {@link upgradeConfirmOrNothingToChange}. The dialog is then
+ * closed without confirming, so Upgrade is never applied; what the preview shows is not judged.
  */
 async function upgradeConfirmStep(page: Page, ctx: RunContext, notes: string[]) {
   // Upgrade, because the execution sandbox already uses Nibfin and the view offers Upgrade there.
@@ -559,9 +644,9 @@ async function upgradeConfirmStep(page: Page, ctx: RunContext, notes: string[]) 
   await (await repoOperation(page, ctx.sandbox.execution, 'upgrade', 'R9.21')).click();
   const d = await dialog(page);
   const clicked = await clickPreview(d, 'R9.21', 'the upgrade dialog');
-  await awaitConfirm(page, d, { rule: 'R9.21', what: 'upgrade', ...clicked });
+  const note = await upgradeConfirmOrNothingToChange(page, d, { rule: 'R9.21', what: 'upgrade', ...clicked });
   await closeDialog(page);
-  notes.push('upgrade reaches the confirm step after Preview (closed without confirming)');
+  notes.push(note);
 }
 
 /** The read-only repository must be below triage for the account (and have an open Issue); otherwise a precondition, not a product failure. */
