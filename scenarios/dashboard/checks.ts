@@ -52,6 +52,17 @@ export interface ContainerStart {
   at: number;
   name: string;
   image: string;
+  /** The event's container labels (its `Attributes` without `image` and `name`); `{}` when it carried none. */
+  labels: Record<string, string>;
+}
+
+/** The labels in an event's `Attributes` object, without the image and name podman puts beside them. */
+function eventLabels(attributes: unknown): Record<string, string> {
+  if (!attributes || typeof attributes !== 'object' || Array.isArray(attributes)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(attributes as Record<string, unknown>))
+    if (k !== 'image' && k !== 'name') out[k] = typeof v === 'string' ? v : JSON.stringify(v);
+  return out;
 }
 
 /** Parses `podman events --format json` lines into container starts of the Nibfin image. */
@@ -77,13 +88,212 @@ export function parseJobStarts(output: string): ContainerStart[] {
         : typeof e.time === 'number'
           ? e.time * 1000
           : Date.parse(String(e.Time ?? e.time ?? ''));
-    out.push({ at: Number.isFinite(at) ? at : Date.now(), name: String(e.Name ?? e.name ?? ''), image });
+    out.push({
+      at: Number.isFinite(at) ? at : Date.now(),
+      name: String(e.Name ?? e.name ?? ''),
+      image,
+      labels: eventLabels(e.Attributes ?? e.attributes),
+    });
   }
   return out;
 }
 
 export function startsInWindow(starts: ContainerStart[], from: number, to: number): ContainerStart[] {
   return starts.filter((s) => s.at >= from && s.at <= to);
+}
+
+// ---- A Runner busy with an Issue (R9.23, R9.5) ---------------------------------
+
+/** The words and patterns dashboard-updates judges a Runner row busy with an Issue by; the failure text uses the same ones. */
+export const BUSY_WORD = /\bbusy\b/i;
+export const SHAPE_STAGE = /\bshape\b/i;
+export const ROW_TIME = /\b\d{1,2}:\d{2}\b|\b\d+\s?(s|m|min)\b/;
+export const issueRef = (n: number) => new RegExp(`#${n}\\b`);
+/** The elements a Runner row may be. */
+export const RUNNER_ROW = 'li, [role="row"], [role="listitem"], article';
+
+/** One Runner row as read: its whitespace-collapsed text and its `aria-current` step text ('' when it has none). */
+export interface RunnerRow {
+  text: string;
+  stage: string;
+}
+
+/** What the harness took from one Runner row, and which parts of the busy-with-#n check it missed. */
+export interface RunnerRowReading {
+  state: string | undefined;
+  refs: string[];
+  /** The `aria-current` step text, else the first stage word in the row, else undefined. */
+  stage: string | undefined;
+  time: string | undefined;
+  misses: string[];
+}
+
+const STATE_WORD = /\b(idle|busy|offline)\b/i;
+const STAGE_WORD = /\b(request|scope|shape|deliver|accept|review|merge|closure)\w*/i;
+
+/**
+ * Reads one Runner row the way the busy check judges it: the row needs `#n`, the word busy, Shape
+ * in its `aria-current` step (or in its own text when it has none) and a time.
+ */
+export function readRunnerRow(row: RunnerRow, n: number): RunnerRowReading {
+  const stage = row.stage || STAGE_WORD.exec(row.text)?.[0];
+  const time = ROW_TIME.exec(row.text)?.[0];
+  const misses: string[] = [];
+  if (!issueRef(n).test(row.text)) misses.push(`no #${n}`);
+  if (!BUSY_WORD.test(row.text)) misses.push('no busy');
+  if (!SHAPE_STAGE.test(row.stage || row.text)) misses.push(`stage not Shape (read: ${stage ? `"${stage}"` : 'none'})`);
+  if (!time) misses.push('no time');
+  return {
+    state: STATE_WORD.exec(row.text)?.[1]?.toLowerCase(),
+    refs: [...new Set(row.text.match(/#\d+\b/g) ?? [])],
+    stage,
+    time,
+    misses,
+  };
+}
+
+/** The index of the row the busy check judges: the last one whose text has both `#n` and busy; -1 when none. */
+export function judgedRunnerRow(rows: RunnerRow[], n: number): number {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const t = (rows[i] as RunnerRow).text;
+    if (issueRef(n).test(t) && BUSY_WORD.test(t)) return i;
+  }
+  return -1;
+}
+
+/** One workflow run titled with the Issue, and its self-hosted job when it has one. */
+export interface ERunRecord {
+  id: number;
+  status: string;
+  conclusion: string | null;
+  updated_at?: string;
+  job?: {
+    status: string;
+    conclusion: string | null;
+    runner_name: string | null;
+    started_at: string | null;
+    completed_at: string | null;
+  };
+}
+
+/** The runs titled with Issue `issue` as read from GitHub, or the error that stopped the read. */
+export interface ERun {
+  issue: number;
+  runs: ERunRecord[];
+  error?: string;
+}
+
+/** Whether each run titled `#n` was still running at `deadlineAt`, or when it completed, with its self-hosted job. */
+export function describeERun(run: ERun, deadlineAt: number): string {
+  if (run.error !== undefined) return `E's run could not be read: ${run.error}`;
+  if (!run.runs.length) return `no run titled #${run.issue} was found`;
+  return run.runs
+    .map((r) => {
+      const j = r.job;
+      const job = j
+        ? `self-hosted job ${j.status} on ${j.runner_name ?? 'no Runner yet'}, started ${j.started_at ?? 'not yet'}`
+        : 'no self-hosted job';
+      const doneAt = r.status === 'completed' ? Date.parse(j?.completed_at ?? r.updated_at ?? '') : NaN;
+      let state: string;
+      if (r.status !== 'completed') state = `still ${r.status} at the deadline`;
+      else if (!Number.isFinite(doneAt)) state = `completed (${r.conclusion ?? 'no conclusion'}) at an unknown time`;
+      else {
+        const d = doneAt - deadlineAt;
+        const when = d <= 0 ? `${seconds(-d)} before the deadline` : `${seconds(d)} after the deadline, so in progress at it`;
+        state = `completed (${r.conclusion ?? 'no conclusion'}) at ${new Date(doneAt).toISOString()}, ${when}`;
+      }
+      return `run ${r.id} ${state}; ${job}`;
+    })
+    .join(' | ');
+}
+
+/** One read of the Runner view: when, the rows found (undefined when unreadable) and, with no rows, a text excerpt. */
+export interface RunnerRead {
+  at: number;
+  rows: RunnerRow[] | undefined;
+  error?: string;
+  excerpt?: string;
+}
+
+/** The most rows a Runner read lists in a failure. */
+export const RUNNER_ROWS_MAX = 12;
+
+function describeRunnerRead(read: RunnerRead, n: number): string {
+  if (read.rows === undefined) return `could not be read (${read.error ?? 'unknown error'})`;
+  if (!read.rows.length)
+    return `no Runner row (0 elements matched ${RUNNER_ROW}); view text: ${read.excerpt === undefined ? '(none)' : `"${read.excerpt}"`}`;
+  const judged = judgedRunnerRow(read.rows, n);
+  const judgedText = judged < 0 ? undefined : (read.rows[judged] as RunnerRow).text;
+  // Nested elements repeat their parent's text: each text is listed once.
+  const unique = read.rows.filter((r, i, all) => all.findIndex((x) => x.text === r.text) === i);
+  const readings = unique.map((row) => ({ row, r: readRunnerRow(row, n) }));
+  const ordered = [...readings.filter((x) => x.r.state), ...readings.filter((x) => !x.r.state)];
+  const items = ordered.slice(0, RUNNER_ROWS_MAX).map(({ row, r }, i) => {
+    const text = row.text.length > 300 ? `${row.text.slice(0, 300)}…` : row.text;
+    const took = `state ${r.state ?? 'none'}, Issue ${r.refs.join(' ') || 'none'}, stage ${r.stage ? `"${r.stage}"` : 'none'}, time ${r.time ?? 'none'}`;
+    const verdict = r.misses.length ? `misses: ${r.misses.join(', ')}` : 'matches';
+    return `[${i + 1}]${row.text === judgedText ? ' (the row the check judged)' : ''} "${text}" (${took}; ${verdict})`;
+  });
+  const more = ordered.length > RUNNER_ROWS_MAX ? ` … and ${ordered.length - RUNNER_ROWS_MAX} more` : '';
+  const none = judged < 0 ? `; no row has both #${n} and busy` : '';
+  return `${read.rows.length} element(s), ${unique.length} distinct row(s): ${items.join(' ')}${more}${none}`;
+}
+
+/**
+ * The container labels that name the execution repository or Issue `n`, picked by value (the
+ * harness does not rely on the product's label keys), or what the start event lacked.
+ */
+function describeStartLabels(labels: Record<string, string>, repo: string, n: number): string {
+  const entries = Object.entries(labels);
+  if (!entries.length) return 'the start event carried no labels';
+  const issue = new RegExp(`(^|[^0-9])#?${n}$`);
+  const byRepo = entries.filter(([, v]) => v === repo || v.endsWith(repo));
+  const byIssue = entries.filter(([, v]) => issue.test(v));
+  const named = [...byRepo, ...byIssue].map(([k, v]) => `${k}=${v}`);
+  const missing = [!byRepo.length && repo, !byIssue.length && `#${n}`].filter(Boolean);
+  const keys = missing.length ? `; no label names ${missing.join(' / ')} (label keys: ${entries.map(([k]) => k).join(', ')})` : '';
+  return `labels ${named.length ? named.join(', ') : 'none naming them'}${keys}`;
+}
+
+/**
+ * The observed text of a failed Runner-busy check (Live R9.23 or manual R9.5, R1.14): each Runner
+ * row read at the deadline (and at the check, when that read is later) with what the harness took
+ * from it and which part missed, the Job container start with its time and labels, the time from
+ * that start to each read, E's run at the deadline, and for a manual view how it was refreshed.
+ * `deadline` is absent when the row was seen in time and only the reload failed the check.
+ */
+export function runnerBusyMissed(o: {
+  issue: number;
+  start: ContainerStart;
+  execution: string;
+  firstReadAt: number | undefined;
+  lastJudgedAt?: number;
+  deadline?: RunnerRead;
+  last?: RunnerRead;
+  run: ERun;
+  deadlineAt: number;
+  refresh?: ManualRefresh & { sinceStartMs: number };
+  reloaded?: boolean;
+  /** The error a busy-check read threw, which counted as not seen. */
+  judgeError?: string;
+}): string {
+  const since = (at: number | undefined) => (at === undefined ? 'never' : `+${seconds(at - o.start.at)}`);
+  const parts: string[] = [o.reloaded ? `the busy row was seen but the Runner view's document was reloaded` : 'not shown'];
+  if (o.judgeError !== undefined) parts.push(`a busy-check read failed: ${o.judgeError}`);
+  if (o.refresh) parts.push(`refreshed by ${o.refresh.method} at +${seconds(o.refresh.sinceStartMs)} after the Job start`);
+  if (o.deadline) parts.push(`Runner view at the deadline: ${describeRunnerRead(o.deadline, o.issue)}`);
+  if (o.last && (!o.deadline || o.last.at !== o.deadline.at))
+    parts.push(`Runner view at the check: ${describeRunnerRead(o.last, o.issue)}`);
+  parts.push(
+    `Job container ${o.start.name || '(unnamed)'} started at ${new Date(o.start.at).toISOString()}; ${describeStartLabels(o.start.labels, o.execution, o.issue)}`,
+  );
+  const reads = [`first read ${since(o.firstReadAt)}`];
+  if (o.lastJudgedAt !== undefined) reads.push(`last judged read ${since(o.lastJudgedAt)}`);
+  if (o.deadline) reads.push(`deadline read ${since(o.deadline.at)}`);
+  if (o.last) reads.push(`check read ${since(o.last.at)}`);
+  parts.push(`Runner view reads after the Job start: ${reads.join(', ')}`);
+  parts.push(`E's run: ${describeERun(o.run, o.deadlineAt)}`);
+  return parts.join('; ');
 }
 
 // ---- Quiet sandboxes -----------------------------------------------------------
