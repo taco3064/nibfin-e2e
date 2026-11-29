@@ -178,6 +178,10 @@ test('config-rejections: two cases whose Jobs share one run on an earlier commit
   ok(sim.repo(EXEC).issues.every((i) => i.state === 'closed'));
 });
 
+/** One attempt entry of a run-out report: its Issue, its run (and where it was found), its head commit, then why it was not paired. */
+const entry = (a: number, issue: number, run: string, sha: string, why: string) =>
+  `attempt ${a}: o/exec#${issue} \\(run ${run}, head commit ${sha}\\): ${why}`;
+
 test('config-rejections: two cases whose Jobs share one run on every attempt are reported as run state, never as R7 failures', async () => {
   const pair = ['wrong role name', 'path outside the workspace'];
   const { sim, attempts } = byAttempt(
@@ -198,7 +202,13 @@ test('config-rejections: two cases whose Jobs share one run on every attempt are
       match(
         f,
         new RegExp(
-          `attempt ${a + 1}: o/exec#${x.issue} \\(run 9001\\): its head commit could not be read \\(expected commit ${esc(commitOf(sim, x.issue))}\\): .*expected one Job on a local Runner`,
+          entry(
+            a + 1,
+            x.issue,
+            '9001 from its container',
+            'unknown',
+            `its head commit could not be read \\(this case's commit is ${esc(commitOf(sim, x.issue))}\\): .*expected one Job on a local Runner`,
+          ),
         ),
       ),
     );
@@ -207,7 +217,7 @@ test('config-rejections: two cases whose Jobs share one run on every attempt are
   ok(sim.repo(EXEC).issues.every((i) => i.state === 'closed'));
 });
 
-test("config-rejections: Jobs that ran on another case's commit on every attempt are reported as run state naming the commits", async () => {
+test("config-rejections: Jobs that ran on an already judged case's commit on every attempt are reported as run state naming the commits", async () => {
   const targets = ['symlink escape', 'missing file'];
   const source = CASES.findIndex((k) => k.name === 'wrong role name');
   const { sim, attempts } = byAttempt((name, _a, sim) =>
@@ -227,7 +237,13 @@ test("config-rejections: Jobs that ran on another case's commit on every attempt
       match(
         f,
         new RegExp(
-          `attempt ${a + 1}: o/exec#${x.issue} \\(run \\d+\\) ran on commit ${esc(src)}, which holds the \\.nibfin\\.json of case 'wrong role name', not this case's commit ${esc(commitOf(sim, x.issue))}`,
+          entry(
+            a + 1,
+            x.issue,
+            '\\d+ from its container',
+            esc(src),
+            `its head commit holds the \\.nibfin\\.json of case 'wrong role name', which was already judged \\(this case's commit is ${esc(commitOf(sim, x.issue))}\\)`,
+          ),
         ),
       ),
     );
@@ -235,9 +251,86 @@ test("config-rejections: Jobs that ran on another case's commit on every attempt
   ok(sim.repo(EXEC).issues.every((i) => i.state === 'closed'));
 });
 
-test('config-rejections: a Job whose container was gone before inspection on its first attempt only is retried and judged', async () => {
+test("config-rejections: a Job on an earlier, not yet judged case's commit judges that case on its own Issue, and its case is retried on its own commit", async () => {
+  const [a, b] = ['symlink escape', 'missing file'];
+  const own = (sim: Sim, name: string) => attempts.find((x) => x.name === name && x.attempt === 1)?.issue as number;
+  const closed = (sim: Sim, issue: number) => sim.repo(EXEC).issues.find((i) => i.number === issue)?.state === 'closed';
+  const { sim, attempts } = byAttempt((name, attempt, sim) => {
+    // A's own Job is held until B's first attempt ended, and its comment names nothing, so A passes only if judged on B's Issue.
+    if (name === a)
+      return { labels: ['pending'], comments: ['CONFIG_INVALID'], log: '', hold: until(() => closed(sim, own(sim, b)), "B's first attempt to end") };
+    // B's first Job ran on A's commit, so it read A's .nibfin.json; its comment names A's items only.
+    if (name === b && attempt === 1)
+      return {
+        labels: ['pending'],
+        comments: ['CONFIG_INVALID: .nibfin/skills/escape.md'],
+        log: '',
+        headSha: commitOf(sim, own(sim, a)),
+      };
+    return undefined;
+  }, 2);
+  const out = await configRejections(() => sim.kit).run(ctxFor());
+  equal(out.status, 'passed', out.reason);
+  deepEqual(listed(out.reason), SEQUENTIAL);
+  for (const name of [a, b]) equal(out.reason.split(`${name}: the Issue gets pending`).length, 2, `${name} was not judged exactly once`);
+  equal(attempts.filter((x) => x.name === a).length, 1);
+  const mine = attempts.filter((x) => x.name === b);
+  equal(mine.length, 2);
+  // B's retry needed no new write: main still held B's files, and its Job ran on B's own commit.
+  const retry = mine[1]?.issue as number;
+  equal(commitOf(sim, retry), commitOf(sim, mine[0]?.issue as number));
+  equal([...sim.runs.values()].find((r) => r.issue === retry)?.headSha, commitOf(sim, retry));
+  ok(sim.repo(EXEC).issues.every((i) => i.state === 'closed'));
+});
+
+test("config-rejections: a case's attempt that judged another case is listed as such when the case runs out of attempts", async () => {
+  const [a, b] = ['symlink escape', 'missing file'];
+  const { sim, attempts } = byAttempt((name, attempt, sim) => {
+    if (name === a) return { ...REJECTED, hold: until(() => attempts.some((x) => x.name === b && x.attempt === 2), "B's retry") };
+    if (name !== b) return undefined;
+    if (attempt === 1) return { ...REJECTED, headSha: commitOf(sim, attempts.find((x) => x.name === a)?.issue as number) };
+    return { ...REJECTED, gone: true, unlisted: true };
+  }, 2);
+  const out = await configRejections(() => sim.kit).run(ctxFor());
+  equal(out.status, 'failed');
+  const fs = failures(out.reason);
+  equal(fs.length, 1, out.reason);
+  const f = fs[0] ?? '';
+  ok(f.startsWith(`R7.7: ${b}: the case ran (observed: run state: `), f);
+  const mine = attempts.filter((x) => x.name === b);
+  equal(mine.length, MAX_ATTEMPTS);
+  match(
+    f,
+    new RegExp(
+      entry(1, mine[0]?.issue as number, '\\d+ from its container', esc(commitOf(sim, attempts.find((x) => x.name === a)?.issue as number)), '') +
+        `it ran on the commit of case '${a}' and was judged as that case`,
+    ),
+  );
+  for (const a2 of [2, 3])
+    match(
+      f,
+      new RegExp(
+        entry(a2, mine[a2 - 1]?.issue as number, 'unknown', 'unknown', '') +
+          "the container was gone before it could be inspected, and its run could not be found from the Issue's runs",
+      ),
+    );
+  ok(!/R7\.\d+: missing file: the (Issue gets pending|comment names|no agent ran)/.test(out.reason), out.reason);
+});
+
+test('config-rejections: a Job whose container was gone before inspection is found from its Issue\'s runs and judged on its first attempt', async () => {
+  const { sim, attempts } = byAttempt((name) =>
+    name === 'removed allowedDomains' ? { ...REJECTED, gone: true, listedAfterMs: 30_000 } : undefined,
+  );
+  const out = await configRejections(() => sim.kit).run(ctxFor());
+  equal(out.status, 'passed', out.reason);
+  deepEqual(listed(out.reason), SEQUENTIAL);
+  equal(attempts.filter((x) => x.name === 'removed allowedDomains').length, 1);
+  ok(sim.runListings() > 1, 'the run listing was not re-read until the run showed');
+});
+
+test('config-rejections: a Job whose container was gone and whose run is not listed on its first attempt only is retried and judged', async () => {
   const { sim, attempts } = byAttempt((name, attempt) =>
-    name === 'removed allowedDomains' && attempt === 1 ? { ...REJECTED, gone: true } : undefined,
+    name === 'removed allowedDomains' && attempt === 1 ? { ...REJECTED, gone: true, unlisted: true } : undefined,
   );
   const out = await configRejections(() => sim.kit).run(ctxFor());
   equal(out.status, 'passed', out.reason);
@@ -245,8 +338,10 @@ test('config-rejections: a Job whose container was gone before inspection on its
   equal(attempts.filter((x) => x.name === 'removed allowedDomains').length, 2);
 });
 
-test('config-rejections: a Job whose container is gone before inspection on every attempt is reported as run state naming the cause', async () => {
-  const { sim, attempts } = byAttempt((name) => (name === 'removed allowedDomains' ? { ...REJECTED, gone: true } : undefined));
+test('config-rejections: a Job whose container is gone and whose run is never listed is reported as run state naming the cause', async () => {
+  const { sim, attempts } = byAttempt((name) =>
+    name === 'removed allowedDomains' ? { ...REJECTED, gone: true, unlisted: true } : undefined,
+  );
   const out = await configRejections(() => sim.kit).run(ctxFor());
   equal(out.status, 'failed');
   const fs = failures(out.reason);
@@ -256,7 +351,13 @@ test('config-rejections: a Job whose container is gone before inspection on ever
   const mine = attempts.filter((x) => x.name === 'removed allowedDomains');
   equal(mine.length, MAX_ATTEMPTS);
   mine.forEach((x, a) =>
-    ok(f.includes(`attempt ${a + 1}: o/exec#${x.issue} (run unknown): the container was gone before it could be inspected`), f),
+    match(
+      f,
+      new RegExp(
+        entry(a + 1, x.issue, 'unknown', 'unknown', '') +
+          `the container was gone before it could be inspected, and its run could not be found from the Issue's runs: timed out .*a stage run of o/exec#${x.issue}`,
+      ),
+    ),
   );
 });
 
@@ -274,11 +375,11 @@ test('config-rejections: a Job on a commit no case wrote, or whose commit cannot
   equal(attempts.filter((x) => x.name === 'removed writerBackend').length, MAX_ATTEMPTS);
   match(
     fs[0] ?? '',
-    /^R7\.2: JSON syntax error: the case ran \(observed: run state: .*attempt 1: o\/exec#\d+ \(run \d+\) ran on commit f{40}, which no case wrote, not this case's commit \S+, .*attempt 3: .*3 attempts were made\)$/,
+    /^R7\.2: JSON syntax error: the case ran \(observed: run state: .*attempt 1: o\/exec#\d+ \(run \d+ from its container, head commit f{40}\): no case wrote its head commit \(this case's commit is \S+\), .*attempt 3: .*3 attempts were made\)$/,
   );
   match(
     fs[1] ?? '',
-    /^R7\.10: removed writerBackend: the case ran \(observed: run state: .*attempt 1: o\/exec#\d+ \(run \d+\): its head commit could not be read \(expected commit \S+\): .*expected one Job on a local Runner/,
+    /^R7\.10: removed writerBackend: the case ran \(observed: run state: .*attempt 1: o\/exec#\d+ \(run \d+ from its container, head commit unknown\): its head commit could not be read \(this case's commit is \S+\): .*expected one Job on a local Runner/,
   );
 });
 
@@ -290,7 +391,7 @@ test('config-rejections: with retries, no more attempts than Runners are in flig
     // The plan is asked for before its own start is recorded, so the next start makes the count exceed started + 1.
     const started = sim.openAtStart.length;
     const hold = until(() => sim.openAtStart.length > started + 1 || attempts.length >= total, 'the next Job to start');
-    return { ...REJECTED, hold, ...(retried.includes(name) && attempt === 1 ? { gone: true } : {}) };
+    return { ...REJECTED, hold, ...(retried.includes(name) && attempt === 1 ? { gone: true, unlisted: true } : {}) };
   }, 2);
   const out = await configRejections(() => sim.kit).run(ctxFor());
   equal(out.status, 'passed', out.reason);
@@ -310,8 +411,12 @@ test('config-rejections: with retries, no more attempts than Runners are in flig
 });
 
 test("config-rejections: an unattributed case gets no further attempt that could not end before the scenario's work limit", async () => {
-  const { sim, attempts } = byAttempt((name) => (name === 'missing file' ? { ...REJECTED, gone: true } : undefined));
-  const out = await configRejections(() => sim.kit).run({ ...ctxFor(), workEndsAt: DEADLINE.rejected });
+  const { sim, attempts } = byAttempt((name) => (name === 'missing file' ? { ...REJECTED, gone: true, unlisted: true } : undefined));
+  // Room for one more Job and one log wait, but not also a run lookup: an attempt's bound is the Job plus two waits.
+  const out = await configRejections(() => sim.kit).run({
+    ...ctxFor(),
+    workEndsAt: DEADLINE.jobLog + DEADLINE.rejected + DEADLINE.jobLog + 60_000,
+  });
   equal(out.status, 'failed');
   equal(attempts.filter((x) => x.name === 'missing file').length, 1);
   match(

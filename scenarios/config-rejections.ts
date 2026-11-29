@@ -10,6 +10,7 @@ import { runnerCount } from './lib/github.ts';
 import { message } from './lib/kit.ts';
 import type { Kit } from './lib/kit.ts';
 import { runFirstJob } from './lib/single.ts';
+import type { FirstRun } from './lib/single.ts';
 import { DEADLINE } from './lib/waits.ts';
 
 const SKILL = (path: string) => json({ skills: { shape: { mode: 'extend', path } } });
@@ -95,42 +96,64 @@ export function names(text: string, item: string): boolean {
 
 type Hold = Parameters<Checks['hold']>;
 
-/** How many times one case is opened at most when its Job cannot be paired with a commit written for it. */
+/** How many times one case is opened at most when none of its attempts' Jobs can be paired with a case not yet judged. */
 export const MAX_ATTEMPTS = 3;
 
 /**
- * What one attempt at a case found:
- * - `judged`: its Job ran on a commit written for this case, so it read this case's
- *   `.nibfin.json`, and `holds` are the case's checks;
- * - `unattributed`: its Job cannot be paired with this case's files (it ran on another
- *   commit, its head commit could not be read, or its container was gone before it could be
- *   inspected), so the Job says nothing about the case and the attempt may be repeated;
- * - `failed`: the attempt itself failed (a timeout, an abort, a failed read), with the reason.
+ * The longest one attempt takes: its Job (DEADLINE.rejected), the lookup of its run when its
+ * container was gone before it could be inspected, and the wait for its log (DEADLINE.jobLog each).
  */
-type Attempt =
-  | { kind: 'judged'; holds: Hold[] }
-  | { kind: 'unattributed'; detail: string }
-  | { kind: 'failed'; error: string };
+const ATTEMPT_BOUND = DEADLINE.rejected + 2 * DEADLINE.jobLog;
 
 /**
- * Makes one attempt at a case on the commit already written for it: opens its fixture Issue,
- * waits for its first Job and reads the commit that Job ran on. Only when that commit was
- * written for this case (`written` maps each written commit to its case) did the Job read
- * this case's `.nibfin.json`; then the case's checks are made. Which commit Nibfin's run
- * uses is Nibfin's automatic workflow, which e2e does not judge, so a Job on any other or an
- * unreadable commit is returned as `unattributed`, never as the case's failure. It never
- * rejects, and always closes the Issue it opened. `onStarted` is called once the Job
- * container started, so the caller may then write the next case.
+ * What one attempt found. A Job reads the `.nibfin.json` of its run's head commit, so it is
+ * judged as the case that wrote that commit (`caseIndex`), which need not be the case the
+ * attempt was opened for:
+ * - `judged`: `holds` are case `caseIndex`'s checks, read on the attempt's Issue (`at` names
+ *   that Issue, the run and the head commit);
+ * - `unattributed`: the Job cannot be paired with a case not yet judged (its run or head
+ *   commit is unknown, no case wrote that commit, or that case already has a verdict or another
+ *   attempt is judging it), so it says nothing about any case and the attempt may be repeated;
+ * - `failed`: the attempt itself failed (a timeout, an abort, a failed read), with the reason;
+ *   `caseIndex` and `at` are set when it failed while judging the case it had claimed.
+ */
+type Attempt =
+  | { kind: 'judged'; caseIndex: number; holds: Hold[]; at: string }
+  | { kind: 'unattributed'; detail: string }
+  | { kind: 'failed'; error: string; caseIndex?: number; at?: string };
+
+/**
+ * Pairs a Job's head commit with the case to judge on it and claims that case at once, so no
+ * other attempt judges it too: returns the case's index, or why no case can be judged on it.
+ */
+type Claim = (sha: string) => number | string;
+
+/** An attempt's Issue, its run (and where that was found) and its head commit, as its reports name them. */
+function where(repo: string, n: number, run: FirstRun | undefined, sha: string | undefined): string {
+  const from = run?.from === 'container' ? 'its container' : "the Issue's runs";
+  return `${repo}#${n} (run ${run ? `${run.id} from ${from}` : 'unknown'}, head commit ${sha ?? 'unknown'})`;
+}
+
+/**
+ * Makes one attempt for case `k` on the commit already written for it (`commit`): opens its
+ * fixture Issue, waits for its first Job and reads the commit that Job's run ran on. The Job
+ * read the `.nibfin.json` of that commit, so `claim` pairs it with the case that wrote it,
+ * whichever case that is, and that case's checks are made on this attempt's Issue. Which commit
+ * Nibfin's run uses is Nibfin's automatic workflow, which e2e does not judge, so a Job that
+ * cannot be paired with a case not yet judged is returned as `unattributed`, never as a
+ * failure. It never rejects, and always closes the Issue it opened. `onStarted` is called once
+ * the Job container started, so the caller may then write the next case.
  */
 async function runAttempt(
   kit: Kit,
   repo: string,
   k: RejectionCase,
   commit: string,
-  written: ReadonlyMap<string, string>,
+  claim: Claim,
   onStarted: () => void,
 ): Promise<Attempt> {
   let n: number | undefined;
+  let owner: { caseIndex: number; at: string } | undefined;
   try {
     // After an abort no further Issue is opened, so no Nibfin Job is started for nothing.
     throwIfAborted(kit.signal);
@@ -143,37 +166,35 @@ async function runAttempt(
       onStarted,
     });
     n = job.issue;
-    const run = job.projection?.runId;
-    const at = `${repo}#${n} (run ${run ?? 'unknown'})`;
-    if (!run) return { kind: 'unattributed', detail: `${at}: ${job.logError ?? 'the container was gone before it could be inspected'}` };
-    const sha = job.log?.job.headSha;
+    const sha = job.log?.job.headSha || undefined;
+    const at = where(repo, n, job.run, sha);
+    if (!job.run) return { kind: 'unattributed', detail: `${at}: ${job.logError ?? 'its run is unknown'}` };
     if (!sha)
       return {
         kind: 'unattributed',
-        detail: `${at}: its head commit could not be read (expected commit ${commit}): ${job.logError ?? 'its stage Job names no head commit'}`,
+        detail: `${at}: its head commit could not be read (this case's commit is ${commit}): ${job.logError ?? 'its stage Job names no head commit'}`,
       };
-    const owner = written.get(sha);
-    if (owner !== k.name)
-      return {
-        kind: 'unattributed',
-        detail: `${at} ran on commit ${sha}, which ${owner === undefined ? 'no case wrote' : `holds the .nibfin.json of case '${owner}'`}, not this case's commit ${commit}`,
-      };
+    // Claimed before any await, so two attempts whose Jobs ran on one commit never both judge its case.
+    const c = claim(sha);
+    if (typeof c === 'string') return { kind: 'unattributed', detail: `${at}: ${c} (this case's commit is ${commit})` };
+    owner = { caseIndex: c, at };
+    const o = CASES[c] as RejectionCase;
     const l = await labels(kit, repo, n);
     const cs = await comments(kit, repo, n);
     const text = cs.map((x) => x.body).join('\n');
-    const holds: Hold[] = [[k.rule, `${k.name}: the Issue gets pending`, l.includes('pending'), l.join(', ')]];
-    const missing = k.names.filter((s) => !names(text, s));
+    const holds: Hold[] = [[o.rule, `${o.name}: the Issue gets pending`, l.includes('pending'), l.join(', ')]];
+    const missing = o.names.filter((s) => !names(text, s));
     holds.push([
-      k.rule,
-      `${k.name}: the comment names ${k.names.join(', ')}`,
+      o.rule,
+      `${o.name}: the comment names ${o.names.join(', ')}`,
       missing.length === 0,
       missing.length ? `missing ${missing.join(', ')}` : 'all named',
     ]);
     const ran = agentRan(l, cs);
-    holds.push([k.rule, `${k.name}: no agent ran`, ran === undefined, ran ?? 'no shaped label, no Shape comment']);
-    return { kind: 'judged', holds };
+    holds.push([o.rule, `${o.name}: no agent ran`, ran === undefined, ran ?? 'no shaped label, no Shape comment']);
+    return { kind: 'judged', caseIndex: c, holds, at };
   } catch (error) {
-    return { kind: 'failed', error: message(error) };
+    return { kind: 'failed', error: message(error), ...owner };
   } finally {
     if (n !== undefined) await close(kit, repo, n).catch(() => {});
   }
@@ -184,24 +205,38 @@ async function runAttempt(
  * from a queue that starts in CASES order, each attempt writes its case's files to main and
  * opens its Issue. The next attempt is written only after the previous attempt's Job
  * container started (by then its checkout has fixed the commit it reads) or after that
- * attempt ended before starting. A case is judged only on a Job that ran on a commit written
- * for it; an unattributed attempt puts the case back at the end of the queue, until it had
- * MAX_ATTEMPTS attempts, another attempt (DEADLINE.rejected plus DEADLINE.jobLog) would pass
- * `workEndsAt` (the scenario's work limit, in kit.now() time), or `kit.signal` aborted. Such
- * a case then fails with one `run state:` check listing every attempt and why no further one
- * was made, never with an R7 check. Once `kit.signal` aborts, nothing more is written or
- * opened and the cases not yet attempted fail with the abort reason. Returns each case's
- * holds, by case index.
+ * attempt ended before starting.
+ *
+ * Main's HEAD may not be what a run checks out, so a Job is attributed by the commit it
+ * actually ran on: every written commit is recorded with its case, and a Job on the commit of
+ * a case without a verdict judges that case, on that Job's Issue, whichever case's attempt it
+ * was. A case gets one verdict; a case judged by another case's attempt leaves the queue, and
+ * its own attempt's result is then discarded. An attempt that judged no case of its own puts
+ * its case back in the queue, until it had MAX_ATTEMPTS attempts, another attempt
+ * (ATTEMPT_BOUND) would pass `workEndsAt` (the scenario's work limit, in kit.now() time), or
+ * `kit.signal` aborted. Such a case then fails with one `run state:` check listing every
+ * attempt (its Issue, run, head commit and why it was not paired) and why no further one was
+ * made, never with an R7 check. A retry prefers the case whose files main already holds, as it
+ * then needs no new commit. Once `kit.signal` aborts, nothing more is written or opened and the
+ * cases not yet attempted fail with the abort reason. Returns each case's holds, by case index.
  */
 async function runCases(kit: Kit, repo: string, limit: number, workEndsAt?: number): Promise<Hold[][]> {
   const holds: Hold[][] = CASES.map(() => []);
-  /** Each case's unattributed attempts, described. */
+  /** Each case's attempts that judged no case of its own, described. */
   const tries: string[][] = CASES.map(() => []);
+  /** Cases with a verdict: judged, failed, or reported as run state. */
+  const done = new Set<number>();
+  /** Cases an attempt is judging right now; each gets its verdict from that attempt. */
+  const claimed = new Set<number>();
   const failed = (i: number, error: unknown) => {
+    if (done.has(i)) return;
+    done.add(i);
     const k = CASES[i] as RejectionCase;
     holds[i]?.push([k.rule, `${k.name}: the case ran`, false, message(error)]);
   };
   const unjudged = (i: number, why: string) => {
+    if (done.has(i)) return;
+    done.add(i);
     const k = CASES[i] as RejectionCase;
     const list = (tries[i] ?? []).map((t, a) => `attempt ${a + 1}: ${t}`).join(', ');
     holds[i]?.push([
@@ -218,28 +253,68 @@ async function runCases(kit: Kit, repo: string, limit: number, workEndsAt?: numb
     CASES.forEach((_, i) => failed(i, error));
     return holds;
   }
-  /** Each commit an attempt wrote, with its case's name. */
-  const written = new Map<string, string>();
-  const settle = (i: number, result: Attempt) => {
-    if (result.kind === 'judged') holds[i]?.push(...result.holds);
-    else if (result.kind === 'failed') failed(i, result.error);
-    else {
-      tries[i]?.push(result.detail);
-      if ((tries[i]?.length ?? 0) >= MAX_ATTEMPTS) unjudged(i, `${MAX_ATTEMPTS} attempts were made`);
-      else if (kit.signal.aborted) unjudged(i, message(kit.signal.reason));
-      else if (workEndsAt !== undefined && kit.now() + DEADLINE.rejected + DEADLINE.jobLog > workEndsAt)
-        unjudged(i, `another attempt could not end before the scenario's work limit (${new Date(workEndsAt).toISOString()})`);
-      else queue.push(i);
-    }
+  /** Each commit an attempt wrote, with its case's index. */
+  const written = new Map<string, number>();
+  /** The case whose files main holds: the one written last. */
+  let onMain: number | undefined;
+  const claim: Claim = (sha) => {
+    const j = written.get(sha);
+    if (j === undefined) return 'no case wrote its head commit';
+    const held = `its head commit holds the .nibfin.json of case '${(CASES[j] as RejectionCase).name}'`;
+    if (done.has(j)) return `${held}, which was already judged`;
+    if (claimed.has(j)) return `${held}, which another attempt is judging`;
+    claimed.add(j);
+    return j;
   };
   const queue = CASES.map((_, i) => i);
+  /** Records an attempt of case `i` that judged no case of its own, and queues another unless a limit applies. */
+  const retry = (i: number, detail: string) => {
+    // A case judged, or being judged, by another case's attempt needs no further attempt.
+    if (done.has(i) || claimed.has(i)) return;
+    tries[i]?.push(detail);
+    if ((tries[i]?.length ?? 0) >= MAX_ATTEMPTS) unjudged(i, `${MAX_ATTEMPTS} attempts were made`);
+    else if (kit.signal.aborted) unjudged(i, message(kit.signal.reason));
+    else if (workEndsAt !== undefined && kit.now() + ATTEMPT_BOUND > workEndsAt)
+      unjudged(i, `another attempt could not end before the scenario's work limit (${new Date(workEndsAt).toISOString()})`);
+    else queue.push(i);
+  };
+  const settle = (i: number, result: Attempt) => {
+    if (result.kind === 'unattributed') return retry(i, result.detail);
+    const j = result.caseIndex;
+    if (j === undefined) {
+      // A case another attempt is judging gets its verdict from that attempt.
+      if (!claimed.has(i)) failed(i, result.kind === 'failed' ? result.error : '');
+      return;
+    }
+    claimed.delete(j);
+    const name = (CASES[j] as RejectionCase).name;
+    if (result.kind === 'judged') {
+      holds[j]?.push(...result.holds);
+      done.add(j);
+      if (j !== i) retry(i, `${result.at}: it ran on the commit of case '${name}' and was judged as that case`);
+    } else {
+      failed(j, result.error);
+      if (j !== i) retry(i, `${result.at ?? 'its Job'}: it ran on the commit of case '${name}', whose judging failed: ${result.error}`);
+    }
+  };
+  /** The next queued case to attempt: the one whose files main holds when it is queued, else the first. */
+  const next = (): number | undefined => {
+    for (let q = queue.length - 1; q >= 0; q--) if (done.has(queue[q] as number) || claimed.has(queue[q] as number)) queue.splice(q, 1);
+    const tail = onMain === undefined ? -1 : queue.indexOf(onMain);
+    return queue.splice(Math.max(tail, 0), 1)[0];
+  };
   const inFlight = new Set<Promise<void>>();
-  while (queue.length || inFlight.size) {
-    if (!queue.length || inFlight.size >= limit) {
+  for (;;) {
+    if (inFlight.size >= limit) {
       await Promise.race(inFlight);
       continue;
     }
-    const i = queue.shift() as number;
+    const i = next();
+    if (i === undefined) {
+      if (!inFlight.size) break;
+      await Promise.race(inFlight);
+      continue;
+    }
     const k = CASES[i] as RejectionCase;
     let commit: string;
     try {
@@ -252,10 +327,11 @@ async function runCases(kit: Kit, repo: string, limit: number, workEndsAt?: numb
       else failed(i, error);
       continue;
     }
-    written.set(commit, k.name);
+    written.set(commit, i);
+    onMain = i;
     let started = () => {};
     const start = new Promise<void>((resolve) => (started = resolve));
-    const task: Promise<void> = runAttempt(kit, repo, k, commit, written, () => started())
+    const task: Promise<void> = runAttempt(kit, repo, k, commit, claim, () => started())
       .then((result) => settle(i, result))
       .finally(() => inFlight.delete(task));
     inFlight.add(task);
@@ -267,9 +343,10 @@ async function runCases(kit: Kit, repo: string, limit: number, workEndsAt?: numb
 /**
  * Proposal R7.1, R7.2, R7.4, R7.5, R7.7, R7.10: an invalid `.nibfin.json` rejects the Job with a
  * readable diagnostic. The cases' Jobs run together, never more than the Owner Runner count at
- * once. Each case is judged only on a Job that ran on a commit written for it, so on the
- * `.nibfin.json` that Job read; a Job that cannot be paired so is retried, then reported as
- * run state, since which commit Nibfin's run uses is not what these rules judge.
+ * once. Each case is judged on a Job whose run's head commit that case wrote, so on the
+ * `.nibfin.json` that Job read, whichever case's Issue started it; a Job that cannot be paired
+ * so is retried, then reported as run state, since which commit Nibfin's run uses is not what
+ * these rules judge.
  */
 export function configRejections(kitFor: KitFor): Scenario {
   return {

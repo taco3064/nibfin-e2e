@@ -12,7 +12,7 @@ import { runFirstJob } from '../../scenarios/lib/single.ts';
 import { modelChoice } from '../../scenarios/model-choice.ts';
 import { createGitHub } from '../../src/host/github.ts';
 import { EXEC, PEER, testDataHome } from './kit.ts';
-import { ctxFor, simulate } from './sim.ts';
+import { ctxFor, iso, simulate } from './sim.ts';
 
 const init = (model: string) =>
   `2026-11-26T00:00:01Z {"type":"system","subtype":"init","model":"${model}","mcp_servers":[]}`;
@@ -627,4 +627,52 @@ test('runFirstJob: pause and pauseWhenShaped cannot be combined, and nothing is 
     /pause and pauseWhenShaped cannot be combined/,
   );
   equal(sim.repo(EXEC).issues.length, 0);
+});
+
+test('runFirstJob: with the projection present the run comes from the container and no runs listing is read', async () => {
+  const sim = simulate(() => ({ log: 'from the container\n' }));
+  const job = await runFirstJob(sim.kit, EXEC, { title: 't', file: 'f', deadlineMs: 60_000, stage: 'Shape' });
+  equal(job.run?.from, 'container');
+  equal(job.run?.id, job.projection?.runId);
+  equal(job.run?.repo, 'o/exec');
+  equal(job.log?.text, 'from the container\n');
+  equal(job.logError, undefined);
+  equal(sim.runListings(), 0);
+});
+
+test('runFirstJob: when the container was gone before inspection the oldest stage run of the Issue is found from its runs and its log read', async () => {
+  const sim = simulate(() => ({ gone: true, log: 'from the runs\n' }));
+  // Decoys: another Issue, another repository, and this Issue's route and finish runs; a later shape run is not the first Job's.
+  const decoys = (n: number) => [
+    { id: 7001, display_title: `Nibfin · ${EXEC}#${n + 1} · scope`, created_at: iso(0), head_sha: 'x' },
+    { id: 7002, display_title: `Nibfin · ${PEER}#${n} · scope`, created_at: iso(0), head_sha: 'x' },
+    { id: 7003, display_title: `Nibfin · ${EXEC}#${n} · route`, created_at: iso(0), head_sha: 'x' },
+    { id: 7004, display_title: `Nibfin · ${EXEC}#${n} · finish`, created_at: iso(0), head_sha: 'x' },
+    { id: 7005, display_title: `Nibfin · ${EXEC}#${n} · shape`, created_at: iso(3_600_000), head_sha: 'x' },
+  ];
+  sim.extraRuns.push(...decoys(1001));
+  const job = await runFirstJob(sim.kit, EXEC, { title: 't', file: 'f', deadlineMs: 60_000, stage: 'Shape' });
+  equal(job.issue, 1001);
+  equal(job.projection, undefined);
+  equal(job.run?.from, 'issue runs');
+  equal(job.run?.id, [...sim.runs.keys()][0]);
+  equal(job.log?.text, 'from the runs\n');
+  equal(job.logError, undefined);
+});
+
+test('runFirstJob: a gone container whose Issue has no stage run of its own within the bound gives a logError naming the Issue', async () => {
+  const sim = simulate(() => ({ gone: true, unlisted: true }));
+  sim.extraRuns.push(
+    { id: 7001, display_title: `Nibfin · ${EXEC}#1002 · scope`, created_at: iso(0), head_sha: 'x' },
+    { id: 7002, display_title: `Nibfin · ${PEER}#1001 · scope`, created_at: iso(0), head_sha: 'x' },
+    { id: 7003, display_title: `Nibfin · ${EXEC}#1001 · route`, created_at: iso(0), head_sha: 'x' },
+    { id: 7004, display_title: `Nibfin · ${EXEC}#1001 · finish`, created_at: iso(0), head_sha: 'x' },
+  );
+  const job = await runFirstJob(sim.kit, EXEC, { title: 't', file: 'f', deadlineMs: 60_000, stage: 'Shape' });
+  equal(job.run, undefined);
+  equal(job.log, undefined);
+  match(
+    job.logError ?? '',
+    /^the container was gone before it could be inspected, and its run could not be found from the Issue's runs: timed out after 300 s waiting for a stage run of o\/exec#1001 in o\/exec; runs seen: .*"Nibfin · o\/exec#1001 · route"/,
+  );
 });
