@@ -1,6 +1,9 @@
 // One shared, read-only view of the sandboxes. Waiters share a snapshot that is
 // refreshed at most once per interval; detail reads are cached for the same interval,
-// or for good once what they read can no longer change.
+// or for good once what they read can no longer change. After the first, each refresh
+// reads only what changed since shortly before the previous one, so its GitHub calls do
+// not grow with the sandboxes' history, and its log line says when it started, how long
+// it took and which calls the observer itself made.
 import { abortError, throwIfAborted, untilAborted } from '../../src/abort.ts';
 import type { GitHub } from '../../src/host/github.ts';
 import { time } from './analysis.ts';
@@ -45,6 +48,12 @@ export interface ObserverOptions {
    * A wait naming `issues` on an observer without it throws.
    */
   held?: (s: Snapshot, issue: IssueRef, expects: Expects) => Promise<string | undefined>;
+  /**
+   * Starts a timer that calls `fire` after `ms` and returns its cancel; defaults to
+   * `setTimeout`. A read still running one interval after it started logs, once, what it
+   * read so far and the call it is waiting on.
+   */
+  timer?: (ms: number, fire: () => void) => () => void;
 }
 
 /** An Issue a wait is about; `repo` is the full `owner/name`. */
@@ -104,8 +113,39 @@ interface MemoEntry {
   final: boolean;
   value: Promise<unknown>;
 }
-/** How far before the previous listing a refresh lists again, for runs GitHub creates late or a clock skew. */
+/**
+ * How far before the previous listing a refresh lists again, for runs GitHub creates
+ * late, Issues and pull requests it updates late, or a clock skew.
+ */
 const RELIST_MARGIN_MS = 10 * 60_000;
+/** The run statuses of a run not yet completed, each a filter of the run list. */
+const UNFINISHED_STATUSES = ['queued', 'in_progress', 'requested', 'waiting', 'pending'] as const;
+/** The page size of every list the observer reads (`createGitHub().list` pages by 100 as well). */
+const PAGE = 100;
+
+/** The kinds of GitHub call one snapshot read makes, as its log line names them. */
+const KINDS = ['run-list pages', 'run re-reads', 'Issue pages', 'PR pages'] as const;
+type Kind = (typeof KINDS)[number];
+
+/** What one snapshot read has done so far: its calls per repository and kind, and its slowest and pending call. */
+interface ReadStats {
+  startedAt: number;
+  calls: Map<string, Record<Kind, number>>;
+  slowest?: { path: string; ms: number };
+  pending?: { path: string; since: number };
+  /** Whether the read was still running one interval after it started. */
+  slow: boolean;
+}
+
+/** An API path without its query string, as the log lines name it. */
+const bare = (path: string) => path.split('?')[0] ?? path;
+/** A timestamp as the list filters take it: ISO 8601 to the second. */
+const filterTime = (ms: number) => new Date(ms).toISOString().replace(/\.\d+Z$/, 'Z');
+const seconds = (ms: number) => (ms / 1000).toFixed(1);
+const defaultTimer = (ms: number, fire: () => void) => {
+  const id = setTimeout(fire, ms);
+  return () => clearTimeout(id);
+};
 
 export class Observer {
   private gen = 0;
@@ -116,6 +156,18 @@ export class Observer {
   /** Every run seen since the start, by "repo id". */
   private readonly seen = new Map<string, Run>();
   private readonly listedAt = new Map<string, number>();
+  /** Every Issue (no pull requests) seen since the start, per repository and by number. */
+  private readonly issueCache = new Map<string, Map<number, Issue>>();
+  /** When the latest successful Issue listing of each repository started. */
+  private readonly issuesListedAt = new Map<string, number>();
+  /** Every pull request seen since the start, per repository and by number. */
+  private readonly pullCache = new Map<string, Map<number, Pull>>();
+  /** When the latest successful pull request listing of each repository started. */
+  private readonly pullsListedAt = new Map<string, number>();
+  /** The read in flight, or the latest one: a failed read's log line names what it did. */
+  private reading?: ReadStats;
+  /** Detail reads (`jobs`, `comments`) that went to GitHub since the latest snapshot was logged. */
+  private detailReads = 0;
   private lastPrint?: string;
   /** When the latest snapshot that showed activity was taken: a change from the one before, or a run in progress. */
   private lastActivityAt?: number;
@@ -158,7 +210,11 @@ export class Observer {
         this.lastFailedAt = this.now();
         this.lastFailure = { at: this.lastFailedAt, message };
         // Logged once per read, however many waits share it.
-        this.opts.log?.(`observer: snapshot read failed: ${message}`);
+        const r = this.reading;
+        const did = r
+          ? `; read started at ${new Date(r.startedAt).toISOString()}, failed after ${seconds(this.now() - r.startedAt)} s, ${this.describe(r)} so far`
+          : '';
+        this.opts.log?.(`observer: snapshot read failed: ${message}${did}`);
         throw error;
       } finally {
         this.lastAt = this.now();
@@ -176,26 +232,137 @@ export class Observer {
   /**
    * Runs are merged across snapshots: GitHub answers a `created`-filtered run list with
    * at most 1,000 results, so each refresh lists only runs created since shortly before
-   * the previous one and re-reads the runs seen earlier that had not completed.
+   * the previous listing (`RELIST_MARGIN_MS`) and re-reads the runs seen earlier that had
+   * not completed. Up to one per unfinished status, those are read one by one; more are
+   * read from one status-filtered list per status, and only those still neither listed
+   * nor completed (most just completed) are then read one by one. So the calls follow
+   * the runs active or just finished, not every run seen.
    */
-  private async readRuns(repo: string): Promise<void> {
+  private async readRuns(repo: string, stats: ReadStats): Promise<void> {
     const r = `/repos/${repo}`;
     const from = Math.max(this.opts.since, (this.listedAt.get(repo) ?? -Infinity) - RELIST_MARGIN_MS);
-    this.listedAt.set(repo, this.now());
-    const iso = new Date(from).toISOString().replace(/\.\d+Z$/, 'Z');
+    const listingAt = this.now();
     const listed = new Set<number>();
-    for (const run of await this.gh.list<Omit<Run, 'repo'>>(
-      `${r}/actions/runs?created=${encodeURIComponent('>=' + iso)}`,
-      'workflow_runs',
-    )) {
-      this.merge({ ...run, repo });
-      listed.add(run.id);
+    const listRuns = async (query: string) => {
+      const runs = await this.call(stats, repo, 'run-list pages', `${r}/actions/runs?${query}`, (path) =>
+        this.gh.list<Omit<Run, 'repo'>>(path, 'workflow_runs'),
+      );
+      for (const run of runs) {
+        this.merge({ ...run, repo });
+        listed.add(run.id);
+      }
+    };
+    await listRuns(`created=${encodeURIComponent('>=' + filterTime(from))}`);
+    // Advanced only after a successful listing, so a failed one is listed again next time.
+    this.listedAt.set(repo, listingAt);
+    const unfinished = () =>
+      [...this.seen.values()].filter((run) => run.repo === repo && run.status !== 'completed' && !listed.has(run.id));
+    const stale = unfinished();
+    if (stale.length > UNFINISHED_STATUSES.length) {
+      const oldest = Math.min(...stale.map((run) => time(run.created_at)).filter((t) => !Number.isNaN(t)));
+      const created = encodeURIComponent('>=' + filterTime(Number.isFinite(oldest) ? oldest : from));
+      for (const status of UNFINISHED_STATUSES) await listRuns(`status=${status}&created=${created}`);
     }
-    for (const run of [...this.seen.values()]) {
-      if (run.repo !== repo || run.status === 'completed' || listed.has(run.id)) continue;
-      const { data } = await this.gh.rest<Omit<Run, 'repo'>>('GET', `${r}/actions/runs/${run.id}`);
+    for (const run of stale.length > UNFINISHED_STATUSES.length ? unfinished() : stale) {
+      const { data } = await this.call(stats, repo, 'run re-reads', `${r}/actions/runs/${run.id}`, (path) =>
+        this.gh.rest<Omit<Run, 'repo'>>('GET', path),
+      );
       this.merge({ ...data, repo });
     }
+  }
+
+  /**
+   * Issues are merged across snapshots by number: the first read lists every one, later
+   * reads only those updated since shortly before the previous listing began (labelling,
+   * closing and a new comment all update an Issue). Pull requests the list also returns
+   * are left out.
+   */
+  private async readIssues(repo: string, stats: ReadStats): Promise<Issue[]> {
+    const cache = this.issueCache.get(repo) ?? new Map<number, Issue>();
+    const last = this.issuesListedAt.get(repo);
+    const listingAt = this.now();
+    const query = last === undefined ? '' : `&since=${encodeURIComponent(filterTime(last - RELIST_MARGIN_MS))}`;
+    const items = await this.call(stats, repo, 'Issue pages', `/repos/${repo}/issues?state=all${query}`, (path) =>
+      this.gh.list<Issue>(path),
+    );
+    for (const i of items) if (i.pull_request === undefined) cache.set(i.number, i);
+    this.issueCache.set(repo, cache);
+    this.issuesListedAt.set(repo, listingAt);
+    return [...cache.values()].sort((a, b) => b.number - a.number);
+  }
+
+  /**
+   * Pull requests are merged across snapshots by number. The pulls list has no `since`,
+   * so later reads page it newest-updated first and stop at a short page or one whose
+   * last item was updated before shortly before the previous listing began.
+   */
+  private async readPulls(repo: string, stats: ReadStats): Promise<Pull[]> {
+    const cache = this.pullCache.get(repo) ?? new Map<number, Pull>();
+    const last = this.pullsListedAt.get(repo);
+    const listingAt = this.now();
+    const r = `/repos/${repo}/pulls?state=all`;
+    if (last === undefined) {
+      for (const p of await this.call(stats, repo, 'PR pages', r, (path) => this.gh.list<Pull>(path))) cache.set(p.number, p);
+    } else {
+      const cutoff = last - RELIST_MARGIN_MS;
+      for (let page = 1; ; page++) {
+        const { data } = await this.call(
+          stats,
+          repo,
+          'PR pages',
+          `${r}&sort=updated&direction=desc&per_page=${PAGE}&page=${page}`,
+          (path) => this.gh.rest<Pull[]>('GET', path),
+        );
+        if (!Array.isArray(data)) throw new Error(`GitHub GET ${bare(r)}: expected a list`);
+        for (const p of data) cache.set(p.number, p);
+        // A missing `updated_at` counts as old, so the paging always ends.
+        if (data.length < PAGE || !(time(data[data.length - 1]?.updated_at) >= cutoff)) break;
+      }
+    }
+    this.pullCache.set(repo, cache);
+    this.pullsListedAt.set(repo, listingAt);
+    return [...cache.values()].sort((a, b) => b.number - a.number);
+  }
+
+  /**
+   * One GitHub call (a request or a whole list) of a snapshot read: counted for its
+   * repository and kind, a list as one call per page, and timed for the slow-read lines.
+   */
+  private async call<T>(
+    stats: ReadStats,
+    repo: string,
+    kind: Kind,
+    path: string,
+    fn: (path: string) => Promise<T>,
+  ): Promise<T> {
+    const since = this.now();
+    stats.pending = { path: bare(path), since };
+    const counts = stats.calls.get(repo) ?? Object.fromEntries(KINDS.map((k) => [k, 0]));
+    stats.calls.set(repo, counts as Record<Kind, number>);
+    try {
+      const v = await fn(path);
+      // `list` reads pages of 100 until a short one.
+      counts[kind] += Array.isArray(v) ? Math.floor(v.length / PAGE) + 1 : 1;
+      return v;
+    } catch (error) {
+      counts[kind] += 1;
+      throw error;
+    } finally {
+      const ms = this.now() - since;
+      if (!stats.slowest || ms > stats.slowest.ms) stats.slowest = { path: bare(path), ms };
+      stats.pending = undefined;
+    }
+  }
+
+  /** The calls a read made: their total, then per repository and kind. */
+  private describe(stats: ReadStats): string {
+    let total = 0;
+    const parts: string[] = [];
+    for (const [repo, counts] of stats.calls) {
+      total += KINDS.reduce((n, k) => n + counts[k], 0);
+      parts.push(`${repo}: ${KINDS.map((k) => `${counts[k]} ${k}`).join(', ')}`);
+    }
+    return `${total} GitHub calls by the observer${parts.length ? ` (${parts.join('; ')})` : ''}`;
   }
 
   /**
@@ -215,24 +382,48 @@ export class Observer {
     this.seen.set(key, run);
   }
 
+  /**
+   * Reads one snapshot of every repository. Its log line says when it started, how long
+   * it took, the observer's own calls per repository and kind, the waiters' detail reads
+   * since the previous snapshot and, apart from those, the token's total use. A read
+   * still running one interval after it started says so once, while it runs; it is not
+   * cancelled.
+   */
   private async read(): Promise<Snapshot> {
     const issues = new Map<string, Issue[]>();
     const pulls = new Map<string, Pull[]>();
     const startedAt = this.now();
-    for (const repo of this.repos) {
-      const r = `/repos/${repo}`;
-      await this.readRuns(repo);
-      issues.set(
-        repo,
-        (await this.gh.list<Issue>(`${r}/issues?state=all`)).filter((i) => i.pull_request === undefined),
+    const gen = this.gen + 1;
+    const stats: ReadStats = { startedAt, calls: new Map(), slow: false };
+    this.reading = stats;
+    const cancel = (this.opts.timer ?? defaultTimer)(this.interval, () => {
+      stats.slow = true;
+      const p = stats.pending;
+      const waiting = p ? `; now waiting on GET ${p.path} for ${seconds(this.now() - p.since)} s` : '';
+      this.opts.log?.(
+        `observer: snapshot ${gen} still reading after ${seconds(this.now() - startedAt)} s (started at ${new Date(startedAt).toISOString()}): ${this.describe(stats)} so far${waiting}`,
       );
-      pulls.set(repo, await this.gh.list<Pull>(`${r}/pulls?state=all`));
+    });
+    try {
+      for (const repo of this.repos) {
+        await this.readRuns(repo, stats);
+        issues.set(repo, await this.readIssues(repo, stats));
+        pulls.set(repo, await this.readPulls(repo, stats));
+      }
+    } finally {
+      cancel();
     }
     const runs = [...this.seen.values()];
     const s: Snapshot = { gen: ++this.gen, at: this.now(), startedAt, runs, issues, pulls };
     const print = fingerprint(s);
     if (print !== this.lastPrint || runs.some((r) => r.status === 'in_progress')) this.lastActivityAt = s.at;
     this.lastPrint = print;
+    const since = s.gen > 1 ? `since snapshot ${s.gen - 1}` : 'since the observer started';
+    const head =
+      `read started at ${new Date(startedAt).toISOString()}, took ${seconds(s.at - startedAt)} s, ${this.describe(stats)}; ` +
+      `${this.detailReads} detail reads for waiters ${since}`;
+    this.detailReads = 0;
+    const slow = stats.slow && stats.slowest ? `; slow: the longest call was GET ${stats.slowest.path}, ${seconds(stats.slowest.ms)} s` : '';
     try {
       const { data } = await this.gh.rest<{
         resources?: { core?: { limit?: number; used?: number; remaining?: number; reset?: number } };
@@ -241,12 +432,14 @@ export class Observer {
       // `reset` is in UTC epoch seconds.
       const reset = typeof core.reset === 'number' ? new Date(core.reset * 1000).toISOString() : '?';
       this.opts.log?.(
-        `observer: snapshot ${s.gen}, ${runs.length} runs; GitHub API: ${core.used ?? '?'} used, ${core.remaining ?? '?'} remaining of ${core.limit ?? '?'} this hour, resets at ${reset}`,
+        `observer: snapshot ${s.gen}, ${runs.length} runs; ${head}; token total: ${core.used ?? '?'} used, ${core.remaining ?? '?'} remaining of ${core.limit ?? '?'} this hour, resets at ${reset}${slow}`,
       );
     } catch (error) {
       // The rate limit is only logged; the snapshot is still used.
       const message = error instanceof Error ? error.message : String(error);
-      this.opts.log?.(`observer: snapshot ${s.gen}: reading the GitHub API rate limit failed: ${message}`);
+      this.opts.log?.(
+        `observer: snapshot ${s.gen}: reading the GitHub API rate limit failed: ${message}; ${runs.length} runs; ${head}${slow}`,
+      );
     }
     return s;
   }
@@ -413,6 +606,7 @@ export class Observer {
   private memo<T>(key: string, fn: () => Promise<T>, final: (v: T) => boolean = () => false): Promise<T> {
     const hit = this.cache.get(key);
     if (hit && (hit.final || hit.gen === this.gen)) return hit.value as Promise<T>;
+    this.detailReads++;
     const entry: MemoEntry = { gen: this.gen, final: false, value: fn() as Promise<unknown> };
     this.cache.set(key, entry);
     entry.value.then(
