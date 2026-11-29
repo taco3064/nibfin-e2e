@@ -60,7 +60,7 @@ export interface FakePull {
 export class FakeGate implements GitHub {
   login = 'taco3064';
   issues = new Map<string, FakeIssue[]>();
-  runs = new Map<string, { created_at: string; run_attempt: number }>();
+  runs = new Map<string, { created_at: string; run_attempt: number; display_title?: string; run_started_at?: string }>();
   jobs = new Map<string, FakeJob[]>();
   /** Pull requests per repository; every repository's default branch is `main`. */
   pulls = new Map<string, FakePull[]>();
@@ -189,8 +189,15 @@ export class FakeGate implements GitHub {
       const key = (m[1] as string).replace('/actions/workflows', '');
       const event = q.get('event');
       const status = q.get('status');
+      // `created` supports the `>=<time>` and `><time>` forms the gate uses.
+      const created = /^(>=?)(.+)$/.exec(q.get('created') ?? '');
+      const from = created ? Date.parse(created[2] as string) : NaN;
       const all = (this.workflowRuns.get(key) ?? []).filter(
-        (r) => (!event || r.event === event) && (!status || r.status === status),
+        (r) =>
+          (!event || r.event === event) &&
+          (!status || r.status === status) &&
+          (!created ||
+            (created[1] === '>=' ? Date.parse(r.created_at) >= from : Date.parse(r.created_at) > from)),
       );
       const per = Number(q.get('per_page') ?? '30');
       const page = Number(q.get('page') ?? '1');

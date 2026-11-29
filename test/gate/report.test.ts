@@ -112,6 +112,7 @@ test('root failures only: one request per failed step or scenario, merged across
 });
 
 test('a failed, cancelled or timed-out job without a result files "Job failed"; a passing run files nothing', async () => {
+  // Run 7 has no run name, so it is not a retest: its cancelled job is no delivery interruption.
   const gh = gate([
     job('linux', 'cancelled', 'gone'),
     job('select', 'timed_out', null),
@@ -135,6 +136,7 @@ test('a failed, cancelled or timed-out job without a result files "Job failed"; 
   match(body, /conclusion `cancelled`/);
   match(body, /```text\nRun e2e: failure\n```/);
   match(output.summary, /broken\.json \| no result \| EACCES/);
+  match(output.summary, /conclusion cancelled; no result from runner gone; cancelled but filed: not a retest run/);
 
   const quiet = gate([job('linux', 'success', 'host-l')]);
   const ok = await report({
@@ -893,10 +895,155 @@ test('a malformed interrupted field makes the result unusable', async () => {
       { path: 'leg/result.json', text: result('linux', 'host-l', { interrupted }) },
     ]);
     match(output.summary, /\| leg\/result\.json \| no result \| interrupted/, JSON.stringify(interrupted));
-    // With no usable result, the leg files "Job failed" as before, even though its harness step was cancelled.
+    // With no usable result, the leg files "Job failed" even though its harness step was cancelled:
+    // run 7 is not a retest, so no later delivery interrupted it (Proposal R8.28).
     deepEqual(
       output.filed.map((f) => f.title),
       ['Job failed: run (ubuntu-24.04)'],
     );
+    match(output.summary, /cancelled but filed: not a retest run/);
+  }
+});
+
+/** Run 7 as a retest, started at 09:00:30, with these other `e2e.yml` dispatch runs listed newest first. */
+function retestGate(jobs: FakeJob[], others: { id: number; created: string; title?: string }[], title = 'e2e · retest taco3064/nibfin-core#1') {
+  const gh = gate(jobs);
+  gh.runs.set('7', {
+    created_at: '2026-11-27T09:00:00Z',
+    run_attempt: 1,
+    run_started_at: '2026-11-27T09:00:30Z',
+    display_title: title,
+  });
+  gh.workflowRuns.set(
+    `${E2E}/e2e.yml`,
+    others.map((o) => ({
+      id: o.id,
+      event: 'repository_dispatch',
+      status: 'in_progress',
+      conclusion: null,
+      display_title: o.title ?? `e2e · retest taco3064/nibfin-core#${o.id}`,
+      created_at: o.created,
+      run_started_at: o.created,
+    })),
+  );
+  return gh;
+}
+
+const twoLater = [
+  { id: 102, created: '2026-11-27T09:20:00Z' },
+  { id: 101, created: '2026-11-27T09:10:00Z' },
+];
+
+test('a retest leg with no result that a later delivery cancelled files nothing and names the earliest later retest run', async () => {
+  const gh = retestGate([runningLeg('cancelled')], twoLater);
+  const { output, failed } = await legReport(gh, []);
+  equal(failed, false);
+  deepEqual(output.filed, []);
+  deepEqual(gh.writes, []);
+  match(
+    output.summary,
+    /\| Job failed: run \(ubuntu-24\.04\) \| interrupted by a delivery, not filed \| Run the harness: cancelled; no usable result; later retest run https:\/\/github\.com\/taco3064\/nibfin-e2e\/actions\/runs\/101 \(Proposal R8\.28\) \|/,
+  );
+});
+
+test('the final report files nothing for a retest job with no result that a later delivery cancelled', async () => {
+  const gh = retestGate(
+    [job('run (ubuntu-24.04)', 'cancelled', 'host-l'), job('run (windows-2025)', 'cancelled', 'host-w')],
+    twoLater,
+  );
+  const { output, failed } = await report({ gh, env, plan: plan(), results: [], registry });
+  equal(failed, false);
+  deepEqual(output.filed, []);
+  match(
+    output.summary,
+    /\| Job failed: run \(ubuntu-24\.04\) \| interrupted by a delivery, not filed \| conclusion cancelled; no usable result; later retest run https:\/\/github\.com\/taco3064\/nibfin-e2e\/actions\/runs\/101 \(Proposal R8\.28\) \|/,
+  );
+  match(output.summary, /\| Job failed: run \(windows-2025\) \| interrupted by a delivery, not filed \|/);
+  // The later runs are read once for the whole report.
+  equal(gh.reads.filter((r) => r.includes('/actions/workflows/e2e.yml/runs')).length, 1);
+});
+
+test('a cancelled job with no result is still filed when a condition is missing, and its reason names it', async () => {
+  const cases: { name: string; gh: () => FakeGate; missing: RegExp }[] = [
+    { name: 'no later run', gh: () => retestGate([runningLeg('cancelled')], []), missing: /no later retest run for a delivery was found created after 2026-11-27T09:00:30Z/ },
+    {
+      name: 'later run is a Proposal update or manual',
+      gh: () =>
+        retestGate(
+          [runningLeg('cancelled')],
+          [
+            { id: 101, created: '2026-11-27T09:10:00Z', title: 'e2e · Proposal updated' },
+            { id: 102, created: '2026-11-27T09:20:00Z', title: 'e2e · manual' },
+          ],
+        ),
+      missing: /no later retest run for a delivery was found/,
+    },
+    {
+      name: 'retest created before this attempt started',
+      gh: () => retestGate([runningLeg('cancelled')], [{ id: 101, created: '2026-11-27T09:00:10Z' }]),
+      missing: /no later retest run for a delivery was found/,
+    },
+    {
+      name: 'manual run',
+      gh: () => retestGate([runningLeg('cancelled')], twoLater, 'e2e · manual'),
+      missing: /not a retest run \(its run name does not start with 'e2e · retest '\)/,
+    },
+    {
+      name: 'runs list denied',
+      gh: () => {
+        const gh = retestGate([runningLeg('cancelled')], twoLater);
+        gh.deny.set(`GET /repos/${E2E}/actions/workflows/e2e.yml/runs`, 403);
+        return gh;
+      },
+      missing: /later retest runs could not be read: .*403/,
+    },
+  ];
+  for (const c of cases) {
+    const { output, failed } = await legReport(c.gh(), []);
+    equal(failed, true, c.name);
+    deepEqual(
+      output.filed.map((f) => f.title),
+      ['Job failed: run (ubuntu-24.04)'],
+      c.name,
+    );
+    match(output.summary, /no usable result from runner host-l; cancelled but filed: /, c.name);
+    match(output.summary, c.missing, c.name);
+  }
+
+  // The final report files the same way, naming the missing condition.
+  const final = await report({
+    gh: retestGate([job('run (ubuntu-24.04)', 'cancelled', 'host-l')], []),
+    env,
+    plan: plan(),
+    results: [],
+    registry,
+  });
+  deepEqual(
+    final.output.filed.map((f) => f.title),
+    ['Job failed: run (ubuntu-24.04)'],
+  );
+  match(final.output.summary, /conclusion cancelled; no result from runner host-l; cancelled but filed: no later retest run/);
+});
+
+test('a failed or timed-out job with no result in a retest is filed even when a later retest run exists', async () => {
+  const legGh = retestGate([runningLeg('failure')], twoLater);
+  const leg = await legReport(legGh, []);
+  deepEqual(
+    leg.output.filed.map((f) => f.title),
+    ['Job failed: run (ubuntu-24.04)'],
+  );
+  match(leg.output.summary, /\| no usable result from runner host-l \|/);
+  for (const conclusion of ['failure', 'timed_out']) {
+    const gh = retestGate([job('run (ubuntu-24.04)', conclusion, 'host-l')], twoLater);
+    const { output, failed } = await report({ gh, env, plan: plan(), results: [], registry });
+    equal(failed, true, conclusion);
+    deepEqual(
+      output.filed.map((f) => f.title),
+      ['Job failed: run (ubuntu-24.04)'],
+      conclusion,
+    );
+    match(output.summary, new RegExp(`\\| conclusion ${conclusion}; no result from runner host-l \\|`));
+    // A job that was not cancelled never needs the later runs.
+    equal(gh.reads.filter((r) => r.includes('/actions/workflows/')).length, 0, conclusion);
   }
 });
