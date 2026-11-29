@@ -3,6 +3,7 @@ import type { Page } from 'playwright-core';
 import type { RunContext } from '../../src/types.ts';
 import {
   afterManualRefresh,
+  BUSY_WORD,
   FIXTURE_E,
   check,
   describePauseView,
@@ -10,6 +11,7 @@ import {
   fixtureTitle,
   intervalMatches,
   issueNotListed,
+  issueRef,
   MANUAL_PAUSE_POLL_MS,
   MANUAL_PAUSE_REFRESHES,
   MANUAL_PAUSE_WAIT_MS,
@@ -20,9 +22,13 @@ import {
   pauseAfterManualRefresh,
   pauseAppeared,
   pausePreconditionProblem,
+  ROW_TIME,
+  RUNNER_ROW,
+  runnerBusyMissed,
+  SHAPE_STAGE,
   startsInWindow,
 } from './checks.ts';
-import type { ManualRefresh, PauseView, ShownIssue } from './checks.ts';
+import type { ContainerStart, ERun, ERunRecord, ManualRefresh, PauseView, RunnerRead, ShownIssue } from './checks.ts';
 import {
   assertQuietSandboxes,
   FIXTURE_BODY,
@@ -139,6 +145,96 @@ async function freshView(ctx: RunContext, secrets: Secrets, view: View, repo?: s
   if (repo) await selectRepo(page, repo);
   await sleep(3000);
   return page;
+}
+
+/**
+ * One read of the Runner view for a failed Runner-busy check: each element the check may take as a
+ * Runner row (its collapsed text and `aria-current` step text) or the reason it could not be read.
+ * With no row at all it adds an excerpt of the view's text around the execution repository's
+ * registration names. Never throws.
+ */
+async function runnerRead(ctx: RunContext, p: Page): Promise<RunnerRead> {
+  // Only what the in-page code uses; the project's types do not include the DOM.
+  interface Row {
+    innerText: string;
+    querySelector(s: string): { innerText: string } | null;
+  }
+  const at = Date.now();
+  try {
+    const rows = await p.locator(RUNNER_ROW).evaluateAll((els) =>
+      (els as unknown as Row[]).map((el) => ({
+        text: (el.innerText || '').replace(/\s+/g, ' ').trim(),
+        stage: (el.querySelector('[aria-current="step"], [aria-current="true"]')?.innerText || '')
+          .replace(/\s+/g, ' ')
+          .trim(),
+      })),
+    );
+    return rows.length ? { at, rows } : { at, rows, excerpt: await runnerExcerpt(ctx, p) };
+  } catch (e) {
+    return { at, rows: undefined, error: (e as Error).message };
+  }
+}
+
+/**
+ * The Runner view's text from the first to 300 characters past the last mention of any of the
+ * execution repository's registration names, at most 2000 characters; the first 2000 characters,
+ * saying why, when no name is found or the registrations cannot be listed.
+ */
+async function runnerExcerpt(ctx: RunContext, p: Page): Promise<string> {
+  const MAX = 2000;
+  const text = (await bodyText(p).catch((e: Error) => `(page text unreadable: ${e.message})`)).replace(/\s+/g, ' ');
+  let names: string[];
+  try {
+    const regs = await ctx.github.list<SlotRegistration>(`/repos/${ctx.sandbox.execution}/actions/runners`, 'runners');
+    names = regs.map((r) => r.name).filter(Boolean);
+  } catch (e) {
+    return `(registrations not listed: ${(e as Error).message}) ${text.slice(0, MAX)}`;
+  }
+  const hits = names.flatMap((n) => [text.indexOf(n), text.lastIndexOf(n)].filter((i) => i >= 0));
+  if (!hits.length) return `(no registration name ${names.join(', ') || '(none)'} in the view) ${text.slice(0, MAX)}`;
+  const from = Math.min(...hits);
+  return text.slice(from, Math.min(Math.max(...hits) + 300, from + MAX));
+}
+
+/** The runs created since `since` and titled with Issue `n`, each with its self-hosted job; read-only, never throws. */
+async function readERun(ctx: RunContext, n: number, since: number): Promise<ERun> {
+  const gh = ctx.github;
+  const exec = ctx.sandbox.execution;
+  try {
+    const iso = new Date(since).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const runs = await gh.list<ERunRecord & { display_title: string }>(
+      `/repos/${exec}/actions/runs?created=${encodeURIComponent(`>=${iso}`)}`,
+      'workflow_runs',
+    );
+    const out: ERunRecord[] = [];
+    for (const r of runs.filter((x) => issueRef(n).test(x.display_title))) {
+      const jobs = await gh.list<NonNullable<ERunRecord['job']> & { labels: string[] }>(
+        `/repos/${exec}/actions/runs/${r.id}/jobs`,
+        'jobs',
+      );
+      const job = jobs.find((j) => j.labels.includes('self-hosted'));
+      out.push({
+        id: r.id,
+        status: r.status,
+        conclusion: r.conclusion,
+        updated_at: r.updated_at,
+        ...(job
+          ? {
+              job: {
+                status: job.status,
+                conclusion: job.conclusion,
+                runner_name: job.runner_name,
+                started_at: job.started_at,
+                completed_at: job.completed_at,
+              },
+            }
+          : {}),
+      });
+    }
+    return { issue: n, runs: out };
+  } catch (e) {
+    return { issue: n, runs: [], error: (e as Error).message };
+  }
 }
 
 /** Checks `seen` at least once and until `ms` passed, without navigating; returns the elapsed ms or undefined. */
@@ -414,15 +510,12 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
       'a local Nibfin Job container to start for fixture E',
       'no Job container start was seen in 20 min',
     );
-    const jobStart = Math.min(Date.now(), (first[0] as { at: number }).at);
+    const start = first[0] as ContainerStart;
+    const jobStart = Math.min(Date.now(), start.at);
     const issue = E;
     // Only a Runner row that holds #E: other rows, legends and E's own track may say "busy" or "Shape".
     const busyWithE = async (p: Page = runner) => {
-      const row = p
-        .locator('li, [role="row"], [role="listitem"], article')
-        .filter({ hasText: new RegExp(`#${issue.number}\\b`) })
-        .filter({ hasText: /\bbusy\b/i })
-        .last();
+      const row = p.locator(RUNNER_ROW).filter({ hasText: issueRef(issue.number) }).filter({ hasText: BUSY_WORD }).last();
       if (!(await row.count())) return false;
       const t = (await row.innerText()).replace(/\s+/g, ' ');
       const stage =
@@ -431,14 +524,39 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
           .first()
           .innerText()
           .catch(() => '')) || t;
-      return /\bshape\b/i.test(stage) && /\b\d{1,2}:\d{2}\b|\b\d+\s?(s|m|min)\b/.test(t);
+      return SHAPE_STAGE.test(stage) && ROW_TIME.test(t);
     };
     // A live Runner view learns of the Job from podman events (R9.23), so its 20 s count from
     // the container start alone; it is watched while the repo view waits for E to be listed.
-    const runnerBusy =
+    // When the window ends unseen, the view and E's run are read at once, so a failure shows
+    // what the page held at the deadline rather than after the repo-view checks (R1.14).
+    const runnerDeadline = jobStart + 20_000;
+    const runsSince = from - 5000;
+    let firstReadAt: number | undefined;
+    let lastJudgedAt: number | undefined;
+    const timedBusy = async () => {
+      firstReadAt ??= Date.now();
+      try {
+        return await busyWithE();
+      } finally {
+        lastJudgedAt = Date.now();
+      }
+    };
+    type Missed = { ms: undefined; deadline: RunnerRead; run: ERun; judgeError?: string };
+    const atDeadline = async (judgeError?: string): Promise<Missed> => ({
+      ms: undefined,
+      deadline: await runnerRead(ctx, runner),
+      run: await readERun(ctx, issue.number, runsSince),
+      ...(judgeError === undefined ? {} : { judgeError }),
+    });
+    // A thrown read counts as not seen, as before; its message is kept for the failure.
+    const runnerBusy: Promise<{ ms: number } | Missed> =
       markers.runner === 'live'
-        ? seenWithin(runner, busyWithE, Math.max(0, jobStart + 20_000 - Date.now())).catch(() => undefined)
-        : Promise.resolve(undefined);
+        ? seenWithin(runner, timedBusy, Math.max(0, runnerDeadline - Date.now())).then<{ ms: number } | Missed, Missed>(
+            (ms) => (ms === undefined ? atDeadline() : { ms }),
+            (e: Error) => atDeadline(e.message),
+          )
+        : Promise.resolve({ ms: 0 });
     const listedNow = async () => (await issueElement(repoPage, issue.title).count().catch(() => 0)) > 0;
     // What the view showed when E is missing, naming its marker and timing (R1.14).
     // A manual view passes what its last read showed; a Live view's Issues are read here.
@@ -553,21 +671,53 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
     // The page the Runner view is read on: the live page, or a manually refreshed one.
     let runnerPage = runner;
     if (markers.runner === 'live') {
-      const ms = await runnerBusy;
-      check(
-        ms !== undefined && (await sameDocument(runner)),
-        'R9.23',
-        `a Runner busy with #${issue.number}, its stage and a time within 20 s of the Job container start, without navigation`,
-        (await bodyText(runner)).slice(0, 300),
-      );
+      const busy = await runnerBusy;
+      const reloaded = busy.ms !== undefined && !(await sameDocument(runner));
+      if (busy.ms === undefined || reloaded) {
+        const missed = busy.ms === undefined ? busy : undefined;
+        const last = await runnerRead(ctx, runner);
+        const run = await readERun(ctx, issue.number, runsSince);
+        fail(
+          'R9.23',
+          `a Runner busy with #${issue.number}, its stage and a time within 20 s of the Job container start, without navigation`,
+          runnerBusyMissed({
+            issue: issue.number,
+            start,
+            execution: exec,
+            firstReadAt,
+            lastJudgedAt,
+            deadline: missed?.deadline,
+            last,
+            // The later read knows any completion time; the deadline's read stands in when it failed.
+            run: run.error !== undefined && missed ? missed.run : run,
+            deadlineAt: runnerDeadline,
+            reloaded,
+            judgeError: missed?.judgeError,
+          }),
+        );
+      }
     } else {
-      runnerPage = await refreshed(ctx, secrets, runner, 'runner');
-      check(
-        await busyWithE(runnerPage),
-        'R9.5',
-        `after a refresh, a Runner busy with #${issue.number}, its stage and a time`,
-        (await bodyText(runnerPage)).slice(0, 300),
-      );
+      const r = await refreshedBy(ctx, secrets, runner, 'runner');
+      const refreshedAt = Date.now();
+      runnerPage = r.page;
+      const readAt = Date.now();
+      if (!(await busyWithE(runnerPage))) {
+        const read = await runnerRead(ctx, runnerPage);
+        fail(
+          'R9.5',
+          `after a refresh, a Runner busy with #${issue.number}, its stage and a time`,
+          runnerBusyMissed({
+            issue: issue.number,
+            start,
+            execution: exec,
+            firstReadAt: readAt,
+            deadline: read,
+            run: await readERun(ctx, issue.number, runsSince),
+            deadlineAt: read.at,
+            refresh: { method: r.method, atMs: refreshedAt - createdAt, sinceStartMs: refreshedAt - start.at },
+          }),
+        );
+      }
     }
 
     // R9.2: the same Issue element in the Runner view while a Runner is busy with it.
