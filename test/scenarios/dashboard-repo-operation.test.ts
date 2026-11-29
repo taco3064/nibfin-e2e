@@ -78,6 +78,9 @@ after(async () => {
  * The expanded list holds one button per label of `entries` (default `o/sandbox`); with
  * `entriesDelayMs`, the list is empty at first and filled after that delay. With `outsideLink`,
  * a link named for that repository sits outside the picker.
+ * With `openAtStart`, the picker starts expanded, so no Change button is shown; with `pickerDelayMs`,
+ * the picker is empty at first and drawn collapsed after that delay. With `activeTab`, a tab list
+ * of the three views sits above the view, with that view's tab selected.
  */
 function repoView(
   open: string,
@@ -90,6 +93,9 @@ function repoView(
     entries = ['o/sandbox'],
     entriesDelayMs = 0,
     outsideLink,
+    openAtStart = false,
+    pickerDelayMs = 0,
+    activeTab,
   }: {
     issueFilter?: boolean;
     listOnly?: boolean;
@@ -98,9 +104,12 @@ function repoView(
     entries?: string[];
     entriesDelayMs?: number;
     outsideLink?: string;
+    openAtStart?: boolean;
+    pickerDelayMs?: number;
+    activeTab?: 'person' | 'repo' | 'runner';
   } = {},
 ): string {
-  return `<main>
+  return `${activeTab ? tabs(activeTab) : ''}<main>
   ${issueFilter ? '<section id="graph"><input type="search" aria-label="Search Issues"></section>' : ''}
   ${outsideLink ? `<nav><a href="#">${outsideLink}</a></nav>` : ''}
   <section id="picker"></section>
@@ -160,10 +169,20 @@ function repoView(
         } else show(next);
       };
     }
-    show(${JSON.stringify(open)});
+    current = ${JSON.stringify(open)};
+    if (${openAtStart}) expand();
+    else if (${pickerDelayMs} > 0) setTimeout(() => show(current), ${pickerDelayMs});
+    else show(current);
     }
   </script>
 </main>`;
+}
+
+/** A tab list of the three views, with `active`'s tab selected. */
+function tabs(active: 'person' | 'repo' | 'runner'): string {
+  const tab = (view: string, name: string) =>
+    `<button type="button" role="tab" aria-selected="${view === active}">${name}</button>`;
+  return `<div role="tablist">${tab('person', 'Person')}${tab('repo', 'Repositories')}${tab('runner', 'Runners')}</div>`;
 }
 
 async function render(t: { skip(m: string): void }, body: string): Promise<Page | undefined> {
@@ -429,5 +448,158 @@ test('entries naming no OWNER/REPO are quoted and not called a Dashboard defect'
   const text = describeRepoList(list);
   ok(text.includes('"sandbox"') && text.includes('"peer"'), text);
   match(text, /none names an OWNER\/REPO/);
+  ok(!text.includes('Dashboard defect'), text);
+});
+
+/** A bare repo view for the no-picker cases: the three view tabs, `active` selected, above `body`. */
+const bareView = (active: 'person' | 'repo' | 'runner', body: string) =>
+  `${tabs(active)}<main><button type="button">Refresh</button>${body}</main>`;
+
+test('repoOptions reads an already-open picker with a box and no Change button, and nothing outside it', async (t) => {
+  const p = await render(
+    t,
+    repoView('o/sandbox', false, { entries: ['o/sandbox', 'o/peer'], openAtStart: true, outsideLink: 'o/outside' }),
+  );
+  if (!p) return;
+  equal(await p.getByRole('button', { name: 'Change' }).count(), 0);
+  const list = await repoOptions(p, { waitMs: 1000 });
+  equal(list.via, 'open');
+  deepEqual(list.names, ['o/peer', 'o/sandbox']);
+  deepEqual(list.boxes, ['Repository']);
+  deepEqual(list.controls, ['Open']);
+  equal(describeRepoList(list), 'the open repository picker listed o/peer, o/sandbox');
+  await selectRepo(p, 'o/new');
+  equal(await p.locator('#name').innerText(), 'o/new');
+});
+
+test('repoOptions waits inside an already-open picker for entries that draw late', async (t) => {
+  const p = await render(
+    t,
+    repoView('o/sandbox', false, {
+      entries: ['o/sandbox', 'o/peer'],
+      openAtStart: true,
+      entriesDelayMs: 1500,
+      outsideLink: 'o/outside',
+    }),
+  );
+  if (!p) return;
+  const list = await repoOptions(p, { waitMs: 1000 });
+  equal(list.via, 'open');
+  deepEqual(list.names, ['o/peer', 'o/sandbox']);
+});
+
+test('repoOptions reads an open picker that is only a list while the repo view is marked active', async (t) => {
+  const p = await render(
+    t,
+    repoView('o/sandbox', false, {
+      entries: ['o/sandbox', 'o/peer'],
+      openAtStart: true,
+      listOnly: true,
+      activeTab: 'repo',
+      outsideLink: 'o/outside',
+    }),
+  );
+  if (!p) return;
+  const list = await repoOptions(p, { waitMs: 1000 });
+  equal(list.via, 'open');
+  deepEqual(list.names, ['o/peer', 'o/sandbox']);
+  deepEqual(list.boxes, []);
+});
+
+test('an open list with no view marked active is not read and the failure says the view is unknown', async (t) => {
+  const p = await render(
+    t,
+    repoView('o/sandbox', false, { entries: ['o/sandbox', 'o/peer'], openAtStart: true, listOnly: true }),
+  );
+  if (!p) return;
+  const list = await repoOptions(p, { waitMs: 500 });
+  equal(list.via, 'none');
+  deepEqual(list.names, []);
+  const text = describeRepoList(list);
+  match(text, /^no repository picker found within 0\.5 s /);
+  match(text, /no view control is marked active, so the harness cannot tell whether the repo view is shown/);
+  ok(text.includes('"o/sandbox"') && text.includes('"o/peer"'), text);
+  match(text, /active view: none marked/);
+  ok(!text.includes('Dashboard defect'), text);
+});
+
+test('repoOptions waits for a collapsed picker drawn late and ignores a navigation link present from the start', async (t) => {
+  const p = await render(
+    t,
+    repoView('o/sandbox', false, { entries: ['o/sandbox', 'o/peer'], pickerDelayMs: 2000, outsideLink: 'o/outside' }),
+  );
+  if (!p) return;
+  const list = await repoOptions(p);
+  equal(list.via, 'picker');
+  deepEqual(list.names, ['o/peer', 'o/sandbox']);
+});
+
+test("another view's list naming repositories is not read as the repo view's picker", async (t) => {
+  const p = await render(
+    t,
+    bareView('person', '<ul><li><button type="button">o/sandbox</button></li><li><button type="button">o/peer</button></li></ul>'),
+  );
+  if (!p) return;
+  const list = await repoOptions(p, { waitMs: 500 });
+  equal(list.via, 'none');
+  deepEqual(list.names, []);
+  const text = describeRepoList(list);
+  match(text, /the person view is marked active, so the repo view was not reached/);
+  match(text, /active view: person/);
+  ok(!text.includes('Dashboard defect'), text);
+});
+
+test('the no-picker failure names the active view, an open dialog and the visible controls', async (t) => {
+  const p = await render(
+    t,
+    bareView(
+      'repo',
+      '<div role="dialog" aria-label="Run details"><button type="button">Close</button></div><button type="button">Init</button>',
+    ),
+  );
+  if (!p) return;
+  const list = await repoOptions(p, { waitMs: 500 });
+  equal(list.via, 'none');
+  const text = describeRepoList(list);
+  match(text, /a dialog "Run details" is open over the view, so the repo view's picker was not checked/);
+  match(text, /active view: repo/);
+  match(text, /dialog: open \("Run details"\)/);
+  ok(text.includes('"Refresh"') && text.includes('"Close"') && text.includes('"Init"'), text);
+  match(text, /repository boxes: none/);
+  ok(!text.includes('Dashboard defect'), text);
+});
+
+test('the repo view marked active with no dialog, box, entry or picker is named a Dashboard defect', async (t) => {
+  const p = await render(t, bareView('repo', '<button type="button">Init</button>'));
+  if (!p) return;
+  const list = await repoOptions(p, { waitMs: 500 });
+  equal(list.via, 'none');
+  const text = describeRepoList(list);
+  match(text, /this is a gh-nibfin Dashboard defect: the repo view shows no repository picker or list \(R9\.16\)/);
+  match(text, /active view: repo; dialog: none open; visible buttons and links: "Refresh", "Init"; repository boxes: none$/);
+});
+
+test('a repository entry outside any picker or list is quoted and not called a Dashboard defect', async (t) => {
+  const p = await render(t, bareView('repo', '<div><a href="#">o/sandbox</a></div>'));
+  if (!p) return;
+  const list = await repoOptions(p, { waitMs: 500 });
+  equal(list.via, 'none');
+  const text = describeRepoList(list);
+  match(text, /buttons or links naming repositories are visible \("o\/sandbox"\) but not inside a picker or list/);
+  ok(!text.includes('Dashboard defect'), text);
+});
+
+test('a repository box with no picker around it is named and not called a Dashboard defect', async (t) => {
+  const p = await render(
+    t,
+    bareView('repo', '<input type="text" aria-label="Repository" placeholder="OWNER/REPO">'),
+  );
+  if (!p) return;
+  const list = await repoOptions(p, { waitMs: 500 });
+  equal(list.via, 'none');
+  deepEqual(list.page?.boxes, ['Repository']);
+  const text = describeRepoList(list);
+  match(text, /a repository box is shown \("Repository"\) but the harness found no picker container or list of repository entries around it/);
+  match(text, /repository boxes: "Repository"$/);
   ok(!text.includes('Dashboard defect'), text);
 });
