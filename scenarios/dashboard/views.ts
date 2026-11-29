@@ -38,6 +38,7 @@ import {
   mustButton,
   openDashboard,
   openPage,
+  reaches,
   readAutoShown,
   readUpdateMarker,
   repoOptions,
@@ -50,6 +51,26 @@ import { READ_ONLY_REPO, REPO_OPERATION, repoOperation } from './operations.ts';
 
 const num = (i: Issue) => `#${i.number}`;
 const hasNumber = (text: string, i: Issue) => new RegExp(`#${i.number}\\b`).test(text);
+
+/**
+ * How long a step waits for the element its next read needs to be drawn: a control, light,
+ * node or gauge, or a dialog's run links. The read after it judges what the page shows.
+ */
+const DRAW_WAIT_MS = 10_000;
+/** How long a step waits for the graph to redraw after a click, zoom or pan. */
+const REDRAW_WAIT_MS = 5_000;
+/** The part of a DOM element the zoom and pan waits read in the page; the project has no DOM typings. */
+interface BoxElement {
+  getBoundingClientRect(): { x: number; y: number; width: number };
+}
+
+/** The run links a run-strip dialog lists, once it has opened and drawn at least one (bounded waits). */
+async function runListShown(page: Page): Promise<Locator> {
+  await dialog(page).catch(() => {});
+  const links = page.locator('a[href*="/actions/runs/"]').filter({ visible: true });
+  await reaches(links.first(), 'visible', DRAW_WAIT_MS);
+  return links;
+}
 
 /** How long an Issue element's run strip may take to load, and how often it is read. */
 export interface RunStripWait {
@@ -265,35 +286,32 @@ async function stripConclusions(page: Page, el: Locator): Promise<StripView> {
   if (stripNotRead(strip) !== undefined || !control) return { strip };
   const name = (await control.getAttribute('aria-label')) || (await control.innerText().catch(() => ''));
   await control.click();
-  await sleep(500);
+  const links = await runListShown(page);
   const notes = await dialogNotes(page);
-  const rows = await page
-    .locator('a[href*="/actions/runs/"]')
-    .filter({ visible: true })
-    .evaluateAll((els) => {
-      interface DomNode {
-        nodeType: number;
-        textContent: string | null;
-        childNodes: ArrayLike<DomNode>;
+  const rows = await links.evaluateAll((els) => {
+    interface DomNode {
+      nodeType: number;
+      textContent: string | null;
+      childNodes: ArrayLike<DomNode>;
+    }
+    interface El extends DomNode {
+      closest(s: string): El | null;
+      getAttribute(name: string): string | null;
+    }
+    const texts = (n: DomNode, out: string[]): string[] => {
+      if (n.nodeType === 3) {
+        if ((n.textContent ?? '').trim()) out.push(n.textContent ?? '');
+      } else if (n.nodeType === 1) {
+        for (const c of Array.from(n.childNodes)) texts(c, out);
       }
-      interface El extends DomNode {
-        closest(s: string): El | null;
-        getAttribute(name: string): string | null;
-      }
-      const texts = (n: DomNode, out: string[]): string[] => {
-        if (n.nodeType === 3) {
-          if ((n.textContent ?? '').trim()) out.push(n.textContent ?? '');
-        } else if (n.nodeType === 1) {
-          for (const c of Array.from(n.childNodes)) texts(c, out);
-        }
-        return out;
-      };
-      return (els as unknown as El[]).map((e) => [
-        ...texts(e.closest('li, tr, [role="row"], [role="listitem"]') ?? e, []),
-        e.getAttribute('aria-label') ?? '',
-        e.getAttribute('href') ?? '',
-      ]);
-    });
+      return out;
+    };
+    return (els as unknown as El[]).map((e) => [
+      ...texts(e.closest('li, tr, [role="row"], [role="listitem"]') ?? e, []),
+      e.getAttribute('aria-label') ?? '',
+      e.getAttribute('href') ?? '',
+    ]);
+  });
   await closeDialog(page);
   await page.keyboard.press('Escape');
   return { strip, conclusions: rows.map(runConclusion), name, notes };
@@ -456,6 +474,7 @@ async function personView(page: Page, ctx: RunContext, f: Fixtures, notes: strin
     const end = Date.now() + 60_000;
     let read = await expectedNeeds(page, ctx, held);
     while (needsN !== read.expected.length && Date.now() < end) {
+      // Spaces out the re-reads: each one reads the Issues' states from GitHub again.
       await sleep(5000);
       read = await expectedNeeds(page, ctx, held);
       needsText = await tileText(needsTile);
@@ -472,6 +491,7 @@ async function personView(page: Page, ctx: RunContext, f: Fixtures, notes: strin
     autoHeld = held.filter((i) => !expected.includes(i));
   }
   const toggle = needsTile.getByRole('button', { name: /show(?:ing)? only these/i }).first();
+  await reaches(toggle, 'attached', DRAW_WAIT_MS);
   check(await toggle.count(), 'R9.1', "the Needs you tile's filter toggle", () => `none (tile: ${quote(needsText)})`);
   const others = listed.filter((x) => !held.includes(x));
   await toggle.click();
@@ -584,11 +604,7 @@ async function personView(page: Page, ctx: RunContext, f: Fixtures, notes: strin
     const { strip } = await runStrip(issueElement(page, f[k].title));
     if (!strip) continue;
     await strip.click();
-    await sleep(500);
-    const links = await page
-      .locator('a[href*="/actions/runs/"]')
-      .filter({ visible: true })
-      .evaluateAll((els) => els.map((e) => e.getAttribute('href') ?? ''));
+    const links = await (await runListShown(page)).evaluateAll((els) => els.map((e) => e.getAttribute('href') ?? ''));
     for (const l of links)
       check(
         /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/actions\/runs\/\d+/.test(l),
@@ -676,6 +692,7 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
           .filter({ hasText: name })
           .filter({ has: page.locator('svg, [role="img"]') }),
       );
+    await reaches(light.first(), 'attached', DRAW_WAIT_MS);
     check(await light.count(), 'R9.4', `a ${label} health light with an icon or text`, 'none');
     const t = `${await light
       .last()
@@ -699,6 +716,7 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
   // R9.3: the graph.
   for (const k of ['A', 'B', 'D', 'F', 'N'] as const) {
     const node = page.getByText(new RegExp(`#${f[k].number}\\b|${escapeRe(f[k].title)}`)).first();
+    await reaches(node, 'attached', DRAW_WAIT_MS);
     check(await node.count(), 'R9.3', `fixture ${k} as a full node`, 'missing');
   }
   for (const [from, to] of [
@@ -730,14 +748,16 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
     'shown as a node',
   );
   const marker = bNode.getByRole('button', { name: /closed|\+\s*1|1 more|blocker/i }).first();
+  await reaches(marker, 'attached', DRAW_WAIT_MS);
   check(await marker.count(), 'R9.3', 'a collapsed closed-blocker marker on B', 'none');
   await marker.click();
-  await sleep(500);
+  await reaches(page.getByText(new RegExp(`#${f.C.number}\\b`)).first(), 'visible', REDRAW_WAIT_MS);
   check(hasNumber(await bodyText(page), f.C), 'R9.3', `the expanded marker to list C (${num(f.C)})`, 'not listed');
   await page.keyboard.press('Escape');
 
   const anchor = page.getByText(new RegExp(`#${f.A.number}\\b`)).first();
   const before = await anchor.boundingBox();
+  const anchorEl = await anchor.elementHandle({ timeout: REDRAW_WAIT_MS }).catch(() => null);
   const zoomIn = await button(page, /zoom in|\+/i);
   if (zoomIn) await zoomIn.click();
   else {
@@ -746,7 +766,14 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
     await page.mouse.wheel(0, -400);
     await page.keyboard.up('Control');
   }
-  await sleep(500);
+  if (anchorEl && before)
+    await page
+      .waitForFunction(
+        ({ el, width }) => Math.abs((el as unknown as BoxElement).getBoundingClientRect().width - width) > 0.5,
+        { el: anchorEl, width: before.width },
+        { timeout: REDRAW_WAIT_MS },
+      )
+      .catch(() => {});
   const zoomed = await anchor.boundingBox();
   check(
     before && zoomed && Math.abs(zoomed.width - before.width) > 0.5,
@@ -764,7 +791,17 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
   await page.mouse.down();
   await page.mouse.move(box.x + 110, box.y + 80, { steps: 5 });
   await page.mouse.up();
-  await sleep(300);
+  if (anchorEl && zoomed)
+    await page
+      .waitForFunction(
+        ({ el, x, y }) => {
+          const r = (el as unknown as BoxElement).getBoundingClientRect();
+          return Math.abs(r.x - x) > 5 || Math.abs(r.y - y) > 5;
+        },
+        { el: anchorEl, x: zoomed.x, y: zoomed.y },
+        { timeout: REDRAW_WAIT_MS },
+      )
+      .catch(() => {});
   const panned = await anchor.boundingBox();
   check(
     zoomed && panned && (Math.abs(panned.x - zoomed.x) > 5 || Math.abs(panned.y - zoomed.y) > 5),
@@ -872,6 +909,7 @@ async function runnerView(page: Page, ctx: RunContext, notes: string[]) {
     .getByRole('meter')
     .or(page.getByRole('progressbar'))
     .or(page.getByRole('img', { name: /memory/i }));
+  await reaches(gauge.first(), 'attached', DRAW_WAIT_MS);
   check(await gauge.count(), 'R9.5', 'a memory gauge', 'none');
   const gaugeText = `${(await gauge.first().getAttribute('aria-valuenow')) ?? ''} ${(await gauge.first().getAttribute('aria-label')) ?? ''} ${await gauge
     .first()
@@ -908,7 +946,17 @@ async function datesAtOnce(
     const out: string[][] = pages.map(() => []);
     for (const v of ['person', 'runner'] as View[]) {
       await Promise.all(pages.map((p) => gotoView(p, v)));
-      await sleep(2000);
+      // Each page is read once its newly selected view shows its update marker: a view with a
+      // marker has finished its first read, so its dates are drawn. A missing marker is judged
+      // as R9.8 where the views are checked, not here; a first read that never finishes fails
+      // here with what the page shows.
+      await Promise.all(
+        pages.map((p) =>
+          readUpdateMarker(p).catch((error: unknown) => {
+            if (!(error instanceof Error && error.message.startsWith('R9.8:'))) throw error;
+          }),
+        ),
+      );
       const read = await Promise.all(pages.map(datesOn));
       read.forEach((r, i) => (out[i] as string[]).push(...r));
     }
