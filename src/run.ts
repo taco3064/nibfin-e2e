@@ -299,10 +299,16 @@ export async function run(input: RunInput): Promise<RunResult> {
     return { status: 'failed', reason };
   };
 
-  /** A context whose deferred cleanups and started children go to `cleanups`; each scenario gets its own, so concurrent ones never run each other's. */
+  /**
+   * A context whose deferred cleanups and started children go to `cleanups`; each scenario gets its own, so concurrent ones never run each other's.
+   * `bound` says which limit cuts the context's work off, and so its `workEndsAt`: `work` (steps) is the run-wide work limit, a number is
+   * that earliest limit (a scenario passes the earlier of the work limit and its own time limit), and `teardown`, which the work limit does
+   * not stop, gets none.
+   */
   const contextWith = (
     cleanups: (() => Promise<unknown>)[],
     next: () => number,
+    bound: 'work' | 'teardown' | number,
     signal: AbortSignal = controller.signal,
     log: (message: string) => void = input.log,
   ): RunContext => {
@@ -310,6 +316,7 @@ export async function run(input: RunInput): Promise<RunResult> {
     return {
       ...input.host,
       signal,
+      workEndsAt: bound === 'work' ? workEndsAt : bound === 'teardown' ? undefined : bound,
       target,
       log,
       facts: (id) => results.get(id)?.facts,
@@ -335,7 +342,7 @@ export async function run(input: RunInput): Promise<RunResult> {
   /** The scenario groups, in run order, and the index of the first group not yet started (for steps and teardowns). */
   let groups: Scenario[][] = [];
   let started = 0;
-  const ctx = contextWith(cleanups, () => started);
+  const ctx = contextWith(cleanups, () => started, 'work');
 
   const onThisPlatform: Scenario[] = selected.scenarios.filter((s) => s.platforms.includes(target.platform));
   const selectedRules = new Set(selected.entries.filter((e) => !isExcluded(e)).map((e) => e.id));
@@ -392,10 +399,12 @@ export async function run(input: RunInput): Promise<RunResult> {
       // Each scenario records its own last line, so concurrent neighbours never see each other's.
       const recorder = lastLineRecorder(input.log, startedAt);
       const signal = AbortSignal.any([controller.signal, ownAbort.signal]);
+      // The scenario's work ends at whichever comes first: its own time limit or the run-wide work limit.
+      const endsAt = Math.min(startedAt + limitMs, workEndsAt ?? Infinity);
       outcome = plain(
         await bounded(
           `scenario ${s.id}`,
-          () => s.run(contextWith(own, () => next, signal, recorder.log)),
+          () => s.run(contextWith(own, () => next, endsAt, signal, recorder.log)),
           `harness budget of ${workBudget} ran out during this scenario`,
           {
             endsAt: startedAt + limitMs,
@@ -427,7 +436,7 @@ export async function run(input: RunInput): Promise<RunResult> {
   // Teardown is not stopped by the work limit's abort: it gets a signal of its own and is bounded only by the final limit.
   const teardown: TeardownResult[] = [];
   const tearCleanups: (() => Promise<unknown>)[] = [];
-  const tearCtx = contextWith(tearCleanups, () => started, new AbortController().signal);
+  const tearCtx = contextWith(tearCleanups, () => started, 'teardown', new AbortController().signal);
   let cut = false;
   for (const step of [...ran].reverse()) {
     const fn = step.teardown;
