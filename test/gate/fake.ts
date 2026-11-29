@@ -32,6 +32,16 @@ export interface FakeWorkflowRun {
   display_title: string;
   created_at: string;
   run_started_at: string;
+  html_url?: string;
+}
+
+/** One artifact of a run; `bytes` is its zip archive, and `status` (other than 200) fails its download. */
+export interface FakeArtifact {
+  id: number;
+  name: string;
+  expired?: boolean;
+  bytes?: Uint8Array;
+  status?: number;
 }
 
 export interface FakePull {
@@ -56,6 +66,8 @@ export class FakeGate implements GitHub {
   pulls = new Map<string, FakePull[]>();
   /** Runs per `<repo>/<workflow file>`, newest first. */
   workflowRuns = new Map<string, FakeWorkflowRun[]>();
+  /** Artifacts per run id. */
+  artifacts = new Map<string, FakeArtifact[]>();
   writes: string[] = [];
   reads: string[] = [];
   /** Throws before the call whose "METHOD path" (without query) matches, once. */
@@ -184,9 +196,23 @@ export class FakeGate implements GitHub {
       const page = Number(q.get('page') ?? '1');
       return { total_count: all.length, workflow_runs: all.slice((page - 1) * per, page * per) };
     }
+    m = /^\/repos\/([^/]+\/[^/]+)\/actions\/runs\/(\d+)\/artifacts$/.exec(path);
+    if (m && method === 'GET') {
+      const list = this.artifacts.get(m[2] as string) ?? [];
+      return {
+        total_count: list.length,
+        artifacts: list.map((a) => ({
+          id: a.id,
+          name: a.name,
+          expired: a.expired === true,
+          archive_download_url: `https://api.example/repos/${m?.[1]}/actions/artifacts/${a.id}/zip`,
+        })),
+      };
+    }
     m = /^\/repos\/([^/]+\/[^/]+)\/actions\/runs\/(\d+)(\/jobs)?$/.exec(path);
     if (m && method === 'GET') {
       const run = this.runs.get(m[2] as string);
+      if (m[3] && this.jobs.has(m[2] as string)) return { total_count: 0, jobs: this.jobs.get(m[2] as string) };
       if (!run) throw new GitHubError(method, path, 404, 'Not Found');
       return m[3] ? { total_count: 0, jobs: this.jobs.get(m[2] as string) ?? [] } : run;
     }
@@ -303,5 +329,17 @@ export class FakeGate implements GitHub {
 
   async download(): Promise<{ status: number; text: string }> {
     throw new Error('not used by the gate');
+  }
+
+  async downloadBytes(path: string, allow: number[] = []): Promise<{ status: number; bytes: Uint8Array }> {
+    this.reads.push(path);
+    const denied = this.deny.get(`GET ${path}`);
+    if (denied) throw new GitHubError('GET', path, denied, 'Denied by the fake');
+    const id = Number(/^\/repos\/[^/]+\/[^/]+\/actions\/artifacts\/(\d+)\/zip$/.exec(path)?.[1]);
+    const artifact = [...this.artifacts.values()].flat().find((a) => a.id === id);
+    if (!artifact) throw new GitHubError('GET', path, 404, 'Not Found');
+    const status = artifact.status ?? (artifact.expired ? 410 : 200);
+    if (status !== 200 && !allow.includes(status)) throw new GitHubError('GET', path, status, 'Artifact download failed');
+    return { status, bytes: artifact.bytes ?? new Uint8Array() };
   }
 }

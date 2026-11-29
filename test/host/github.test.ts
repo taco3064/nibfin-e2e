@@ -555,3 +555,38 @@ test('a fetch given the timeout gets a signal that aborts when the timer fires',
   await rejects(gh.rest('GET', '/x'), GitHubNoResponse);
   equal(seen?.aborted, true);
 });
+
+test('downloadBytes returns the redirected body as bytes, without the Authorization header or the URL in errors', async () => {
+  const bytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0xff, 0x00, 0x80]);
+  const seen: (string | null)[] = [];
+  const fetchFn: typeof fetch = async (input, init) => {
+    seen.push(new Headers(init?.headers).get('authorization'));
+    return String(input).startsWith('https://api.example/')
+      ? new Response(null, { status: 302, headers: { Location: 'https://blob.example/a.zip?sig=secret' } })
+      : new Response(bytes, { status: 200 });
+  };
+  const gh = createGitHub(() => 'tok', fetchFn, 'https://api.example');
+  const got = await gh.downloadBytes('/repos/o/r/actions/artifacts/1/zip');
+  equal(got.status, 200);
+  deepEqual([...got.bytes], [...bytes]);
+  deepEqual(seen, ['Bearer tok', null]);
+
+  const expired = createGitHub(
+    () => 'tok',
+    async () => new Response('{"message":"Artifact has expired"}', { status: 410 }),
+    'https://api.example',
+  );
+  await rejects(expired.downloadBytes('/z'), /GET \/z returned 410: \{"message":"Artifact has expired"\}/);
+  equal((await expired.downloadBytes('/z', [410])).status, 410);
+
+  const failing = createGitHub(
+    () => 'tok',
+    async (input) =>
+      String(input).startsWith('https://api.example/')
+        ? new Response(null, { status: 302, headers: { Location: 'https://blob.example/x?sig=secret' } })
+        : new Response('denied', { status: 403 }),
+    'https://api.example',
+  );
+  const err = await failing.downloadBytes('/z').catch((e: Error) => e.message);
+  equal(err, 'GitHub GET /z returned 403: the redirected download failed');
+});

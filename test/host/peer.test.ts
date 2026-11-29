@@ -40,6 +40,9 @@ export function stubGitHub(handler: Handler) {
       throw new Error('stub: no GraphQL');
     },
     download: async (path) => ({ status: 200, text: String(answer('GET', path).data) }),
+    downloadBytes: async () => {
+      throw new Error('stub: no binary download');
+    },
   };
   return { gh, calls };
 }

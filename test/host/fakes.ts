@@ -489,6 +489,9 @@ export const fakeHostContext: HostContext = {
     download: async () => {
       throw new Error('no GitHub in this test');
     },
+    downloadBytes: async () => {
+      throw new Error('no GitHub in this test');
+    },
   },
   withExecutionVisibility: async (_v, fn) => fn(),
   startGhNibfin: () => fakeRunning(),

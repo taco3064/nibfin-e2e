@@ -81,6 +81,9 @@ function fakeGitHub(seed: Record<string, FakeIssue[]> = {}) {
     download: async () => {
       throw new Error('no download');
     },
+    downloadBytes: async () => {
+      throw new Error('no download');
+    },
   };
   return { gh, calls, repos, extra };
 }
