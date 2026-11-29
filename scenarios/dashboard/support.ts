@@ -26,6 +26,8 @@ import {
 } from './checks.ts';
 import type { ContainerStart, FormField, LabelEvent, Reply, ResolutionState, SessionUrl } from './checks.ts';
 import { sleep, until } from './github.ts';
+import { inPage, visibleText, visibleTexts } from './visible-text.ts';
+import type { ReadElement } from './visible-text.ts';
 
 // ---- Scenario wrapper ---------------------------------------------------------
 
@@ -332,13 +334,9 @@ export async function openDashboard(
   await markDocument(page);
 }
 
+/** The text the page body shows (see `pageReader`), or '' when it cannot be read. */
 export async function bodyText(page: Page): Promise<string> {
-  return (
-    await page
-      .locator('body')
-      .innerText()
-      .catch(() => '')
-  ).replace(/\s+/g, ' ');
+  return visibleText(page.locator('body')).catch(() => '');
 }
 
 /** The minimal DOM the Issue selector engine reads; the project has no DOM typings. */
@@ -458,9 +456,9 @@ export async function currentStage(el: Locator): Promise<string | undefined> {
   const marked = el.locator('[aria-current="step"], [aria-current="true"], [aria-current="page"]');
   if (await marked.count())
     return (
-      (await marked.first().innerText()).trim() || ((await marked.first().getAttribute('aria-label')) ?? undefined)
+      (await visibleText(marked.first())) || ((await marked.first().getAttribute('aria-label')) ?? undefined)
     );
-  const m = /\b(?:stage|current)\W+(shape|deliver|done)\b/i.exec(await el.innerText());
+  const m = /\b(?:stage|current)\W+(shape|deliver|done)\b/i.exec(await visibleText(el));
   return m?.[1];
 }
 
@@ -475,33 +473,24 @@ const MARKER_POLL_MS = 500;
 async function headerTexts(page: Page): Promise<{ texts: string[]; text: string }> {
   const header = page.locator('header, [role="banner"]');
   const scope = (await header.count()) ? header : page.locator('main');
-  return scope.evaluateAll((roots) => {
-    interface El {
-      innerText?: string;
-      childNodes: ArrayLike<{ nodeType: number; textContent: string | null }>;
-      getClientRects(): { length: number };
-      querySelectorAll(s: string): ArrayLike<El>;
-    }
-    const win = globalThis as unknown as { getComputedStyle(e: El): { visibility: string } };
-    const norm = (s: string | null | undefined) => (s ?? '').replace(/\s+/g, ' ').trim();
-    const visible = (e: El) => e.getClientRects().length > 0 && win.getComputedStyle(e).visibility !== 'hidden';
-    const ownText = (e: El) => Array.from(e.childNodes).some((n) => n.nodeType === 3 && norm(n.textContent) !== '');
-    const rs = roots as unknown as El[];
-    const texts: string[] = [];
-    for (const r of rs) {
-      for (const e of [r, ...Array.from(r.querySelectorAll('*'))])
-        if (visible(e) && ownText(e)) texts.push(norm(e.innerText));
-    }
-    return {
-      texts,
-      text: norm(
-        rs
-          .filter(visible)
-          .map((r) => r.innerText ?? '')
+  return scope.evaluateAll(
+    inPage((roots, _arg: unknown, read) => {
+      const rs = roots as ReadElement[];
+      const texts: string[] = [];
+      for (const r of rs) {
+        for (const e of [r, ...Array.from(r.querySelectorAll('*'))])
+          if (read.shown(e) && read.ownText(e)) texts.push(read.text(e));
+      }
+      return {
+        texts,
+        text: rs
+          .filter((r) => read.shown(r))
+          .map((r) => read.text(r))
+          .filter((t) => t !== '')
           .join(' '),
-      ),
-    };
-  });
+      };
+    }),
+  );
 }
 
 /** Longest wait for a view's first read to finish; the harness's bound for the Dashboard to start. */
@@ -578,26 +567,21 @@ export async function dialogFields(d: Locator): Promise<FormField[]> {
   for (const f of fields) {
     const el = d.getByRole(f.role as Parameters<Locator['getByRole']>[0], { name: f.name, exact: true }).first();
     if (!(await el.count())) continue;
-    const info = await el.evaluate((e) => {
-      const x = e as unknown as {
-        required?: boolean;
-        tagName: string;
-        getAttribute(n: string): string | null;
-        querySelectorAll(s: string): ArrayLike<{ textContent: string | null }>;
-      };
-      const opts =
-        x.tagName.toLowerCase() === 'select'
-          ? Array.from(x.querySelectorAll('option'), (o) => (o.textContent ?? '').trim())
-          : [];
-      return { required: x.required === true || x.getAttribute('aria-required') === 'true', options: opts };
-    });
+    const info = await el.evaluate(
+      inPage((e, _arg: unknown, read) => {
+        const x = e as ReadElement & { required?: boolean };
+        const opts =
+          x.tagName.toLowerCase() === 'select' ? Array.from(x.querySelectorAll('option'), (o) => read.text(o)) : [];
+        return { required: x.required === true || x.getAttribute('aria-required') === 'true', options: opts };
+      }),
+    );
     f.required = info.required;
     if (info.options.length) f.options = info.options;
     if (!f.options && f.role === 'combobox') {
       await el.click();
-      const listed = await d.page().getByRole('option').allInnerTexts();
+      const listed = await visibleTexts(d.page().getByRole('option'));
       await d.page().keyboard.press('Escape');
-      if (listed.length) f.options = listed.map((t) => t.trim());
+      if (listed.length) f.options = listed;
     }
   }
   return fields;
@@ -691,11 +675,12 @@ export async function openRepo(page: Page): Promise<string | undefined> {
   const selected = await bounded(
     (async () =>
       (await list.count())
-        ? list.evaluate((el) =>
-            el.tagName.toLowerCase() === 'select'
-              ? ((el as unknown as { selectedOptions: { textContent: string | null }[] }).selectedOptions[0]
-                  ?.textContent ?? '')
-              : '',
+        ? list.evaluate(
+            inPage((el, _arg: unknown, read) => {
+              const x = el as ReadElement & { selectedOptions?: ArrayLike<ReadElement> };
+              const option = x.tagName.toLowerCase() === 'select' ? x.selectedOptions?.[0] : undefined;
+              return option ? read.text(option) : '';
+            }),
           )
         : '')(),
     OPEN_READ_MS,
@@ -926,65 +911,35 @@ function repoName(label: string): string | undefined {
 
 /**
  * A visible entry's label and whether it submits a form. The label is the entry's aria-label when
- * that is non-empty. Otherwise it is the entry's text nodes in document order: adjacent text
- * nodes of the same element are joined with nothing between them, so a name drawn as several
- * text nodes (such as `{owner}/{repo}`) stays whole, and a space goes at every element's start
- * and end, so text in separate elements never runs together. The Dashboard puts no whitespace
- * between an entry's name and its badge elements: `textContent` reads such an entry as
- * `o/sandboxpublicadminRuns here`, this rule as `o/sandbox public admin Runs here`. Whitespace
- * is then collapsed and trimmed. The label is the whole text the entry shows, badges included,
- * so failure messages can quote it.
- *
- * The rule runs inside the page, where no module function is available, so `entryLabels`,
- * `listEntries` and `containerEntries` each write it out.
+ * that is non-empty, otherwise the text it shows (see `pageReader`): a space goes at every
+ * element's start and end, so text in separate elements never runs together, while a name drawn
+ * as several text nodes (such as `{owner}/{repo}`) stays whole. The Dashboard puts no whitespace
+ * between an entry's name and its badge elements, which a raw text read joins as
+ * `o/sandboxpublicadminRuns here`; the label reads `o/sandbox public admin Runs here`. The label
+ * is the whole text the entry shows, badges included, so failure messages can quote it.
  */
 interface Entry {
   label: string;
   submit: boolean;
 }
 
-/** The nodes an entry label reads: text nodes (type 3) and elements (type 1). */
-interface EntryNode {
-  nodeType: number;
-  textContent: string | null;
-  childNodes: ArrayLike<EntryNode>;
-}
-
 /** Each element of `entries` read as an `Entry`, bounded like `openRepo`'s reads; undefined when the read failed. */
 async function entryLabels(entries: Locator): Promise<Entry[] | undefined> {
   return bounded(
-    entries.evaluateAll((els) =>
-      (els as unknown as EntryElement[]).map((el) => {
-        const parts: string[] = [];
-        const walk = (n: EntryNode) => {
-          for (const c of Array.from(n.childNodes)) {
-            if (c.nodeType === 3) parts.push(c.textContent ?? '');
-            else if (c.nodeType === 1) {
-              parts.push(' ');
-              walk(c);
-              parts.push(' ');
-            }
-          }
-        };
-        walk(el);
-        return {
-          label: (el.getAttribute('aria-label') || parts.join('')).replace(/\s+/g, ' ').trim(),
-          submit: el.type === 'submit' && !!el.form,
-        };
-      }),
+    entries.evaluateAll(
+      inPage((els, _arg: unknown, read) =>
+        (els as EntryElement[]).map((el) => ({ label: read.label(el), submit: el.type === 'submit' && !!el.form })),
+      ),
     ),
     OPEN_READ_MS,
   );
 }
 
-/** The minimal DOM the entry reads use; the project has no DOM typings. */
-interface EntryElement extends EntryNode {
-  tagName: string;
+/** The minimal DOM the entry reads use beyond the reader's; the project has no DOM typings. */
+interface EntryElement extends ReadElement {
   type?: string;
   form?: unknown;
   parentElement: EntryElement | null;
-  getAttribute(n: string): string | null;
-  getClientRects(): { length: number };
   closest(s: string): EntryElement | null;
   querySelectorAll(s: string): ArrayLike<EntryElement>;
 }
@@ -1000,32 +955,19 @@ const LIST = 'ul, ol, [role="list"], [role="listbox"]';
  */
 async function listEntries(page: Page): Promise<Entry[][] | undefined> {
   return bounded(
-    page.locator(LIST).evaluateAll((lists, entry) => {
-      // An entry's label, by the rule `Entry` describes.
-      const text = (el: EntryElement) => {
-        const parts: string[] = [];
-        const walk = (n: EntryNode) => {
-          for (const c of Array.from(n.childNodes)) {
-            if (c.nodeType === 3) parts.push(c.textContent ?? '');
-            else if (c.nodeType === 1) {
-              parts.push(' ');
-              walk(c);
-              parts.push(' ');
-            }
-          }
-        };
-        walk(el);
-        return (el.getAttribute('aria-label') || parts.join('')).replace(/\s+/g, ' ').trim();
-      };
-      return (lists as unknown as EntryElement[])
-        .map((list) =>
-          Array.from(list.querySelectorAll(entry))
-            .filter((el) => el.getClientRects().length > 0)
-            .map((el) => ({ label: text(el), submit: el.type === 'submit' && !!el.form }))
-            .filter((e) => e.label !== ''),
-        )
-        .filter((entries) => entries.length > 0);
-    }, ENTRY),
+    page.locator(LIST).evaluateAll(
+      inPage((lists, entry: string, read) =>
+        (lists as EntryElement[])
+          .map((list) =>
+            Array.from(list.querySelectorAll(entry))
+              .filter((el) => read.shown(el))
+              .map((el) => ({ label: read.label(el), submit: el.type === 'submit' && !!el.form }))
+              .filter((e) => e.label !== ''),
+          )
+          .filter((entries) => entries.length > 0),
+      ),
+      ENTRY,
+    ),
     OPEN_READ_MS,
   );
 }
@@ -1173,11 +1115,13 @@ async function readDialog(page: Page): Promise<PageState['dialog']> {
   if (n === undefined) return undefined;
   if (n === 0) return { open: false };
   const name = await bounded(
-    d.last().evaluate((el) => {
-      const x = el as unknown as EntryElement;
-      const heading = x.querySelectorAll('h1, h2, h3, h4, h5, h6, [role="heading"]')[0];
-      return (x.getAttribute('aria-label') || heading?.textContent || '').replace(/\s+/g, ' ').trim();
-    }),
+    d.last().evaluate(
+      inPage((el, _arg: unknown, read) => {
+        const x = el as ReadElement;
+        const heading = x.querySelectorAll('h1, h2, h3, h4, h5, h6, [role="heading"]')[0];
+        return (x.getAttribute('aria-label') ?? '').replace(/\s+/g, ' ').trim() || (heading ? read.text(heading) : '');
+      }),
+    ),
     OPEN_READ_MS,
   );
   return name ? { open: true, name } : { open: true };
@@ -1220,28 +1164,15 @@ async function pickerContainer(box: Locator): Promise<ElementHandle | undefined>
 /** The visible entries inside a fixed picker container (see `ENTRY`); undefined when the read failed. */
 async function containerEntries(container: ElementHandle): Promise<Entry[] | undefined> {
   return bounded(
-    container.evaluate((root, entry) => {
-      // An entry's label, by the rule `Entry` describes.
-      const text = (el: EntryElement) => {
-        const parts: string[] = [];
-        const walk = (n: EntryNode) => {
-          for (const c of Array.from(n.childNodes)) {
-            if (c.nodeType === 3) parts.push(c.textContent ?? '');
-            else if (c.nodeType === 1) {
-              parts.push(' ');
-              walk(c);
-              parts.push(' ');
-            }
-          }
-        };
-        walk(el);
-        return (el.getAttribute('aria-label') || parts.join('')).replace(/\s+/g, ' ').trim();
-      };
-      return Array.from((root as unknown as EntryElement).querySelectorAll(entry))
-        .filter((el) => el.getClientRects().length > 0)
-        .map((el) => ({ label: text(el), submit: el.type === 'submit' && !!el.form }))
-        .filter((e) => e.label !== '');
-    }, ENTRY),
+    container.evaluate(
+      inPage((root, entry: string, read) =>
+        Array.from((root as EntryElement).querySelectorAll(entry))
+          .filter((el) => read.shown(el))
+          .map((el) => ({ label: read.label(el), submit: el.type === 'submit' && !!el.form }))
+          .filter((e) => e.label !== ''),
+      ),
+      ENTRY,
+    ),
     OPEN_READ_MS,
   );
 }
@@ -1321,7 +1252,7 @@ export async function repoOptions(
     OPEN_POLL_MS,
   );
   const select = page.locator('select');
-  if (await select.count()) for (const t of await select.first().locator('option').allInnerTexts()) add(t);
+  if (await select.count()) for (const t of await visibleTexts(select.first().locator('option'))) add(t);
   if (names.size) return result('select');
   const combo = page.getByRole('combobox');
   if (await combo.count()) {
@@ -1358,7 +1289,7 @@ export async function repoOptions(
     await closePicker(page, open);
     return result('open', { shown, controls, boxes: picker.boxes });
   }
-  for (const t of await page.getByRole('listbox').or(page.getByRole('navigation')).allInnerTexts()) add(t);
+  for (const t of await visibleTexts(page.getByRole('listbox').or(page.getByRole('navigation')))) add(t);
   if (names.size) return result('listbox');
   return result('none', { page: await pageState(page) });
 }
@@ -1617,7 +1548,7 @@ export async function elementState(
   title: string,
 ): Promise<{ state: ResolutionState | undefined; text: string }> {
   const el = issueElement(page, title);
-  const text = (await el.count()) ? await el.innerText().catch(() => '') : '';
+  const text = (await el.count()) ? await visibleText(el).catch(() => '') : '';
   return { state: shownState(text), text };
 }
 

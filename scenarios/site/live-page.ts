@@ -18,6 +18,7 @@ import {
 import { openIssues, readIssue, sleep, until } from '../dashboard/github.ts';
 import type { Issue } from '../dashboard/github.ts';
 import { bodyText, currentStage, defineScenario, escapeRe, openPage } from '../dashboard/support.ts';
+import { visibleText, visibleTexts } from '../dashboard/visible-text.ts';
 
 export const LIVE_URL = 'https://taco3064.github.io/gh-nibfin/live/';
 export const NIBFIN_REPOS = ['nibfin-core', 'gh-nibfin', 'nibfin-e2e'];
@@ -90,11 +91,11 @@ async function readTrack(page: Page, issue: Issue): Promise<{ text: string; step
     1000,
   );
   if (!el) fail('R9.2', what, `no such element; page text: ${quote(await bodyText(page))}`);
-  const text = await el.innerText();
+  const text = await visibleText(el);
   const track = stageList(el);
   if (!(await track.count()))
     fail('R9.2', `${what} with its Shape → Deliver → Done track`, `no Stage track; element text: ${quote(text)}`);
-  const steps = await track.first().getByRole('listitem').allTextContents();
+  const steps = await visibleTexts(track.first().getByRole('listitem'));
   const current = await currentStage(track.first());
   return {
     text,
