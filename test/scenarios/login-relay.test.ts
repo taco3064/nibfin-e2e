@@ -8,7 +8,7 @@ import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import type { BrowserContext, Locator, Page } from 'playwright-core';
-import { relayedLoginUrl } from '../../scenarios/dashboard/login-relay.ts';
+import { rejectionText, relayedLoginUrl } from '../../scenarios/dashboard/login-relay.ts';
 import { browserLaunchOptions } from '../../scenarios/dashboard/support.ts';
 import { childEnv } from '../../src/host/exec.ts';
 
@@ -212,4 +212,36 @@ test('a provider toggle group with claude not checked gets claude clicked', asyn
   equal(await relayedLoginUrl(d, WAITS), LOGIN_URL);
   equal(await d.getByRole('radio', { name: 'claude' }).getAttribute('data-clicked'), 'yes');
   equal(await d.getByRole('radio', { name: 'codex' }).getAttribute('data-clicked'), null);
+});
+
+test('a URL shown only as text ends at its element, so the control drawn right after it never joins it', async (t) => {
+  const d = await render(t, `<p>Open <code>${LOGIN_URL}</code><span>Copy</span> to log in.</p>`);
+  if (!d) return;
+  equal(await relayedLoginUrl(d, WAITS), LOGIN_URL);
+});
+
+test('a start control with an empty aria-label is named by its visible text', async (t) => {
+  const d = await render(t, '<button aria-label=""><b>Start</b> login</button><button>Close</button>');
+  if (!d) return;
+  match(await reason(d), /; start: clicked "Start login";/);
+});
+
+test('the rejection wait ends on rejection wording that appears late and returns that text', async (t) => {
+  const d = await render(
+    t,
+    `<p id="s">Checking the code…</p><script>
+      setTimeout(() => { document.getElementById('s').innerHTML = '<span>Login</span><span>failed</span>'; }, 300);
+    </script>`,
+  );
+  if (!d) return;
+  const text = await rejectionText(d, 3_000, 50);
+  equal(text, 'Login failed');
+});
+
+test('rejection wording only in hidden text does not end the rejection wait', async (t) => {
+  const d = await render(t, '<p>Checking the code…</p><p style="display:none">Login failed</p>');
+  if (!d) return;
+  const started = Date.now();
+  equal(await rejectionText(d, 500, 50), 'Checking the code…');
+  ok(Date.now() - started >= 450, 'waited to the deadline');
 });
