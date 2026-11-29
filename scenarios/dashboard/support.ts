@@ -247,10 +247,10 @@ export const VIEW_NAME: Record<View, RegExp> = {
   runner: /^\s*(runner|runners)\s*$/i,
 };
 
-/** The top-level control that switches to a view: a tab, a navigation link or a button. */
-export async function viewControl(page: Page, view: View): Promise<Locator> {
+/** Each kind of top-level control that may switch to a view, in the order `viewControl` prefers them. */
+function viewCandidates(page: Page, view: View): Locator[] {
   const name = VIEW_NAME[view];
-  const candidates = [
+  return [
     page.getByRole('tablist').getByRole('tab', { name }),
     page.getByRole('navigation').getByRole('link', { name }),
     page.getByRole('navigation').getByRole('button', { name }),
@@ -258,13 +258,44 @@ export async function viewControl(page: Page, view: View): Promise<Locator> {
     page.getByRole('link', { name }),
     page.getByRole('button', { name }),
   ];
-  for (const c of candidates) if ((await c.count()) > 0) return c.first();
-  throw new Error(`no top-level control for the ${view} view (looked for a tab, link or button named ${name})`);
 }
 
-export async function gotoView(page: Page, view: View): Promise<void> {
-  await (await viewControl(page, view)).click();
-  await page.waitForTimeout(500);
+/** The top-level control that switches to a view: a tab, a navigation link or a button. */
+export async function viewControl(page: Page, view: View): Promise<Locator> {
+  for (const c of viewCandidates(page, view)) if ((await c.count()) > 0) return c.first();
+  throw new Error(
+    `no top-level control for the ${view} view (looked for a tab, link or button named ${VIEW_NAME[view]})`,
+  );
+}
+
+/** Any one control for `view`, of whichever kind; the locator to wait on until the view is offered. */
+function anyViewControl(page: Page, view: View): Locator {
+  return viewCandidates(page, view)
+    .reduce((all, c) => all.or(c))
+    .first();
+}
+
+/** The attribute values by which a view control is marked selected or current (see `activeView`). */
+const SELECTED_MARK = ['aria-selected', 'aria-current', 'aria-pressed', 'data-state']
+  .flatMap((a) => ['true', 'page', 'active'].map((v) => `[${a}="${v}"]`))
+  .join(', ');
+
+/** How long `gotoView` waits for the clicked control to be marked selected. */
+const SELECT_WAIT_MS = 5_000;
+
+/**
+ * Clicks the control for `view`, then waits up to `waitMs` for that control to be marked
+ * selected, so the caller reads the view the Dashboard switched to. The wait never fails:
+ * when no mark appears, the caller's own checks judge what the page shows.
+ */
+export async function gotoView(
+  page: Page,
+  view: View,
+  { waitMs = SELECT_WAIT_MS }: { waitMs?: number } = {},
+): Promise<void> {
+  const control = await viewControl(page, view);
+  await control.click();
+  await reaches(control.and(page.locator(SELECTED_MARK)), 'attached', waitMs);
 }
 
 /** The view whose control is marked selected or current. */
@@ -272,37 +303,32 @@ export async function activeView(page: Page): Promise<View | undefined> {
   for (const v of ['person', 'repo', 'runner'] as View[]) {
     const c = await viewControl(page, v).catch(() => undefined);
     if (!c) continue;
-    const marks = await c.evaluate((el) => [
-      el.getAttribute('aria-selected'),
-      el.getAttribute('aria-current'),
-      el.getAttribute('aria-pressed'),
-      el.getAttribute('data-state'),
-    ]);
-    if (marks.some((m) => m === 'true' || m === 'page' || m === 'active')) return v;
+    if (await c.evaluate((el, mark) => el.matches(mark), SELECTED_MARK)) return v;
   }
   return undefined;
 }
 
-/** Opens the session URL and waits for the three views to be offered. */
-export async function openDashboard(page: Page, dash: Dashboard): Promise<void> {
+/**
+ * Opens the session URL and waits up to `waitMs` (60 s) for the three views to be offered.
+ * When one is still missing at the deadline, throws `R9.14: …` naming how many views the
+ * page offers and quoting its text.
+ */
+export async function openDashboard(
+  page: Page,
+  dash: Pick<Dashboard, 'sessionUrl'>,
+  { waitMs = 60_000 }: { waitMs?: number } = {},
+): Promise<void> {
   await page.goto(dash.sessionUrl, { waitUntil: 'domcontentloaded' });
-  const end = Date.now() + 60_000;
-  for (;;) {
-    const found = await Promise.all(
-      (['person', 'repo', 'runner'] as View[]).map((v) =>
-        viewControl(page, v).then(
-          () => true,
-          () => false,
-        ),
-      ),
+  const found = await Promise.allSettled(
+    (['person', 'repo', 'runner'] as View[]).map((v) =>
+      anyViewControl(page, v).waitFor({ state: 'attached', timeout: waitMs }),
+    ),
+  );
+  const offered = found.filter((f) => f.status === 'fulfilled').length;
+  if (offered < found.length)
+    throw new Error(
+      `R9.14: expected three top-level views (person, repo, Runner); the page offers ${offered}: ${(await bodyText(page)).slice(0, 300)}`,
     );
-    if (found.every(Boolean)) break;
-    if (Date.now() > end)
-      throw new Error(
-        `R9.14: expected three top-level views (person, repo, Runner); the page offers ${found.filter(Boolean).length}: ${(await bodyText(page)).slice(0, 300)}`,
-      );
-    await sleep(500);
-  }
   await markDocument(page);
 }
 
@@ -510,6 +536,21 @@ export async function readUpdateMarker(page: Page): Promise<'live' | 'manual'> {
   );
 }
 
+/**
+ * Waits up to `ms` for `l` to reach `state` and says whether it did. Never throws, so the
+ * caller's own check reads the page and names what it shows when the wait runs out.
+ */
+export function reaches(
+  l: Locator,
+  state: 'attached' | 'detached' | 'visible' | 'hidden',
+  ms: number,
+): Promise<boolean> {
+  return l.waitFor({ state, timeout: ms }).then(
+    () => true,
+    () => false,
+  );
+}
+
 /** The open dialog, after it appears. */
 export async function dialog(page: Page): Promise<Locator> {
   const d = page.getByRole('dialog').or(page.getByRole('alertdialog')).last();
@@ -570,7 +611,6 @@ export async function button(scope: Page | Locator, name: RegExp): Promise<Locat
 
 /** How long `mustButton` waits for its button; the page's default action timeout (see `openPage`). */
 const BUTTON_WAIT_MS = 15_000;
-const BUTTON_POLL_MS = 250;
 /** Bound on reading the buttons shown for a failure message, so a vanished scope adds little. */
 const SHOWN_READ_MS = 2_000;
 
@@ -593,14 +633,8 @@ async function awaitButton(
   scope: Page | Locator,
   name: RegExp,
 ): Promise<{ found: Locator } | { shown: string[] | undefined }> {
-  const b = scope.getByRole('button', { name });
-  const n = await until(
-    () => b.count(),
-    (c) => c > 0,
-    BUTTON_WAIT_MS,
-    BUTTON_POLL_MS,
-  );
-  if (n > 0) return { found: b.first() };
+  const b = scope.getByRole('button', { name }).first();
+  if (await reaches(b, 'attached', BUTTON_WAIT_MS)) return { found: b };
   const root = 'goto' in scope ? scope.locator('body') : scope;
   const shown = await root.ariaSnapshot({ timeout: SHOWN_READ_MS }).then(buttonNamesFromAriaSnapshot, () => undefined);
   return { shown };
@@ -764,8 +798,9 @@ export async function selectRepo(
       if (!ok) throw new Error(`the repository list does not offer ${repo}`);
     } else {
       await b.click();
-      const option = page.getByRole('option', { name: new RegExp(`^\\s*${escapeRe(repo)}\\s*$`, 'i') });
-      if (await option.count()) await option.first().click();
+      // The list may draw a moment after the click; a short wait keeps it from being skipped.
+      const option = page.getByRole('option', { name: new RegExp(`^\\s*${escapeRe(repo)}\\s*$`, 'i') }).first();
+      if (await reaches(option, 'visible', OPTION_WAIT_MS)) await option.click();
       else {
         await b.fill(repo);
         await b.press('Enter');
@@ -791,6 +826,8 @@ export async function selectRepo(
 }
 
 const OPEN_POLL_MS = 250;
+/** How long `selectRepo` waits for the clicked repository box to list the repository. */
+const OPTION_WAIT_MS = 3_000;
 
 /**
  * How long `repoOptions` waits after the switch to the repo view for one of the pickers it reads
@@ -1417,6 +1454,8 @@ export async function watchLocalJobStarts(ctx: RunContext): Promise<JobWatcher> 
     '--filter',
     'event=start',
   ]);
+  // Gives the child time to subscribe to podman's event stream. It prints nothing until a
+  // container starts, so there is no output or page element to wait on instead.
   await sleep(2000);
   return { starts: () => parseJobStarts(child.output()), stop: async () => void (await child.stop()) };
 }
