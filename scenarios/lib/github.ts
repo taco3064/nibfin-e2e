@@ -1,6 +1,7 @@
 import type { GitHub } from '../../src/host/github.ts';
 import type { HostState, TaskDetail } from '../../src/host/hoststate.ts';
 import type { RunContext } from '../../src/types.ts';
+import type { MainReading } from './image.ts';
 
 export interface Registration {
   id: number;
@@ -44,6 +45,12 @@ export interface NibfinFacts {
   executionPr: number;
   peerPr: number;
   imageDigest: string;
+  /**
+   * GHCR `:main` read right before and right after `init --yes` on the execution sandbox,
+   * each as its digest or the read's error; `after` is absent when init itself failed.
+   * Never required.
+   */
+  mainAtInit?: { before: MainReading; after?: MainReading };
   hostBefore: HostState;
   /** How many Claude Runners the step added (`runner add claude --count <n>`). */
   runnerCount: number;

@@ -217,6 +217,82 @@ test('nibfin: runner add, init on execution then peer, digest read from the init
   deepEqual(h.calls.at(-1)?.argv, ['gh', 'nibfin', 'runner', 'remove', 'claude', '--yes']);
 });
 
+/**
+ * GHCR behind `fetch`: an anonymous token, then each `HEAD …/manifests/main` answered from
+ * `heads` in turn (a digest, or a failing status), recording how many commands had run.
+ */
+function ghcrMain(heads: (string | number)[], calls: () => number) {
+  const at: number[] = [];
+  const fetchFn: typeof fetch = async (input, init) => {
+    const url = String(input);
+    if (url === 'https://ghcr.io/token?scope=repository:taco3064/nibfin:pull')
+      return new Response(JSON.stringify({ token: 'anon' }));
+    if (url === 'https://ghcr.io/v2/taco3064/nibfin/manifests/main' && init?.method === 'HEAD') {
+      equal(new Headers(init.headers).get('authorization'), 'Bearer anon');
+      at.push(calls());
+      const next = heads.shift();
+      if (typeof next === 'string') return new Response(null, { headers: { 'docker-content-digest': next } });
+      return new Response(null, { status: next ?? 599 });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+  return { fetchFn, at };
+}
+
+test('nibfin: GHCR :main is read right before and right after init on the execution sandbox', async () => {
+  const OTHER = 'sha256:' + 'e'.repeat(64);
+  let calls: () => number = () => -1;
+  const g = ghcrMain([DIGEST, OTHER], () => calls());
+  const h = harness({ fetch: g.fetchFn });
+  calls = () => h.calls.length;
+  initPr(h.repo(EXEC), 5, { 'nibfin-issue.yml': image(DIGEST) });
+  initPr(h.repo(PEER), 3, {});
+  const out = await h.runStep('nibfin');
+  equal(out.status, 'passed', out.reason);
+  equal(out.facts?.imageDigest, DIGEST);
+  deepEqual(out.facts?.mainAtInit, { before: { digest: DIGEST }, after: { digest: OTHER } });
+  const order = h.calls.map((c) => c.argv.join(' '));
+  const init = order.indexOf('gh nibfin init --yes');
+  // Before: no init has run yet. After: init on the execution sandbox ran, the peer init not.
+  deepEqual(g.at, [init, init + 1]);
+  equal(order[init + 1], `gh nibfin init -R ${PEER} --yes`);
+});
+
+test('nibfin: a failed GHCR reading is recorded as its error and the step still passes', async () => {
+  const token = harness({ fetch: async () => new Response(null, { status: 503 }) });
+  initPr(token.repo(EXEC), 5, { 'nibfin-issue.yml': image(DIGEST) });
+  initPr(token.repo(PEER), 3, {});
+  const t = await token.runStep('nibfin');
+  equal(t.status, 'passed', t.reason);
+  equal(t.facts?.imageDigest, DIGEST);
+  deepEqual(t.facts?.mainAtInit, {
+    before: { error: 'GHCR token request returned 503' },
+    after: { error: 'GHCR token request returned 503' },
+  });
+
+  const g = ghcrMain([DIGEST, 500], () => 0);
+  const head = harness({ fetch: g.fetchFn });
+  initPr(head.repo(EXEC), 5, { 'nibfin-issue.yml': image(DIGEST) });
+  initPr(head.repo(PEER), 3, {});
+  const out = await head.runStep('nibfin');
+  equal(out.status, 'passed', out.reason);
+  deepEqual(out.facts?.mainAtInit, {
+    before: { digest: DIGEST },
+    after: { error: 'GHCR HEAD taco3064/nibfin:main returned 500' },
+  });
+});
+
+test('nibfin: a failed init keeps the reading before it and records none after', async () => {
+  const { exec } = fakeExec((argv) =>
+    argv[2] === 'init' && argv[3] === '--yes' ? { code: 1, stderr: 'init refused' } : undefined,
+  );
+  const g = ghcrMain([DIGEST], () => 0);
+  const out = await harness({ exec, fetch: g.fetchFn }).runStep('nibfin');
+  equal(out.status, 'failed');
+  match(out.reason, /gh nibfin init --yes exited 1/);
+  deepEqual(out.facts?.mainAtInit, { before: { digest: DIGEST } });
+});
+
 test('nibfin: the Linux leg adds four Runners and the Windows leg keeps two', () => {
   deepEqual(RUNNER_COUNT, { linux: 4, macos: 2, windows: 2 });
 });
