@@ -182,7 +182,7 @@ test('config-rejections: two cases whose Jobs share one run on an earlier commit
 const entry = (a: number, issue: number, run: string, sha: string, why: string) =>
   `attempt ${a}: o/exec#${issue} \\(run ${run}, head commit ${sha}\\): ${why}`;
 
-test('config-rejections: two cases whose Jobs share one run on every attempt are reported as run state, never as R7 failures', async () => {
+test(`config-rejections: two cases whose Jobs share one run on every attempt are reported as run state, never as R7 failures, and only the run's own Issue uses it`, async () => {
   const pair = ['wrong role name', 'path outside the workspace'];
   const { sim, attempts } = byAttempt(
     (name, attempt, sim) => (pair.includes(name) ? sharedRun(pair, attempts, sim, name, attempt) : undefined),
@@ -192,6 +192,7 @@ test('config-rejections: two cases whose Jobs share one run on every attempt are
   equal(out.status, 'failed');
   const fs = failures(out.reason);
   equal(fs.length, 2, out.reason);
+  const owner = attempts.find((x) => x.name === pair[0])?.issue;
   for (const [j, name] of pair.entries()) {
     const k = CASES.find((c) => c.name === name);
     const f = fs[j] ?? '';
@@ -202,13 +203,17 @@ test('config-rejections: two cases whose Jobs share one run on every attempt are
       match(
         f,
         new RegExp(
-          entry(
-            a + 1,
-            x.issue,
-            '9001 from its container',
-            'unknown',
-            `its head commit could not be read \\(this case's commit is ${esc(commitOf(sim, x.issue))}\\): .*expected one Job on a local Runner`,
-          ),
+          // Run 9001 is titled for the Issue whose Job reported it first; every other Issue does not use it.
+          x.issue === owner
+            ? entry(
+                a + 1,
+                x.issue,
+                '9001 from its container',
+                'unknown',
+                `its head commit could not be read \\(this case's commit is ${esc(commitOf(sim, x.issue))}\\): .*expected one Job on a local Runner`,
+              )
+            : entry(a + 1, x.issue, 'unknown', 'unknown', '') +
+                `the container's run 9001 is titled "Nibfin · o/exec#${owner} · scope", not an agent stage of o/exec#${x.issue}, and its run could not be found from the Issue's runs`,
         ),
       ),
     );
