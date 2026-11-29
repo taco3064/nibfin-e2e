@@ -672,21 +672,19 @@ export function bounded<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
 
 /**
  * The repository the repo view shows as open, or undefined when none can be read. Tried in
- * order: the collapsed picker's `Repository OWNER/REPO` text; the name of a pressed or
- * selected button or option naming OWNER/REPO (the expanded picker marks the open entry);
+ * order: the collapsed picker's `Repository OWNER/REPO` text; the first OWNER/REPO in the label
+ * of a pressed or selected button or option (the expanded picker marks the open entry), read as
+ * an entry label (see `Entry`) so the entry's badges never join the name;
  * the selected option of the picker's repository list.
  */
 export async function openRepo(page: Page): Promise<string | undefined> {
   const fromText = openRepoFromText((await bounded(bodyText(page), OPEN_READ_MS)) ?? '');
   if (fromText) return fromText;
-  const marked = await bounded(
-    page
-      .locator('button[aria-pressed="true"], [role="option"][aria-selected="true"], [role="button"][aria-pressed="true"]')
-      .evaluateAll((els) => els.map((el) => el.getAttribute('aria-label') || el.textContent || '')),
-    OPEN_READ_MS,
+  const marked = await entryLabels(
+    page.locator('button[aria-pressed="true"], [role="option"][aria-selected="true"], [role="button"][aria-pressed="true"]'),
   );
-  for (const name of marked ?? []) {
-    const m = OWNER_REPO.exec(name);
+  for (const { label } of marked ?? []) {
+    const m = OWNER_REPO.exec(label);
     if (m) return m[0];
   }
   const list = (repoBoxes(page)[0] as Locator).first();
@@ -885,24 +883,12 @@ interface Labelled {
 }
 
 /**
- * The labels of the page's visible buttons and links (each one's aria-label, or else its text
- * with whitespace collapsed), with how many carry each. Bounded like `openRepo`'s reads, so a
- * vanished page yields no labels instead of hanging. `undefined` when the read failed.
+ * The labels of the page's visible buttons and links (each read as an entry label, see `Entry`),
+ * with how many carry each. Bounded like `openRepo`'s reads, so a vanished page yields no labels
+ * instead of hanging. `undefined` when the read failed.
  */
 async function snapshotRead(page: Page): Promise<Map<string, Labelled> | undefined> {
-  const read = await bounded(
-    page
-      .getByRole('button')
-      .or(page.getByRole('link'))
-      .filter({ visible: true })
-      .evaluateAll((els) =>
-        els.map((el) => ({
-          label: (el.getAttribute('aria-label') || el.textContent || '').replace(/\s+/g, ' ').trim(),
-          submit: (el as unknown as { type?: string; form?: unknown }).type === 'submit' && !!(el as { form?: unknown }).form,
-        })),
-      ),
-    OPEN_READ_MS,
-  );
+  const read = await entryLabels(page.getByRole('button').or(page.getByRole('link')).filter({ visible: true }));
   if (!read) return undefined;
   const out = new Map<string, Labelled>();
   for (const { label, submit } of read) {
@@ -928,26 +914,74 @@ const newLabels = (before: Map<string, Labelled>, after: Map<string, Labelled>):
 /**
  * The bare OWNER/REPO an entry label names, or undefined. URLs are removed first so a link's
  * address is never read as a repository; the first OWNER/REPO inside the label is taken, as
- * `openRepo` reads labels, so extra text such as "(open)" or a visibility tag is ignored; a
- * HOST/ prefix is dropped, so the name compares with the sandboxes and reads as /repos/OWNER/REPO.
+ * `openRepo` reads labels, so extra text such as "(open)" is ignored. An entry's badges (its
+ * visibility, role and "Runs here" tags) are separate words in its label (see `Entry`), and an
+ * OWNER/REPO never spans whitespace, so the name ends before them. A HOST/ prefix is dropped, so
+ * the name compares with the sandboxes and reads as /repos/OWNER/REPO.
  */
 function repoName(label: string): string | undefined {
   const m = OWNER_REPO.exec(label.replace(/\S*:\/\/\S*/g, ' '));
   return m ? m[0].split('/').slice(-2).join('/') : undefined;
 }
 
-/** A visible entry's label (aria-label, or else its text with whitespace collapsed) and whether it submits a form. */
+/**
+ * A visible entry's label and whether it submits a form. The label is the entry's aria-label when
+ * that is non-empty. Otherwise it is the entry's text nodes in document order: adjacent text
+ * nodes of the same element are joined with nothing between them, so a name drawn as several
+ * text nodes (such as `{owner}/{repo}`) stays whole, and a space goes at every element's start
+ * and end, so text in separate elements never runs together. The Dashboard puts no whitespace
+ * between an entry's name and its badge elements: `textContent` reads such an entry as
+ * `o/sandboxpublicadminRuns here`, this rule as `o/sandbox public admin Runs here`. Whitespace
+ * is then collapsed and trimmed. The label is the whole text the entry shows, badges included,
+ * so failure messages can quote it.
+ *
+ * The rule runs inside the page, where no module function is available, so `entryLabels`,
+ * `listEntries` and `containerEntries` each write it out.
+ */
 interface Entry {
   label: string;
   submit: boolean;
 }
 
+/** The nodes an entry label reads: text nodes (type 3) and elements (type 1). */
+interface EntryNode {
+  nodeType: number;
+  textContent: string | null;
+  childNodes: ArrayLike<EntryNode>;
+}
+
+/** Each element of `entries` read as an `Entry`, bounded like `openRepo`'s reads; undefined when the read failed. */
+async function entryLabels(entries: Locator): Promise<Entry[] | undefined> {
+  return bounded(
+    entries.evaluateAll((els) =>
+      (els as unknown as EntryElement[]).map((el) => {
+        const parts: string[] = [];
+        const walk = (n: EntryNode) => {
+          for (const c of Array.from(n.childNodes)) {
+            if (c.nodeType === 3) parts.push(c.textContent ?? '');
+            else if (c.nodeType === 1) {
+              parts.push(' ');
+              walk(c);
+              parts.push(' ');
+            }
+          }
+        };
+        walk(el);
+        return {
+          label: (el.getAttribute('aria-label') || parts.join('')).replace(/\s+/g, ' ').trim(),
+          submit: el.type === 'submit' && !!el.form,
+        };
+      }),
+    ),
+    OPEN_READ_MS,
+  );
+}
+
 /** The minimal DOM the entry reads use; the project has no DOM typings. */
-interface EntryElement {
+interface EntryElement extends EntryNode {
   tagName: string;
   type?: string;
   form?: unknown;
-  textContent: string | null;
   parentElement: EntryElement | null;
   getAttribute(n: string): string | null;
   getClientRects(): { length: number };
@@ -966,21 +1000,32 @@ const LIST = 'ul, ol, [role="list"], [role="listbox"]';
  */
 async function listEntries(page: Page): Promise<Entry[][] | undefined> {
   return bounded(
-    page.locator(LIST).evaluateAll(
-      (lists, entry) =>
-        (lists as unknown as EntryElement[])
-          .map((list) =>
-            Array.from(list.querySelectorAll(entry))
-              .filter((el) => el.getClientRects().length > 0)
-              .map((el) => ({
-                label: (el.getAttribute('aria-label') || el.textContent || '').replace(/\s+/g, ' ').trim(),
-                submit: el.type === 'submit' && !!el.form,
-              }))
-              .filter((e) => e.label !== ''),
-          )
-          .filter((entries) => entries.length > 0),
-      ENTRY,
-    ),
+    page.locator(LIST).evaluateAll((lists, entry) => {
+      // An entry's label, by the rule `Entry` describes.
+      const text = (el: EntryElement) => {
+        const parts: string[] = [];
+        const walk = (n: EntryNode) => {
+          for (const c of Array.from(n.childNodes)) {
+            if (c.nodeType === 3) parts.push(c.textContent ?? '');
+            else if (c.nodeType === 1) {
+              parts.push(' ');
+              walk(c);
+              parts.push(' ');
+            }
+          }
+        };
+        walk(el);
+        return (el.getAttribute('aria-label') || parts.join('')).replace(/\s+/g, ' ').trim();
+      };
+      return (lists as unknown as EntryElement[])
+        .map((list) =>
+          Array.from(list.querySelectorAll(entry))
+            .filter((el) => el.getClientRects().length > 0)
+            .map((el) => ({ label: text(el), submit: el.type === 'submit' && !!el.form }))
+            .filter((e) => e.label !== ''),
+        )
+        .filter((entries) => entries.length > 0);
+    }, ENTRY),
     OPEN_READ_MS,
   );
 }
@@ -1175,17 +1220,28 @@ async function pickerContainer(box: Locator): Promise<ElementHandle | undefined>
 /** The visible entries inside a fixed picker container (see `ENTRY`); undefined when the read failed. */
 async function containerEntries(container: ElementHandle): Promise<Entry[] | undefined> {
   return bounded(
-    container.evaluate(
-      (root, entry) =>
-        Array.from((root as unknown as EntryElement).querySelectorAll(entry))
-          .filter((el) => el.getClientRects().length > 0)
-          .map((el) => ({
-            label: (el.getAttribute('aria-label') || el.textContent || '').replace(/\s+/g, ' ').trim(),
-            submit: el.type === 'submit' && !!el.form,
-          }))
-          .filter((e) => e.label !== ''),
-      ENTRY,
-    ),
+    container.evaluate((root, entry) => {
+      // An entry's label, by the rule `Entry` describes.
+      const text = (el: EntryElement) => {
+        const parts: string[] = [];
+        const walk = (n: EntryNode) => {
+          for (const c of Array.from(n.childNodes)) {
+            if (c.nodeType === 3) parts.push(c.textContent ?? '');
+            else if (c.nodeType === 1) {
+              parts.push(' ');
+              walk(c);
+              parts.push(' ');
+            }
+          }
+        };
+        walk(el);
+        return (el.getAttribute('aria-label') || parts.join('')).replace(/\s+/g, ' ').trim();
+      };
+      return Array.from((root as unknown as EntryElement).querySelectorAll(entry))
+        .filter((el) => el.getClientRects().length > 0)
+        .map((el) => ({ label: text(el), submit: el.type === 'submit' && !!el.form }))
+        .filter((e) => e.label !== '');
+    }, ENTRY),
     OPEN_READ_MS,
   );
 }
@@ -1232,7 +1288,8 @@ async function readOpenPicker(page: Page): Promise<{ entries: Entry[]; boxes: st
  * `waitMs` for one of the pickers below to appear (see `pickerShown`), so a view still drawing
  * is not read as one without a picker; the wait never fails on its own.
  *
- * A `select`, then a combobox's options, are read as they are. Otherwise a picker collapsed to
+ * A `select`'s options are read as they are, then a combobox's options as entry labels (see
+ * `Entry`), so their badges never join a name. Otherwise a picker collapsed to
  * the open repository is expanded through its Change button (see `expandPicker`) and read from
  * the buttons and links the expansion added, waiting up to `PICKER_OPEN_MS` for the first one
  * naming a repository. The collapsed open-repository label is text and the search and
@@ -1269,7 +1326,7 @@ export async function repoOptions(
   const combo = page.getByRole('combobox');
   if (await combo.count()) {
     await combo.first().click();
-    for (const t of await page.getByRole('option').allInnerTexts()) add(t);
+    for (const { label } of (await entryLabels(page.getByRole('option'))) ?? []) add(label);
     await page.keyboard.press('Escape');
   }
   if (names.size) return result('combobox');
@@ -1372,8 +1429,24 @@ function pageObservations(state: PageState): string[] {
 }
 
 /**
+ * For an expanded or already-open picker that listed names: its entries (the labels shown, less
+ * its controls) as they were shown, when at least one names a repository but shows more than its
+ * bare name, such as its badges or a host. A name misread from an entry can then be told apart
+ * from a repository the picker does not list. Empty when every entry shows only its name.
+ */
+function shownEntries(list: RepoList): string {
+  const entries = (list.shown ?? []).filter((l) => !(list.controls ?? []).includes(l));
+  const more = entries.some((l) => {
+    const name = repoName(l);
+    return name !== undefined && name !== l;
+  });
+  return more ? `; its entries showed ${quoted(entries)}` : '';
+}
+
+/**
  * What the repo view's repository list showed, for a failed R9.16 check (Proposal R1.14): which
- * picker was read and the repositories it listed; for the expanded or already-open picker,
+ * picker was read and the repositories it listed, with its entries as shown when they hold more
+ * than the names (see `shownEntries`); for the expanded or already-open picker,
  * whether it opened and, when no entry named an OWNER/REPO, the labels it showed with the next
  * step. When no picker was found, every observation of the page state that applies, each with
  * its next step, then the active view, the dialog, the visible buttons and links and the
@@ -1384,7 +1457,8 @@ function pageObservations(state: PageState): string[] {
 export function describeRepoList(list: RepoList): string {
   const within = `within ${PICKER_OPEN_MS / 1000} s`;
   if (list.via === 'picker') {
-    if (list.names.length) return `the expanded repository picker listed ${list.names.join(', ')}`;
+    if (list.names.length)
+      return `the expanded repository picker listed ${list.names.join(', ')}${shownEntries(list)}`;
     if (!list.opened)
       return `the repository picker's Change button did not open the picker ${within}: no repository box and no repository entry appeared`;
     const shown = list.shown ?? [];
@@ -1394,7 +1468,7 @@ export function describeRepoList(list: RepoList): string {
     return `the repository picker opened and showed ${quoted(shown)} but none names an OWNER/REPO; if these are the repositories, the harness's entry reading must follow the Dashboard's entry format`;
   }
   if (list.via === 'open') {
-    if (list.names.length) return `the open repository picker listed ${list.names.join(', ')}`;
+    if (list.names.length) return `the open repository picker listed ${list.names.join(', ')}${shownEntries(list)}`;
     const shown = list.shown ?? [];
     const entries = shown.filter((l) => !(list.controls ?? []).includes(l));
     const around = `the open repository picker around the repository box ${quoted(list.boxes ?? [])}`;
