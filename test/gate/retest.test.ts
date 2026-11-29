@@ -220,3 +220,26 @@ test('bad --delivered-since values and flag combinations are usage errors before
     deepEqual([r.gh.reads, r.clients], [[], []], argv.join(' '));
   }
 });
+
+test('after a cancelled retest, --since-last-retest plans from the round before it: the interrupted round plus the new delivery', async () => {
+  const gh = new FakeGate();
+  // A completed retest A started at 01:00; retest B started at 02:00 and was cancelled at 02:40 by a new delivery.
+  deliveredAt(gh, CORE, '2026-11-28T00:30:00Z', 'R5.13'); // CORE#1, before A: A already covered it
+  deliveredAt(gh, CORE, '2026-11-28T01:30:00Z', 'R3.1'); // CORE#2, B's own scope
+  deliveredAt(gh, GH, '2026-11-28T02:20:00Z', 'R5.14'); // GH#1, delivered while B ran
+  deliveredAt(gh, CORE, '2026-11-28T02:40:00Z', 'R3.2'); // CORE#3, the new delivery
+  gh.workflowRuns.set(`${E2E}/e2e.yml`, [
+    run(50, { conclusion: 'cancelled', created_at: '2026-11-28T02:00:00Z', run_started_at: '2026-11-28T02:00:00Z' }),
+    run(49, { conclusion: 'failure', created_at: '2026-11-28T01:00:00Z', run_started_at: '2026-11-28T01:00:00Z' }),
+  ]);
+  const r = await gate(['select', '--delivered', `${CORE}#3`, '--since-last-retest'], gh);
+  equal(r.code, 0);
+  equal(r.json.mode, 'delivered-since');
+  equal(r.json.since, '2026-11-28T01:00:00.000Z');
+  deepEqual(
+    r.json.sources.map((s: { issue: string }) => s.issue).sort(),
+    [`${GH}#1`, `${CORE}#2`, `${CORE}#3`],
+  );
+  deepEqual([...r.json.selection.rules].sort(), ['R3.1', 'R3.2', 'R5.14']);
+  equal(r.json.selection.rules.includes('R5.13'), false);
+});
