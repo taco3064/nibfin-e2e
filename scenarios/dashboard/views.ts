@@ -8,16 +8,19 @@ import {
   countNear,
   needsExpected,
   dateTexts,
+  digestHex12,
   fail,
   hasCount,
   lightProblem,
   localeProblems,
   quote,
+  repoImageProblems,
   sameRepo,
   settledRunStats,
   shiftedBy,
   stageOf,
   stateOf,
+  statusImage,
   statusValue,
   stripPart,
 } from './checks.ts';
@@ -41,6 +44,7 @@ import {
   reaches,
   readAutoShown,
   readUpdateMarker,
+  repoImageRead,
   repoOptions,
   selectRepo,
   startDashboard,
@@ -665,22 +669,21 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
   }
 
   await selectRepo(page, exec);
-  const text = await bodyText(page);
-  // R9.15: image and Nibfin-run state; the graph is the main content.
+  // R9.15: the repo view shows the image the execution sandbox reports now (its `image.ref` in
+  // status --json), which should be the one provisioning recorded. The view draws the image
+  // after a load, so the check waits for it within the draw budget before reading the page;
+  // a failure names what the view showed, what status reported and what provisioning recorded.
   const digest = String(ctx.facts('nibfin')?.imageDigest ?? '');
-  const hex = digest.replace(/^sha256:/, '');
-  check(
-    hex && text.includes(hex.slice(0, 12)),
-    'R9.15',
-    `the image ${digest.slice(0, 19)}… in the repo view`,
-    'not shown',
-  );
   const statusDoc = await statusJson(ctx, exec);
+  const image = statusImage(statusDoc);
+  const expectedHex = (image.ref && digestHex12(image.ref)) || digestHex12(digest);
+  const shown = await repoImageRead(page, expectedHex, DRAW_WAIT_MS);
+  const imageProblems = repoImageProblems({ shown, status: image, provisioned: digest });
   check(
-    JSON.stringify(statusDoc).includes(hex.slice(0, 12)),
+    !imageProblems.length,
     'R9.15',
-    'status --json to report the same image',
-    'another image',
+    'the repo view to show the image status --json reports, the same one provisioning recorded',
+    () => imageProblems.join('; '),
   );
 
   // R9.4: three lights with icon or text, each saying the state status --json reports; R9.15 Nibfin-run state.
