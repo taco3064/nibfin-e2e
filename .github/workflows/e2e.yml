@@ -197,7 +197,9 @@ jobs:
           COMMIT: ${{ needs.select.outputs.commit }}
         run: |
           set -uo pipefail
-          npm run --silent e2e -- --plan gate/plan.json --gh-nibfin-commit "$COMMIT" > result.json
+          # --result rewrites result.json after every finished step, scenario and teardown,
+          # so a leg cancelled by a newer retest (Proposal R8.28) keeps what it recorded.
+          npm run --silent e2e -- --plan gate/plan.json --gh-nibfin-commit "$COMMIT" --result result.json
           code=$?
           echo "harness exit code: $code"
           exit $code
