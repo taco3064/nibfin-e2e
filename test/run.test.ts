@@ -599,7 +599,7 @@ test('a teardown step still running at the final limit fails, the ones after it 
   equal(r.scenarios[0]?.status, 'passed');
 });
 
-test('without a budget nothing is bounded and the signal never aborts', async () => {
+test('without a budget the work limit bounds nothing and the run-wide signal never aborts', async () => {
   let aborted: boolean | undefined;
   const s: Scenario = {
     id: 'a',
@@ -610,6 +610,125 @@ test('without a budget nothing is bounded and the signal never aborts', async ()
   const r = await runAll([s]);
   equal(r.scenarios[0]?.status, 'passed');
   equal(aborted, false);
+});
+
+// ---- each scenario's own time limit ----
+
+const ISO = '\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z';
+
+async function runLimited(list: Scenario[], options: { budget?: boolean; logs?: string[] } = {}) {
+  const { selected } = select(entriesFor(list), list, { all: true });
+  let limits = 0;
+  const r = await run({
+    selection: { all: true },
+    selected,
+    steps: [],
+    target,
+    host,
+    log: (m) => options.logs?.push(m),
+    settleMs: 50,
+    ...(options.budget ? { ...BUDGET, budgetStart: Date.now() } : {}),
+    onLimit: () => limits++,
+  });
+  return { r, limits };
+}
+
+test('a scenario that never settles fails at its own time limit with its last log line; its cleanups run and the next scenario still runs', async () => {
+  const calls: string[] = [];
+  const logs: string[] = [];
+  let signalled: AbortSignal | undefined;
+  const stalled: Scenario = {
+    id: 'stalled',
+    rules: ['R1.1'],
+    platforms: ['linux'],
+    limitMs: 200,
+    run: (ctx) => {
+      signalled = ctx.signal;
+      ctx.defer(async () => void calls.push('cleanup:stalled'));
+      ctx.log('waiting for the fixture');
+      return never();
+    },
+  };
+  const later: Scenario = {
+    ...scenario('later', ['R1.2'], ['linux'], passed),
+    run: async (ctx) => (calls.push(`later aborted=${String(ctx.signal.aborted)}`), passed),
+  };
+  const { r, limits } = await runLimited([stalled, later], { logs });
+  const [first, second] = r.scenarios;
+  equal(first?.status, 'failed');
+  const reason = new RegExp(
+    `^time limit of [\\d.]+ min ran out during this scenario; its last log line, at ${ISO}, was: "waiting for the fixture"\\. ` +
+      'The last line shows where it stopped; if its normal run needs longer, raise its limitMs\\.$',
+  );
+  equal(reason.test(first?.reason ?? ''), true, first?.reason);
+  deepEqual([second?.id, second?.status, second?.reason], ['later', 'passed', 'ok']);
+  equal(signalled?.aborted, true);
+  equal((signalled?.reason as Error).message, 'time limit of 0 min ran out');
+  deepEqual(calls, ['cleanup:stalled', 'later aborted=false']);
+  equal(limits, 1);
+  equal(
+    logs.some((l) => /^time limit of .* ran out during scenario stalled$/.test(l)),
+    true,
+    logs.join('\n'),
+  );
+  equal(logs.some((l) => /scenario stalled did not settle within 0 s after its time limit ran out/.test(l)), true);
+});
+
+test('a scenario that logged nothing before its time limit says so with its start time; a long line is truncated', async () => {
+  const silent: Scenario = { id: 'silent', rules: ['R1.1'], platforms: ['linux'], limitMs: 100, run: never };
+  const chatty: Scenario = {
+    id: 'chatty',
+    rules: ['R1.2'],
+    platforms: ['linux'],
+    limitMs: 100,
+    run: (ctx) => (ctx.log('x'.repeat(1000)), never()),
+  };
+  const { r } = await runLimited([silent, chatty]);
+  equal(new RegExp(`; it logged nothing since it started at ${ISO}\\. `).test(r.scenarios[0]?.reason ?? ''), true);
+  const quoted = /was: "(x+)…"/.exec(r.scenarios[1]?.reason ?? '');
+  equal(quoted?.[1]?.length, 300, r.scenarios[1]?.reason);
+});
+
+test('a scenario cut off at its own time limit does not abort its concurrent neighbour', async () => {
+  let neighbourAborted: boolean | undefined;
+  const stalled: Scenario = {
+    id: 'stalled',
+    rules: ['R1.1'],
+    platforms: ['linux'],
+    concurrent: true,
+    limitMs: 100,
+    run: (ctx) => (ctx.log('stuck here'), never()),
+  };
+  const neighbour: Scenario = {
+    id: 'neighbour',
+    rules: ['R1.2'],
+    platforms: ['linux'],
+    concurrent: true,
+    run: async (ctx) => {
+      // Outlasts the stalled scenario's limit and settle time.
+      await new Promise((res) => setTimeout(res, 400));
+      neighbourAborted = ctx.signal.aborted;
+      ctx.log('neighbour done');
+      return passed;
+    },
+  };
+  const { r } = await runLimited([stalled, neighbour]);
+  equal(r.scenarios[0]?.status, 'failed');
+  equal(/was: "stuck here"/.test(r.scenarios[0]?.reason ?? ''), true, r.scenarios[0]?.reason);
+  deepEqual([r.scenarios[1]?.status, r.scenarios[1]?.reason], ['passed', 'ok']);
+  equal(neighbourAborted, false);
+});
+
+test('when the run-wide work limit comes before a scenario time limit, the budget reason and not-run reporting apply', async () => {
+  const stuck: Scenario = { id: 'stuck', rules: ['R1.1'], platforms: ['linux'], limitMs: 60_000, run: never };
+  const { r } = await runLimited([stuck, scenario('later', ['R1.2'], ['linux'], passed)], { budget: true });
+  deepEqual(
+    r.scenarios.map((s) => [s.id, s.status, s.reason]),
+    [
+      ['stuck', 'failed', 'harness budget of 0.01 min ran out during this scenario'],
+      ['later', 'failed', 'not run: harness budget of 0.01 min ran out'],
+    ],
+  );
 });
 
 test('without real AI the real-AI scenarios do not run; their rules are not in mode, not without a scenario, and still covered', async () => {

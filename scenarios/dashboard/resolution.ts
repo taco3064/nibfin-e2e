@@ -885,6 +885,9 @@ export const dashboardResolution = defineScenario({
   id: 'dashboard-resolution',
   rules: ['R9.52', 'R9.53', 'R9.54', 'R9.55', 'R9.56'],
   requires: ['nibfin'],
+  // Its normal run spans two decision Shapes and their resolution records, the
+  // invalid-config fixture and the Dashboard checks: longer than the harness default.
+  limitMs: 90 * MIN,
   gate: (ctx) => resolutionGate(ctx.github, 'dashboard'),
   run,
 });

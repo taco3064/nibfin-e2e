@@ -47,6 +47,8 @@ export function defineScenario(def: {
   concurrent?: boolean;
   /** A real-AI smoke scenario, run only in a full run with real AI (see `Scenario.realAi`). */
   realAi?: boolean;
+  /** The scenario's own time limit in ms (see `Scenario.limitMs`); without it the harness default applies. */
+  limitMs?: number;
   gate?(ctx: RunContext): Promise<Outcome | undefined>;
   run(ctx: RunContext, secrets: Secrets): Promise<string>;
 }): Scenario {
@@ -57,6 +59,7 @@ export function defineScenario(def: {
     requires: def.requires,
     ...(def.concurrent ? { concurrent: true } : {}),
     ...(def.realAi ? { realAi: true } : {}),
+    ...(def.limitMs !== undefined ? { limitMs: def.limitMs } : {}),
     async run(ctx): Promise<Outcome> {
       const seen = new Set<string>();
       const secrets: Secrets = { add: (v) => void seen.add(v) };
