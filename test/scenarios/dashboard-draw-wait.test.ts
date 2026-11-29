@@ -14,7 +14,7 @@ import type { ResolutionRecord } from '../../scenarios/lib/resolution.ts';
 import { check } from '../../scenarios/dashboard/checks.ts';
 import { openRepair } from '../../scenarios/dashboard/resolution.ts';
 import type { Fixture } from '../../scenarios/dashboard/resolution.ts';
-import { browserLaunchOptions, registerIssueEngine } from '../../scenarios/dashboard/support.ts';
+import { bodyText, browserLaunchOptions, registerIssueEngine } from '../../scenarios/dashboard/support.ts';
 import { awaitText, countMatches } from '../../scenarios/dashboard/updates.ts';
 import { childEnv } from '../../src/host/exec.ts';
 
@@ -27,6 +27,13 @@ test('countMatches counts every match across whitespace runs, as bodyText folds 
   equal(countMatches('data out \n of   date', /out of date/i), 1);
   equal(countMatches('stale stale', /stale/gi), 2);
   equal(countMatches('all good', OUTDATED), 0);
+});
+
+test('countMatches counts the reader-shaped text of a page like its whitespace-heavy form', () => {
+  const STALE = /\b(stale|outdated)\b/i;
+  equal(countMatches('Data stale Runner a outdated', STALE), countMatches('  Data\n\tstale \n\n Runner a   outdated\n', STALE));
+  equal(countMatches('Data stale Runner a outdated', STALE), 2);
+  equal(countMatches('Data stale', /Data stale/), countMatches('Data \n  stale', /Data stale/));
 });
 
 let context: BrowserContext | undefined;
@@ -106,7 +113,7 @@ test('the wait keeps polling while the page clock is installed', async (t) => {
   await p.clock.install();
   try {
     await fake('<main><p>Updated just now</p></main>', draw(60 * 60_000, '<p>Data is stale</p>'));
-    const early = await p.locator('body').innerText();
+    const early = await bodyText(p);
     // The page timer fires only when the clock moves, a second after the wait started.
     const moved = new Promise<void>((resolve, reject) =>
       setTimeout(() => p.clock.fastForward('02:00:00').then(resolve, reject), 1000),
@@ -130,7 +137,7 @@ test('a match already on the page does not end the wait; only a new one does', a
   if (skipped) return t.skip(skipped);
   const row = '<ul><li>Issue #4 Runner stopped yesterday</li></ul>';
   let p = await fake(row, draw(1000, '<p>Disconnected from the server</p>'));
-  const before = countMatches(await p.locator('body').innerText(), OUTDATED);
+  const before = countMatches(await bodyText(p), OUTDATED);
   equal(before, 1);
   let from = Date.now();
   let text = await awaitText(p, OUTDATED, 10_000, before);
@@ -144,6 +151,47 @@ test('a match already on the page does not end the wait; only a new one does', a
   ms = Date.now() - from;
   ok(ms >= 400 && ms < 4000, `waited ${ms} ms with no new match`);
   match(text, /Runner stopped yesterday/);
+});
+
+test('a match drawn as adjacent elements ends the wait, and counts the same in the baseline', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const STALE = /\bstale\b/i;
+  let p = await fake('<main><p>Updated just now</p></main>', draw(1000, '<p><span>Data</span><span>stale</span></p>'));
+  let from = Date.now();
+  let text = await awaitText(p, STALE, 10_000, countMatches(await bodyText(p), STALE));
+  let ms = Date.now() - from;
+  ok(ms >= 800 && ms < 5000, `waited ${ms} ms`);
+  match(text, /Data stale/);
+
+  // Already on the page: the baseline counts it, so it does not end a later wait.
+  p = await fake('<main><p><span>Data</span><span>stale</span></p></main>');
+  const before = countMatches(await bodyText(p), STALE);
+  equal(before, 1);
+  from = Date.now();
+  text = await awaitText(p, STALE, 500, before);
+  ms = Date.now() - from;
+  ok(ms >= 400 && ms < 4000, `waited ${ms} ms with no new match`);
+  match(text, /Data stale/);
+});
+
+test('hidden text that matches neither ends the wait nor counts in the baseline', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const p = await fake(
+    '<main><p>Updated just now</p></main>',
+    draw(
+      200,
+      '<p style="display:none">Data stale</p><p hidden>Data stale</p><p style="visibility:hidden">Data stale</p>',
+    ),
+  );
+  const STALE = /\bstale\b/i;
+  equal(countMatches(await bodyText(p), STALE), 0);
+  const from = Date.now();
+  const text = await awaitText(p, STALE, 1000);
+  const ms = Date.now() - from;
+  ok(ms >= 900 && ms < 5000, `waited ${ms} ms`);
+  equal(countMatches(text, STALE), 0);
+  match(text, /Updated just now/);
+  equal(countMatches(await bodyText(p), STALE), 0);
 });
 
 const fixture: Fixture = { name: 'product-decision', n: 7, title: '[e2e #966] Dashboard fixture R' };
