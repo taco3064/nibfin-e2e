@@ -5,6 +5,7 @@
 // whose Job Core refuses for an invalid `.nibfin.json` (需要你處理). 自動排除中 is watched for while each waits for its
 // record. Reported `waiting` until the stage and its Dashboard are delivered (R8.20).
 import type { Locator, Page } from 'playwright-core';
+import { throwIfAborted } from '../../src/abort.ts';
 import type { RunContext } from '../../src/types.ts';
 import { deleteFile, putFile, whoami } from '../lib/github.ts';
 import {
@@ -250,7 +251,7 @@ export async function awaitRecord(
     );
   } catch {
     // waitFor's message quotes raw comment text, so it is not reported.
-    options.signal?.throwIfAborted();
+    throwIfAborted(options.signal);
     const unfinished = last?.record;
     throw new Error(
       unfinished
@@ -263,6 +264,135 @@ export async function awaitRecord(
   throw new Error(
     `#${n} ${last.state !== 'open' ? 'closed' : 'lost pending'} before ${r ? `its resolution record ${r.url} named a class` : 'a resolution record appeared'} (pending added at ${iso(pendingAt)}; labels [${last.labels.join(', ')}])`,
   );
+}
+
+/**
+ * The time kept after a record wait for the scenario's remaining work, so it finishes and reports
+ * its own outcome before the harness budget's work limit cuts it off. After the last record wait
+ * come the failure reports (a snapshot and an Issue read, about 1 min), checkShown for three
+ * fixtures (up to 90 s each), readAutoShown (a few reads), handleDialog (about 1.5 min), chooseDialog
+ * for two fixtures (120 s + 90 s plus reads each), readOnlyRepair (up to 60 s plus reads) and the
+ * clean-up (pause, delete, stopping the Dashboard): about 17 min, so 20 min leaves a margin.
+ */
+export const RECORD_RESERVE_MS = 20 * MIN;
+
+/** How long a wait may run: its own deadline, or less when the work limit leaves less after the reserve. */
+export interface WaitBudget {
+  ms: number;
+  /** Which bound is the smaller: the wait's own deadline or the harness budget. */
+  limit: 'stage' | 'budget';
+  /** Time left before the work limit, when the run has one. */
+  leftMs?: number;
+}
+
+/**
+ * The smaller of `deadlineMs` and the time left before `workEndsAt` minus `RECORD_RESERVE_MS`.
+ * Without a work limit the deadline alone. `ms <= 0` means there is no time to wait at all.
+ */
+export function waitBudget(deadlineMs: number, workEndsAt: number | undefined, now: number): WaitBudget {
+  if (workEndsAt === undefined) return { ms: deadlineMs, limit: 'stage' };
+  const leftMs = workEndsAt - now;
+  const byBudget = leftMs - RECORD_RESERVE_MS;
+  return byBudget < deadlineMs ? { ms: byBudget, limit: 'budget', leftMs } : { ms: deadlineMs, limit: 'stage', leftMs };
+}
+
+/** The limit a failed wait ran into, for its failure text. */
+export type WaitLimit = { by: 'stage'; deadlineMs: number } | { by: 'budget'; leftMs: number; reserveMs: number };
+
+export function waitLimit(b: WaitBudget, deadlineMs: number): WaitLimit {
+  return b.limit === 'budget'
+    ? { by: 'budget', leftMs: b.leftMs ?? 0, reserveMs: RECORD_RESERVE_MS }
+    : { by: 'stage', deadlineMs };
+}
+
+const mins = (ms: number) => Math.max(0, Math.round(ms / MIN));
+const budgetText = (leftMs: number, reserveMs = RECORD_RESERVE_MS) =>
+  `${mins(leftMs)} min left before the work limit, ${mins(reserveMs)} min kept for the scenario's remaining work`;
+
+/** A fixture not started because the time left before the work limit is no more than the reserve. */
+export function notReached(name: string, n: number | undefined, leftMs: number | undefined): string {
+  const which = n === undefined ? `the ${name} fixture` : `the ${name} fixture #${n}`;
+  return `${which} was not reached for lack of harness budget: ${budgetText(leftMs ?? 0)}${n === undefined ? ', so it was not filed' : ''}`;
+}
+
+/** The cause of a wait not started because no time was left for it. */
+export const waitNotStarted = (leftMs: number | undefined) =>
+  `the wait was not started for lack of harness budget: ${budgetText(leftMs ?? 0)}`;
+
+/**
+ * The R9.52 failure of a fixture that reached no finished resolution record, naming what was
+ * observed (Proposal R1.14): the fixture, how long pending had been on, the Issue's state, labels
+ * and stage runs (a `Kit.summary` line), its latest resolution record (R4.49, quoted only through
+ * `briefRecord`), the Dashboard states seen and which limit the wait ran into. `record` is a
+ * string when the Issue could not be read.
+ */
+export function recordWaitFailure(r: {
+  fixture: { name: string; n: number };
+  cause: string;
+  pendingAt?: number;
+  now: number;
+  issue: string;
+  record: ResolutionRecord | undefined | string;
+  states: string;
+  limit: WaitLimit;
+}): string {
+  const pending =
+    r.pendingAt === undefined ? 'pending not seen' : `pending added ${iso(r.pendingAt)}, on for ${mins(r.now - r.pendingAt)} min`;
+  const record =
+    typeof r.record === 'string'
+      ? `record unreadable: ${r.record}`
+      : r.record
+        ? `latest resolution record ${r.record.url}: ${briefRecord(r.record.body)}`
+        : 'no resolution record after pending was added';
+  const limit =
+    r.limit.by === 'stage'
+      ? `the stage deadline of ${mins(r.limit.deadlineMs)} min`
+      : `the harness budget: ${budgetText(r.limit.leftMs, r.limit.reserveMs)}`;
+  return [
+    `the ${r.fixture.name} fixture #${r.fixture.n} reached no finished resolution record: ${r.cause}`,
+    pending,
+    `issue: ${r.issue}`,
+    record,
+    `Dashboard states seen: ${r.states}`,
+    `limit: ${limit}`,
+  ].join('; ');
+}
+
+/** Records the problem unless the run aborted; after an abort it rethrows the abort reason, so the scenario stops at once. */
+export function failUnlessAborted(signal: AbortSignal | undefined, c: Checks, rule: string, problem: string): void {
+  throwIfAborted(signal);
+  c.fail(rule, problem);
+}
+
+/**
+ * What a fixture showed, read once for its failure: the Issue's summary line and its latest
+ * resolution record. A read that fails is named as unreadable; gathering never throws.
+ */
+async function observed(
+  k: Kit,
+  f: Fixture,
+  w: StateWatcher,
+  cause: string,
+  limit: WaitLimit,
+): Promise<string> {
+  const issue = await k.obs
+    .fresh()
+    .then((s) => k.summary(s, k.exec, f.n))
+    .catch((error: unknown) => `unreadable: ${briefRecord(message(error), 200)}`);
+  const record = await issueRead(k, f.n, f.pendingAt ?? 0)().then(
+    (x) => x.record,
+    (error: unknown) => briefRecord(message(error), 200),
+  );
+  return recordWaitFailure({
+    fixture: f,
+    cause,
+    pendingAt: f.pendingAt,
+    now: Date.now(),
+    issue,
+    record,
+    states: w.transitions(),
+    limit,
+  });
 }
 
 /** Labels, body and comments (ids and update times): what "changes nothing on GitHub" compares (R9.55). */
@@ -684,6 +814,58 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
   let words: Fixture | undefined;
   let config: Fixture | undefined;
   let filePut = false;
+  /** One fixture's waits, each bounded by the time left before the work limit; `limit` is the one the last wait ran into. */
+  const limits = (deadlineMs: number) => {
+    let limit: WaitLimit = { by: 'stage', deadlineMs };
+    return {
+      get limit(): WaitLimit {
+        return limit;
+      },
+      /** The wait's bounded deadline; throws without starting it when no time is left. */
+      bound(ms: number): number {
+        throwIfAborted(ctx.signal);
+        const b = waitBudget(ms, ctx.workEndsAt, Date.now());
+        limit = waitLimit(b, ms);
+        if (b.ms <= 0) throw new Error(waitNotStarted(b.leftMs));
+        return b.ms;
+      },
+    };
+  };
+  /**
+   * A decision fixture's stop with pending and its finished record (等你選擇). Not started when the
+   * budget leaves no time to wait; its Issue is then left to the final pause. A failure names what
+   * the fixture showed and pauses it; after an abort nothing is recorded and the abort goes on.
+   */
+  const decisionRecord = async (f: Fixture, w: StateWatcher): Promise<void> => {
+    try {
+      throwIfAborted(ctx.signal);
+      const start = waitBudget(DEADLINE.stage, ctx.workEndsAt, Date.now());
+      if (start.ms <= 0) {
+        c.fail('R9.52', notReached(f.name, f.n, start.leftMs));
+        return;
+      }
+      // awaitDecisionStop keeps its own stage deadline; only the record wait is bounded here.
+      const lim = limits(DEADLINE.stage);
+      try {
+        await awaitDecisionStop(k, f.n, k.show(exec, f.n));
+        f.pendingAt = await pendingAddedAt(k.gh, exec, f.n);
+        const got = await awaitRecord(issueRead(k, f.n, f.pendingAt), f.n, f.pendingAt, {
+          what: `a finished resolution record on #${f.n}`,
+          deadlineMs: lim.bound(DEADLINE.stage),
+          intervalMs: 20_000,
+          signal: ctx.signal,
+        });
+        f.record = got.record;
+        f.comments = got.comments;
+      } catch (error) {
+        throwIfAborted(ctx.signal);
+        failUnlessAborted(ctx.signal, c, 'R9.52', await observed(k, f, w, message(error), lim.limit));
+        await k.pauseOpen(exec, [f.n]);
+      }
+    } finally {
+      await w.stop();
+    }
+  };
   const dash = await startDashboard(ctx, secrets);
   try {
     const { page } = await openPage(ctx);
@@ -708,92 +890,78 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
     words = { name: 'own-words decision', n: issueW.number, title: issueW.title };
     const wW = new StateWatcher(page, k, c, words, refresh);
     watchers.push({ f: words, w: wW });
-    try {
-      await awaitDecisionStop(k, decision.n, k.show(exec, decision.n));
-      decision.pendingAt = await pendingAddedAt(k.gh, exec, decision.n);
-      const got = await awaitRecord(issueRead(k, decision.n, decision.pendingAt), decision.n, decision.pendingAt, {
-        what: `a finished resolution record on #${decision.n}`,
-        deadlineMs: DEADLINE.stage,
-        intervalMs: 20_000,
-        signal: ctx.signal,
-      });
-      decision.record = got.record;
-      decision.comments = got.comments;
-    } catch (error) {
-      c.fail('R9.52', `the product-decision fixture #${decision.n} reached no finished resolution record: ${message(error)}`);
-      await k.pauseOpen(exec, [decision.n]);
-    } finally {
-      await wD.stop();
-    }
-    try {
-      await awaitDecisionStop(k, words.n, k.show(exec, words.n));
-      words.pendingAt = await pendingAddedAt(k.gh, exec, words.n);
-      const got = await awaitRecord(issueRead(k, words.n, words.pendingAt), words.n, words.pendingAt, {
-        what: `a finished resolution record on #${words.n}`,
-        deadlineMs: DEADLINE.stage,
-        intervalMs: 20_000,
-        signal: ctx.signal,
-      });
-      words.record = got.record;
-      words.comments = got.comments;
-    } catch (error) {
-      c.fail('R9.52', `the own-words decision fixture #${words.n} reached no finished resolution record: ${message(error)}`);
-      await k.pauseOpen(exec, [words.n]);
-    } finally {
-      await wW.stop();
-    }
+    for (const [f, w] of [
+      [decision, wD],
+      [words, wW],
+    ] as const)
+      await decisionRecord(f, w);
 
-    // 需要你處理: Core refuses the Job for an invalid .nibfin.json (R7.2).
-    await putFile(k.gh, exec, '.nibfin.json', '{"tools": 1}\n', `nibfin-e2e ${SCENARIO}: add an invalid .nibfin.json`);
-    filePut = true;
-    const issueC = await k.file(exec, {
-      scenario: SCENARIO,
-      title: 'Refused for an invalid .nibfin.json',
-      body: invalidConfigBody(exec),
-      labels: ['scope'],
-      assignees: [me],
-    });
-    config = { name: 'invalid-config', n: issueC.number, title: issueC.title };
-    const wC = new StateWatcher(page, k, c, config, refresh);
-    watchers.push({ f: config, w: wC });
-    try {
-      const n = config.n;
-      await waitFor(
-        async () => ({
-          labels: (await issueHistory(k.gh, exec, n)).labels,
-          comments: await k.gh.list<Comment>(`/repos/${exec}/issues/${n}/comments`),
-        }),
-        (s) => s.labels.includes('pending') && s.comments.length > 0,
-        {
-          what: `#${n} to get pending and a comment after its Job was refused`,
-          deadlineMs: 15 * MIN,
+    // 需要你處理: Core refuses the Job for an invalid .nibfin.json (R7.2). Not started, so neither
+    // the file is put nor the Issue filed, when the budget leaves no time to wait for its record.
+    throwIfAborted(ctx.signal);
+    const startC = waitBudget(15 * MIN, ctx.workEndsAt, Date.now());
+    if (startC.ms <= 0) c.fail('R9.52', notReached('invalid-config', undefined, startC.leftMs));
+    else {
+      await putFile(k.gh, exec, '.nibfin.json', '{"tools": 1}\n', `nibfin-e2e ${SCENARIO}: add an invalid .nibfin.json`);
+      filePut = true;
+      throwIfAborted(ctx.signal);
+      const issueC = await k.file(exec, {
+        scenario: SCENARIO,
+        title: 'Refused for an invalid .nibfin.json',
+        body: invalidConfigBody(exec),
+        labels: ['scope'],
+        assignees: [me],
+      });
+      const cf: Fixture = (config = { name: 'invalid-config', n: issueC.number, title: issueC.title });
+      const wC = new StateWatcher(page, k, c, cf, refresh);
+      watchers.push({ f: cf, w: wC });
+      const lim = limits(15 * MIN);
+      try {
+        const n = cf.n;
+        const pendingMs = lim.bound(15 * MIN);
+        await waitFor(
+          async () => ({
+            labels: (await issueHistory(k.gh, exec, n)).labels,
+            comments: await k.gh.list<Comment>(`/repos/${exec}/issues/${n}/comments`),
+          }),
+          (s) => s.labels.includes('pending') && s.comments.length > 0,
+          {
+            what: `#${n} to get pending and a comment after its Job was refused`,
+            deadlineMs: pendingMs,
+            intervalMs: 20_000,
+            signal: ctx.signal,
+          },
+        ).catch((error: unknown) => {
+          throwIfAborted(ctx.signal);
+          throw new Error(
+            `#${n} got no pending with a comment within ${Math.round(pendingMs / MIN)} min: ${message(error).slice(0, 200)}`,
+            { cause: error },
+          );
+        });
+        cf.pendingAt = await pendingAddedAt(k.gh, exec, n);
+        const got = await awaitRecord(issueRead(k, n, cf.pendingAt), n, cf.pendingAt, {
+          what: `a finished resolution record on #${n}`,
+          deadlineMs: lim.bound(15 * MIN),
           intervalMs: 20_000,
           signal: ctx.signal,
-        },
-      ).catch((error: unknown) => {
-        ctx.signal.throwIfAborted();
-        throw new Error(`#${n} got no pending with a comment within 15 min: ${message(error).slice(0, 200)}`, {
-          cause: error,
         });
-      });
-      config.pendingAt = await pendingAddedAt(k.gh, exec, n);
-      const got = await awaitRecord(issueRead(k, n, config.pendingAt), n, config.pendingAt, {
-        what: `a finished resolution record on #${n}`,
-        deadlineMs: 15 * MIN,
-        intervalMs: 20_000,
-        signal: ctx.signal,
-      });
-      config.record = got.record;
-      config.comments = got.comments;
-    } catch (error) {
-      c.fail('R9.52', `the invalid-config fixture #${config.n} reached no finished resolution record: ${message(error)}`);
-    } finally {
-      await wC.stop();
+        cf.record = got.record;
+        cf.comments = got.comments;
+      } catch (error) {
+        throwIfAborted(ctx.signal);
+        failUnlessAborted(ctx.signal, c, 'R9.52', await observed(k, cf, wC, message(error), lim.limit));
+      } finally {
+        await wC.stop();
+      }
     }
 
     // R9.52: each fixture shows its record's state and cause; every Issue shown as 自動排除中 may be.
-    for (const f of [decision, words, config]) if (f.record) await checkShown(page, c, f, f.record, refresh);
+    for (const f of [decision, words, config]) {
+      throwIfAborted(ctx.signal);
+      if (f?.record) await checkShown(page, c, f, f.record, refresh);
+    }
     autoSeen(c, watchers);
+    throwIfAborted(ctx.signal);
     const open = await k.gh.list<{ number: number; title: string; pull_request?: unknown }>(
       `/repos/${exec}/issues?state=open`,
     );
@@ -810,16 +978,23 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
       );
 
     // R9.53, R9.55 on 需要你處理, then the fixture is paused before the configuration is valid again.
-    if (config.record) {
-      try {
-        await handleDialog(page, k, c, config, config.record);
-      } catch (error) {
-        c.fail('R9.55', message(error));
+    if (config) {
+      if (config.record) {
+        throwIfAborted(ctx.signal);
+        try {
+          await handleDialog(page, k, c, config, config.record);
+        } catch (error) {
+          failUnlessAborted(ctx.signal, c, 'R9.55', message(error));
+        }
       }
+      throwIfAborted(ctx.signal);
+      await k.pauseOpen(exec, [config.n]);
     }
-    await k.pauseOpen(exec, [config.n]);
-    await deleteFile(k.gh, exec, '.nibfin.json', `nibfin-e2e ${SCENARIO}: remove the invalid .nibfin.json`);
-    filePut = false;
+    if (filePut) {
+      throwIfAborted(ctx.signal);
+      await deleteFile(k.gh, exec, '.nibfin.json', `nibfin-e2e ${SCENARIO}: remove the invalid .nibfin.json`);
+      filePut = false;
+    }
 
     // R9.53, R9.54 on 等你選擇. The fixtures' script has repair ask the decision with known options
     // (DECISION_OPTIONS, the first recommended); a finished record without them is another kind of
@@ -847,14 +1022,16 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
         f.record.options.length === DECISION_OPTIONS.length && f.record.recommended === f.record.options[0]?.n,
         `the record ${f.record.url} of #${f.n} shows ${f.record.options.length} options with option ${f.record.recommended ?? 'none'} recommended; its nibfin-script gives ${DECISION_OPTIONS.length} with the first recommended`,
       );
+      throwIfAborted(ctx.signal);
       try {
         await chooseDialog(page, k, c, f, f.record, me, mode, refresh);
       } catch (error) {
-        c.fail('R9.54', message(error));
+        failUnlessAborted(ctx.signal, c, 'R9.54', message(error));
       }
     }
 
     // R9.56: the sandbox half ran in openRepair; the below-triage half here.
+    throwIfAborted(ctx.signal);
     await readOnlyRepair(page, ctx, c);
     const reached = (f: Fixture) => {
       if (!f.record) return 'reached no finished record';
@@ -862,7 +1039,7 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
       return `reached ${st ? STATE_NAME[st] : 'no state'}`;
     };
     notes.push(
-      `#${decision.n} ${reached(decision)}, #${words.n} (own words) ${reached(words)}, #${config.n} ${reached(config)}; states seen: ${watchers.map(({ f, w }) => `#${f.n} ${w.transitions()}`).join('; ')}`,
+      `#${decision.n} ${reached(decision)}, #${words.n} (own words) ${reached(words)}, ${config ? `#${config.n} ${reached(config)}` : 'the invalid-config fixture was not filed'}; states seen: ${watchers.map(({ f, w }) => `#${f.n} ${w.transitions()}`).join('; ')}`,
     );
   } finally {
     for (const { w } of watchers) await w.stop();

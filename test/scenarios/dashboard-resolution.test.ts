@@ -1,4 +1,4 @@
-import { deepEqual, doesNotMatch, equal, match, rejects } from 'node:assert/strict';
+import { deepEqual, doesNotMatch, equal, match, ok, rejects, throws } from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   autoEligible,
@@ -24,9 +24,19 @@ import {
   stateOfRecord,
 } from '../../scenarios/dashboard/checks.ts';
 import type { LabelEvent } from '../../scenarios/dashboard/checks.ts';
-import { awaitRecord } from '../../scenarios/dashboard/resolution.ts';
+import {
+  awaitRecord,
+  failUnlessAborted,
+  notReached,
+  RECORD_RESERVE_MS,
+  recordWaitFailure,
+  waitBudget,
+  waitLimit,
+  waitNotStarted,
+} from '../../scenarios/dashboard/resolution.ts';
 import type { IssueRead } from '../../scenarios/dashboard/resolution.ts';
 import { defineScenario } from '../../scenarios/dashboard/support.ts';
+import { Checks } from '../../scenarios/lib/analysis.ts';
 import type { Comment } from '../../scenarios/lib/analysis.ts';
 import { parseRecord, resolutionRecord } from '../../scenarios/lib/resolution.ts';
 import type { RunContext } from '../../src/types.ts';
@@ -325,7 +335,7 @@ function scripted(states: IssueRead[]) {
     now: () => t,
     sleep: async (ms: number) => void (t += ms),
   };
-  return { read, options, reads };
+  return { read, options, reads, now: () => t };
 }
 
 test('awaitRecord waits past the unfinished record and accepts the same comment once updated with a class', async () => {
@@ -387,4 +397,84 @@ test('elementMissing says the element was not found and names the view and its u
   );
   match(m, /#526's element "Add roundHalf" was not found in the repo view, update marker manual, refreshed 4 time/);
   doesNotMatch(m, /""/);
+});
+
+// ---- record waits bounded by the harness budget, failures naming what was seen, stopping on abort ----
+
+const MIN = 60_000;
+const STAGE = 150 * MIN;
+
+test('waitBudget takes the smaller of the deadline and the time left minus the reserve', () => {
+  equal(RECORD_RESERVE_MS, 20 * MIN);
+  deepEqual(waitBudget(STAGE, T0 + 30 * MIN, T0), { ms: 10 * MIN, limit: 'budget', leftMs: 30 * MIN });
+  deepEqual(waitBudget(STAGE, T0 + 300 * MIN, T0), { ms: STAGE, limit: 'stage', leftMs: 300 * MIN });
+  deepEqual(waitBudget(STAGE, undefined, T0), { ms: STAGE, limit: 'stage' });
+  const short = waitBudget(STAGE, T0 + 15 * MIN, T0);
+  ok(short.ms <= 0);
+  equal(short.limit, 'budget');
+  deepEqual(waitLimit(short, STAGE), { by: 'budget', leftMs: 15 * MIN, reserveMs: RECORD_RESERVE_MS });
+  deepEqual(waitLimit(waitBudget(STAGE, undefined, T0), STAGE), { by: 'stage', deadlineMs: STAGE });
+});
+
+test('a record wait bounded by the time left stops polling at the bounded time', async () => {
+  const s = scripted([issueState([recordComment(UNFINISHED, 60_000)])]);
+  const b = waitBudget(STAGE, T0 + 30 * MIN, T0);
+  await rejects(awaitRecord(s.read, 9, T0, { ...s.options, deadlineMs: b.ms }), /within 10 min after pending/);
+  equal(s.now() - T0, 10 * MIN);
+  equal(s.reads.count, 10 * MIN / 20_000 + 1);
+});
+
+test('a fixture or wait skipped for lack of budget names the minutes left and the reserve', () => {
+  const left = waitBudget(STAGE, T0 + 12 * MIN, T0).leftMs;
+  match(notReached('product-decision', 668, left), /product-decision fixture #668 was not reached for lack of harness budget: 12 min left before the work limit, 20 min kept/);
+  match(notReached('invalid-config', undefined, left), /the invalid-config fixture was not reached .*, so it was not filed$/);
+  match(waitNotStarted(left), /the wait was not started for lack of harness budget: 12 min left/);
+});
+
+test('recordWaitFailure names the fixture, pending age, labels and runs, the record, the states and the limit', () => {
+  const record = resolutionRecord(
+    [recordComment(`<!-- nibfin:repair -->\n${'x'.repeat(400)}<!-- hidden -->TAIL`, 60_000)],
+    T0,
+  );
+  const issue = 'o/exec#668 open [scope, pending] runs: shape completed/success, repair in_progress';
+  const base = {
+    fixture: { name: 'product-decision', n: 668 },
+    cause: 'no resolution record on #668 within 10 min',
+    pendingAt: T0,
+    now: T0 + 42 * MIN,
+    issue,
+    states: '自動排除中 at 2026-11-28T10:01:00.000Z',
+  };
+  const m = recordWaitFailure({ ...base, record, limit: { by: 'budget', leftMs: 30 * MIN, reserveMs: RECORD_RESERVE_MS } });
+  match(m, /^the product-decision fixture #668 reached no finished resolution record: no resolution record on #668 within 10 min/);
+  match(m, /pending added 2026-11-28T10:00:00\.000Z, on for 42 min/);
+  match(m, /issue: o\/exec#668 open \[scope, pending\] runs: shape completed\/success, repair in_progress/);
+  match(m, /latest resolution record https:\/\/github\.com\/o\/exec\/issues\/9#issuecomment-42: x+/);
+  match(m, /Dashboard states seen: 自動排除中 at 2026-11-28T10:01:00\.000Z/);
+  match(m, /limit: the harness budget: 30 min left before the work limit, 20 min kept for the scenario's remaining work$/);
+  doesNotMatch(m, /hidden|TAIL|<!--/);
+  ok(!m.includes('x'.repeat(301)));
+
+  const none = recordWaitFailure({ ...base, pendingAt: undefined, record: undefined, limit: { by: 'stage', deadlineMs: STAGE } });
+  match(none, /pending not seen/);
+  match(none, /no resolution record after pending was added/);
+  match(none, /limit: the stage deadline of 150 min$/);
+  match(recordWaitFailure({ ...base, record: 'HTTP 502', limit: { by: 'stage', deadlineMs: STAGE } }), /record unreadable: HTTP 502/);
+});
+
+test('failUnlessAborted records the problem, but after an abort rethrows its reason and stops before the next write', () => {
+  const c = new Checks();
+  failUnlessAborted(new AbortController().signal, c, 'R9.52', 'the fixture reached no record');
+  match(c.outcome('ok').reason, /^R9\.52: the fixture reached no record$/);
+
+  const aborted = new AbortController();
+  aborted.abort(new Error('harness budget of 190 min ran out'));
+  const after = new Checks();
+  const writes: string[] = [];
+  throws(() => {
+    failUnlessAborted(aborted.signal, after, 'R9.52', 'should not be recorded');
+    writes.push('putFile .nibfin.json');
+  }, /harness budget of 190 min ran out/);
+  deepEqual(writes, []);
+  equal(after.failed, false);
 });
