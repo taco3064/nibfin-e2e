@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import type { Visibility } from './config.ts';
-import { GitHubError, type GitHub } from './github.ts';
+import { GitHubError, GitHubNoResponse, type GitHub } from './github.ts';
 
 export interface TemplateFile {
   /** Path relative to the template root, with `/` separators. */
@@ -392,16 +392,49 @@ async function releaseRunners(deps: SandboxDeps, repo: string, initial: Runner[]
   throw new Error(parts.join('; '), { cause: refused[0]?.error });
 }
 
+/** Read-and-converge passes a reset makes before a write or read that keeps getting no response fails it. */
+export const RESET_PASSES = 3;
+
 /**
  * Converges a sandbox to the known state, writing only what differs, then reads every
  * item back. Returns the remaining differences; an empty list means clean.
  * Collaborators are never touched.
+ *
+ * A call that gets no response (`GitHubNoResponse`: a lost connection or a timed-out
+ * write) leaves its outcome on GitHub unknown, so it is never sent again blindly: the
+ * reset reads the sandbox again and converges from what that read reports, so an item a
+ * lost write already changed gets no second write. After RESET_PASSES passes that each
+ * ended with no response, the last one fails the reset. Every other error fails it at once.
  */
 export async function resetSandbox(deps: SandboxDeps, repo: string, visibility: Visibility): Promise<string[]> {
+  const tree = treeSha(deps.template);
+  for (let pass = 1; ; pass++) {
+    try {
+      return await convergePass(deps, repo, visibility, tree, await read(deps.github, repo));
+    } catch (err) {
+      if (!(err instanceof GitHubNoResponse)) throw err;
+      if (pass >= RESET_PASSES)
+        throw new GitHubNoResponse(
+          `${repo}: the reset got no response in each of ${RESET_PASSES} passes; last: ${err.message}`,
+          { cause: err },
+        );
+      deps.log(
+        `${repo}: ${err.message}; reading the sandbox again and converging from what it reports (pass ${pass + 1} of ${RESET_PASSES})`,
+      );
+    }
+  }
+}
+
+/** One pass of the reset: converges from the state `s` just read, then reads every item back. */
+async function convergePass(
+  deps: SandboxDeps,
+  repo: string,
+  visibility: Visibility,
+  tree: string,
+  s: State,
+): Promise<string[]> {
   const { github: gh, log } = deps;
   const r = `/repos/${repo}`;
-  const tree = treeSha(deps.template);
-  const s = await read(gh, repo);
   if (s.mainCommit === undefined)
     throw new Error(`${repo}: branch main does not exist; the sandbox must have a main branch`);
 

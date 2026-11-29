@@ -90,6 +90,12 @@ export function cleanRepo(visibility: string, tree: string): FakeRepo {
   };
 }
 
+/** A rejection shaped like Node's on a dropped connection: `TypeError('fetch failed')` with the socket error in `cause`. */
+const lostResponse = () =>
+  Object.assign(new TypeError('fetch failed'), {
+    cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }),
+  });
+
 /** A GitHub REST/GraphQL fake behind `fetch`. Records every write as "METHOD path". */
 export class FakeGitHub {
   repos = new Map<string, FakeRepo>();
@@ -98,6 +104,12 @@ export class FakeGitHub {
   urls: string[] = [];
   /** "METHOD path" answered with this status and no effect (a 2xx status fakes a write that does not stick). */
   failures = new Map<string, number>();
+  /**
+   * "METHOD path" that loses its response: fetch rejects like Node does on a dropped
+   * socket (`UND_ERR_SOCKET`). With `applied` the write takes effect on the fake first.
+   * `times` limits how many calls lose their response (unset means every call).
+   */
+  lost = new Map<string, { applied: boolean; times?: number }>();
   /** Trees by sha: path → mode and content. Trees built with `base_tree` start from one of these. */
   trees = new Map<string, Map<string, { mode: string; content: string }>>();
   /** Every GET path, decoded. */
@@ -115,6 +127,12 @@ export class FakeGitHub {
     const path = decodeURIComponent(url.pathname);
     if (method !== 'GET') this.writes.push(`${method} ${path}`);
     else this.reads.push(path);
+    const lose = this.lost.get(`${method} ${path}`);
+    if (lose && (lose.times === undefined || lose.times > 0)) {
+      if (lose.times !== undefined) lose.times--;
+      if (lose.applied) this.route(method, path, url.searchParams, body);
+      throw lostResponse();
+    }
     const fail = this.failures.get(`${method} ${path}`);
     if (fail) return json(fail, fail < 300 ? {} : { message: 'refused by fake' });
     const out = this.route(method, path, url.searchParams, body);
