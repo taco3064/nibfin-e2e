@@ -23,9 +23,11 @@ import { withScript } from '../lib/script.ts';
 import { runnerHostOf, withRunnerHistory } from '../lib/runners.ts';
 import { waitFor } from '../lib/wait.ts';
 import type { WaitOptions } from '../lib/wait.ts';
-import { Checks, describeComments, markerOf, time } from '../lib/analysis.ts';
-import type { Comment } from '../lib/analysis.ts';
-import { DEADLINE, kitFor, message } from '../lib/issue-kit.ts';
+import { Checks, describeComments, markerOf, parseWakeTitle, time } from '../lib/analysis.ts';
+import type { Comment, Job, Run } from '../lib/analysis.ts';
+import { redact as redactTokens } from '../lib/check.ts';
+import { DEADLINE, kitFor, message, redact } from '../lib/issue-kit.ts';
+import { causeCodes } from '../lib/joblog.ts';
 import type { Kit } from '../lib/issue-kit.ts';
 import { PENDING_MARKER } from '../lib/marks.ts';
 import { DECISION_OPTIONS, awaitDecisionStop, decisionBody, decisionFixture } from './decision.ts';
@@ -348,6 +350,216 @@ export function notReached(name: string, n: number | undefined, leftMs: number |
 export const waitNotStarted = (leftMs: number | undefined, by: CutBy = 'budget') =>
   `the wait was not started for lack of ${lackOf(by)}: ${budgetText(by, leftMs ?? 0)}`;
 
+/** Core's repository, whose repair stage writes the resolution record (Proposal R4.40). */
+const CORE_REPO = 'taco3064/nibfin-core';
+/**
+ * Any run title of an Issue's stage, `Nibfin · <owner/repo>#<n> · <stage>`. Unlike the
+ * analysis helpers' stage pattern it keeps every stage word, so Core's `repair` runs and any
+ * stage this harness does not know yet are listed.
+ */
+const ANY_STAGE_TITLE = /^Nibfin · (.+?)#(\d+) · (\S+)$/;
+/** At most this many of the newest runs, and of job logs, are read for one failure. */
+const MAX_RUNS = 12;
+const MAX_LOGS = 6;
+/** A log line that explains a refused Job: a refusal, `CONFIG_INVALID` or a `.nibfin.json` diagnosis (R7.2). */
+const REFUSAL_LINE = /CONFIG_INVALID|refus|\.nibfin\.json/i;
+
+export type FixtureRun = Run & { stage: string };
+
+/**
+ * The runs of fixture #`n` in the execution repository `exec` created at or after `since`
+ * (every run of it when `since` is undefined), oldest first: stage runs of any stage word,
+ * `repair` included, and the Issue's wake runs (stage `wake`).
+ */
+export function fixtureRuns(runs: Run[], exec: string, n: number, since: number | undefined): FixtureRun[] {
+  const out: FixtureRun[] = [];
+  for (const r of runs) {
+    if (r.repo !== exec) continue;
+    if (since !== undefined && !(time(r.created_at) >= since)) continue;
+    const wake = parseWakeTitle(r.display_title);
+    if (wake) {
+      if (wake.repo === exec && wake.issue === n) out.push({ ...r, stage: 'wake' });
+      continue;
+    }
+    const m = ANY_STAGE_TITLE.exec(r.display_title);
+    if (m && m[1] === exec && Number(m[2]) === n) out.push({ ...r, stage: m[3] as string });
+  }
+  return out.sort((a, b) => time(a.created_at) - time(b.created_at) || a.id - b.id);
+}
+
+/**
+ * At most two distinct lines of a Job log that explain a refusal (a refusal, `CONFIG_INVALID`
+ * or a `.nibfin.json` diagnosis), with ANSI codes and the timestamp prefix stripped. Each line
+ * is redacted (the run's secret values, then token patterns) before it is cut to 200 characters.
+ */
+export function logQuote(text: string, secrets: string[]): string[] {
+  const out: string[] = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw
+      // eslint-disable-next-line no-control-regex
+      .replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')
+      .replace(/^\uFEFF?\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s?/, '')
+      .trim();
+    if (!line || !REFUSAL_LINE.test(line)) continue;
+    const safe = redactTokens(redact(line, secrets)).slice(0, 200);
+    if (!out.includes(safe)) out.push(safe);
+    if (out.length === 2) break;
+  }
+  return out;
+}
+
+export interface JobEntry {
+  job: Pick<Job, 'id' | 'name' | 'status' | 'conclusion' | 'created_at' | 'started_at' | 'completed_at'>;
+  /** Refusal lines quoted from the Job's log, when it was read. */
+  quote?: string[];
+  /** Why the Job's log could not be read. */
+  logUnreadable?: string;
+}
+
+export interface RunEntry {
+  run: FixtureRun;
+  /** The run's jobs, or why they could not be read. */
+  jobs: JobEntry[] | string;
+}
+
+export interface RunsAfterPending {
+  entries: RunEntry[];
+  /** Older runs of the fixture left out to bound the reads. */
+  omitted: number;
+  /** Why the runs could not be listed at all. */
+  unreadable?: string;
+}
+
+/** What `runsAfterPending` reads through: the Kit's observer and GitHub client in a scenario, fakes in tests. */
+export interface RunReader {
+  exec: string;
+  runs(): Promise<Run[]>;
+  jobs(runId: number): Promise<Job[]>;
+  log(jobId: number): Promise<string>;
+  secrets: string[];
+}
+
+const unreadableText = (error: unknown) => briefRecord(message(error), 200);
+const jobDone = (j: Pick<Job, 'status'>) => j.status === 'completed';
+
+/**
+ * The fixture's runs and jobs since pending was added, for a failure (Proposal R1.14): the
+ * newest `MAX_RUNS` runs with their jobs, and refusal lines from at most `MAX_LOGS` completed
+ * job logs, newest first (every completed job of a `repair` run, and any job that ended other
+ * than success or skipped). A failed read is kept as its reason in its own place; this never
+ * throws, and no log is saved.
+ */
+export async function runsAfterPending(r: RunReader, n: number, since: number | undefined): Promise<RunsAfterPending> {
+  let all: FixtureRun[];
+  try {
+    all = fixtureRuns(await r.runs(), r.exec, n, since);
+  } catch (error) {
+    return { entries: [], omitted: 0, unreadable: unreadableText(error) };
+  }
+  const runs = all.slice(-MAX_RUNS);
+  const entries = await Promise.all(
+    runs.map(async (run): Promise<RunEntry> => {
+      try {
+        return { run, jobs: (await r.jobs(run.id)).map((job) => ({ job })) };
+      } catch (error) {
+        return { run, jobs: unreadableText(error) };
+      }
+    }),
+  );
+  let logs = 0;
+  for (const e of [...entries].reverse()) {
+    if (typeof e.jobs === 'string') continue;
+    for (const j of [...e.jobs].reverse()) {
+      if (logs >= MAX_LOGS) break;
+      const c = j.job.conclusion;
+      if (!jobDone(j.job) || !(e.run.stage === 'repair' || (c !== 'success' && c !== 'skipped'))) continue;
+      logs++;
+      try {
+        j.quote = logQuote(await r.log(j.job.id), r.secrets);
+      } catch (error) {
+        j.logUnreadable = unreadableText(error);
+      }
+    }
+  }
+  return { entries, omitted: all.length - runs.length };
+}
+
+export type RepairCase = 'none' | 'running' | 'refused' | 'succeeded' | 'unknown';
+
+const jobAt = (j: JobEntry) => time(j.job.created_at ?? j.job.started_at);
+
+/**
+ * Which repair case the runs show, from the newest job of a `repair` run: `running` while it
+ * is queued or in progress, `refused` when it ended other than success or its log quotes a
+ * refusal, `succeeded` otherwise; `none` when no `repair` run has a job. It is `unknown` when
+ * no repair job is seen and a run or job list could not be read, so the case is not guessed.
+ */
+export function repairCase(r: RunsAfterPending): RepairCase {
+  const jobs: JobEntry[] = [];
+  let blind = r.unreadable !== undefined;
+  for (const e of r.entries) {
+    if (typeof e.jobs === 'string') blind = true;
+    else if (e.run.stage === 'repair') jobs.push(...e.jobs);
+  }
+  if (jobs.length === 0) return blind ? 'unknown' : 'none';
+  const latest = jobs.reduce((a, b) => (jobAt(b) > jobAt(a) ? b : a));
+  if (!jobDone(latest.job)) return 'running';
+  if (latest.job.conclusion !== 'success' || (latest.quote?.length ?? 0) > 0) return 'refused';
+  return 'succeeded';
+}
+
+const CASE_TEXT: Record<RepairCase, string> = {
+  none: 'no repair Job was dispatched',
+  running: 'a repair Job is still queued or running',
+  refused: 'a repair Job was refused or failed',
+  succeeded: 'a repair Job succeeded but the record stayed unfinished',
+  unknown: 'not shown, because a run or job list could not be read',
+};
+
+function jobText(j: JobEntry): string {
+  const { job } = j;
+  const log =
+    j.logUnreadable !== undefined
+      ? `; log unreadable: ${j.logUnreadable}`
+      : j.quote?.length
+        ? `; log: ${j.quote.map((l) => `"${l}"`).join(' / ')}`
+        : '';
+  return `job "${job.name}" ${job.status}/${job.conclusion ?? '-'} created ${job.created_at ?? '-'} started ${job.started_at ?? '-'} completed ${job.completed_at ?? '-'}${log}`;
+}
+
+/**
+ * The text of the runs after pending: each run (workflow name and path, id, title stage,
+ * status, conclusion and creation time) with its jobs, then the repair case. When the record
+ * carries a reason code and no repair Job succeeded, it adds the next step: R4.40 has the
+ * repair stage judge by that code, so the unfinished record is a defect of Core's repair stage.
+ */
+export function repairRunsText(r: RunsAfterPending & { recordCodes: string[] }): string {
+  const runs =
+    r.unreadable !== undefined
+      ? [`runs unreadable: ${r.unreadable}`]
+      : r.entries.length === 0
+        ? ['no run of the fixture']
+        : r.entries.map(({ run, jobs }) => {
+            const listed =
+              typeof jobs === 'string'
+                ? `jobs unreadable: ${jobs}`
+                : jobs.length === 0
+                  ? 'no jobs'
+                  : jobs.map(jobText).join(', ');
+            return `run ${run.id} "${run.name}" (${run.path ?? 'path unknown'}) stage ${run.stage} ${run.status}/${run.conclusion ?? '-'} created ${run.created_at}: ${listed}`;
+          });
+  if (r.omitted > 0) runs.push(`${r.omitted} older runs left out`);
+  const parts = [runs.join(' | '), `case: ${CASE_TEXT[repairCase(r)]}`];
+  const succeeded = r.entries.some(
+    (e) => e.run.stage === 'repair' && typeof e.jobs !== 'string' && e.jobs.some((j) => j.job.conclusion === 'success'),
+  );
+  if (r.recordCodes.length > 0 && !succeeded)
+    parts.push(
+      `next step: R4.40 has the repair stage judge by the reason code ${r.recordCodes.join(', ')} first, so the unfinished record is a Core repair-stage defect for ${CORE_REPO}`,
+    );
+  return parts.join('; ');
+}
+
 /**
  * The R9.52 failure of a fixture that reached no finished resolution record, naming what was
  * observed (Proposal R1.14): the fixture, how long pending had been on, the Issue's state, labels
@@ -364,6 +576,8 @@ export function recordWaitFailure(r: {
   record: ResolutionRecord | undefined | string;
   states: string;
   limit: WaitLimit;
+  /** The `repairRunsText` of the fixture's runs after pending was added, when it was read. */
+  runs?: string;
 }): string {
   const pending =
     r.pendingAt === undefined ? 'pending not seen' : `pending added ${iso(r.pendingAt)}, on for ${mins(r.now - r.pendingAt)} min`;
@@ -383,6 +597,7 @@ export function recordWaitFailure(r: {
     `issue: ${r.issue}`,
     record,
     `Dashboard states seen: ${r.states}`,
+    ...(r.runs === undefined ? [] : [`runs after pending: ${r.runs}`]),
     `limit: ${limit}`,
   ].join('; ');
 }
@@ -394,8 +609,9 @@ export function failUnlessAborted(signal: AbortSignal | undefined, c: Checks, ru
 }
 
 /**
- * What a fixture showed, read once for its failure: the Issue's summary line and its latest
- * resolution record. A read that fails is named as unreadable; gathering never throws.
+ * What a fixture showed, read once for its failure: the Issue's summary line, its latest
+ * resolution record and its runs and jobs since pending was added. A read that fails is named
+ * as unreadable; gathering never throws.
  */
 async function observed(
   k: Kit,
@@ -412,6 +628,18 @@ async function observed(
     (x) => x.record,
     (error: unknown) => briefRecord(message(error), 200),
   );
+  const runs = await runsAfterPending(
+    {
+      exec: k.exec,
+      runs: () => k.obs.fresh().then((s) => s.runs),
+      jobs: (id) => k.obs.jobs(k.exec, id),
+      log: (id) => k.gh.download(`/repos/${k.exec}/actions/jobs/${id}/logs`).then((d) => d.text),
+      secrets: k.ctx.secretValues(),
+    },
+    f.n,
+    f.pendingAt,
+  );
+  const recordCodes = typeof record === 'object' ? causeCodes(record.body) : [];
   return recordWaitFailure({
     fixture: f,
     cause,
@@ -421,6 +649,7 @@ async function observed(
     record,
     states: w.transitions(),
     limit,
+    runs: repairRunsText({ ...runs, recordCodes }),
   });
 }
 

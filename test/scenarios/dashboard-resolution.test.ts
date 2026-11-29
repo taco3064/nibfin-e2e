@@ -28,10 +28,15 @@ import {
   awaitRecord,
   cutBy,
   failUnlessAborted,
+  fixtureRuns,
+  logQuote,
   notReached,
   RECORD_RESERVE_MS,
   RESOLUTION_LIMIT_MS,
   recordWaitFailure,
+  repairCase,
+  repairRunsText,
+  runsAfterPending,
   waitBudget,
   waitLimit,
   waitNotStarted,
@@ -39,7 +44,7 @@ import {
 import type { IssueRead } from '../../scenarios/dashboard/resolution.ts';
 import { defineScenario } from '../../scenarios/dashboard/support.ts';
 import { Checks } from '../../scenarios/lib/analysis.ts';
-import type { Comment } from '../../scenarios/lib/analysis.ts';
+import type { Comment, Job, Run } from '../../scenarios/lib/analysis.ts';
 import { parseRecord, resolutionRecord } from '../../scenarios/lib/resolution.ts';
 import type { RunContext } from '../../src/types.ts';
 
@@ -504,4 +509,190 @@ test('failUnlessAborted records the problem, but after an abort rethrows its rea
   }, /harness budget of 190 min ran out/);
   deepEqual(writes, []);
   equal(after.failed, false);
+});
+
+// The runs after pending, named when a record wait ends without a finished record (R9.52, R4.40, R1.14).
+const EXEC = 'o/exec';
+const fakeRun = (id: number, stage: string, created: number, extra: Partial<Run> = {}): Run => ({
+  id,
+  repo: EXEC,
+  name: 'Nibfin shared runner',
+  display_title: `Nibfin · ${EXEC}#803 · ${stage}`,
+  path: '.github/workflows/nibfin-shared-runner.yml',
+  event: 'workflow_dispatch',
+  status: 'completed',
+  conclusion: 'success',
+  created_at: at(created),
+  head_sha: 'abc',
+  ...extra,
+});
+const fakeJob = (id: number, runId: number, extra: Partial<Job> = {}): Job => ({
+  id,
+  run_id: runId,
+  name: 'stage',
+  status: 'completed',
+  conclusion: 'success',
+  labels: [],
+  runner_name: null,
+  created_at: at(id * 1000),
+  started_at: at(id * 1000 + 100),
+  completed_at: at(id * 1000 + 200),
+  ...extra,
+});
+const reader = (runs: Run[], jobs: Record<number, Job[] | Error>, logs: Record<number, string | Error> = {}, secrets: string[] = []) => {
+  const read: number[] = [];
+  return {
+    read,
+    r: {
+      exec: EXEC,
+      runs: async () => runs,
+      jobs: async (id: number) => {
+        const j = jobs[id];
+        if (j instanceof Error) throw j;
+        return j ?? [];
+      },
+      log: async (id: number) => {
+        read.push(id);
+        const l = logs[id];
+        if (l instanceof Error) throw l;
+        return l ?? '';
+      },
+      secrets,
+    },
+  };
+};
+const ROUTE_RUNS = [fakeRun(11, 'route', MIN), fakeRun(12, 'shape', 2 * MIN, { conclusion: 'failure' }), fakeRun(13, 'route', 3 * MIN)];
+
+test('fixtureRuns keeps repair and unknown stage words and drops other Issues and runs before pending', () => {
+  const runs = [
+    fakeRun(1, 'route', -MIN),
+    fakeRun(2, 'repair', MIN),
+    fakeRun(3, 'triage', 2 * MIN),
+    fakeRun(4, 'route', 3 * MIN, { display_title: `Nibfin · ${EXEC}#804 · route` }),
+    fakeRun(5, 'route', 4 * MIN, { repo: 'o/peer' }),
+    fakeRun(6, 'wake', 5 * MIN, { display_title: `Nibfin · ${EXEC}#803 · wake` }),
+    fakeRun(7, 'route', 0, { display_title: `Nibfin · o/other#803 · route` }),
+  ];
+  deepEqual(
+    fixtureRuns(runs, EXEC, 803, T0).map((r) => [r.id, r.stage]),
+    [[2, 'repair'], [3, 'triage'], [6, 'wake']],
+  );
+  deepEqual(fixtureRuns(runs, EXEC, 803, undefined).map((r) => r.id), [1, 2, 3, 6]);
+});
+
+test('logQuote strips timestamps and ANSI codes, redacts secrets before the cut and keeps two distinct lines', () => {
+  const secret = 'S3CRET-VALUE';
+  const log = [
+    '2026-11-28T10:00:01.1234567Z \x1b[31mError\x1b[0m: CONFIG_INVALID .nibfin.json: "agents" must be an object',
+    '2026-11-28T10:00:02.0000000Z unrelated line',
+    `2026-11-28T10:00:03.0000000Z refused with ${secret} and ghp_${'a'.repeat(30)} ${'y'.repeat(400)}`,
+    '2026-11-28T10:00:01.1234567Z \x1b[31mError\x1b[0m: CONFIG_INVALID .nibfin.json: "agents" must be an object',
+    '2026-11-28T10:00:04.0000000Z refused again',
+  ].join('\n');
+  const q = logQuote(log, [secret]);
+  equal(q.length, 2);
+  equal(q[0], 'Error: CONFIG_INVALID .nibfin.json: "agents" must be an object');
+  match(q[1] as string, /^refused with \*\*\* and <token> y+$/);
+  equal(q[1]?.length, 200);
+  doesNotMatch(q.join(' '), /S3CRET|ghp_/);
+});
+
+test('with no repair run the text lists every run and job, says no repair Job was dispatched and names the Core next step', async () => {
+  const { r } = reader(ROUTE_RUNS, {
+    11: [fakeJob(1, 11)],
+    12: [fakeJob(2, 12, { name: 'agent', conclusion: 'failure' })],
+    13: [fakeJob(3, 13)],
+  }, { 2: '2026-11-28T10:00:01Z Error: CONFIG_INVALID refused the shape Job' });
+  const got = await runsAfterPending(r, 803, T0);
+  equal(repairCase(got), 'none');
+  const t = repairRunsText({ ...got, recordCodes: ['CONFIG_INVALID'] });
+  match(t, /run 11 "Nibfin shared runner" \(\.github\/workflows\/nibfin-shared-runner\.yml\) stage route completed\/success created 2026-11-28T10:01:00\.000Z: job "stage" completed\/success created 2026-11-28T10:00:01\.000Z started 2026-11-28T10:00:01\.100Z completed 2026-11-28T10:00:01\.200Z/);
+  match(t, /run 12 .* stage shape completed\/failure .*job "agent" completed\/failure .*; log: "Error: CONFIG_INVALID refused the shape Job"/);
+  match(t, /case: no repair Job was dispatched/);
+  match(t, /next step: R4\.40 has the repair stage judge by the reason code CONFIG_INVALID first, so the unfinished record is a Core repair-stage defect for taco3064\/nibfin-core$/);
+  doesNotMatch(repairRunsText({ ...got, recordCodes: [] }), /next step/);
+});
+
+test('a refused repair Job is named with a bounded quote of its log and the Core next step', async () => {
+  const runs = [...ROUTE_RUNS, fakeRun(14, 'repair', 4 * MIN, { conclusion: 'failure' })];
+  const { r } = reader(runs, { 11: [fakeJob(1, 11)], 12: [], 13: [], 14: [fakeJob(4, 14, { name: 'repair', conclusion: 'failure' })] }, {
+    4: `2026-11-28T10:04:01Z CONFIG_INVALID: .nibfin.json is not valid, refusing the Job ${'z'.repeat(500)}`,
+  });
+  const got = await runsAfterPending(r, 803, T0);
+  equal(repairCase(got), 'refused');
+  const t = repairRunsText({ ...got, recordCodes: ['CONFIG_INVALID'] });
+  match(t, /stage repair completed\/failure .*job "repair" completed\/failure .*; log: "CONFIG_INVALID: \.nibfin\.json is not valid, refusing the Job z+"/);
+  ok(!/z{200}/.test(t));
+  match(t, /case: a repair Job was refused or failed/);
+  match(t, /next step: .*Core repair-stage defect/);
+});
+
+test('a successful repair Job with an unfinished record is named without blaming the reason code', async () => {
+  const runs = [...ROUTE_RUNS, fakeRun(14, 'repair', 4 * MIN)];
+  const { r, read } = reader(runs, { 11: [], 12: [], 13: [], 14: [fakeJob(4, 14, { name: 'repair' })] }, { 4: 'all good' });
+  const got = await runsAfterPending(r, 803, T0);
+  deepEqual(read, [4]);
+  equal(repairCase(got), 'succeeded');
+  const t = repairRunsText({ ...got, recordCodes: ['CONFIG_INVALID'] });
+  match(t, /case: a repair Job succeeded but the record stayed unfinished/);
+  doesNotMatch(t, /next step/);
+});
+
+test('a queued repair Job is named as running', async () => {
+  const runs = [fakeRun(14, 'repair', 4 * MIN, { status: 'queued', conclusion: null })];
+  const { r, read } = reader(runs, { 14: [fakeJob(4, 14, { status: 'queued', conclusion: null, completed_at: null })] });
+  const got = await runsAfterPending(r, 803, T0);
+  deepEqual(read, []);
+  match(repairRunsText({ ...got, recordCodes: [] }), /case: a repair Job is still queued or running/);
+});
+
+test('unreadable runs, job lists and logs are named, not thrown, and the case is not guessed', async () => {
+  const runs = [fakeRun(13, 'route', 3 * MIN), fakeRun(14, 'repair', 4 * MIN)];
+  const listFails = reader(runs, { 13: [], 14: new Error('GitHub GET jobs: 502') });
+  const got = await runsAfterPending(listFails.r, 803, T0);
+  equal(repairCase(got), 'unknown');
+  const t = repairRunsText({ ...got, recordCodes: ['CONFIG_INVALID'] });
+  match(t, /run 14 .* stage repair .*: jobs unreadable: GitHub GET jobs: 502/);
+  match(t, /case: not shown, because a run or job list could not be read/);
+
+  const logFails = reader(runs, { 13: [], 14: [fakeJob(4, 14, { conclusion: 'failure' })] }, { 4: new Error('GitHub GET logs: 404') });
+  match(repairRunsText({ ...(await runsAfterPending(logFails.r, 803, T0)), recordCodes: [] }), /log unreadable: GitHub GET logs: 404/);
+
+  const snapshotFails = {
+    ...listFails.r,
+    runs: async (): Promise<Run[]> => {
+      throw new Error('rate limited');
+    },
+  };
+  const none = await runsAfterPending(snapshotFails, 803, T0);
+  match(repairRunsText({ ...none, recordCodes: [] }), /^runs unreadable: rate limited; case: not shown/);
+});
+
+test('runsAfterPending reads at most 12 runs and 6 logs, newest first, and says how many runs it left out', async () => {
+  const runs = Array.from({ length: 15 }, (_, i) => fakeRun(100 + i, 'route', (i + 1) * MIN, { conclusion: 'failure' }));
+  const jobs = Object.fromEntries(runs.map((run, i) => [run.id, [fakeJob(i + 1, run.id, { conclusion: 'failure' })]]));
+  const { r, read } = reader(runs, jobs);
+  const got = await runsAfterPending(r, 803, T0);
+  equal(got.entries.length, 12);
+  equal(got.omitted, 3);
+  deepEqual(read, [15, 14, 13, 12, 11, 10]);
+  match(repairRunsText({ ...got, recordCodes: [] }), /3 older runs left out; case: no repair Job was dispatched/);
+});
+
+test('recordWaitFailure adds the runs after pending before the limit, and leaves the message unchanged without them', () => {
+  const base = {
+    fixture: { name: 'invalid-config', n: 803 },
+    cause: 'never finished',
+    pendingAt: T0,
+    now: T0 + 15 * MIN,
+    issue: 'open',
+    record: undefined,
+    states: 'none',
+    limit: { by: 'stage' as const, deadlineMs: 15 * MIN },
+  };
+  const without = recordWaitFailure(base);
+  doesNotMatch(without, /runs after pending/);
+  match(without, /Dashboard states seen: none; limit: the stage deadline of 15 min$/);
+  match(recordWaitFailure({ ...base, runs: 'no run of the fixture; case: no repair Job was dispatched' }),
+    /Dashboard states seen: none; runs after pending: no run of the fixture; case: no repair Job was dispatched; limit: the stage deadline of 15 min$/);
 });
