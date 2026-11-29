@@ -1,4 +1,5 @@
-// Proposal R9.12, R9.13, R9.18, R9.20–R9.22 and R9.6: operations through the Dashboard.
+// Proposal R9.12, R9.13, R9.18 and R9.20–R9.22: operations through the Dashboard. Each operation
+// goes through its dialog to the confirm step; what the preview shows is not judged here.
 import type { Locator, Page } from 'playwright-core';
 import type { RunContext } from '../../src/types.ts';
 import { nibfinFacts } from '../lib/github.ts';
@@ -11,7 +12,6 @@ import {
   commandSchemaFrom,
   fail,
   fieldProblems,
-  listWithin,
   pauseResumePreconditions,
   sessionFrom,
   shownButtons,
@@ -147,53 +147,27 @@ export async function setField(d: Locator, label: RegExp, value: string | boolea
 }
 
 /** One item of an operation preview as the Dashboard draws it (`<li data-item>`). */
-export type PreviewItem = { text: string; noChange: boolean; transition: boolean };
+export type PreviewItem = { text: string; noChange: boolean };
 
 /**
- * Reads each `[data-item]` row of the dialog. A row shows its transition when it holds a
- * `[data-slot="transition"]` element with a value besides its screen-reader words, or its own
- * text reads "State: <current> becomes <next>". The Dashboard draws the arrow as an aria-hidden
- * icon and puts no space between the elements, so the text holds no arrow glyph and nothing
- * marks a word boundary before "becomes".
+ * Reads each `[data-item]` row of the dialog: its text and whether it is marked No change
+ * needed. Used only to name the dialog's state in a failure message (R1.14); the scenario does
+ * not judge what the preview shows.
  */
 export async function readPreviewItems(d: Locator): Promise<PreviewItem[]> {
   return d.locator('[data-item]').evaluateAll((rows) =>
     rows.map((row) => {
       const text = (row.textContent ?? '').replace(/\s+/g, ' ').trim();
       const noChange = row.querySelector('[data-badge="no-change"]') !== null || /no change needed/i.test(text);
-      const slot = [...row.querySelectorAll('[data-slot="transition"]')].some((t) =>
-        /\S/.test((t.textContent ?? '').replace(/state:|becomes/gi, '')),
-      );
-      return { text, noChange, transition: slot || /State:\s*\S[\s\S]*?becomes\s*\S/i.test(text) };
+      return { text, noChange };
     }),
   );
 }
 
-/** Why a preview fails R9.21 (no changed item, or a changed item without current → next), or undefined. */
-export function previewProblem(items: PreviewItem[]): string | undefined {
-  const n = items.length;
-  if (!n) return '0 items read (no [data-item] element in the dialog)';
-  const changed = items.filter((i) => !i.noChange);
-  if (!changed.length) return `${n} items read, none changes (all marked No change needed)`;
-  const missing = changed.filter((i) => !i.transition);
-  if (!missing.length) return undefined;
-  return `${n} items read, ${changed.length} change, ${missing.length} without current → next: ${listWithin(
-    missing.map((i) => i.text),
-    600,
-    'items',
-  )}`;
-}
-
-/** Proposal R9.21: each changed item of the `what` preview shows its current → next; names the items that do not (R1.14). */
-export async function checkPreviewItems(d: Locator, what: string): Promise<void> {
-  const items = await readPreviewItems(d);
-  const problem = previewProblem(items);
-  if (problem === undefined) return;
-  const excerpt = items.length ? '' : `; dialog: ${(await d.innerText().catch(() => '')).slice(0, 300)}`;
-  fail('R9.21', `each changed item of the ${what} preview to show its current → next`, problem + excerpt);
-}
-
-/** An elapsed time as planning shows it next to the item being checked, such as `3 s`, `1.5s` or `1:05` (R9.6). */
+/**
+ * An elapsed time as planning shows it next to the item being checked, such as `3 s`, `1.5s` or
+ * `1:05`; read only to name the dialog's state when its confirm step does not appear (R1.14).
+ */
 const ELAPSED = /\b\d+(?:\.\d+)?\s?s\b|\b\d+:\d{2}\b/;
 /** A snake_case cause code such as `permission_denied`; a failure only together with {@link FAILED} (R9.21, R1.14). */
 const CAUSE_CODE = /\b[a-z]+(?:_[a-z]+)+\b/;
@@ -202,6 +176,13 @@ const FAILED = /\b(failed|error)\b/i;
 const NEXT_STEP = /next step|try|run |ask|need|grant|permission/i;
 /** Buttons that leave or go back in a dialog, and so never stand for its confirm step. */
 const NOT_CONFIRM = /^(cancel|close|back|done|dismiss)\b/i;
+/** Wording that the progress step reached its read-back, and wording that it is still applying. */
+const READ_BACK = /\b(read.?back|confirmed|verified)\b/i;
+const APPLYING = /\b(applying|in progress)\b/i;
+/** Read-back wording for an item that did not match (R9.22). */
+const NOT_CONFIRMED = /not confirmed|unconfirmed/i;
+/** How long the progress step may take to reach its read-back or a failure after Confirm. */
+const PROGRESS_WAIT_MS = 15 * 60_000;
 /** How long the confirm step may take to appear after Preview. */
 const CONFIRM_WAIT_MS = 180_000;
 /** Bound on each read of the dialog at the deadline, so a closed or hung page cannot hold up the failure. */
@@ -234,7 +215,7 @@ export interface ConfirmWaitState {
 
 /**
  * Whether a dialog still shows planning at the confirm-step deadline: a Cancel button and no
- * confirm button, as the R9.6 check reads planning, and either no preview row yet or a line with
+ * confirm button, and either no preview row yet or a line with
  * an elapsed time (the item being checked). A finished preview keeps its Cancel button too, so
  * preview rows without an elapsed-time line count as a preview, not as planning.
  */
@@ -249,23 +230,22 @@ const clip = (s: string, n: number) => {
 
 /**
  * Names the state a dialog was in when its confirm step did not appear after Preview, so the
- * failure tells a Dashboard fault, a harness misreading and slow planning apart (R9.21, R9.6,
- * R1.14). Returns the rule to fail and the observed text: the first state that applies (closed
+ * failure tells a Dashboard fault, a harness misreading and slow planning apart (R9.21, R1.14).
+ * The preview items are read only to name that state, never judged. Returns the rule to fail
+ * (always `rule`) and the observed text: the first state that applies (closed
  * or replaced, planning failure, still planning, a confirm-like button {@link CONFIRM} does not
  * match, all No change needed, changed items with no confirm step, nothing read), then the
- * heading, item counts, buttons and the time since the Preview click. Still planning fails
- * `planningRule` when given. It never calls a state transient.
+ * heading, item counts, buttons and the time since the Preview click. It never calls a state
+ * transient.
  */
 export function describeConfirmWait(
   s: ConfirmWaitState,
   rule: string,
-  planningRule?: string,
 ): { rule: string; observed: string } {
   const changed = s.items.filter((i) => !i.noChange).length;
   const inPlace = s.items.length - changed;
   const quote = (t: string | undefined, n = 80) => (t === undefined ? 'none' : `"${clip(t, n)}"`);
   let state: string;
-  let failRule = rule;
   let withExcerpt = false;
   const candidates = (s.buttons ?? []).filter(
     (b) => b !== '(unnamed)' && !CONFIRM.test(b) && !PREVIEW.test(b) && !NOT_CONFIRM.test(b),
@@ -277,7 +257,6 @@ export function describeConfirmWait(
   else if (s.code !== undefined)
     state = `a planning failure with code ${s.code}; next step: ${s.nextStep === undefined ? 'none shown' : quote(s.nextStep, 160)}; this is a gh-nibfin Dashboard fault`;
   else if (s.planning) {
-    failRule = planningRule ?? rule;
     withExcerpt = !s.items.length;
     const checking =
       s.checking === undefined ? 'no item with an elapsed time shown' : `checking ${quote(s.checking, 120)}`;
@@ -301,7 +280,7 @@ export function describeConfirmWait(
       ? [s.excerpt ? `dialog: ${clip(s.excerpt, 400)}` : 'the dialog text could not be read']
       : []),
   ];
-  return { rule: failRule, observed: `${state}; ${details.join('; ')}` };
+  return { rule, observed: `${state}; ${details.join('; ')}` };
 }
 
 /** The dialog's heading (or its accessible label when it has no heading), or undefined when none can be read. */
@@ -364,8 +343,6 @@ export interface ConfirmWait {
   clickedAt: number;
   /** The dialog's heading just before the Preview click. */
   headingBefore: string | undefined;
-  /** The rule to fail while planning is still shown at the deadline; `rule` otherwise. */
-  planningRule?: string;
   timeoutMs?: number;
 }
 
@@ -382,7 +359,7 @@ export async function awaitConfirm(page: Page, d: Locator, w: ConfirmWait): Prom
     () => false,
   );
   if (!shown) {
-    const r = describeConfirmWait(await readConfirmWaitState(page, d, w.headingBefore, w.clickedAt), w.rule, w.planningRule);
+    const r = describeConfirmWait(await readConfirmWaitState(page, d, w.headingBefore, w.clickedAt), w.rule);
     fail(r.rule, `a confirm step in ${w.what}`, r.observed);
   }
   return confirm;
@@ -397,34 +374,52 @@ async function clickPreview(d: Locator, rule: string, where: string) {
   return { headingBefore, clickedAt };
 }
 
+/** The dialog's text, read once and bounded; empty when it cannot be read (for example after the dialog closed). */
+async function dialogText(d: Locator): Promise<string> {
+  return (await bounded(d.innerText({ timeout: STATE_READ_MS }), STATE_READ_MS)) ?? '';
+}
+
+/** The last part of a dialog text for a failure message, or a note that it could not be read. */
+const tail = (t: string) => (t ? t.slice(-400) : 'the dialog text could not be read');
+
 /**
  * Preview → confirm → progress → read-back; returns the dialog's final text (Proposal R9.21,
- * R9.22). `confirmMs` bounds the wait for the confirm step (180 s by default).
+ * R9.22). `confirmMs` bounds the wait for the confirm step (180 s by default) and `progressMs`
+ * the wait after Confirm for the read-back or a failure (15 min by default).
+ *
+ * After Confirm it waits, with one bounded Playwright wait, until the dialog shows one of the
+ * end states: an item not confirmed by read-back (fails R9.22), a read-back with nothing still
+ * applying (passes), or a cause code with "failed" or "error" (fails `rule`). The end state is
+ * then taken from the same text matches the wait used. When none appears in time it fails
+ * `rule` naming the dialog text at the deadline (R1.14).
  */
 export async function confirmedRun(
   page: Page,
   d: Locator,
   rule: string,
   what: string,
-  opts: { confirmMs?: number } = {},
+  opts: { confirmMs?: number; progressMs?: number } = {},
 ): Promise<string> {
   const clicked = await clickPreview(d, rule, `the ${what} dialog`);
   const confirm = await awaitConfirm(page, d, { rule, what, ...clicked, timeoutMs: opts.confirmMs });
-  await checkPreviewItems(d, what);
   await confirm.click();
-  const end = Date.now() + 15 * 60_000;
-  let text: string;
-  for (;;) {
-    text = await d.innerText().catch(() => '');
-    if (/not confirmed|unconfirmed/i.test(text))
-      fail('R9.22', `every ${what} item confirmed by read-back`, text.slice(-400));
-    if (/\b(read.?back|confirmed|verified)\b/i.test(text) && !/\b(applying|in progress)\b/i.test(text)) break;
-    if (/\b[a-z]+(?:_[a-z]+)+\b/.test(text) && /\b(failed|error)\b/i.test(text))
-      fail(rule, `${what} to apply`, text.slice(-400));
-    if (Date.now() > end) fail(rule, `${what} to reach the read-back step`, text.slice(-400));
-    await sleep(1000);
-  }
-  return text;
+  const notConfirmed = d.filter({ hasText: NOT_CONFIRMED });
+  const readBack = d.filter({ hasText: READ_BACK, hasNotText: APPLYING });
+  const failed = d.filter({ hasText: CAUSE_CODE }).filter({ hasText: FAILED });
+  const ended = await notConfirmed
+    .or(readBack)
+    .or(failed)
+    .first()
+    .waitFor({ state: 'visible', timeout: opts.progressMs ?? PROGRESS_WAIT_MS })
+    .then(
+      () => true,
+      () => false,
+    );
+  const text = await dialogText(d);
+  if (ended && (await notConfirmed.isVisible())) fail('R9.22', `every ${what} item confirmed by read-back`, tail(text));
+  if (ended && (await readBack.isVisible())) return text;
+  if (ended && (await failed.isVisible())) fail(rule, `${what} to apply`, tail(text));
+  return fail(rule, `${what} to reach the read-back step`, tail(text));
 }
 
 /**
@@ -488,68 +483,20 @@ async function commandDialogs(page: Page, ctx: RunContext, schema: Map<string, S
   notes.push('every §5 command is offered; dialog fields match /api/commands');
 }
 
-/** R9.6: planning progress with elapsed time and cancel; the CLI preview has no progress lines. */
-async function planningProgress(page: Page, ctx: RunContext, notes: string[]) {
+/**
+ * R9.21: Upgrade on the execution sandbox goes from Preview to its confirm step. The dialog is
+ * then closed without confirming, so Upgrade is never applied; what the preview shows is not
+ * judged.
+ */
+async function upgradeConfirmStep(page: Page, ctx: RunContext, notes: string[]) {
   // Upgrade, because the execution sandbox already uses Nibfin and the view offers Upgrade there.
-  const exec = ctx.sandbox.execution;
   await gotoView(page, 'repo');
-  await (await repoOperation(page, exec, 'upgrade', 'R9.6')).click();
-  let d = await dialog(page);
-  await (await mustButton(d, PREVIEW, 'R9.6', 'the upgrade dialog')).click();
-  let sawElapsed = false;
-  let sawResult = false;
-  let last = '';
-  const end = Date.now() + 120_000;
-  while (Date.now() < end) {
-    const t = await d.innerText().catch(() => '');
-    last = t;
-    const planning =
-      Boolean(await button(d, /^cancel\b/i)) && !(await d.getByRole('button', { name: CONFIRM }).count());
-    if (planning && ELAPSED.test(t)) sawElapsed = true;
-    // A checked item with its result next to the one still being checked.
-    if (planning && sawElapsed && /no change needed|→|->|✓|✔|\b(ok|done|checked|passed)\b/i.test(t)) sawResult = true;
-    if (sawElapsed && sawResult) break;
-    if (!planning && (await d.getByRole('button', { name: CONFIRM }).count())) break;
-    await sleep(100);
-  }
-  check(
-    sawElapsed,
-    'R9.6',
-    'the item being checked to show an elapsed time during planning',
-    'planning ended without one',
-  );
-  check(sawResult, 'R9.6', 'checked items listed with their results while planning goes on', last.slice(0, 300));
-  await (await mustButton(d, /^cancel\b/i, 'R9.6', 'the planning step')).click();
-  await sleep(3000);
-  const confirmAfter = await openDialogs(page).getByRole('button', { name: CONFIRM }).filter({ visible: true }).count();
-  check(confirmAfter === 0, 'R9.6', 'no confirm step after cancelling planning', 'a confirm button appeared');
+  await (await repoOperation(page, ctx.sandbox.execution, 'upgrade', 'R9.21')).click();
+  const d = await dialog(page);
+  const clicked = await clickPreview(d, 'R9.21', 'the upgrade dialog');
+  await awaitConfirm(page, d, { rule: 'R9.21', what: 'upgrade', ...clicked });
   await closeDialog(page);
-
-  const cli = await ctx.ghNibfin(['init']);
-  const progress = `${cli.stdout}\n${cli.stderr}`
-    .split('\n')
-    .filter((l) => /\belapsed\b|\(\d+(?:\.\d+)?s\)|\bchecking\b.*\d+(?:\.\d+)?s/i.test(l));
-  check(
-    !progress.length,
-    'R9.6',
-    'the CLI preview of init without --yes to have no planning-progress lines',
-    progress.slice(0, 3).join(' | '),
-  );
-
-  await (await mustRepoButton(page, REPO_OPERATION.upgrade, 'R9.6', exec)).click();
-  d = await dialog(page);
-  const clicked = await clickPreview(d, 'R9.6', 'the upgrade dialog');
-  await awaitConfirm(page, d, { rule: 'R9.21', planningRule: 'R9.6', what: 'upgrade', ...clicked });
-  const preview = await d.innerText();
-  await checkPreviewItems(d, 'upgrade');
-  check(
-    /no change needed/i.test(preview),
-    'R9.21',
-    'items already in place marked No change needed',
-    preview.slice(0, 300),
-  );
-  await closeDialog(page);
-  notes.push('upgrade planning shows progress and cancels; preview shows current → next and No change needed');
+  notes.push('upgrade reaches the confirm step after Preview (closed without confirming)');
 }
 
 /** The read-only repository must be below triage for the account (and have an open Issue); otherwise a precondition, not a product failure. */
@@ -584,24 +531,22 @@ async function failedPlan(page: Page, ctx: RunContext, notes: string[]) {
   await (await repoOperation(page, READ_ONLY_REPO, 'init', 'R9.21')).click();
   const d = await dialog(page);
   await (await mustButton(d, PREVIEW, 'R9.21', 'the init dialog')).click();
-  const text = await until(
-    () => d.innerText(),
-    (t) => /\b[a-z]+(?:_[a-z]+)+\b/.test(t) || /\bfail|error\b/i.test(t),
-    120_000,
-    1000,
-  );
-  check(/\b[a-z]+(?:_[a-z]+)+\b/.test(text), 'R9.21', 'a failure to show its reason code', text.slice(0, 300));
-  check(
-    /next step|try|run |ask|need|grant|permission/i.test(text),
-    'R9.21',
-    'a failure to show the next step',
-    text.slice(0, 300),
-  );
+  // Wait up to 120 s for a cause code or failure wording; the checks below then name the text at the deadline.
+  await d
+    .filter({ hasText: CAUSE_CODE })
+    .or(d.filter({ hasText: /\bfail|error\b/i }))
+    .first()
+    .waitFor({ state: 'visible', timeout: 120_000 })
+    .catch(() => {});
+  const text = await dialogText(d);
+  const head = text ? text.slice(0, 300) : 'the dialog text could not be read';
+  check(CAUSE_CODE.test(text), 'R9.21', 'a failure to show its reason code', head);
+  check(NEXT_STEP.test(text), 'R9.21', 'a failure to show the next step', head);
   check(
     !(await d.getByRole('button', { name: CONFIRM }).count()) && !/\b(success|succeeded|applied)\b/i.test(text),
     'R9.21',
     'no success or confirm step after a failure',
-    text.slice(0, 300),
+    head,
   );
   await closeDialog(page);
   notes.push(`init on ${READ_ONLY_REPO} fails with a code and next step`);
@@ -778,6 +723,10 @@ async function runnerCycleSteps(
   );
 }
 
+/** Whether an open dialog shows a visible confirm button, read once. */
+const confirmShown = async (page: Page) =>
+  (await openDialogs(page).getByRole('button', { name: CONFIRM }).filter({ visible: true }).count()) > 0;
+
 /** R9.20: resume and pause F without confirmation; disabled below triage. */
 async function pauseResume(ctx: RunContext, secrets: Secrets, f: Fixtures, notes: string[]) {
   const gh = ctx.github;
@@ -801,40 +750,35 @@ async function pauseResume(ctx: RunContext, secrets: Secrets, f: Fixtures, notes
       .waitFor({ state: 'visible', timeout: 90_000 })
       .catch(() => {});
     await (await mustButton(el, /^resume\b/i, 'R9.20', 'fixture F')).click();
-    await sleep(1500);
-    check(
-      !(await openDialogs(page).getByRole('button', { name: CONFIRM }).filter({ visible: true }).count()),
-      'R9.21',
-      'resume without a confirmation step',
-      'a confirm button appeared',
-    );
+    // GitHub's labels changing shows the click took effect, so the page has had that whole wait
+    // to show a confirm step; one shown instead would keep the labels and fail R9.21 here first.
     const resumed = await until(
       () => readIssue(gh, F.repo, F.number),
       (i) => !i.labels.includes('pause') && !i.labels.includes('pending'),
       60_000,
       2000,
     );
+    check(!(await confirmShown(page)), 'R9.21', 'resume without a confirmation step', 'a confirm button appeared');
     check(
       !resumed.labels.includes('pause') && !resumed.labels.includes('pending'),
       'R9.20',
       'resume to remove pause and pending on GitHub',
       `[${resumed.labels.join(', ')}]`,
     );
-    await page.waitForTimeout(3000);
-    await (await mustButton(issueElement(page, F.title), /^pause\b/i, 'R9.20', 'fixture F after resume')).click();
-    await sleep(1500);
-    check(
-      !(await openDialogs(page).getByRole('button', { name: CONFIRM }).filter({ visible: true }).count()),
-      'R9.21',
-      'pause without a confirmation step',
-      'a confirm button appeared',
-    );
+    // Wait up to 90 s for the Pause button the resumed Issue shows; mustButton then fails naming the buttons shown.
+    await el
+      .getByRole('button', { name: /^pause\b/i })
+      .first()
+      .waitFor({ state: 'visible', timeout: 90_000 })
+      .catch(() => {});
+    await (await mustButton(el, /^pause\b/i, 'R9.20', 'fixture F after resume')).click();
     const paused = await until(
       () => readIssue(gh, F.repo, F.number),
       (i) => i.labels.includes('pause'),
       60_000,
       2000,
     );
+    check(!(await confirmShown(page)), 'R9.21', 'pause without a confirmation step', 'a confirm button appeared');
     check(paused.labels.includes('pause'), 'R9.20', 'pause to add pause on GitHub', `[${paused.labels.join(', ')}]`);
 
     // Below triage: disabled with an explanation. Writes nothing.
@@ -857,6 +801,7 @@ async function pauseResume(ctx: RunContext, secrets: Secrets, f: Fixtures, notes
     const why = `${await bodyText(page)} ${(await toggles.first().getAttribute('title')) ?? ''} ${(await toggles.first().getAttribute('aria-description')) ?? ''}`;
     check(/triage|permission/i.test(why), 'R9.20', 'an explanation that triage permission is needed', 'none');
 
+    // A window for the watcher to see any local Job start after the resume (non-page state, R4.9).
     await sleep(90_000);
     const starts = startsInWindow(watcher.starts(), from, Date.now());
     if (starts.length) {
@@ -876,7 +821,7 @@ async function pauseResume(ctx: RunContext, secrets: Secrets, f: Fixtures, notes
 
 export const dashboardOperations = defineScenario({
   id: 'dashboard-operations',
-  rules: ['R9.12', 'R9.13', 'R9.18', 'R9.20', 'R9.21', 'R9.22', 'R9.6'],
+  rules: ['R9.12', 'R9.13', 'R9.18', 'R9.20', 'R9.21', 'R9.22'],
   requires: ['nibfin'],
   async run(ctx, secrets) {
     const notes: string[] = [];
@@ -890,7 +835,7 @@ export const dashboardOperations = defineScenario({
         const { page } = await openPage(ctx);
         await openDashboard(page, dash);
         await commandDialogs(page, ctx, schema, notes);
-        await planningProgress(page, ctx, notes);
+        await upgradeConfirmStep(page, ctx, notes);
         await failedPlan(page, ctx, notes);
       } finally {
         await dash.stop();

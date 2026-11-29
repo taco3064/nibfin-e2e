@@ -315,7 +315,7 @@
   { "id": "R9.3", "platforms": ["linux"], "scenarios": ["dashboard-views"] },
   { "id": "R9.4", "platforms": ["linux"], "scenarios": ["dashboard-views"] },
   { "id": "R9.5", "platforms": ["linux"], "scenarios": ["dashboard-views", "dashboard-updates"] },
-  { "id": "R9.6", "platforms": ["linux"], "scenarios": ["dashboard-operations"] },
+  { "id": "R9.6", "notE2e": "預覽內容，Dashboard 情境不判斷（Owner 2026-11-29）" },
   { "id": "R9.7", "platforms": ["linux"], "scenarios": ["dashboard-views"] },
   { "id": "R9.8", "platforms": ["linux"], "scenarios": ["dashboard-views", "dashboard-updates"] },
   { "id": "R9.9", "notE2e": "畫面版面，由 Deliver 的多寬度截圖檢查" },

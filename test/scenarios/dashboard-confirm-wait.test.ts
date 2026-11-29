@@ -1,7 +1,9 @@
-// The Dashboard scenarios' confirm-step wait after Preview: when no confirm button appears, the
-// failure names the dialog's state (closed or replaced, planning failure, still planning, an
-// unmatched confirm wording, all No change needed, changed items without a confirm step)
-// instead of Playwright's raw timeout (R9.21, R9.6, R1.14).
+// The Dashboard scenarios' waits in an operation dialog. When no confirm button appears after
+// Preview, the failure names the dialog's state (closed or replaced, planning failure, still
+// planning, an unmatched confirm wording, all No change needed, changed items without a confirm
+// step) instead of Playwright's raw timeout; the preview items are read only to name that state.
+// After Confirm, a read-back that draws late still passes, and one that never comes fails within
+// its bound naming the dialog text (R9.21, R9.22, R1.14).
 import { equal, match, ok, rejects } from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
@@ -16,8 +18,8 @@ import { childEnv } from '../../src/host/exec.ts';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 
-const changed: PreviewItem = { text: 'update nibfin-issue.yml State: v1 becomes v2', noChange: false, transition: true };
-const inPlace: PreviewItem = { text: 'create label nibfin:shape No change needed', noChange: true, transition: false };
+const changed: PreviewItem = { text: 'update nibfin-issue.yml State: v1 becomes v2', noChange: false };
+const inPlace: PreviewItem = { text: 'create label nibfin:shape No change needed', noChange: true };
 
 const base: ConfirmWaitState = {
   open: true,
@@ -41,23 +43,17 @@ test('still planning needs Cancel, no confirm, and no preview row yet or an elap
   equal(stillPlanning({ cancel: true, confirms: 1, items: 0 }), false);
 });
 
-test('still planning names the item being checked and the checked count, under the planning rule', () => {
-  const r = describeConfirmWait(
-    state({ planning: true, checking: 'Checking image (3 s)', items: [inPlace, changed] }),
-    'R9.21',
-    'R9.6',
-  );
-  equal(r.rule, 'R9.6');
+test('still planning names the item being checked and the checked count, under the caller rule', () => {
+  const r = describeConfirmWait(state({ planning: true, checking: 'Checking image (3 s)', items: [inPlace, changed] }), 'R9.21');
+  equal(r.rule, 'R9.21');
   match(r.observed, /^still planning at the deadline: checking "Checking image \(3 s\)", 2 items checked; /);
   match(r.observed, /heading "Upgrade"; 1 items change, 1 No change needed; buttons shown: "Cancel"; after 180 s from the Preview click$/);
-  equal(describeConfirmWait(state({ planning: true }), 'R9.21').rule, 'R9.21');
 });
 
 test('a failure code is named with its next step as a Dashboard fault', () => {
   const r = describeConfirmWait(
     state({ code: 'permission_denied', nextStep: 'Ask an admin to grant access', planning: true }),
     'R9.21',
-    'R9.6',
   );
   equal(r.rule, 'R9.21');
   match(r.observed, /^a planning failure with code permission_denied; next step: "Ask an admin to grant access"; this is a gh-nibfin Dashboard fault; /);
@@ -111,7 +107,7 @@ let context: BrowserContext | undefined;
 let page: Page | undefined;
 let skipped = '';
 
-/** Launches Chrome as `dashboard-preview-items.test.ts` does, with its own short profile directory. */
+/** Launches Chrome (or Google Chrome found on PATH) with its own short profile directory under `.e2e-work/`. */
 async function launch(): Promise<BrowserContext> {
   const { profileDir, options } = browserLaunchOptions(join(ROOT, '.e2e-work', 'tb-confirm'), childEnv(process.env), {});
   try {
@@ -175,23 +171,23 @@ test('confirmedRun fails R9.21 naming an unmatched confirm wording, not a raw ti
   });
 });
 
-const PLANNING_WAIT = { rule: 'R9.21', planningRule: 'R9.6', what: 'upgrade', timeoutMs: 300 } as const;
+const PLANNING_WAIT = { rule: 'R9.21', what: 'upgrade', timeoutMs: 300 } as const;
 
-test('the upgrade preview wait fails R9.6 while planning is still shown', async (t) => {
+test('the upgrade preview wait fails R9.21 while planning is still shown', async (t) => {
   if (skipped) return t.skip(skipped);
   const d = await dialogWithPreview('<p>Checking image (3 s)</p><button>Cancel</button>');
   await d.getByRole('button', { name: 'Preview' }).click();
   await rejects(
     awaitConfirm(thePage(), d, { ...PLANNING_WAIT, clickedAt: Date.now(), headingBefore: 'Runner add' }),
     (error: Error) => {
-      match(error.message, /^R9\.6: expected a confirm step in upgrade; observed still planning at the deadline: checking "Checking image \(3 s\)"/);
+      match(error.message, /^R9\.21: expected a confirm step in upgrade; observed still planning at the deadline: checking "Checking image \(3 s\)"/);
       ok(!NOT_RAW.test(error.message), error.message);
       return true;
     },
   );
 });
 
-test('the upgrade preview wait fails R9.21, not R9.6, for a finished preview with all items No change needed', async (t) => {
+test('the upgrade preview wait fails R9.21 for a finished preview with all items No change needed', async (t) => {
   if (skipped) return t.skip(skipped);
   const d = await dialogWithPreview(
     '<ul><li data-item="a"><span>create label nibfin:shape</span><span data-badge="no-change">No change needed</span></li></ul><button>Cancel</button>',
@@ -222,4 +218,64 @@ test('the upgrade preview wait fails R9.21 when the dialog closed', async (t) =>
       return true;
     },
   );
+});
+
+/**
+ * A dialog whose Preview shows a Confirm button; Confirm shows "Applying…" and, after
+ * `delayMs` (never when null), replaces it with `end`.
+ */
+async function dialogWithProgress(end: string, delayMs: number | null) {
+  const p = thePage();
+  await p.setContent(`<div role="dialog" id="op" aria-labelledby="h"><h2 id="h">Runner add</h2>
+<div id="body"><button id="preview">Preview</button></div></div>
+<script>
+const body = document.getElementById('body');
+document.getElementById('preview').onclick = () => {
+  body.innerHTML = '<ul><li data-item="a">update a</li></ul><button id="confirm">Confirm</button>';
+  document.getElementById('confirm').onclick = () => {
+    body.innerHTML = '<p>Applying…</p>';
+    const delay = ${JSON.stringify(delayMs)};
+    if (delay !== null) setTimeout(() => { body.innerHTML = ${JSON.stringify(end)}; }, delay);
+  };
+};
+</script>`);
+  return p.getByRole('dialog').or(p.getByRole('alertdialog')).last();
+}
+
+test('confirmedRun passes when the read-back draws after a delay', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const d = await dialogWithProgress('<p>Read back: confirmed</p><button>Close</button>', 700);
+  const text = await confirmedRun(thePage(), d, 'R9.21', 'runner add', { confirmMs: 2000, progressMs: 5000 });
+  match(text, /Read back: confirmed/);
+});
+
+test('confirmedRun fails within its bound naming the dialog text when the read-back never comes', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const d = await dialogWithProgress('', null);
+  const started = Date.now();
+  await rejects(confirmedRun(thePage(), d, 'R9.21', 'runner add', { confirmMs: 2000, progressMs: 500 }), (error: Error) => {
+    match(error.message, /^R9\.21: expected runner add to reach the read-back step; observed .*Applying…/);
+    ok(!NOT_RAW.test(error.message), error.message);
+    return true;
+  });
+  const took = Date.now() - started;
+  ok(took < 5000, `bounded: ${took} ms`);
+});
+
+test('confirmedRun fails R9.22 when the read-back marks an item not confirmed', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const d = await dialogWithProgress('<p>Read back: runner claude-1 not confirmed</p>', 100);
+  await rejects(confirmedRun(thePage(), d, 'R9.21', 'runner add', { confirmMs: 2000, progressMs: 5000 }), (error: Error) => {
+    match(error.message, /^R9\.22: expected every runner add item confirmed by read-back; observed .*not confirmed/);
+    return true;
+  });
+});
+
+test('confirmedRun fails the rule naming the cause code when applying fails', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const d = await dialogWithProgress('<p>Runner add failed: registration_denied</p><p>Next step: ask an admin</p>', 100);
+  await rejects(confirmedRun(thePage(), d, 'R9.21', 'runner add', { confirmMs: 2000, progressMs: 5000 }), (error: Error) => {
+    match(error.message, /^R9\.21: expected runner add to apply; observed .*registration_denied/);
+    return true;
+  });
 });
