@@ -365,7 +365,7 @@ test('later snapshots make the same few calls as Issues, pull requests and runs 
   for (let step = 0; step < 9; step++) {
     c.advance(30 * MIN);
     for (let i = 0; i < 100; i++) w.addIssue();
-    for (let i = 0; i < 28; i++) w.addRun('completed');
+    for (let i = 0; i < 29; i++) w.addRun('completed');
     if (step === 3) {
       // Between two snapshots: an Issue labelled, one closed, a pull request updated, an unfinished run completed.
       Object.assign(w.issues[3] ?? {}, { labels: [{ name: 'scope' }], updated_at: w.at() });
@@ -380,7 +380,7 @@ test('later snapshots make the same few calls as Issues, pull requests and runs 
     deepEqual(visible(s), visible(full), `snapshot ${s.gen} shows what a full read shows`);
   }
   equal(w.issues.length, 950);
-  equal(w.runs.length, 45 + 9 * 28);
+  equal(w.runs.length, 45 + 9 * 29);
   // The first later refresh still sees every fixture as changed (all were made within the
   // margin of the first listing). Then: one run list, one list per unfinished status, three
   // Issue pages for the 200 Issues made since shortly before the previous listing, and one
