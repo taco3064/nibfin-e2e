@@ -1,5 +1,6 @@
 import { join } from 'node:path';
 import type { Outcome, Scenario } from '../../src/types.ts';
+import { precondition } from '../lib/check.ts';
 import { createProber } from './hook.ts';
 import type { ProbeCase, ProbeResult } from './hook.ts';
 import { hasLabel, message, registrations } from './observe.ts';
@@ -17,6 +18,27 @@ function outcome(problems: string[], passed: string): Outcome {
 
 const tail = (s: string) => s.trim().slice(-1500);
 const names = (rs: Registration[]) => rs.map((r) => `${r.name} (${r.status})`).join(', ') || 'none';
+
+/**
+ * Why a scenario that needs the shared collaborator Runner stops before its own checks: the
+ * shared `runner add` registered no Runner with the collaborator's label. The text names the
+ * checks left out, points to collaborator-register, which judges the registration itself
+ * (R5.60), and lists what the registration observed, so the original cause stays in the
+ * reason (R1.14). Every scenario that shares the registration uses this one text.
+ */
+function notRegistered(reg: Registered, checks: string, label: string): string {
+  const output = tail(reg.command.stderr || reg.command.stdout) || 'no output';
+  const issues = reg.issues.map((i) => `#${i.number} ${i.state}/${i.state_reason ?? 'none'}`).join(', ') || 'none';
+  const run = reg.run ? `${reg.run.id} ${reg.run.conclusion ?? 'no conclusion'}` : 'none';
+  return [
+    `${checks} not reached: the shared collaborator runner add registered no Runner with the collaborator's label ${label}; collaborator-register reports the registration itself (R5.60)`,
+    `runner add exited ${reg.command.code}: ${output}`,
+    `registrations before: ${names(reg.before)}; after: ${names(reg.after)}`,
+    `request Issue: ${issues}`,
+    `nibfin-runner-request.yml run: ${run}`,
+    `registration answer comment: ${reg.answer ? 'found' : 'not found'}`,
+  ].join('; ');
+}
 
 /** R5.60 for one registration: registered and exited within 10 minutes of the request, the Issue closed completed. */
 function registeredInTime(reg: Registered, login: string, problems: string[]): void {
@@ -140,11 +162,7 @@ export const collaboratorStatus: Scenario = {
   async run(ctx) {
     const peer = ctx.peer();
     const reg = await publicRegistration(ctx);
-    if (!reg.added.length)
-      return {
-        status: 'failed',
-        reason: `R5.64 needs a registered collaborator Runner; runner add exited ${reg.command.code}`,
-      };
+    if (!reg.added.length) return precondition(notRegistered(reg, 'R5.64', `nibfin-${peer.id}`));
     const r = await peer.ghNibfin(['status', '--json']);
     if (r.code !== 0)
       return {
@@ -184,11 +202,7 @@ export const collaboratorHook: Scenario = {
   ...base,
   async run(ctx) {
     const reg = await publicRegistration(ctx);
-    if (!reg.added.length)
-      return {
-        status: 'failed',
-        reason: `R6.7 needs a registered collaborator Runner; runner add exited ${reg.command.code}`,
-      };
+    if (!reg.added.length) return precondition(notRegistered(reg, 'R6.7, R5.65', `nibfin-${ctx.peer().id}`));
     const digest = ctx.facts('nibfin')?.imageDigest;
     const prober = createProber(ctx);
     const results: ProbeResult[] = [];
@@ -239,11 +253,7 @@ export const collaboratorRemove: Scenario = {
   async run(ctx) {
     const peer = ctx.peer();
     const rm = await publicRemoval(ctx);
-    if (!rm.reg.added.length)
-      return {
-        status: 'failed',
-        reason: `R5.63 needs a registered collaborator Runner; runner add exited ${rm.reg.command.code}`,
-      };
+    if (!rm.reg.added.length) return precondition(notRegistered(rm.reg, 'R5.63', `nibfin-${peer.id}`));
     const problems: string[] = [];
     if (rm.command.code !== 0)
       problems.push(`R5.63: runner remove exited ${rm.command.code}: ${tail(rm.command.stderr || rm.command.stdout)}`);

@@ -241,8 +241,15 @@ test('the collaborator step is blocked when nibfin failed, and its scenarios fai
   deepEqual([windows.scenarios, windows.provisioning], [[], []]);
 });
 
-/** A host with a collaborator whose `runner add` registers one online Runner; GitHub calls and peer commands are recorded in order. */
-function retireHost() {
+/**
+ * A host with a collaborator whose `runner add` registers one online Runner; GitHub calls and peer
+ * commands are recorded in order. With `registers: false`, `runner add` exits 0 and registers
+ * nothing; with `request` as well, it leaves an open request Issue #7 and a completed
+ * nibfin-runner-request.yml run 9001 that failed.
+ */
+function retireHost(options: { registers?: boolean; request?: boolean } = {}) {
+  const registers = options.registers ?? true;
+  let requested = false;
   const events: string[] = [];
   const reg = (id: number, name: string, label: string) => ({
     id,
@@ -266,7 +273,34 @@ function retireHost() {
       throw new Error(`unexpected ${method} ${path}`);
     },
     async list<T>(path: string) {
-      return (path.endsWith('/actions/runners') ? runners : []) as T[];
+      if (path.endsWith('/actions/runners')) return runners as T[];
+      const opened = new Date().toISOString();
+      if (requested && /\/issues\?state=all&creator=/.test(path))
+        return [
+          {
+            number: 7,
+            title: 'Nibfin runner request',
+            body: null,
+            state: 'open',
+            state_reason: null,
+            created_at: opened,
+            user: { login: 'peer-login' },
+          },
+        ] as T[];
+      if (requested && /\/actions\/runs\?event=issues/.test(path))
+        return [
+          {
+            id: 9001,
+            event: 'issues',
+            status: 'completed',
+            conclusion: 'failure',
+            head_sha: SHA,
+            head_branch: 'main',
+            path: '.github/workflows/nibfin-runner-request.yml@refs/heads/main',
+            created_at: opened,
+          },
+        ] as T[];
+      return [];
     },
   };
   const peer: PeerHandle = {
@@ -278,6 +312,10 @@ function retireHost() {
     dataHome: '/home/e2epeer/.local/share',
     async ghNibfin(args) {
       events.push(`peer gh nibfin ${args.join(' ')}`);
+      if (args[0] === 'runner' && args[1] === 'add' && !registers) {
+        requested = options.request === true;
+        return { code: 0, stdout: 'Requested a Runner registration\nwaiting for the answer', stderr: '' };
+      }
       if (args[0] === 'runner' && args[1] === 'add') {
         local = 1;
         runners = [...runners, reg(2, 'peer-1', 'nibfin-42')];
@@ -306,14 +344,16 @@ function retireHost() {
   return { host, events, runners: () => runners };
 }
 
-async function runCollaborator(rules: string[], host: typeof fakeHostContext) {
-  const entries = [...new Set(collaboratorScenarios.flatMap((s) => s.rules))].map((id) => ({
+/** Runs the collaborator scenarios the rules select, limited to `only` (scenario ids) when given. */
+async function runCollaborator(rules: string[], host: typeof fakeHostContext, only?: string[]) {
+  const scenarios = collaboratorScenarios.filter((s) => !only || only.includes(s.id));
+  const entries = [...new Set(scenarios.flatMap((s) => s.rules))].map((id) => ({
     id,
     platforms: ['linux' as const],
-    scenarios: collaboratorScenarios.filter((s) => s.rules.includes(id)).map((s) => s.id),
+    scenarios: scenarios.filter((s) => s.rules.includes(id)).map((s) => s.id),
   }));
   const selection = { all: false as const, rules, sections: [] };
-  const { selected } = select(entries, collaboratorScenarios, selection);
+  const { selected } = select(entries, scenarios, selection);
   const target: RunTarget = { ghNibfinCommit: 'a'.repeat(40), platform: 'linux', realAi: false };
   return run({
     selection,
@@ -392,4 +432,44 @@ test("the collaborator's new slot is put on the scripted provider through the pe
     failed.scenarios[0]?.reason ?? '',
     /run state: the collaborator's Runner claude-1's \.env has NIBFIN_PROVIDER=claude, expected scripted \(Proposal R8\.27\)/,
   );
+});
+
+const SHARED = ['collaborator-status', 'collaborator-hook', 'collaborator-remove'];
+const OWN: Record<string, string> = {
+  'collaborator-status': 'R5.64',
+  'collaborator-hook': 'R6.7, R5.65',
+  'collaborator-remove': 'R5.63',
+};
+
+test('a runner add that exits 0 and registers nothing stops status, hook and remove as a precondition not reached, with what it observed (R1.14)', async () => {
+  const { host, events } = retireHost({ registers: false, request: true });
+  const r = await runCollaborator(['R5.64', 'R6.7', 'R5.63'], host, SHARED);
+  deepEqual(r.scenarios.map((s) => s.id).sort(), [...SHARED].sort());
+  equal(events.filter((e) => e.startsWith('peer gh nibfin runner add')).length, 1);
+  const rest = new Set<string>();
+  for (const s of r.scenarios) {
+    const own = OWN[s.id] as string;
+    equal(s.status, 'failed', s.reason);
+    match(s.reason, /^precondition not reached: /);
+    equal(s.reason.startsWith(`precondition not reached: ${own} not reached: `), true, s.reason);
+    match(s.reason, /registered no Runner with the collaborator's label nibfin-42/);
+    match(s.reason, /collaborator-register reports the registration itself \(R5\.60\)/);
+    match(s.reason, /runner add exited 0: Requested a Runner registration\nwaiting for the answer/);
+    match(s.reason, /registrations before: owner-1 \(online\); after: owner-1 \(online\)/);
+    match(s.reason, /request Issue: #7 open\/none/);
+    match(s.reason, /nibfin-runner-request\.yml run: 9001 failure/);
+    match(s.reason, /registration answer comment: not found/);
+    rest.add(s.reason.replace(own, '<rules>'));
+  }
+  // One helper builds the text, so only the rule part differs.
+  equal(rest.size, 1, [...rest].join('\n'));
+});
+
+test('a runner add that registers nothing and opened no request reports none for the Issue and the run', async () => {
+  const { host } = retireHost({ registers: false });
+  const r = await runCollaborator(['R5.64'], host, SHARED);
+  const status = r.scenarios.find((s) => s.id === 'collaborator-status');
+  equal(status?.status, 'failed');
+  match(status?.reason ?? '', /^precondition not reached: R5\.64 not reached: /);
+  match(status?.reason ?? '', /request Issue: none; nibfin-runner-request\.yml run: none; registration answer comment: not found/);
 });
