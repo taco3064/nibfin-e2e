@@ -12,6 +12,7 @@ import {
   browserLaunchOptions,
   describeRepoList,
   mustRepoButton,
+  openRepo,
   registerIssueEngine,
   repoOptions,
   selectRepo,
@@ -75,7 +76,10 @@ after(async () => {
  * With `delayMs`, a submitted repository collapses the picker back to the previous one, which
  * stays shown with its buttons until the new one appears after that delay; with `ignoreSubmit`,
  * the previous one stays shown for good.
- * The expanded list holds one button per label of `entries` (default `o/sandbox`); with
+ * The expanded list holds one button per item of `entries` (default `o/sandbox`): a label is the
+ * button's text; a `Badged` entry is drawn as the Dashboard draws one, its name in one span and
+ * each badge in its own span after it, with no whitespace between them. With `pressed`, every
+ * entry carries aria-pressed and the one naming `pressed` is marked pressed. With
  * `entriesDelayMs`, the list is empty at first and filled after that delay. With `outsideLink`,
  * a link named for that repository sits outside the picker.
  * With `openAtStart`, the picker starts expanded, so no Change button is shown; with `pickerDelayMs`,
@@ -91,6 +95,7 @@ function repoView(
     delayMs = 0,
     ignoreSubmit = false,
     entries = ['o/sandbox'],
+    pressed,
     entriesDelayMs = 0,
     outsideLink,
     openAtStart = false,
@@ -101,7 +106,8 @@ function repoView(
     listOnly?: boolean;
     delayMs?: number;
     ignoreSubmit?: boolean;
-    entries?: string[];
+    entries?: (string | Badged)[];
+    pressed?: string;
     entriesDelayMs?: number;
     outsideLink?: string;
     openAtStart?: boolean;
@@ -121,6 +127,7 @@ function repoView(
     const ops = document.getElementById('ops');
     let current;
     const entries = ${JSON.stringify(entries)};
+    const pressed = ${JSON.stringify(pressed ?? null)};
     function list() {
       const ul = document.createElement('ul');
       const fill = () => {
@@ -128,7 +135,20 @@ function repoView(
           const li = document.createElement('li');
           const b = document.createElement('button');
           b.type = 'button';
-          b.textContent = e;
+          if (typeof e === 'string') b.textContent = e;
+          else {
+            const name = document.createElement('span');
+            name.textContent = e.name;
+            const badges = document.createElement('span');
+            for (const t of e.badges) {
+              const badge = document.createElement('span');
+              badge.textContent = t;
+              badges.append(badge);
+            }
+            b.append(name, badges);
+            if (e.ariaLabel) b.setAttribute('aria-label', e.ariaLabel);
+          }
+          if (pressed !== null) b.setAttribute('aria-pressed', String((typeof e === 'string' ? e : e.name) === pressed));
           li.append(b);
           ul.append(li);
         }
@@ -176,6 +196,13 @@ function repoView(
     }
   </script>
 </main>`;
+}
+
+/** A picker entry drawn with badges after its name; `ariaLabel` gives the button that aria-label. */
+interface Badged {
+  name: string;
+  badges: string[];
+  ariaLabel?: string;
 }
 
 /** A tab list of the three views, with `active`'s tab selected. */
@@ -602,4 +629,90 @@ test('a repository box with no picker around it is named and not called a Dashbo
   match(text, /a repository box is shown \("Repository"\) but the harness found no picker container or list of repository entries around it/);
   match(text, /repository boxes: "Repository"$/);
   ok(!text.includes('Dashboard defect'), text);
+});
+
+/**
+ * The entries of the release-gate run whose picker the harness misread: each name followed by its
+ * visibility, role and, for the execution repository, "Runs here" badges, as separate elements.
+ */
+const RUN_ENTRIES: Badged[] = [
+  { name: 'taco3064/gh-nibfin', badges: ['public', 'admin'] },
+  { name: 'taco3064/nibfin-core', badges: ['public', 'admin'] },
+  { name: 'taco3064/nibfin-e2e-sandbox-peer', badges: ['private', 'admin'] },
+  { name: 'taco3064/nibfin-e2e-sandbox', badges: ['public', 'admin', 'Runs here'] },
+  { name: 'taco3064/nibfin-e2e', badges: ['public', 'admin'] },
+];
+const RUN_NAMES = [
+  'taco3064/gh-nibfin',
+  'taco3064/nibfin-core',
+  'taco3064/nibfin-e2e',
+  'taco3064/nibfin-e2e-sandbox',
+  'taco3064/nibfin-e2e-sandbox-peer',
+];
+const SANDBOX = 'taco3064/nibfin-e2e-sandbox';
+
+test('the expanded picker reads each entry name without the badges drawn right after it', async (t) => {
+  const p = await render(t, repoView(SANDBOX, false, { entries: RUN_ENTRIES }));
+  if (!p) return;
+  const list = await repoOptions(p);
+  equal(list.via, 'picker');
+  deepEqual(list.names, RUN_NAMES);
+  ok(list.shown?.includes('taco3064/nibfin-e2e-sandbox public admin Runs here'), String(list.shown));
+  equal(await p.getByRole('button', { name: 'Change' }).count(), 1);
+  equal(await p.locator('#name').innerText(), SANDBOX);
+  const text = describeRepoList(list);
+  ok(text.startsWith(`the expanded repository picker listed ${RUN_NAMES.join(', ')}; its entries showed `), text);
+  ok(text.includes('"taco3064/nibfin-e2e-sandbox public admin Runs here"'), text);
+  ok(text.includes('"taco3064/nibfin-e2e-sandbox-peer private admin"'), text);
+});
+
+test('an already-open picker reads bare names and is closed on the pressed entry it marks open', async (t) => {
+  const p = await render(t, repoView(SANDBOX, false, { entries: RUN_ENTRIES, openAtStart: true, pressed: SANDBOX }));
+  if (!p) return;
+  equal(await p.getByRole('button', { name: 'Change' }).count(), 0);
+  const list = await repoOptions(p, { waitMs: 1000 });
+  equal(list.via, 'open');
+  deepEqual(list.names, RUN_NAMES);
+  deepEqual(list.controls, ['Open']);
+  const text = describeRepoList(list);
+  ok(text.startsWith(`the open repository picker listed ${RUN_NAMES.join(', ')}; its entries showed `), text);
+  ok(text.includes('"taco3064/gh-nibfin public admin"'), text);
+  ok(!text.includes('"Open"'), text);
+  // Closing re-selected the open repository read from the pressed entry, not the name with its badges.
+  equal(await p.locator('#name').innerText(), SANDBOX);
+});
+
+test('an open picker that is only a list reads bare names while the repo view is marked active', async (t) => {
+  const p = await render(
+    t,
+    repoView(SANDBOX, false, { entries: RUN_ENTRIES, openAtStart: true, listOnly: true, activeTab: 'repo' }),
+  );
+  if (!p) return;
+  const list = await repoOptions(p, { waitMs: 1000 });
+  equal(list.via, 'open');
+  deepEqual(list.names, RUN_NAMES);
+});
+
+test('openRepo reads the pressed entry without its badges', async (t) => {
+  const p = await render(t, repoView(SANDBOX, false, { entries: RUN_ENTRIES, openAtStart: true, pressed: SANDBOX }));
+  if (!p) return;
+  equal(await openRepo(p), SANDBOX);
+});
+
+test('badged entries keep an aria-label, drop a host and never read a URL as a repository', async (t) => {
+  const p = await render(
+    t,
+    repoView('o/sandbox', false, {
+      entries: [
+        { name: 'o/x', badges: ['private', 'admin'], ariaLabel: 'o/x' },
+        { name: 'github.com/o/peer', badges: ['public', 'admin'] },
+        { name: 'https://h.example/u/v', badges: ['public'] },
+        'o/sandbox public admin',
+      ],
+    }),
+  );
+  if (!p) return;
+  const list = await repoOptions(p);
+  deepEqual(list.names, ['o/peer', 'o/sandbox', 'o/x']);
+  ok(list.shown?.includes('o/x'), String(list.shown));
 });
