@@ -744,3 +744,159 @@ test('a causedBy that names no registry scenario, or is not a string, makes the 
     match(output.decisions[0]?.reason ?? '', /scenarios\[1\]: causedBy is not a scenario/);
   }
 });
+
+/** An interrupted leg's result: collaborator-register failed with its dependents listed, `a` failed on its own, the rest not run. */
+const interruptedResult = (failures = true) => ({
+  path: 'leg/result.json',
+  text: result('linux', 'host-l', {
+    provisioning: [{ id: 'host', status: 'passed', reason: 'ok' }],
+    scenarios: failures
+      ? [register('failed'), ...dependents.slice(0, 2), { id: 'a', rules: ['R3.1'], status: 'failed', reason: 'own' }]
+      : [],
+    interrupted: {
+      reason: 'interrupted by SIGTERM',
+      notRun: { provisioning: ['nibfin'], scenarios: ['collaborator-remove'], teardown: ['host'] },
+    },
+  }),
+});
+
+/** A leg's own job, still in progress, whose harness step ended with `harness`. */
+const runningLeg = (harness: string) => ({
+  ...job('run (ubuntu-24.04)', null, 'host-l', 'in_progress'),
+  steps: [
+    { name: 'checkout', conclusion: 'success' },
+    { name: 'Run the harness', conclusion: harness },
+    { name: "File this leg's requests", conclusion: null },
+  ],
+});
+
+const legReport = (gh: FakeGate, results: ResultFile[]) =>
+  report({ gh, env, plan: { error: 'not read in leg mode' }, results, registry: collab, leg: { runner: 'host-l' } });
+
+test('a cancelled leg files the failures its interrupted result recorded, lists what did not run, and files no "Job failed"', async () => {
+  const gh = gate([runningLeg('cancelled')]);
+  // An open request with the same title already exists: this run comments on it instead of refiling.
+  gh.addIssue(E2E, { title: 'Scenario failed: a', labels: ['request'], assignees: ['taco3064'] });
+  const { output, failed } = await legReport(gh, [interruptedResult()]);
+  equal(failed, true);
+  deepEqual(
+    output.filed.map((f) => [f.title, f.decision]),
+    [
+      ['Scenario failed: collaborator-register', 'created'],
+      ['Scenario failed: a', 'commented'],
+    ],
+  );
+  const body = gh.repo(E2E)[1]?.body ?? '';
+  match(body, /- Scenario `collaborator-status`, related rules: R5\.64; actual result:/);
+  match(body, /- Scenario `collaborator-hook`, related rules: R6\.7, R5\.65; actual result:/);
+  equal(body.includes('collaborator-remove'), false);
+  equal(gh.repo(E2E).some((i) => i.title.startsWith('Job failed')), false);
+  match(
+    output.summary,
+    /\| leg\/result\.json \| result used \| linux, runner host-l; interrupted: interrupted by SIGTERM; its job has a cancelled step; 1 scenario not run \|/,
+  );
+  match(output.summary, /\| scenario collaborator-remove \(linux\) \| not run: interrupted, not filed \| interrupted by SIGTERM \|/);
+  match(output.summary, /\| provisioning step nibfin \(linux\) \| not run: interrupted, not filed \|/);
+  match(output.summary, /\| teardown host \(linux\) \| not run: interrupted, not filed \|/);
+  equal(/Scenario failed: collaborator-remove|Coverage gap/.test(output.summary), false);
+
+  // A cancelled leg that recorded no failure, such as one cut off during provisioning, files nothing.
+  const quiet = await legReport(gate([runningLeg('cancelled')]), [interruptedResult(false)]);
+  equal(quiet.failed, false);
+  deepEqual(quiet.output.filed, []);
+});
+
+test('an interrupted result from a leg whose harness step failed, not cancelled, also files "Job failed"', async () => {
+  const gh = gate([runningLeg('failure')]);
+  const { output, failed } = await legReport(gh, [interruptedResult()]);
+  equal(failed, true);
+  deepEqual(
+    output.filed.map((f) => [f.title, f.decision]),
+    [
+      ['Scenario failed: collaborator-register', 'created'],
+      ['Scenario failed: a', 'created'],
+      ['Job failed: run (ubuntu-24.04)', 'created'],
+    ],
+  );
+  const body = gh.repo(E2E)[2]?.body ?? '';
+  match(body, /harness did not reach its end, and none of the job's steps ended `cancelled` so far; its recorded failures are filed on their own, and 1 scenario did not run/);
+  match(body, /- Related rules: see the recorded failures, filed on their own\n/);
+  match(body, /```text\nRun the harness: failure\n```/);
+  match(output.summary, /no step of its job ended cancelled/);
+
+  // A crash before any failure was recorded still files a request.
+  const crash = await legReport(gate([runningLeg('failure')]), [interruptedResult(false)]);
+  equal(crash.failed, true);
+  deepEqual(
+    crash.output.filed.map((f) => f.title),
+    ['Job failed: run (ubuntu-24.04)'],
+  );
+
+  // A leg whose own job is not found leaves it to the final report.
+  const lost = await legReport(gate([]), [interruptedResult(false)]);
+  deepEqual(lost.output.filed, []);
+  match(lost.output.summary, /\| job on runner host-l \| not found, left to the final report \|/);
+});
+
+test('the final report files "Job failed" for an interrupted result only when its job was not cancelled', async () => {
+  const final = async (conclusion: string, results = [interruptedResult()]) => {
+    const gh = gate([{ ...job('run (ubuntu-24.04)', conclusion, 'host-l'), steps: [] }]);
+    const out = await report({ gh, env, plan: plan(), results, registry: collab });
+    return { ...out, gh };
+  };
+  const cancelledJob = await final('cancelled');
+  deepEqual(
+    cancelledJob.output.filed.map((f) => f.title),
+    ['Scenario failed: collaborator-register', 'Scenario failed: a'],
+  );
+  match(cancelledJob.output.summary, /interrupted: interrupted by SIGTERM; its job was cancelled; 1 scenario not run/);
+  match(cancelledJob.output.summary, /\| scenario collaborator-remove \(linux\) \| not run: interrupted, not filed \|/);
+
+  for (const conclusion of ['failure', 'timed_out']) {
+    const r = await final(conclusion);
+    deepEqual(
+      r.output.filed.map((f) => f.title),
+      ['Scenario failed: collaborator-register', 'Scenario failed: a', 'Job failed: run (ubuntu-24.04)'],
+      conclusion,
+    );
+    match(
+      r.gh.repo(E2E)[2]?.body ?? '',
+      new RegExp(`conclusion \`${conclusion}\` before its harness reached its end; its recorded failures are filed on their own, and 1 scenario did not run`),
+    );
+    match(r.output.summary, new RegExp(`its job ended ${conclusion}, not cancelled`));
+  }
+
+  // A complete result still explains a failed job, as before.
+  const complete = {
+    path: 'r.json',
+    text: result('linux', 'host-l', { scenarios: [{ id: 'a', rules: ['R3.1'], status: 'failed', reason: 'own' }] }),
+  };
+  const done = await final('failure', [complete]);
+  deepEqual(
+    done.output.filed.map((f) => f.title),
+    ['Scenario failed: a'],
+  );
+});
+
+test('a malformed interrupted field makes the result unusable', async () => {
+  const bad: unknown[] = [
+    'yes',
+    { notRun: { provisioning: [], scenarios: [], teardown: [] } },
+    { reason: 'x' },
+    { reason: 'x', notRun: { provisioning: [], scenarios: ['nope'], teardown: [] } },
+    { reason: 'x', notRun: { provisioning: ['a'], scenarios: [], teardown: [] } },
+    { reason: 'x', notRun: { provisioning: [], scenarios: [] } },
+  ];
+  for (const interrupted of bad) {
+    const gh = gate([runningLeg('cancelled')]);
+    const { output } = await legReport(gh, [
+      { path: 'leg/result.json', text: result('linux', 'host-l', { interrupted }) },
+    ]);
+    match(output.summary, /\| leg\/result\.json \| no result \| interrupted/, JSON.stringify(interrupted));
+    // With no usable result, the leg files "Job failed" as before, even though its harness step was cancelled.
+    deepEqual(
+      output.filed.map((f) => f.title),
+      ['Job failed: run (ubuntu-24.04)'],
+    );
+  }
+});
