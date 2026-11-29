@@ -7,7 +7,7 @@ import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import type { BrowserContext, Page } from 'playwright-core';
-import { REPO_OPERATION, repoOperation } from '../../scenarios/dashboard/operations.ts';
+import { REPO_OPERATION, repoOperation, setField } from '../../scenarios/dashboard/operations.ts';
 import {
   browserLaunchOptions,
   describeRepoList,
@@ -715,4 +715,19 @@ test('badged entries keep an aria-label, drop a host and never read a URL as a r
   const list = await repoOptions(p);
   deepEqual(list.names, ['o/peer', 'o/sandbox', 'o/x']);
   ok(list.shown?.includes('o/x'), String(list.shown));
+});
+
+test('a group without the chosen option names its options read as shown, badges space-separated', async (t) => {
+  const p = await render(
+    t,
+    `<div role="dialog"><div role="radiogroup" aria-label="Provider">
+      <button type="button" role="radio" aria-checked="true"><span>codex</span><span>default</span></button>
+      <button type="button" role="radio" aria-checked="false"><span>gemini</span><span hidden>secret</span><span>beta</span></button>
+    </div></div>`,
+  );
+  if (!p) return;
+  await rejects(setField(p.getByRole('dialog'), /provider/i, 'claude'), (error: Error) => {
+    equal(error.message, 'the /provider/i group has no "claude" option; options: "codex default", "gemini beta"');
+    return true;
+  });
 });

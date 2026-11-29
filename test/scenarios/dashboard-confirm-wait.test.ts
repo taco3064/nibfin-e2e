@@ -187,6 +187,37 @@ test('the upgrade preview wait fails R9.21 while planning is still shown', async
   );
 });
 
+test('planning names the item being checked when its elapsed time is drawn right after it in an inline element', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const d = await dialogWithPreview('<p>Waiting</p><p>Checking image<span>(3 s)</span></p><button>Cancel</button>');
+  await d.getByRole('button', { name: 'Preview' }).click();
+  await rejects(
+    awaitConfirm(thePage(), d, { ...PLANNING_WAIT, clickedAt: Date.now(), headingBefore: 'Runner add' }),
+    (error: Error) => {
+      match(error.message, /observed still planning at the deadline: checking "Checking image \(3 s\)", 0 items checked; /);
+      return true;
+    },
+  );
+});
+
+test('a planning failure quotes the paragraph with the next step, not the whole dialog', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const d = await dialogWithPreview(
+    '<p>Planning failed: <code>plan_rejected</code></p><p>Next step: ask an admin to grant access</p><button>Cancel</button>',
+  );
+  await d.getByRole('button', { name: 'Preview' }).click();
+  await rejects(
+    awaitConfirm(thePage(), d, { ...PLANNING_WAIT, clickedAt: Date.now(), headingBefore: 'Runner add' }),
+    (error: Error) => {
+      match(
+        error.message,
+        /observed a planning failure with code plan_rejected; next step: "Next step: ask an admin to grant access"; this is a gh-nibfin Dashboard fault; /,
+      );
+      return true;
+    },
+  );
+});
+
 test('the upgrade preview wait fails R9.21 for a finished preview with all items No change needed', async (t) => {
   if (skipped) return t.skip(skipped);
   const d = await dialogWithPreview(
@@ -302,4 +333,17 @@ test('confirmedRun fails the rule naming the cause code when applying fails', as
     match(error.message, /^R9\.21: expected runner add to apply; observed [\s\S]*registration_denied/);
     return true;
   });
+});
+
+test('confirmedRun does not take read-back wording in hidden text for the read-back', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const d = await dialogWithProgress('<p>Applying…</p><p style="display:none">Read back: confirmed</p>', 50);
+  const started = Date.now();
+  await rejects(confirmedRun(thePage(), d, 'R9.21', 'runner add', { confirmMs: 2000, progressMs: 800 }), (error: Error) => {
+    match(error.message, /^R9\.21: expected runner add to reach the read-back step; observed [\s\S]*Applying…/);
+    ok(!/Read back/.test(error.message), error.message);
+    return true;
+  });
+  const took = Date.now() - started;
+  ok(took < 5000, `bounded: ${took} ms`);
 });
