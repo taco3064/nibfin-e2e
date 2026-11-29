@@ -9,7 +9,8 @@ import { select } from '../src/select.ts';
 import type { GitHub } from '../src/host/github.ts';
 import type { PeerHandle } from '../src/host/peer.ts';
 import type { ProvisioningStep, RunContext, RunTarget } from '../src/types.ts';
-import { collaboratorScenarios, retiring } from '../scenarios/collaborator/index.ts';
+import { collaboratorScenarios, retiring, sharedHostProblems } from '../scenarios/collaborator/index.ts';
+import type { Registered } from '../scenarios/collaborator/phases.ts';
 import { until } from '../scenarios/collaborator/observe.ts';
 import { mainDigest } from '../scenarios/lib/image.ts';
 import { classify, ownerChanges, publicRegistration, retire } from '../scenarios/collaborator/phases.ts';
@@ -837,6 +838,132 @@ test('R5.60 without any GitHub change says so and keeps runner add output on exi
 test('a normal registration has no collision or take-over at R5.60', async () => {
   const { reason } = await registerReason('a');
   equal(/took over|has the name of the Owner|no new registration/.test(reason), false, reason);
+});
+
+// R5.75 on a shared host: the Owner is user 333159609, the collaborator user 127829492 (#876's accounts).
+const OWNER_ID = 333159609;
+const PEER_ID = 127829492;
+const PEER_LABEL = `nibfin-${PEER_ID}`;
+const OWNER_LABELS = ['self-hosted', 'Linux', 'X64', 'nibfin', `nibfin-${OWNER_ID}`];
+const hostName = (user: number, n: number) => `ip-10-0-128-241-ca1872b2-u${user}-claude-${n}`;
+const added = { code: 0, stdout: 'registered claude-1', stderr: '' };
+
+/** A `Registered` with only what `sharedHostProblems` reads, classified like the scenario does. */
+function shared(before: ReturnType<typeof r>[], after: ReturnType<typeof r>[], command = added): Registered {
+  return {
+    before,
+    after,
+    ...classify(before, after, PEER_LABEL),
+    command,
+    localSlots: ['claude-1'],
+  } as unknown as Registered;
+}
+
+test('R5.75 passes when each account\'s names carry its User ID and no Owner registration changed', () => {
+  const before = [r(115, hostName(OWNER_ID, 1), ...OWNER_LABELS), r(116, hostName(OWNER_ID, 2), ...OWNER_LABELS)];
+  const mine = r(200, hostName(PEER_ID, 1), 'self-hosted', 'Linux', 'X64', PEER_LABEL);
+  deepEqual(sharedHostProblems(shared(before, [...before, mine]), OWNER_ID, PEER_ID), []);
+  // The Owner's labels read back in another order are not a relabel.
+  const reordered = { ...(before[0] as ReturnType<typeof r>), labels: [...(before[0] as ReturnType<typeof r>).labels].reverse() };
+  deepEqual(sharedHostProblems(shared(before, [reordered, before[1] as ReturnType<typeof r>, mine]), OWNER_ID, PEER_ID), []);
+});
+
+test('R5.75 names each Owner and collaborator registration whose name has no User ID', () => {
+  const before = [r(1, 'myhost-1a2b3c4d-claude-1', ...OWNER_LABELS), r(2, 'myhost-1a2b3c4d-claude-2', ...OWNER_LABELS)];
+  const mine = r(3, 'peerhost-9f9f9f9f-claude-1', PEER_LABEL);
+  const problems = sharedHostProblems(shared(before, [...before, mine]), OWNER_ID, PEER_ID);
+  equal(problems.length, 3, problems.join('\n'));
+  match(
+    problems[0] ?? '',
+    /^R5\.75: the Owner registration myhost-1a2b3c4d-claude-1 \(id 1, labels self-hosted,Linux,X64,nibfin,nibfin-333159609\) read before the collaborator's runner add does not carry the Owner's User ID 333159609 in its name \(expected …-<hostid>-u333159609-<slot>\)$/,
+  );
+  match(problems[1] ?? '', /^R5\.75: the Owner registration myhost-1a2b3c4d-claude-2 \(id 2,/);
+  match(
+    problems[2] ?? '',
+    /^R5\.75: the collaborator's registration peerhost-9f9f9f9f-claude-1 \(id 3, labels nibfin-127829492\) does not carry the collaborator's User ID 127829492 in its name$/,
+  );
+  // A name with the other account's User ID is not the account's own.
+  const swapped = r(4, hostName(OWNER_ID, 1), PEER_LABEL);
+  match(
+    sharedHostProblems(shared([], [swapped]), OWNER_ID, PEER_ID).join('; '),
+    /the collaborator's registration ip-10-0-128-241-ca1872b2-u333159609-claude-1 \(id 4.*does not carry the collaborator's User ID 127829492/,
+  );
+});
+
+test('R5.75 fails a take-over of the Owner registration, naming both label lists and runner add\'s output', () => {
+  // #876: the Owner's id 115 is relabelled with the collaborator's label by the collaborator's runner add.
+  // Here the collaborator is user 333159609 and the Owner user 127829492, as in #876.
+  const name = 'ip-10-0-128-241-ca1872b2-claude-1';
+  const before = [r(115, name, 'self-hosted', 'Linux', 'X64', 'nibfin', 'nibfin-127829492')];
+  const now = r(115, name, 'self-hosted', 'Linux', 'X64', 'nibfin-333159609');
+  const reg = {
+    ...shared([], []),
+    before,
+    after: [now],
+    ...classify(before, [now], 'nibfin-333159609'),
+    command: { code: 0, stdout: 'Runner claude-1 registered', stderr: '' },
+  } as Registered;
+  const problems = sharedHostProblems(reg, 127829492, 333159609);
+  const text = problems.join('\n');
+  match(
+    text,
+    /R5\.75: the collaborator's runner add took over the Owner registration ip-10-0-128-241-ca1872b2-claude-1 \(id 115\): status online -> online, labels self-hosted,Linux,X64,nibfin,nibfin-127829492 -> self-hosted,Linux,X64,nibfin-333159609 \(local slots: claude-1; runner add exit 0; stdout: Runner claude-1 registered; stderr: \(empty\)\)/,
+  );
+  equal(/not shown/.test(text), false, text);
+});
+
+test('R5.75 fails a new registration with an Owner name, and a relabel that drops the Owner\'s label', () => {
+  const owner = r(1, hostName(OWNER_ID, 1), ...OWNER_LABELS);
+  const clash = r(3, hostName(OWNER_ID, 1), PEER_LABEL);
+  const collided = sharedHostProblems(shared([owner], [clash]), OWNER_ID, PEER_ID).join('\n');
+  match(
+    collided,
+    /R5\.75: new registration ip-10-0-128-241-ca1872b2-u333159609-claude-1 \(id 3, labels nibfin-127829492\) has the name of the Owner registration id 1 \(labels self-hosted,Linux,X64,nibfin,nibfin-333159609\), which is no longer listed \(local slots: claude-1; runner add exit 0;/,
+  );
+  // The collision text already names the shared name, so it is not reported twice.
+  equal(/has the name of an Owner registration/.test(collided), false, collided);
+
+  const relabelled = r(1, hostName(OWNER_ID, 1), 'self-hosted', 'Linux', 'X64', `nibfin-${OWNER_ID}`);
+  const mine = r(2, hostName(PEER_ID, 1), PEER_LABEL);
+  match(
+    sharedHostProblems(shared([owner], [relabelled, mine]), OWNER_ID, PEER_ID).join('\n'),
+    /R5\.75: the Owner registration ip-10-0-128-241-ca1872b2-u333159609-claude-1 \(id 1\) was renamed or relabelled by the collaborator's runner add: name ip-10-0-128-241-ca1872b2-u333159609-claude-1 -> ip-10-0-128-241-ca1872b2-u333159609-claude-1, labels self-hosted,Linux,X64,nibfin,nibfin-333159609 -> self-hosted,Linux,X64,nibfin-333159609 \(local slots: claude-1;/,
+  );
+  const renamed = r(1, 'other-name-claude-1', ...OWNER_LABELS);
+  match(
+    sharedHostProblems(shared([owner], [renamed, mine]), OWNER_ID, PEER_ID).join('\n'),
+    /renamed or relabelled by the collaborator's runner add: name ip-10-0-128-241-ca1872b2-u333159609-claude-1 -> other-name-claude-1/,
+  );
+});
+
+test('R5.75 does not call a refused runner add a take-over, but the shared host is not shown', () => {
+  const before = [r(1, hostName(OWNER_ID, 1), ...OWNER_LABELS)];
+  const refused = { code: 1, stdout: '', stderr: 'A runner exists with the same name ip-10-0-128-241-ca1872b2-claude-1' };
+  const problems = sharedHostProblems(shared(before, [...before], refused), OWNER_ID, PEER_ID);
+  deepEqual(problems, [
+    "R5.75: not shown: the collaborator's runner add registered no Runner with nibfin-127829492 on the Owner's host and left the Owner's registrations unchanged (no take-over); runner add exit 1; stdout: (empty); stderr: A runner exists with the same name ip-10-0-128-241-ca1872b2-claude-1",
+  ]);
+});
+
+test("R5.75 names the GET /user error when the Owner's User ID cannot be read and still judges the rest", () => {
+  const before = [r(1, hostName(OWNER_ID, 1), ...OWNER_LABELS)];
+  const mine = r(2, 'peerhost-9f9f9f9f-claude-1', PEER_LABEL);
+  const problems = sharedHostProblems(shared(before, [...before, mine]), { error: 'HTTP 401 Bad credentials' }, PEER_ID);
+  equal(problems[0], "R5.75: the Owner's User ID could not be read (GET /user): HTTP 401 Bad credentials");
+  match(problems[1] ?? '', /the collaborator's registration peerhost-9f9f9f9f-claude-1 .* does not carry the collaborator's User ID/);
+  equal(problems.length, 2, problems.join('\n'));
+});
+
+test('collaborator-register fails a take-over under both R5.60 and R5.75', async () => {
+  const { status, reason } = await registerReason('c');
+  equal(status, 'failed');
+  match(reason, /R5\.60: the collaborator's runner add took over the Owner registration host-1-claude-1 \(id 1\)/);
+  match(
+    reason,
+    /R5\.75: the collaborator's runner add took over the Owner registration host-1-claude-1 \(id 1\): status online -> online, labels nibfin,nibfin-7 -> nibfin-42 \(local slots: claude-1; runner add exit 0;/,
+  );
+  // The fake's names predate the User ID, so the Owner name check fails with the Owner's id 7 from GET /user.
+  match(reason, /R5\.75: the Owner registration host-1-claude-1 \(id 1, labels nibfin,nibfin-7\) .* does not carry the Owner's User ID 7/);
 });
 
 test("clean-up deletes the collaborator's own registration and leaves a taken-over Owner registration in place, then the Owner's CLI restores the slot", async () => {
