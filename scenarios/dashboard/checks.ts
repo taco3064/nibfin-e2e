@@ -1483,46 +1483,172 @@ function numberedNames(issues: ShownIssue[]): string {
   return `${items.join(', ')}${more}`;
 }
 
-/** The first primitive value in a JSON document under a key matching `key`. */
-export function statusValue(json: unknown, key: RegExp): string | number | boolean | undefined {
-  let found: string | number | boolean | undefined;
-  walk(json, (k, v) => {
-    if (found !== undefined || !key.test(k.replace(/\[\]$/, ''))) return;
-    if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') found = v;
-    else if (v && typeof v === 'object' && !Array.isArray(v)) {
-      const o = v as Record<string, unknown>;
-      const inner = o.ok ?? o.state ?? o.status ?? o.healthy;
-      if (typeof inner === 'string' || typeof inner === 'boolean') found = inner;
-    }
-  });
-  return found;
+/** The repo view's three health lights (Proposal R9.4). */
+export type LightKey = 'nibfinRun' | 'image' | 'workflows';
+
+/** The state a light should show: `neutral` is neither healthy nor a problem (for example a peer set). */
+export type LightState = 'good' | 'bad' | 'neutral';
+
+/**
+ * What `status --json` says a light should show: the fields read (each as `path=value`) and the
+ * state derived from them; or the schema paths the light needs that the schema does not define;
+ * or why the document's fields give no state.
+ */
+export type LightExpectation =
+  | { fields: string[]; state: LightState }
+  | { missing: string[] }
+  | { fields: string[]; unreadable: string };
+
+/**
+ * Each light's name in failures, the `status --json` schema fields it is derived from, and the
+ * wording that reads as good or bad in its text. The wording follows the Dashboard's current
+ * labels: Nibfin runs "A Nibfin run succeeded after the last change", "No successful Nibfin run
+ * since the last change", "Does not use Nibfin"; Image "Latest image", "Not the latest image",
+ * "Latest image unknown", "No valid image pin", "Peer set: no image pin"; Workflows "Execution
+ * set nibfin-job.yml found", "Peer set nibfin-issue.yml found", "No Nibfin workflows"; and
+ * "Could not be read" on any of them.
+ */
+export const LIGHTS: Record<LightKey, { label: string; fields: [string, string][]; good: RegExp; bad: RegExp }> = {
+  nibfinRun: {
+    label: 'Nibfin run',
+    fields: [
+      ['nibfinRun', 'usesNibfin'],
+      ['nibfinRun', 'succeeded'],
+      ['nibfinRun', 'error'],
+    ],
+    good: /\bsucceeded\b/i,
+    bad: /\b(no successful|could not|fail(ed|ing|ure)?|error)\b/i,
+  },
+  image: {
+    label: 'Image',
+    fields: [
+      ['image', 'set'],
+      ['image', 'ref'],
+      ['image', 'latest'],
+      ['image', 'error'],
+    ],
+    good: /\blatest image\b(?!\s+unknown)/i,
+    bad: /\b(not the latest|no valid|could not|fail(ed|ing|ure)?|error)\b/i,
+  },
+  workflows: {
+    label: 'Workflows',
+    fields: [
+      ['image', 'set'],
+      ['image', 'error'],
+    ],
+    good: /\b(execution|peer) set\b|\bfound\b/i,
+    bad: /\b(could not|not found|fail(ed|ing|ure)?|error)\b/i,
+  },
+};
+
+/**
+ * Text a light shows while its data is still loading: the Dashboard's "Reading the Nibfin run…",
+ * "Reading the image pin…", "Reading the workflows…" and "Comparing with the latest image…".
+ * No final label matches it ("Could not be read" does not).
+ */
+export const LIGHT_LOADING = /\b(reading|comparing|loading)\b/i;
+
+/** An `op.Error`-shaped value as text: `code: message`, the string itself, or its JSON. */
+function errorText(error: unknown): string {
+  if (typeof error === 'string') return error;
+  const e = error as { message?: unknown; code?: unknown };
+  return [e.code, e.message].filter((x) => typeof x === 'string' && x).join(': ') || JSON.stringify(error);
 }
 
-const GOOD =
-  /^(ok|true|yes|running|healthy|success|succeeded|passed|active|up[ _-]?to[ _-]?date|current|latest|green|good)$/i;
-const BAD =
-  /^(false|no|fail(ed|ure)?|error|missing|stale|outdated|inactive|broken|never|red|bad|none|not[ _-].*|upgrade[ _-]available)$/i;
-
-/** `good`, `bad` or undefined for a status value. */
-export function stateOf(v: string | number | boolean | undefined): 'good' | 'bad' | undefined {
-  if (typeof v === 'boolean') return v ? 'good' : 'bad';
-  if (typeof v !== 'string') return undefined;
-  return GOOD.test(v.trim()) ? 'good' : BAD.test(v.trim()) ? 'bad' : undefined;
+/** A field read for a failure message: `/a/b="text"`, `/a/b=true`, `/a/b=null` or `/a/b=absent`. */
+function fieldRead(path: string[], value: unknown): string {
+  return `/${path.join('/')}=${value === undefined ? 'absent' : JSON.stringify(value)}`;
 }
 
-const LIGHT_GOOD =
-  /\b(ok|running|healthy|success|succeeded|pass(ed|ing)?|active|up to date|current|latest|good|working)\b/i;
-const LIGHT_BAD =
-  /\b(fail(ed|ing|ure)?|error|missing|not|stale|outdated|inactive|broken|never|warning|upgrade|unknown)\b/i;
+/** The top-level object `key` of a status document, or `{}`; the rest of the document is never walked. */
+function topObject(doc: unknown, key: string): Record<string, unknown> {
+  const v = (doc as Record<string, unknown> | null)?.[key];
+  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+}
 
-/** Problem when a light's text or label does not say the state the status reports (Proposal R9.4). */
-export function lightProblem(name: string, lightText: string, state: 'good' | 'bad' | undefined): string | undefined {
-  if (!state) return `${name}: status --json gives no readable state`;
-  const good = LIGHT_GOOD.test(lightText) && !LIGHT_BAD.test(lightText);
-  const bad = LIGHT_BAD.test(lightText);
-  if (state === 'good' && !good) return `${name}: status is good but the light says "${lightText.slice(0, 80)}"`;
-  if (state === 'bad' && !bad) return `${name}: status is not good but the light says "${lightText.slice(0, 80)}"`;
-  return undefined;
+/**
+ * Each R9.4 light's expected state, derived from the `status -R --json` fields that gh-nibfin's
+ * `schema/status.schema.json` defines (Proposal R5.47), never from guessed key names. Only the
+ * top-level `nibfinRun` and `image` objects are read, so `latestImage.ref` cannot stand in for
+ * the repository's pin. `hasField` says whether the schema defines a path; a light whose fields
+ * the schema lacks gives `missing` with those paths and nothing is guessed.
+ *
+ * - Nibfin run (whether a run succeeded after `nibfin-issue.yml` last changed): an error, or
+ *   Nibfin used without a success, is bad; used and succeeded is good; not used is neutral.
+ * - Image: an error is bad; a `none` or `peer` set is neutral; an execution set with no valid
+ *   pin, or a pin that is not the latest, is bad; an execution pin that is the latest is good;
+ *   anything else (the latest unknown) is neutral.
+ * - Workflows: an error is bad; an `execution` or `peer` set is good; any other set is neutral.
+ */
+export function expectedLights(
+  hasField: (path: string[]) => boolean,
+  doc: unknown,
+): Record<LightKey, LightExpectation> {
+  const run = topObject(doc, 'nibfinRun');
+  const img = topObject(doc, 'image');
+  const pin = statusImage(doc);
+  const reads = (key: LightKey) => LIGHTS[key].fields.map((p) => fieldRead(p, (p[0] === 'image' ? img : run)[p[1]]));
+  const missingOf = (key: LightKey) =>
+    LIGHTS[key].fields.filter((p) => !hasField(p)).map((p) => `/${p.join('/')}`);
+  const derive = (key: LightKey, state: () => LightState | string): LightExpectation => {
+    const missing = missingOf(key);
+    if (missing.length) return { missing };
+    const fields = reads(key);
+    const s = state();
+    return s === 'good' || s === 'bad' || s === 'neutral' ? { fields, state: s } : { fields, unreadable: s };
+  };
+  const runError = run.error !== undefined && run.error !== null;
+  return {
+    nibfinRun: derive('nibfinRun', () => {
+      if (runError) return 'bad';
+      if (run.usesNibfin === false) return 'neutral';
+      if (run.usesNibfin !== true) return 'status --json gives no boolean /nibfinRun/usesNibfin';
+      if (typeof run.succeeded !== 'boolean') return 'status --json gives no boolean /nibfinRun/succeeded';
+      return run.succeeded ? 'good' : 'bad';
+    }),
+    image: derive('image', () => {
+      if (pin.error) return 'bad';
+      if (pin.set === 'none' || pin.set === 'peer') return 'neutral';
+      if (pin.set === 'execution' && !pin.ref) return 'bad';
+      if (img.latest === false) return 'bad';
+      if (pin.set === 'execution' && img.latest === true) return 'good';
+      return 'neutral';
+    }),
+    workflows: derive('workflows', () => {
+      if (pin.error) return 'bad';
+      return pin.set === 'execution' || pin.set === 'peer' ? 'good' : 'neutral';
+    }),
+  };
+}
+
+/**
+ * The problem when a light's text does not say the state `status --json` gives (Proposal R9.4),
+ * or undefined when it agrees. `text` is the light's text read after its loading wait of
+ * `waitedMs`; `schemaPath` names the schema file read. Checked in this order: a light whose
+ * fields the schema lacks or whose fields give no state is not judged; text still loading is
+ * never judged good or bad; a good state needs good wording and no bad wording; a bad state
+ * needs bad wording; a neutral state must not read as good. Every failure names the fields read,
+ * the derived state and the light text shown.
+ */
+export function lightProblem(
+  key: LightKey,
+  text: string,
+  expected: LightExpectation,
+  o: { schemaPath: string; waitedMs: number },
+): string | undefined {
+  const { label, good: goodWording, bad: badWording } = LIGHTS[key];
+  if ('missing' in expected)
+    return `${label}: ${o.schemaPath} defines no ${expected.missing.join(', ')}; R9.4 cannot be judged for this light`;
+  const read = `read ${expected.fields.join(', ')}`;
+  const says = `the light says ${quote(text, 160)}`;
+  if ('unreadable' in expected) return `${label}: ${expected.unreadable}, not judged; ${read}; ${says}`;
+  const derived = `${read} → ${expected.state}`;
+  if (LIGHT_LOADING.test(text))
+    return `${label}: still loading after ${seconds(o.waitedMs)}, not judged; ${derived}; ${says}`;
+  const bad = badWording.test(text);
+  const good = goodWording.test(text) && !bad;
+  const agrees = expected.state === 'good' ? good : expected.state === 'bad' ? bad : !good;
+  return agrees ? undefined : `${label}: ${derived}; ${says}`;
 }
 
 /** How a view header marks its updates (Proposal R9.8). */
@@ -2114,13 +2240,7 @@ export function statusImage(status: unknown): StatusImage {
   const out: StatusImage = {};
   if (typeof ref === 'string' && ref) out.ref = ref;
   if (typeof set === 'string' && set) out.set = set;
-  if (error !== undefined && error !== null) {
-    const e = error as { message?: unknown; code?: unknown };
-    out.error =
-      typeof error === 'string'
-        ? error
-        : [e.code, e.message].filter((x) => typeof x === 'string' && x).join(': ') || JSON.stringify(error);
-  }
+  if (error !== undefined && error !== null) out.error = errorText(error);
   return out;
 }
 

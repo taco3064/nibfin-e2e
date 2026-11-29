@@ -13,7 +13,7 @@ import type { HostRun } from '../../src/host/hoststate.ts';
 import { Check, precondition, redact, tail } from '../../scenarios/lib/check.ts';
 import { isNibfinRunFor, leafCommands, parseHelp, parseRemaining } from '../../scenarios/lib/gh.ts';
 import { judgeInitImage, mainDigest, readMain, requireCurrentImage } from '../../scenarios/lib/image.ts';
-import { schemaValidator } from '../../scenarios/lib/schema.ts';
+import { schemaHasField, schemaValidator } from '../../scenarios/lib/schema.ts';
 import { waitFor } from '../../scenarios/lib/wait.ts';
 import { deferredRunning } from '../../src/host/exec.ts';
 import {
@@ -411,6 +411,26 @@ test('the schema validator is strict: an unknown keyword fails to compile, a mis
   equal(v({ a: 1 }).length > 0, true);
   match(v({}).join(' '), /must have required property 'a'/);
   throws(() => schemaValidator({ type: 'object', fancyKeyword: true }), /unknown keyword/);
+});
+
+test('schemaHasField follows local $defs references and each oneOf branch', () => {
+  const schema = {
+    oneOf: [{ $ref: '#/$defs/A' }, { $ref: '#/$defs/B' }],
+    $defs: {
+      A: { type: 'object', properties: { repos: { type: 'array' } } },
+      B: { type: 'object', properties: { image: { $ref: '#/$defs/Img' }, ext: { $ref: 'other.json#/x' } } },
+      Img: { type: 'object', properties: { ref: { type: 'string' }, latest: { type: 'boolean' } } },
+    },
+  };
+  equal(schemaHasField(schema, ['repos']), true);
+  equal(schemaHasField(schema, ['image']), true);
+  equal(schemaHasField(schema, ['image', 'latest']), true);
+  equal(schemaHasField(schema, ['image', 'set']), false);
+  equal(schemaHasField(schema, ['workflows']), false);
+  equal(schemaHasField(schema, ['ext']), true);
+  equal(schemaHasField(schema, ['ext', 'x']), false);
+  equal(schemaHasField({ properties: { a: { properties: { b: {} } } } }, ['a', 'b']), true);
+  equal(schemaHasField(null, ['a']), false);
 });
 
 test('host state parsing: unit files and .wslconfig', () => {

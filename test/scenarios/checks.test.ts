@@ -1,5 +1,6 @@
 import { deepEqual, equal, ok, throws } from 'node:assert/strict';
 import { test } from 'node:test';
+import { schemaHasField } from '../../scenarios/lib/schema.ts';
 import {
   ALREADY_LOGGED_IN,
   CONFIRM,
@@ -19,9 +20,9 @@ import {
   localeProblems,
   parseJobStarts,
   parseSessionUrl,
+  expectedLights,
+  LIGHT_LOADING,
   lightProblem,
-  stateOf,
-  statusValue,
   afterManualRefresh,
   issueNotListed,
   manualPauseMissed,
@@ -389,17 +390,167 @@ test('the R9.20 target F needs scope+pause without shaped and the open, undelive
   ]);
 });
 
-test('health lights agree with the state status --json reports', () => {
-  const status = { repos: [{ repo: 'o/x', nibfinRun: { ok: true }, imageState: 'outdated', workflows: 'current' }] };
-  equal(statusValue(status, /^nibfinRun$/), true);
-  equal(stateOf(statusValue(status, /^imageState$/)), 'bad');
-  equal(stateOf(statusValue(status, /^workflows$/)), 'good');
-  equal(statusValue(status, /^missing$/), undefined);
-  equal(lightProblem('Nibfin run', 'Nibfin run: running', 'good'), undefined);
-  equal(lightProblem('image', 'Image: upgrade available', 'bad'), undefined);
-  ok(lightProblem('image', 'Image: up to date', 'bad'));
-  ok(lightProblem('Workflows', 'Workflows: not installed', 'good'));
-  ok(lightProblem('Workflows', 'Workflows', undefined)?.includes('no readable state'));
+// A minimal status schema with gh-nibfin's structure: a oneOf of views, the repo view's
+// `image` and `nibfinRun` reached through local $defs references.
+const STATUS_SCHEMA = {
+  $schema: 'https://json-schema.org/draft/2020-12/schema',
+  oneOf: [{ $ref: '#/$defs/status.PersonView' }, { $ref: '#/$defs/status.RepoView' }],
+  $defs: {
+    'op.Error': { type: 'object', properties: { code: { type: 'string' }, message: { type: 'string' } } },
+    'status.PersonView': { type: 'object', properties: { repos: { type: 'array' } } },
+    'status.RepoView': {
+      type: 'object',
+      properties: {
+        image: { $ref: '#/$defs/status.RepoImage' },
+        latestImage: { type: 'object', properties: { ref: { type: ['string', 'null'] } } },
+        nibfinRun: { $ref: '#/$defs/status.NibfinRun' },
+      },
+    },
+    'status.RepoImage': {
+      type: 'object',
+      properties: {
+        set: { type: 'string' },
+        ref: { type: ['string', 'null'] },
+        latest: { type: ['boolean', 'null'] },
+        error: { $ref: '#/$defs/op.Error' },
+      },
+    },
+    'status.NibfinRun': {
+      type: 'object',
+      properties: {
+        usesNibfin: { type: 'boolean' },
+        succeeded: { type: 'boolean' },
+        error: { $ref: '#/$defs/op.Error' },
+      },
+    },
+  },
+};
+const REF = 'ghcr.io/taco3064/nibfin@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+const RUN_OK = { usesNibfin: true, succeeded: true };
+const lightsOf = (doc: unknown, schema: unknown = STATUS_SCHEMA) =>
+  expectedLights((path) => schemaHasField(schema, path), doc);
+const stateOfLight = (e: { state?: string } | object) => ('state' in e ? e.state : undefined);
+const OPTS = { schemaPath: '/w/gh-nibfin/schema/status.schema.json', waitedMs: 10_000 };
+
+test('the image light is derived from /image: a latest pin is good, an old, missing or unreadable pin is bad', () => {
+  const latest = lightsOf({ image: { set: 'execution', ref: REF, latest: true }, nibfinRun: RUN_OK });
+  equal(stateOfLight(latest.image), 'good');
+  deepEqual(latest.image, {
+    fields: ['/image/set="execution"', `/image/ref="${REF}"`, '/image/latest=true', '/image/error=absent'],
+    state: 'good',
+  });
+  equal(stateOfLight(lightsOf({ image: { set: 'execution', ref: REF, latest: false } }).image), 'bad');
+  equal(stateOfLight(lightsOf({ image: { set: 'execution', ref: null, latest: null } }).image), 'bad');
+  equal(stateOfLight(lightsOf({ image: { set: 'execution', ref: REF, latest: null } }).image), 'neutral');
+  equal(stateOfLight(lightsOf({ image: { set: 'peer', ref: null, latest: null } }).image), 'neutral');
+  // latestImage.ref never stands in for the repository's pin.
+  equal(stateOfLight(lightsOf({ latestImage: { ref: REF }, image: { set: 'execution', ref: null } }).image), 'bad');
+  const err = lightsOf({
+    image: { ref: null, latest: null, error: { code: 'workflow_unreadable', message: 'HTTP 404' } },
+  }).image;
+  equal(stateOfLight(err), 'bad');
+  ok(JSON.stringify(err).includes('workflow_unreadable'));
+  const p = lightProblem('image', 'Image Latest image', err, OPTS);
+  ok(p?.includes('/image/error={"code":"workflow_unreadable","message":"HTTP 404"}'), p);
+  ok(p?.includes('→ bad') && p.includes('"Image Latest image"'), p);
+});
+
+test('the Workflows light is derived from /image/set and /image/error', () => {
+  equal(stateOfLight(lightsOf({ image: { set: 'execution', ref: REF, latest: true } }).workflows), 'good');
+  equal(stateOfLight(lightsOf({ image: { set: 'peer', ref: null, latest: null } }).workflows), 'good');
+  equal(stateOfLight(lightsOf({ image: { set: 'none', ref: null, latest: null } }).workflows), 'neutral');
+  const bad = lightsOf({ image: { set: 'execution', ref: null, error: { code: 'workflow_unreadable', message: 'x' } } });
+  equal(stateOfLight(bad.workflows), 'bad');
+  equal(lightProblem('workflows', 'Workflows Could not be read', bad.workflows, OPTS), undefined);
+  const good = lightsOf({ image: { set: 'execution', ref: REF, latest: true } }).workflows;
+  equal(lightProblem('workflows', 'Workflows Execution set nibfin-job.yml found', good, OPTS), undefined);
+  equal(lightProblem('workflows', 'Workflows Peer set nibfin-issue.yml found', good, OPTS), undefined);
+  equal(
+    lightProblem('workflows', 'Workflows Unknown workflow set', good, OPTS),
+    'Workflows: read /image/set="execution", /image/error=absent → good; the light says "Workflows Unknown workflow set"',
+  );
+  const none = lightsOf({ image: { set: 'none', ref: null, latest: null } }).workflows;
+  equal(lightProblem('workflows', 'Workflows No Nibfin workflows', none, OPTS), undefined);
+});
+
+test('the Nibfin-run light is derived from /nibfinRun', () => {
+  const ok1 = lightsOf({ nibfinRun: RUN_OK }).nibfinRun;
+  const no = lightsOf({ nibfinRun: { usesNibfin: true, succeeded: false } }).nibfinRun;
+  const unused = lightsOf({ nibfinRun: { usesNibfin: false, succeeded: false } }).nibfinRun;
+  equal(stateOfLight(ok1), 'good');
+  equal(stateOfLight(no), 'bad');
+  equal(stateOfLight(unused), 'neutral');
+  equal(stateOfLight(lightsOf({ nibfinRun: { ...RUN_OK, error: { code: 'x', message: 'y' } } }).nibfinRun), 'bad');
+  equal(lightProblem('nibfinRun', 'Nibfin runs A Nibfin run succeeded after the last change', ok1, OPTS), undefined);
+  equal(lightProblem('nibfinRun', 'Nibfin runs No successful Nibfin run since the last change', no, OPTS), undefined);
+  ok(lightProblem('nibfinRun', 'Nibfin runs No successful Nibfin run since the last change', ok1, OPTS));
+  equal(lightProblem('nibfinRun', 'Nibfin runs Does not use Nibfin', unused, OPTS), undefined);
+  ok(lightProblem('nibfinRun', 'Nibfin runs A Nibfin run succeeded after the last change', unused, OPTS));
+  const unreadable = lightsOf({}).nibfinRun;
+  ok('unreadable' in unreadable);
+  ok(lightProblem('nibfinRun', 'Nibfin runs Could not be read', unreadable, OPTS)?.includes('not judged'));
+});
+
+test('the image light reads the Dashboard labels', () => {
+  const at = (image: unknown) => lightsOf({ image }).image;
+  const good = at({ set: 'execution', ref: REF, latest: true });
+  const old = at({ set: 'execution', ref: REF, latest: false });
+  const unknown = at({ set: 'execution', ref: REF, latest: null });
+  equal(lightProblem('image', 'Image Latest image sha256:0123456789ab', good, OPTS), undefined);
+  equal(lightProblem('image', 'Image Not the latest image sha256:0123456789ab', old, OPTS), undefined);
+  ok(lightProblem('image', 'Image Not the latest image', good, OPTS));
+  equal(lightProblem('image', 'Image Latest image unknown', unknown, OPTS), undefined);
+  ok(lightProblem('image', 'Image Latest image', old, OPTS));
+  equal(lightProblem('image', 'Image No valid image pin', at({ set: 'execution', ref: null }), OPTS), undefined);
+  equal(lightProblem('image', 'Image Peer set: no image pin', at({ set: 'peer', ref: null }), OPTS), undefined);
+});
+
+test('a light still loading is never judged good or bad, and the failure quotes its text', () => {
+  const images = [
+    { set: 'execution', ref: REF, latest: true },
+    { set: 'execution', ref: REF, latest: false },
+    { set: 'execution', ref: REF, latest: null },
+  ];
+  for (const image of images) {
+    const e = lightsOf({ image }).image;
+    const p = lightProblem('image', 'Image Comparing with the latest image… sha256:0123456789ab', e, OPTS);
+    ok(p?.startsWith('Image: still loading after 10 s, not judged; read /image/set="execution"'), p);
+    ok(p?.includes('"Image Comparing with the latest image… sha256:0123456789ab"'), p);
+  }
+  const w = lightsOf({ image: images[0] }).workflows;
+  ok(lightProblem('workflows', 'Workflows Reading the workflows…', w, OPTS)?.includes('still loading'));
+  const r = lightsOf({ nibfinRun: RUN_OK }).nibfinRun;
+  ok(lightProblem('nibfinRun', 'Nibfin runs Reading the Nibfin run…', r, OPTS)?.includes('still loading'));
+  ok(lightProblem('image', 'Image Reading the image pin…', lightsOf({ image: images[0] }).image, OPTS));
+  for (const label of [
+    'A Nibfin run succeeded after the last change',
+    'No successful Nibfin run since the last change',
+    'Does not use Nibfin',
+    'Could not be read',
+    'Latest image',
+    'Not the latest image',
+    'Latest image unknown',
+    'No valid image pin',
+    'Peer set: no image pin',
+    'Image could not be read',
+    'Execution set nibfin-job.yml found',
+    'Peer set nibfin-issue.yml found',
+    'No Nibfin workflows',
+    'Unknown workflow set',
+  ])
+    equal(LIGHT_LOADING.test(label), false, label);
+});
+
+test('a light whose fields the schema lacks names the missing schema path and is not judged', () => {
+  const schema = structuredClone(STATUS_SCHEMA) as typeof STATUS_SCHEMA;
+  delete (schema.$defs['status.RepoImage'].properties as Record<string, unknown>).latest;
+  const e = lightsOf({ image: { set: 'execution', ref: REF, latest: true } }, schema);
+  deepEqual(e.image, { missing: ['/image/latest'] });
+  equal(stateOfLight(e.workflows), 'good');
+  equal(
+    lightProblem('image', 'Image Latest image', e.image, OPTS),
+    'Image: /w/gh-nibfin/schema/status.schema.json defines no /image/latest; R9.4 cannot be judged for this light',
+  );
 });
 
 test('the session comes from the exchange response body or header', () => {
