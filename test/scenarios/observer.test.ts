@@ -1,6 +1,6 @@
 // The shared observer of the issue-fixture kit: one snapshot per interval for every waiter,
 // cached detail reads, merged run listings, failed reads and the API-usage log.
-import { deepEqual, equal, match, rejects } from 'node:assert/strict';
+import { deepEqual, equal, match, ok, rejects } from 'node:assert/strict';
 import { test } from 'node:test';
 import { Observer } from '../../scenarios/lib/observer.ts';
 import { clock, routes } from './fake.ts';
@@ -128,7 +128,8 @@ test('a failed read during a wait is logged and the wait goes on; the deadline n
   const started = c.now();
   equal(await obs.until('anything', () => true, 10 * 60_000, undefined, NO_ISSUE), true);
   equal(c.now() - started >= 2 * 30_000, true, 'each retry of the read waits one interval (30 s by default)');
-  equal(logs.filter((l) => /a read while waiting for anything failed: .*502/.test(l)).length, 2);
+  equal(logs.filter((l) => /^observer: snapshot read failed: .*502/.test(l)).length, 2);
+  equal(logs.filter((l) => /a read while waiting for/.test(l)).length, 0, 'a failed refresh is logged once, by the refresh');
   const broken = routes({ ...empty, 'GET /repos/o/exec/issues': { status: 502, data: { message: 'Bad Gateway' } } });
   const obs2 = new Observer(broken.github, ['o/exec'], { since: c.now(), now: c.now, sleep: c.sleep });
   await rejects(
@@ -156,4 +157,101 @@ test('each full read logs the GitHub API usage: used, remaining, limit and the r
     lines[1] ?? '',
     new RegExp(`^observer: snapshot 2, 0 runs; GitHub API: 120 used, 4880 remaining of 5000 this hour, resets at ${iso(1_800_000)}$`),
   );
+});
+
+const MIN = 60_000;
+
+test('a wait whose refreshes keep failing ends once snapshots stopped, naming the last snapshot and the last failure', async () => {
+  let broken = false;
+  const logs: string[] = [];
+  const f = routes({
+    ...empty,
+    'GET /repos/o/exec/issues': () => (broken ? { status: 502, data: { message: 'Bad Gateway' } } : { data: [] }),
+  });
+  const c = clock(T0);
+  const obs = new Observer(f.github, ['o/exec'], {
+    since: T0,
+    now: c.now,
+    sleep: c.sleep,
+    log: (m) => logs.push(m),
+    stallMs: 20 * MIN,
+  });
+  await obs.next();
+  broken = true;
+  for (const quiet of [false, true]) {
+    const started = c.now();
+    const err = await obs
+      .until('A to close', () => undefined, 150 * MIN, () => 'o/exec#1 open', { ...NO_ISSUE, quiet })
+      .catch((e: unknown) => e);
+    ok(err instanceof Error);
+    match(
+      err.message,
+      new RegExp(
+        `^snapshots stopped while waiting for A to close: no snapshot read for \\d+ min \\(last snapshot 1 at ${iso(0).replace(/\./g, '\\.')}\\); last failed read at 20\\d\\d-.*Z: GitHub GET /repos/o/exec/issues.* returned 502: Bad Gateway; check GitHub's status and the runner's network; observed: o/exec#1 open; last read error: .*502`,
+      ),
+    );
+    const took = (c.now() - started) / MIN;
+    equal(took <= 21, true, `quiet=${quiet} ended after ${took} min, not at its deadline`);
+  }
+  ok(logs.some((l) => /^observer: snapshot read failed: GitHub GET \/repos\/o\/exec\/issues.* returned 502/.test(l)));
+});
+
+test('a wait that never read a snapshot says so when snapshots stopped', async () => {
+  const f = routes({ ...empty, 'GET /repos/o/exec/issues': { status: 502, data: { message: 'Bad Gateway' } } });
+  const c = clock(T0);
+  const obs = new Observer(f.github, ['o/exec'], { since: T0, now: c.now, sleep: c.sleep, stallMs: 20 * MIN });
+  await rejects(
+    obs.until('B', () => true, 150 * MIN, undefined, NO_ISSUE),
+    /^Error: snapshots stopped while waiting for B: no snapshot read for 20 min \(no snapshot read since the wait began\); last failed read at /,
+  );
+});
+
+test('a snapshot read aborted by the run signal ends the wait with the abort reason and is not logged as a failed read', async () => {
+  const run = new AbortController();
+  const reason = new Error('harness budget of 190 min ran out');
+  const logs: string[] = [];
+  const f = routes({
+    ...empty,
+    'GET /repos/o/exec/issues': () => {
+      run.abort(reason);
+      return { status: 502, data: { message: 'Bad Gateway' } };
+    },
+  });
+  const c = clock(T0);
+  const obs = new Observer(f.github, ['o/exec'], {
+    since: T0,
+    now: c.now,
+    sleep: c.sleep,
+    log: (m) => logs.push(m),
+    signal: run.signal,
+    stallMs: 0,
+  });
+  const err = await obs.until('C', () => true, 150 * MIN, undefined, NO_ISSUE).catch((e: unknown) => e);
+  equal(err, reason);
+  deepEqual(logs.filter((l) => /failed/.test(l)), []);
+});
+
+test('a failed refresh shared by two waits is logged once', async () => {
+  let fail = 1;
+  const logs: string[] = [];
+  const f = routes({
+    ...empty,
+    'GET /repos/o/exec/issues': () => (fail-- > 0 ? { status: 502, data: { message: 'Bad Gateway' } } : { data: [] }),
+  });
+  const c = clock(T0);
+  const obs = new Observer(f.github, ['o/exec'], { since: T0, now: c.now, sleep: c.sleep, log: (m) => logs.push(m) });
+  await Promise.all([
+    obs.until('D', () => true, 10 * MIN, undefined, NO_ISSUE),
+    obs.until('E', () => true, 10 * MIN, undefined, NO_ISSUE),
+  ]);
+  equal(logs.filter((l) => /failed/.test(l)).length, 1);
+});
+
+test('a failed rate-limit read is logged with its cause and the snapshot is still used', async () => {
+  const logs: string[] = [];
+  const f = routes({ ...empty, 'GET /rate_limit': { status: 500, data: { message: 'boom' } } });
+  const c = clock(T0);
+  const obs = new Observer(f.github, ['o/exec'], { since: T0, now: c.now, sleep: c.sleep, log: (m) => logs.push(m) });
+  equal((await obs.next()).gen, 1);
+  deepEqual(logs, ['observer: snapshot 1: reading the GitHub API rate limit failed: GitHub GET /rate_limit returned 500: boom']);
 });

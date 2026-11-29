@@ -276,8 +276,8 @@ test("a wait is not judged on a snapshot taken before it began, such as one stil
 test('failed reads do not count as calm: the stall limit counts from the last failed refresh', async () => {
   const c = clock();
   const started = c.now();
-  // Reads fail from the 1st to the 30th minute.
-  const failing = () => c.now() - started >= MIN && c.now() - started < 30 * MIN;
+  // Reads fail from the 1st to the 15th minute: shorter than the stall limit, so snapshots never count as stopped.
+  const failing = () => c.now() - started >= MIN && c.now() - started < 15 * MIN;
   const f = routes({
     ...base,
     'GET /repos/o/exec/actions/runs': { workflow_runs: [] },
@@ -289,7 +289,7 @@ test('failed reads do not count as calm: the stall limit counts from the last fa
     /^Error: no sandbox activity for 20 min while waiting for A to close/,
   );
   const took = (c.now() - started) / MIN;
-  equal(took >= 49 && took <= 51, true, `failed after ${took} min`);
+  equal(took >= 34 && took <= 36, true, `failed after ${took} min`);
 });
 
 // Issue #569: the stall check fails only on a recent snapshot judged by gonePast.
