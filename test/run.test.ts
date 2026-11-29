@@ -57,6 +57,24 @@ test('a malformed outcome is failed', async () => {
   equal((await runAll([bad])).scenarios[0]?.status, 'failed');
 });
 
+test('a scenario result keeps a string causedBy and drops any other; a step result never has one', async () => {
+  const cause = { status: 'failed', reason: 'precondition not reached: x', causedBy: 'p' } as Outcome;
+  const r = await runAll(
+    [
+      scenario('p', ['R1.1'], ['linux'], { status: 'failed', reason: 'own' }),
+      scenario('c', ['R1.2'], ['linux'], cause, ['one']),
+      scenario('n', ['R1.3'], ['linux'], { ...cause, causedBy: 7 } as unknown as Outcome),
+    ],
+    [step('one', { ...passed, causedBy: 'p' } as Outcome)],
+  );
+  deepEqual(r.scenarios, [
+    { id: 'p', rules: ['R1.1'], status: 'failed', reason: 'own' },
+    { id: 'c', rules: ['R1.2'], status: 'failed', reason: 'precondition not reached: x', causedBy: 'p' },
+    { id: 'n', rules: ['R1.3'], status: 'failed', reason: 'precondition not reached: x' },
+  ]);
+  deepEqual(r.provisioning, [{ id: 'one', status: 'passed', reason: 'ok' }]);
+});
+
 test('required provisioning runs once, in registry order; failure and waiting propagate', async () => {
   const calls: string[] = [];
   const steps = [
