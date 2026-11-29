@@ -1,6 +1,6 @@
 import { deepEqual, equal, ok } from 'node:assert/strict';
 import { test } from 'node:test';
-import { DEFAULT_SCENARIO_LIMIT_MS, detectPlatform, run, scenarioGroups } from '../src/run.ts';
+import { CHECKPOINT_REASON, DEFAULT_SCENARIO_LIMIT_MS, detectPlatform, run, scenarioGroups } from '../src/run.ts';
 import { select } from '../src/select.ts';
 import type { MapEntry, Outcome, ProvisioningStep, RunContext, RunTarget, Scenario } from '../src/types.ts';
 import { fakeHostContext as host, passed, scenario, step } from './fixtures.ts';
@@ -849,4 +849,138 @@ test('without real AI the real-AI scenarios do not run; their rules are not in m
   });
   equal(rr.meta.realAi, true);
   deepEqual(rr.gate, { passed: true, reasons: [] });
+});
+
+test('an interrupt keeps what finished, lists the rest as not run, runs no teardown and settles without waiting for cut-off work', async () => {
+  const calls: string[] = [];
+  const interrupt = new AbortController();
+  let cut: AbortSignal | undefined;
+  const c = (id: string, run: Scenario['run']): Scenario => ({
+    id,
+    rules: ['R1.2'],
+    platforms: ['linux'],
+    requires: ['host'],
+    concurrent: true,
+    run,
+  });
+  const list: Scenario[] = [
+    scenario('p', ['R1.1'], ['linux'], passed, ['host']),
+    c('cx', async () => ({ status: 'failed', reason: 'boom' })),
+    // Interrupted while it runs, after its neighbour finished; it never settles. Its short own limit
+    // only ends the timer that would otherwise keep the test process alive.
+    {
+      ...c('cy', async (ctx) => {
+        cut = ctx.signal;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        interrupt.abort(new Error('interrupted by SIGTERM'));
+        return never();
+      }),
+      limitMs: 50,
+    },
+    { ...scenario('later', ['R1.3'], ['linux'], passed), run: async () => (calls.push('later'), passed) },
+    scenario('w', ['R1.4'], ['linux'], passed),
+  ];
+  const steps = [step('host', passed, calls, { teardown: async () => (calls.push('down:host'), passed) })];
+  const { selected } = select(entriesFor(list), list, { all: true });
+  const partials: string[] = [];
+  const logs: string[] = [];
+  const r = await run({
+    selection: { all: true },
+    selected,
+    steps,
+    target,
+    host,
+    log: (m) => logs.push(m),
+    now: () => new Date(0),
+    waiting: [{ id: 'R1.4', issues: ['u'] }],
+    interrupt: interrupt.signal,
+    onProgress: (p) => partials.push(p.scenarios.map((s) => s.id).join(',')),
+  });
+  deepEqual(r.provisioning, [{ id: 'host', status: 'passed', reason: 'ok' }]);
+  deepEqual(
+    r.scenarios.map((s) => [s.id, s.status]),
+    [
+      ['p', 'passed'],
+      ['cx', 'failed'],
+      ['w', 'waiting'],
+    ],
+  );
+  deepEqual(r.interrupted, {
+    reason: 'interrupted by SIGTERM',
+    notRun: { provisioning: [], scenarios: ['cy', 'later'], teardown: ['host'] },
+  });
+  deepEqual(r.teardown, []);
+  equal(cut?.aborted, true);
+  equal((cut?.reason as Error).message, 'interrupted by SIGTERM');
+  equal(r.gate?.passed, false);
+  equal(r.gate?.reasons[0], 'run interrupted: interrupted by SIGTERM; 2 scenarios not run');
+  ok(logs.includes('run interrupted: interrupted by SIGTERM'));
+  // Nothing after the interrupt is reported, and the work it cut off starts no later scenario or teardown.
+  const count = partials.length;
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  equal(partials.length, count);
+  deepEqual(calls, ['host']);
+});
+
+test('checkpoints grow as work finishes and list the rest as not run; the final result is not interrupted', async () => {
+  const list = [scenario('a', ['R1.1'], ['linux'], passed, ['host']), scenario('b', ['R1.2'], ['linux'], passed)];
+  const steps = [step('host', passed, undefined, { teardown: async () => passed })];
+  const { selected } = select(entriesFor(list), list, { all: false, rules: ['R1.1', 'R1.2'], sections: [] });
+  const partials: ReturnType<typeof JSON.parse>[] = [];
+  const r = await run({
+    selection: { all: false, rules: ['R1.1', 'R1.2'], sections: [] },
+    selected,
+    steps,
+    target,
+    host,
+    log: () => {},
+    onProgress: (p) => partials.push(JSON.parse(JSON.stringify(p))),
+  });
+  deepEqual(
+    partials.map((p) => [
+      p.provisioning.length,
+      p.scenarios.length,
+      p.teardown.length,
+      p.interrupted.reason,
+      p.interrupted.notRun,
+      p.gate,
+    ]),
+    [
+      [0, 0, 0, CHECKPOINT_REASON, { provisioning: ['host'], scenarios: ['a', 'b'], teardown: ['host'] }, undefined],
+      [1, 0, 0, CHECKPOINT_REASON, { provisioning: [], scenarios: ['a', 'b'], teardown: ['host'] }, undefined],
+      [1, 1, 0, CHECKPOINT_REASON, { provisioning: [], scenarios: ['b'], teardown: ['host'] }, undefined],
+      [1, 2, 0, CHECKPOINT_REASON, { provisioning: [], scenarios: [], teardown: ['host'] }, undefined],
+      [1, 2, 1, CHECKPOINT_REASON, { provisioning: [], scenarios: [], teardown: [] }, undefined],
+    ],
+  );
+  equal(r.interrupted, undefined);
+  equal('interrupted' in r, false);
+  deepEqual(
+    r.scenarios.map((s) => s.status),
+    ['passed', 'passed'],
+  );
+});
+
+test('an interrupt that came before the run starts nothing and lists everything as not run', async () => {
+  const calls: string[] = [];
+  const interrupt = new AbortController();
+  interrupt.abort(new Error('interrupted by SIGINT'));
+  const list = [{ ...scenario('a', ['R1.1'], ['linux'], passed, ['host']), run: async () => (calls.push('a'), passed) }];
+  const { selected } = select(entriesFor(list), list, { all: true });
+  const r = await run({
+    selection: { all: true },
+    selected,
+    steps: [step('host', passed, calls, { teardown: async () => (calls.push('down'), passed) })],
+    target,
+    host,
+    log: () => {},
+    interrupt: interrupt.signal,
+  });
+  deepEqual(r.interrupted, {
+    reason: 'interrupted by SIGINT',
+    notRun: { provisioning: ['host'], scenarios: ['a'], teardown: ['host'] },
+  });
+  deepEqual([r.provisioning, r.scenarios, r.teardown], [[], [], []]);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  deepEqual(calls, []);
 });
