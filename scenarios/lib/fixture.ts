@@ -128,8 +128,8 @@ function entries(files: FixtureFile[]): TreeEntry[] {
   );
 }
 
-/** Makes main's tree the baseline plus exactly `files`; returns the tree sha. */
-async function writeContent(kit: Kit, repo: string, files: FixtureFile[]): Promise<string> {
+/** Makes main's tree the baseline plus exactly `files`; returns main's tree and commit as read back. */
+async function writeContent(kit: Kit, repo: string, files: FixtureFile[]): Promise<{ tree: string; commit: string }> {
   const base = baselineOf(kit, repo);
   const head = await mainHead(kit.github, repo);
   if (!head) throw new Error(`${repo}: branch main does not exist`);
@@ -145,7 +145,21 @@ async function writeContent(kit: Kit, repo: string, files: FixtureFile[]): Promi
   const after = await mainHead(kit.github, repo);
   if (after?.tree !== tree)
     throw new Error(`${repo}: main's tree reads back ${String(after?.tree)}, expected the fixture tree ${tree}`);
-  return tree;
+  return { tree, commit: after.commit };
+}
+
+/**
+ * Only the content phase of prepareFixture: makes main the baseline plus exactly `files` and
+ * returns main's tree and commit as read back. It is for a scenario that already ran
+ * prepareFixture in the same run and keeps that state (closed Issues, idle Runners, cleared
+ * settings), and only changes the content between its own cases.
+ */
+export async function writeFixtureContent(
+  kit: Kit,
+  repo: string,
+  files: FixtureFile[],
+): Promise<{ tree: string; commit: string }> {
+  return writeContent(kit, repo, files);
 }
 
 /**
@@ -154,8 +168,9 @@ async function writeContent(kit: Kit, repo: string, files: FixtureFile[]): Promi
  * then a wait of up to DEADLINE.quiesce for every Runner the `nibfin` step added to be online and idle,
  * and every Runner's `.env` on the expected provider), clear settings (library variables and `e2e-` rulesets),
  * content (main = baseline + `files`), then the fixture ruleset. Every fixture runs it first.
+ * It returns main's tree and commit as read back after the content write.
  */
-export async function prepareFixture(kit: Kit, repo: string, state: FixtureState): Promise<{ tree: string }> {
+export async function prepareFixture(kit: Kit, repo: string, state: FixtureState): Promise<{ tree: string; commit: string }> {
   if (state.ruleset) {
     if (repo === kit.sandbox.peer)
       throw new Error(
@@ -177,7 +192,7 @@ export async function prepareFixture(kit: Kit, repo: string, state: FixtureState
   await setVariables(kit, repo, state.variables ?? {});
   await clearE2eRulesets(kit, repo);
   // 3. Content.
-  const tree = await writeContent(kit, repo, state.files);
+  const content = await writeContent(kit, repo, state.files);
   // 4. Fixture ruleset, only after the content read-back.
   if (state.ruleset) {
     await kit.github.rest('POST', `/repos/${repo}/rulesets`, state.ruleset.body);
@@ -185,7 +200,7 @@ export async function prepareFixture(kit: Kit, repo: string, state: FixtureState
     if (got.length !== 1)
       throw new Error(`${repo}: ruleset ${state.ruleset.name} reads back ${got.length} time(s), expected once`);
   }
-  return { tree };
+  return content;
 }
 
 /**

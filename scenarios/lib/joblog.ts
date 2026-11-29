@@ -15,6 +15,8 @@ export interface StageJob {
   status: string;
   /** The Job's conclusion once completed; null while it runs. */
   conclusion: string | null;
+  /** The commit the Job's run was created for (`head_sha`). */
+  headSha: string;
 }
 
 interface ApiJob {
@@ -23,6 +25,7 @@ interface ApiJob {
   runner_name: string | null;
   status: string;
   conclusion?: string | null;
+  head_sha: string;
 }
 
 /**
@@ -49,6 +52,7 @@ export async function stageJob(kit: Kit, runRepo: string, runId: string): Promis
     slot: runnerSlot(job.runner_name as string) as string,
     status: job.status,
     conclusion: job.conclusion ?? null,
+    headSha: job.head_sha,
   };
 }
 

@@ -131,8 +131,8 @@ test('the image line is the printed digest reference, not the echoed step script
 test('the stage Job is the one on a local Runner; its runner_name maps to a slot, and an unmatched set fails naming every Job', async () => {
   const h = setup();
   const jobs = [
-    { id: 1, name: 'route', runner_name: 'GitHub Actions 12', status: 'completed' },
-    { id: 2, name: 'stage', runner_name: 'myhost-1a2b3c4d-claude-2', status: 'completed' },
+    { id: 1, name: 'route', runner_name: 'GitHub Actions 12', status: 'completed', head_sha: 'h1' },
+    { id: 2, name: 'stage', runner_name: 'myhost-1a2b3c4d-claude-2', status: 'completed', head_sha: 'h1' },
   ];
   const original = h.fake.fetch;
   let logAuth: string | null = 'unset';
@@ -157,6 +157,7 @@ test('the stage Job is the one on a local Runner; its runner_name maps to a slot
     slot: 'claude-2',
     status: 'completed',
     conclusion: null,
+    headSha: 'h1',
   });
   const work = mkdtempSync(join(tmpdir(), 'e2e-joblog-'));
   const got = await jobLog({ ...h.kit, workDir: work }, EXEC, '42', 'case-1');
