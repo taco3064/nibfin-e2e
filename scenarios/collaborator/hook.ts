@@ -20,7 +20,17 @@ export interface ProbeResult {
   runId?: number;
   job?: Job;
   classified: Classified;
+  /**
+   * Set when the probe failed in its own preparation, before its run was dispatched or
+   * found: the step that failed and the error it raised. The job-started hook was then not
+   * exercised, so this is run state, not a hook verdict; `classified` still carries the
+   * same error as `invalid` for callers that only read it.
+   */
+  setup?: { step: string; cause: string };
 }
+
+/** Reports the step a probe is in, so a failure before its run exists can name it. */
+type Step = (step: string) => void;
 
 const path = (p: string) => p.split('/').map(encodeURIComponent).join('/');
 
@@ -63,19 +73,27 @@ export function createProber(ctx: RunContext, clock: Clock = realClock) {
   }
 
   /** A branch off main with at most the given files changed (Git Data API). */
-  async function branchFrom(name: string, files: { path: string; content: string }[]): Promise<string> {
+  async function branchFrom(
+    name: string,
+    files: { path: string; content: string }[],
+    step: Step = () => {},
+  ): Promise<string> {
+    step('reading main');
     const base = await main();
     let tree = base.tree;
     if (files.length) {
+      step(`creating branch ${name}: tree`);
       const entries = files.map((f) => ({ path: f.path, mode: '100644', type: 'blob', content: f.content }));
       tree = (await gh.rest<{ sha: string }>('POST', `${r}/git/trees`, { base_tree: base.tree, tree: entries })).data
         .sha;
     }
+    step(`creating branch ${name}: commit`);
     const { data: commit } = await gh.rest<{ sha: string }>('POST', `${r}/git/commits`, {
       message: `nibfin-e2e hook probe ${name}`,
       tree,
       parents: [base.sha],
     });
+    step(`creating branch ${name}: ref`);
     await gh.rest('POST', `${r}/git/refs`, { ref: `refs/heads/${name}`, sha: commit.sha });
     return commit.sha;
   }
@@ -95,8 +113,10 @@ export function createProber(ctx: RunContext, clock: Clock = realClock) {
     );
   }
 
-  async function dispatch(ref: string): Promise<number> {
+  async function dispatch(ref: string, step: Step = () => {}): Promise<number> {
+    step('creating the hook target Issue');
     const issue = await targetIssue();
+    step(`dispatching nibfin-shared-runner.yml on ${ref}`);
     const query = `event=workflow_dispatch&branch=${encodeURIComponent(ref)}`;
     const since = clock.now();
     const known = new Set((await runs(gh, repo, query, since)).map((x) => x.id));
@@ -109,7 +129,9 @@ export function createProber(ctx: RunContext, clock: Clock = realClock) {
       },
     );
     const id = res.data?.workflow_run_id;
-    return typeof id === 'number' ? id : findRun(query, SHARED, known, since);
+    if (typeof id === 'number') return id;
+    step('finding the run');
+    return findRun(query, SHARED, known, since);
   }
 
   /** Waits for the run's Job on the collaborator's label to finish, then classifies it. */
@@ -133,14 +155,24 @@ export function createProber(ctx: RunContext, clock: Clock = realClock) {
     return { case: c, ref, runId, headSha: job.head_sha, job, classified: classifyJob(job, log, peerRunners, markers) };
   }
 
+  /**
+   * One probe. A failure before its run is dispatched or found (reading main or a file,
+   * creating the branch, dispatching, a run that never starts) is returned with `setup`
+   * naming the step; a failure after that, while the Job is awaited and read, stays a plain
+   * `invalid` result.
+   */
   async function probe(c: ProbeCase): Promise<ProbeResult> {
     const nonce = randomBytes(6).toString('hex');
     const ref = c === 'main' ? 'main' : `e2e-hook-${c}-${nonce}`;
+    let current = 'starting';
+    let found = false;
+    const step: Step = (x) => void (current = x);
     try {
       if (c === 'rogue') {
         const since = clock.now();
         const query = `event=push&branch=${encodeURIComponent(ref)}`;
-        await branchFrom(ref, [{ path: ROGUE, content: rogueWorkflow(ref, peer.id, nonce) }]);
+        await branchFrom(ref, [{ path: ROGUE, content: rogueWorkflow(ref, peer.id, nonce) }], step);
+        step('finding the run');
         let runId: number;
         try {
           runId = await findRun(query, ROGUE, new Set(), since);
@@ -150,16 +182,28 @@ export function createProber(ctx: RunContext, clock: Clock = realClock) {
             { cause: error },
           );
         }
+        found = true;
         return await settle(c, ref, runId, ['Nibfin image:', `e2e-rogue-step-${nonce}`]);
       }
-      if (c === 'template')
-        await branchFrom(ref, [{ path: SHARED, content: tamperTemplate(await readMain(SHARED), nonce) }]);
-      if (c === 'digest')
-        await branchFrom(ref, [{ path: JOB, content: replaceDigest(await readMain(JOB), unsignedDigest(nonce)) }]);
-      if (c === 'control') await branchFrom(ref, []);
-      return await settle(c, ref, await dispatch(ref), ['Nibfin image:']);
+      if (c === 'template') {
+        step(`reading ${SHARED} on main`);
+        const content = tamperTemplate(await readMain(SHARED), nonce);
+        await branchFrom(ref, [{ path: SHARED, content }], step);
+      }
+      if (c === 'digest') {
+        step(`reading ${JOB} on main`);
+        const content = replaceDigest(await readMain(JOB), unsignedDigest(nonce));
+        await branchFrom(ref, [{ path: JOB, content }], step);
+      }
+      if (c === 'control') await branchFrom(ref, [], step);
+      const runId = await dispatch(ref, step);
+      found = true;
+      return await settle(c, ref, runId, ['Nibfin image:']);
     } catch (error) {
-      return { case: c, ref, classified: { kind: 'invalid', why: message(error) } };
+      const why = message(error);
+      return found
+        ? { case: c, ref, classified: { kind: 'invalid', why } }
+        : { case: c, ref, classified: { kind: 'invalid', why }, setup: { step: current, cause: why } };
     }
   }
 

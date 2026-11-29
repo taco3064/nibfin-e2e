@@ -6,10 +6,12 @@ import type { HostServices } from '../src/host/services.ts';
 import { createProvisioning } from '../src/provisioning.ts';
 import { run } from '../src/run.ts';
 import { select } from '../src/select.ts';
+import { GitHubError } from '../src/host/github.ts';
 import type { GitHub } from '../src/host/github.ts';
 import type { PeerHandle } from '../src/host/peer.ts';
 import type { ProvisioningStep, RunContext, RunTarget } from '../src/types.ts';
-import { collaboratorScenarios, retiring, sharedHostProblems } from '../scenarios/collaborator/index.ts';
+import { collaboratorScenarios, hookOutcome, retiring, sharedHostProblems } from '../scenarios/collaborator/index.ts';
+import type { ProbeResult } from '../scenarios/collaborator/hook.ts';
 import type { Registered } from '../scenarios/collaborator/phases.ts';
 import { until } from '../scenarios/collaborator/observe.ts';
 import { mainDigest } from '../scenarios/lib/image.ts';
@@ -29,7 +31,7 @@ import {
   tamperTemplate,
   unsignedDigest,
 } from '../scenarios/collaborator/parse.ts';
-import type { Job } from '../scenarios/collaborator/parse.ts';
+import type { Classified, Job } from '../scenarios/collaborator/parse.ts';
 import { RUNNER_REQUEST_TITLE } from '../src/host/config.ts';
 import { fakeHostContext, step } from './fixtures.ts';
 import { testDataHome, writeSlotEnv } from './scenarios/kit.ts';
@@ -1399,4 +1401,96 @@ test('a private runner add that registered the Runner probes main and judges R6.
   equal(reason.includes('precondition not reached'), false, reason);
   // The probe was accepted for main, so no R6.8 problem; the registration stays after remove.
   equal(/R6\.8: |R5\.63: registration /.test(reason), false, reason);
+});
+
+test('a probe whose branch setup gets a GitHub 5xx is reported as run state naming the case, the step and the call, not as an R6.7 verdict (R1.14)', async () => {
+  const { host } = retireHost();
+  const job = `jobs:\n  run:\n    env:\n      IMAGE_REF: ghcr.io/x/nibfin@${DIGEST}\n`;
+  const github: GitHub = {
+    ...host.github,
+    async rest<T>(method: string, path: string, body?: unknown, allow?: number[]) {
+      if (method === 'GET' && path.endsWith('/branches/main'))
+        return { status: 200, data: { commit: { sha: SHA, commit: { tree: { sha: 'tree0' } } } } as T };
+      if (method === 'GET' && path.includes('/contents/')) {
+        const text = path.includes('nibfin-job.yml') ? job : 'name: shared\n';
+        return { status: 200, data: { content: Buffer.from(text).toString('base64') } as T };
+      }
+      if (method === 'POST' && path.endsWith('/git/trees'))
+        throw new GitHubError(method, path, 502, 'Server Error (after 3 tries)');
+      if (method === 'POST' && path.endsWith('/git/commits')) return { status: 201, data: { sha: 'c'.repeat(40) } as T };
+      if (method === 'POST' && path.endsWith('/git/refs')) return { status: 201, data: {} as T };
+      if (method === 'POST' && path.endsWith('/issues')) throw new GitHubError(method, path, 503, 'Unavailable');
+      return host.github.rest<T>(method, path, body, allow);
+    },
+  };
+  const peer = { ...host.peer(), github };
+  const r = await runCollaborator(['R6.7'], { ...host, github, peer: () => peer }, ['collaborator-hook']);
+  const hook = r.scenarios.find((s) => s.id === 'collaborator-hook');
+  equal(hook?.status, 'failed', hook?.reason);
+  const reason = hook?.reason ?? '';
+  match(reason, /^run state: hook probe main \(main\): creating the hook target Issue failed: GitHub POST \/repos\/[^ ]+\/issues returned 503: Unavailable;/);
+  match(
+    reason,
+    /run state: hook probe template \(e2e-hook-template-[0-9a-f]+\): creating branch e2e-hook-template-[0-9a-f]+: tree failed: GitHub POST \/repos\/[^ ]+\/git\/trees returned 502: Server Error \(after 3 tries\); the job-started hook was not exercised for this case/,
+  );
+  match(reason, /run state: hook probe control \(e2e-hook-control-[0-9a-f]+\): creating the hook target Issue failed/);
+  match(reason, /run state: hook probe rogue \(e2e-hook-rogue-[0-9a-f]+\): creating branch e2e-hook-rogue-[0-9a-f]+: tree failed/);
+  equal(/R6\.7 \w+: /.test(reason), false, reason);
+});
+
+const probeResult = (c: ProbeResult['case'], classified: Classified, extra: Partial<ProbeResult> = {}): ProbeResult => ({
+  case: c,
+  ref: c === 'main' ? 'main' : `e2e-hook-${c}-1`,
+  runId: 5,
+  classified,
+  ...extra,
+});
+const accepted: Classified = { kind: 'accepted', repo: 'o/exec', sha: SHA, digest: DIGEST };
+const refused: Classified = { kind: 'refused', reason: 'not the official template' };
+const expectedMain = { execution: 'o/exec', mainSha: SHA, digest: DIGEST };
+
+test('a Job that ran and was classified invalid is still an R6.7 problem', () => {
+  const out = hookOutcome(
+    [
+      probeResult('main', accepted),
+      probeResult('control', accepted),
+      probeResult('template', { kind: 'invalid', why: 'the hook printed no answer' }),
+      probeResult('digest', refused),
+      probeResult('rogue', refused),
+    ],
+    expectedMain,
+  );
+  equal(out.status, 'failed');
+  equal(out.reason, 'R6.7 template: expected refused, got invalid: the hook printed no answer');
+});
+
+test('run state comes first, the failed case gets no R6.7 verdict, and a control whose setup failed adds no isolation verdict', () => {
+  const setup = { step: 'creating branch e2e-hook-control-1: ref', cause: 'GitHub POST /repos/o/exec/git/refs returned 502: Server Error' };
+  const out = hookOutcome(
+    [
+      probeResult('main', accepted),
+      probeResult('control', { kind: 'invalid', why: setup.cause }, { runId: undefined, setup }),
+      probeResult('template', refused),
+      probeResult('digest', { kind: 'invalid', why: 'no hook line' }),
+      probeResult('rogue', refused),
+    ],
+    expectedMain,
+  );
+  equal(out.status, 'failed');
+  equal(
+    out.reason,
+    "run state: hook probe control (e2e-hook-control-1): creating branch e2e-hook-control-1: ref failed: GitHub POST /repos/o/exec/git/refs returned 502: Server Error; the job-started hook was not exercised for this case; next step: fix the named step's cause and run the scenario again; R6.7 digest: expected refused, got invalid: no hook line",
+  );
+  // A control that ran and was not accepted keeps the isolation verdict.
+  const ran = hookOutcome(
+    [
+      probeResult('main', accepted),
+      probeResult('control', refused),
+      probeResult('template', refused),
+      probeResult('digest', refused),
+      probeResult('rogue', refused),
+    ],
+    expectedMain,
+  );
+  match(ran.reason, /R6\.7 template: refused, but not isolated because the control dispatch on a branch was not accepted/);
 });

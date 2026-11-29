@@ -329,6 +329,55 @@ export const collaboratorStatus: Scenario = {
   },
 };
 
+/**
+ * collaborator-hook's outcome from its probe results (Proposal R6.7, R5.65): main and the
+ * control branch must be accepted, the tampered template, the unsigned digest and the rogue
+ * workflow refused. `expected` holds what main's accepted Job must show. A probe whose own
+ * preparation failed did not exercise the hook: it is reported as run state, listed first
+ * so the reason starts with it, and gets no R6.7 verdict.
+ */
+export function hookOutcome(
+  results: ProbeResult[],
+  expected: { execution: string; mainSha: string | undefined; digest: unknown },
+): Outcome {
+  const { mainSha, digest } = expected;
+  const runState: string[] = [];
+  const problems: string[] = [];
+  const lines: string[] = [];
+  const control = results.find((x) => x.case === 'control');
+  const isolated = control?.classified.kind === 'accepted';
+  for (const p of results) {
+    if (p.setup) {
+      lines.push(`${p.case} (${p.ref}, run -): setup failed at ${p.setup.step}`);
+      runState.push(
+        `run state: hook probe ${p.case} (${p.ref}): ${p.setup.step} failed: ${p.setup.cause}; the job-started hook was not exercised for this case; next step: fix the named step's cause and run the scenario again`,
+      );
+      continue;
+    }
+    const k = p.classified;
+    const seen =
+      k.kind === 'accepted'
+        ? `accepted ${k.repo}@${k.sha}, image ${k.digest}`
+        : k.kind === 'refused'
+          ? `refused: ${k.reason}`
+          : `invalid: ${k.why}`;
+    lines.push(`${p.case} (${p.ref}, run ${p.runId ?? '-'}): ${seen}`);
+    const want = p.case === 'main' || p.case === 'control' ? 'accepted' : 'refused';
+    if (k.kind !== want) problems.push(`R6.7 ${p.case}: expected ${want}, got ${seen}`);
+    else if ((p.case === 'template' || p.case === 'digest') && !isolated && !control?.setup)
+      problems.push(
+        `R6.7 ${p.case}: refused, but not isolated because the control dispatch on a branch was not accepted`,
+      );
+    if (p.case === 'main' && k.kind === 'accepted') {
+      if (k.repo !== expected.execution || k.sha !== mainSha)
+        problems.push(`R6.7 main: accepted ${k.repo}@${k.sha}, expected ${expected.execution}@${mainSha}`);
+      if (k.digest !== digest)
+        problems.push(`R6.7 main: accepted image ${k.digest}, expected the init digest ${String(digest)}`);
+    }
+  }
+  return outcome([...runState, ...problems], lines.join('; '));
+}
+
 export const collaboratorHook: Scenario = {
   id: 'collaborator-hook',
   rules: ['R5.65', 'R6.7'],
@@ -349,33 +398,7 @@ export const collaboratorHook: Scenario = {
     } finally {
       await prober.cancelActive();
     }
-    const problems: string[] = [];
-    const lines: string[] = [];
-    const control = results.find((x) => x.case === 'control');
-    const isolated = control?.classified.kind === 'accepted';
-    for (const p of results) {
-      const k = p.classified;
-      const seen =
-        k.kind === 'accepted'
-          ? `accepted ${k.repo}@${k.sha}, image ${k.digest}`
-          : k.kind === 'refused'
-            ? `refused: ${k.reason}`
-            : `invalid: ${k.why}`;
-      lines.push(`${p.case} (${p.ref}, run ${p.runId ?? '-'}): ${seen}`);
-      const want = p.case === 'main' || p.case === 'control' ? 'accepted' : 'refused';
-      if (k.kind !== want) problems.push(`R6.7 ${p.case}: expected ${want}, got ${seen}`);
-      else if ((p.case === 'template' || p.case === 'digest') && !isolated)
-        problems.push(
-          `R6.7 ${p.case}: refused, but not isolated because the control dispatch on a branch was not accepted`,
-        );
-      if (p.case === 'main' && k.kind === 'accepted') {
-        if (k.repo !== ctx.sandbox.execution || k.sha !== mainSha)
-          problems.push(`R6.7 main: accepted ${k.repo}@${k.sha}, expected ${ctx.sandbox.execution}@${mainSha}`);
-        if (k.digest !== digest)
-          problems.push(`R6.7 main: accepted image ${k.digest}, expected the init digest ${String(digest)}`);
-      }
-    }
-    return outcome(problems, lines.join('; '));
+    return hookOutcome(results, { execution: ctx.sandbox.execution, mainSha, digest });
   },
 };
 
