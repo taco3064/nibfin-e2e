@@ -1,7 +1,7 @@
 import { E2E_REPO } from '../host/config.ts';
 import type { GitHub } from '../host/github.ts';
 import { LEG_PLATFORMS, parsePlan } from '../plan-file.ts';
-import type { LegPlatform } from '../plan-file.ts';
+import type { LegPlatform, PlanFile } from '../plan-file.ts';
 import { select } from '../select.ts';
 import { isExcluded } from '../types.ts';
 import type { RuleId } from '../types.ts';
@@ -66,11 +66,113 @@ async function readArtifact(gh: GitHub, artifact: Artifact, file: string): Promi
   }
 }
 
+/** What one retest run's own artifacts say it planned and finished. */
+export type RetestRead =
+  | {
+    /** It left no plan and no result artifact. */
+    ranNothing: true;
+  }
+  | {
+    plan: PlanFile;
+    /** The rules its plan selected. */
+    planRules: Set<RuleId>;
+    /** Its validated result per leg platform it has one for. */
+    byPlatform: Map<LegPlatform, UsableResult>;
+    /** The scenarios its plan selected per leg platform: the plan's own list, else the rules' scenarios there. */
+    selection: Record<LegPlatform, string[]>;
+  };
+
+/** Thrown for a run that has a result artifact but no plan artifact. */
+class NoPlan extends Unusable {}
+
+/**
+ * Reads one retest run's `plan` and `result-<os>` artifacts. Every artifact is untrusted: the
+ * plan is parsed like the harness parses it, each result passes `validateResult`, and a result's
+ * platform comes only from its validated content. Throws `Unusable` for anything it cannot list,
+ * read or trust: an expired artifact, more than one plan, a result without a plan, an invalid
+ * plan or result, a plan that selects every rule, or two results for one platform.
+ */
+async function readRetestRun(gh: GitHub, run: InterruptedRun, registry: Registry): Promise<RetestRead> {
+  let artifacts: Artifact[];
+  try {
+    artifacts = await gh.list<Artifact>(`/repos/${E2E_REPO}/actions/runs/${run.id}/artifacts`, 'artifacts');
+  } catch (error) {
+    throw new Unusable(`cannot list its artifacts: ${(error as Error).message}`);
+  }
+  const plans = artifacts.filter((a) => a.name === 'plan');
+  const results = artifacts.filter((a) => typeof a.name === 'string' && a.name.startsWith('result-'));
+  const expired = [...plans, ...results].find((a) => a.expired === true);
+  if (expired) throw new Unusable(`artifact ${expired.name} has expired`);
+  if (!plans.length && !results.length) return { ranNothing: true };
+  if (!plans.length) throw new NoPlan('it has a result artifact but no plan artifact');
+  if (plans.length !== 1) throw new Unusable('it has more than one plan artifact');
+  const [planArtifact] = plans as [Artifact];
+
+  let raw: unknown;
+  const planText = await readArtifact(gh, planArtifact, 'plan.json');
+  try {
+    raw = JSON.parse(planText);
+  } catch (error) {
+    throw new Unusable(`its plan is not JSON: ${(error as Error).message}`);
+  }
+  const plan = parsePlan(raw);
+  if ('error' in plan) throw new Unusable(`its plan is invalid: ${plan.error}`);
+  if (plan.selection.all) throw new Unusable('its plan selects every rule, which a retest never does');
+  const planRules = new Set(plan.selection.rules);
+
+  const byPlatform = new Map<LegPlatform, UsableResult>();
+  for (const artifact of results) {
+    const result = validateResult(String(artifact.name), await readArtifact(gh, artifact, 'result.json'), registry);
+    if ('error' in result) throw new Unusable(`its ${artifact.name} is invalid: ${result.error}`);
+    const platform = result.platform as LegPlatform;
+    if (!(LEG_PLATFORMS as readonly string[]).includes(result.platform))
+      throw new Unusable(`its ${artifact.name} is for ${result.platform}, where no retest leg runs`);
+    if (byPlatform.has(platform)) throw new Unusable(`it has more than one result for ${platform}`);
+    byPlatform.set(platform, result);
+  }
+
+  const selected = plan.scenarios
+    ? undefined
+    : select(registry.entries, registry.scenarios, { all: false, rules: [...planRules], sections: [] }).selected.scenarios;
+  const selection = Object.fromEntries(
+    LEG_PLATFORMS.map((platform) => [
+      platform,
+      plan.scenarios?.[platform] ?? (selected ?? []).filter((s) => s.platforms.includes(platform)).map((s) => s.id),
+    ]),
+  ) as Record<LegPlatform, string[]>;
+  return { plan, planRules, byPlatform, selection };
+}
+
+export type Tested = { tested: true } | { tested: false; reason: string };
+
+/**
+ * Whether a completed retest run tested its selection, so that it can be the start of the next
+ * retest's delivery window: it left exactly one valid `plan`, and either that plan selects
+ * nothing to run on any leg platform or every leg platform it selects something on left a valid
+ * result. Failed scenarios do not matter. A run it cannot judge (artifacts it cannot list,
+ * expired, unreadable or invalid) counts as not tested, so the next round reruns more, never
+ * less. It reads the run's artifact list and at most its plan and two results, never its jobs:
+ * the run has completed, so a missing result will not arrive.
+ */
+export async function testedSelection(gh: GitHub, run: InterruptedRun, registry: Registry): Promise<Tested> {
+  let read: RetestRead;
+  try {
+    read = await readRetestRun(gh, run, registry);
+  } catch (error) {
+    if (error instanceof NoPlan) return { tested: false, reason: 'it left no plan artifact' };
+    return { tested: false, reason: `cannot tell whether it tested its selection: ${(error as Error).message}` };
+  }
+  if ('ranNothing' in read) return { tested: false, reason: 'it left no plan artifact' };
+  const missing = LEG_PLATFORMS.find((p) => read.selection[p].length && !read.byPlatform.has(p));
+  return missing ? { tested: false, reason: `its ${missing} leg left no result` } : { tested: true };
+}
+
 /**
  * Folds the interrupted retest runs (oldest first) into what the next round still owes and what
- * they finished, from each run's own `plan` and `result-<os>` artifacts (Proposal R8.28). A run
- * with neither artifact ran nothing and is skipped. Every artifact is untrusted: the plan is
- * parsed like the harness parses it, each result passes `validateResult`, and an owed scenario
+ * they finished, from each run's own `plan` and `result-<os>` artifacts (Proposal R8.28). A
+ * completed run that did not test its selection is folded the same way, since what it did not
+ * test is still owed. A run with neither artifact ran nothing and is skipped. Every artifact is
+ * read by `readRetestRun`, which trusts none of them, and an owed scenario
  * keeps only its declared rules that its run had selected and the map still holds, so an artifact
  * can never widen the selection. A leg without a result owes its whole selection, but only once
  * every leg job has completed. Anything unreadable, invalid, expired, ambiguous or still running
@@ -93,17 +195,8 @@ export async function walkInterrupted(
   for (const run of runs) {
     const subject = `interrupted retest ${run.url}`;
     try {
-      let artifacts: Artifact[];
-      try {
-        artifacts = await gh.list<Artifact>(`/repos/${E2E_REPO}/actions/runs/${run.id}/artifacts`, 'artifacts');
-      } catch (error) {
-        throw new Unusable(`cannot list its artifacts: ${(error as Error).message}`);
-      }
-      const plans = artifacts.filter((a) => a.name === 'plan');
-      const results = artifacts.filter((a) => typeof a.name === 'string' && a.name.startsWith('result-'));
-      const expired = [...plans, ...results].find((a) => a.expired === true);
-      if (expired) throw new Unusable(`artifact ${expired.name} has expired`);
-      if (!plans.length && !results.length) {
+      const read = await readRetestRun(gh, run, registry);
+      if ('ranNothing' in read) {
         decisions.push({
           subject,
           decision: 'skipped',
@@ -111,31 +204,7 @@ export async function walkInterrupted(
         });
         continue;
       }
-      if (plans.length !== 1) throw new Unusable(plans.length ? 'it has more than one plan artifact' : 'it has a result artifact but no plan artifact');
-      const [planArtifact] = plans as [Artifact];
-
-      let raw: unknown;
-      const planText = await readArtifact(gh, planArtifact, 'plan.json');
-      try {
-        raw = JSON.parse(planText);
-      } catch (error) {
-        throw new Unusable(`its plan is not JSON: ${(error as Error).message}`);
-      }
-      const plan = parsePlan(raw);
-      if ('error' in plan) throw new Unusable(`its plan is invalid: ${plan.error}`);
-      if (plan.selection.all) throw new Unusable('its plan selects every rule, which a retest never does');
-      const planRules = new Set(plan.selection.rules);
-
-      const byPlatform = new Map<LegPlatform, UsableResult>();
-      for (const artifact of results) {
-        const result = validateResult(String(artifact.name), await readArtifact(gh, artifact, 'result.json'), registry);
-        if ('error' in result) throw new Unusable(`its ${artifact.name} is invalid: ${result.error}`);
-        const platform = result.platform as LegPlatform;
-        if (!(LEG_PLATFORMS as readonly string[]).includes(result.platform))
-          throw new Unusable(`its ${artifact.name} is for ${result.platform}, where no retest leg runs`);
-        if (byPlatform.has(platform)) throw new Unusable(`it has more than one result for ${platform}`);
-        byPlatform.set(platform, result);
-      }
+      const { planRules, byPlatform, selection: selections } = read;
 
       const owe = (platform: LegPlatform, id: string) => {
         const scenario = scenarios.get(id);
@@ -173,11 +242,7 @@ export async function walkInterrupted(
           }
           continue;
         }
-        const selection =
-          plan.scenarios?.[platform] ??
-          select(registry.entries, registry.scenarios, { all: false, rules: [...planRules], sections: [] })
-            .selected.scenarios.filter((s) => s.platforms.includes(platform))
-            .map((s) => s.id);
+        const selection = selections[platform];
         if (!selection.length) continue;
         // A leg without a result may still be running (and about to upload it): only when every leg job is done is it final.
         if (!jobs) {
