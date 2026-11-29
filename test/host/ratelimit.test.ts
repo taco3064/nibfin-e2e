@@ -129,6 +129,20 @@ test('ghNibfin reads the limit before the command, and runs it unchanged after a
   match(failed.lines[0] ?? '', /before gh nibfin runner list failed/);
 });
 
+test('ghNibfin with limitWaited runs the command without reading the limit first, and the option never reaches the child', async () => {
+  const h = host({ core: core(3, 600) });
+  equal((await h.ctx.ghNibfin(['runner', 'remove'], { limitWaited: true, input: 'y\n' })).code, 0);
+  deepEqual(h.order, ['gh nibfin runner remove']);
+  equal(h.exec.calls[0]?.options.ghToken, TOKEN);
+  equal(h.exec.calls[0]?.options.input, 'y\n');
+  equal('limitWaited' in (h.exec.calls[0]?.options ?? {}), false);
+  equal(h.lines.length, 0);
+
+  const plain = host({ core: core(4000, 600) });
+  await plain.ctx.ghNibfin(['runner', 'remove'], { limitWaited: false });
+  deepEqual(plain.order, ['GET /rate_limit', 'gh nibfin runner remove']);
+});
+
 test('startGhNibfin spawns only after the limit read, and waitFor delegates to the child', async () => {
   const h = host({ core: core(4000, 600) });
   const child = h.ctx.startGhNibfin(['dashboard']);
