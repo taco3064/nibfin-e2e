@@ -959,6 +959,95 @@ const readView = (page: Page): Promise<View | null | undefined> =>
     VIEW_READ_MS,
   );
 
+// ---- Entry view (Proposal R9.18) ---------------------------------------------------------
+
+/** One read of the active view: `at` is ms since page open; null = none marked, undefined = unreadable. */
+export interface EntryViewSample {
+  at: number;
+  view: View | null | undefined;
+}
+
+/** Whether the last two reads both mark `expected`: the view was marked and stayed on the next read. */
+export function entryViewSettled(samples: EntryViewSample[], expected: View): boolean {
+  return samples.length >= 2 && samples.slice(-2).every((s) => s.view === expected);
+}
+
+const viewName = (v: View | null | undefined) => (v === null ? 'none marked' : v === undefined ? 'unreadable' : v);
+const secs = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
+
+/** The reads as changes in order, consecutive repeats collapsed, each with when it was first seen. */
+function viewsSeen(samples: EntryViewSample[]): string {
+  const changes = samples.filter((s, i) => i === 0 || s.view !== samples[i - 1]?.view);
+  return changes.length ? changes.map((s) => `${viewName(s.view)} at ${secs(s.at)}`).join(', ') : 'no read';
+}
+
+/** The slot a registration name ends with (e.g. `claude-1`), so a list showing only slots still counts. */
+const slotOf = (name: string) => /([A-Za-z][\w]*-\d+)$/.exec(name)?.[1];
+
+/**
+ * The failure text for an entry-view wait that did not settle on `expected`: whether the view
+ * was never marked or did not stay, the views seen in order with times since page open, the
+ * view at the deadline, the Runner state the page text shows (the runner add → init guide and
+ * which of `runnerNames` appear, full name or slot), and an excerpt of the page text.
+ */
+export function describeEntryView(
+  expected: View,
+  samples: EntryViewSample[],
+  deadlineMs: number,
+  state: { text: string | undefined; runnerNames: string[] },
+): string {
+  const first = samples.find((s) => s.view === expected);
+  const verdict = first
+    ? `showed the ${expected} view (first at ${secs(first.at)}) but did not stay on it`
+    : `never marked the ${expected} view`;
+  const last = samples.at(-1);
+  const atDeadline = `at the ${Math.round(deadlineMs / 1000)} s deadline: ${last ? viewName(last.view) : 'no read'}`;
+  const { text } = state;
+  let runner: string;
+  let excerpt: string;
+  if (text === undefined || text === '') {
+    runner = 'Runner state: unread (page text could not be read)';
+    excerpt = 'page text: unread';
+  } else {
+    const guide = /runner add/i.test(text) && /\binit\b/i.test(text);
+    const listed = state.runnerNames.filter((n) => {
+      const slot = slotOf(n);
+      return text.includes(n) || (slot !== undefined && text.includes(slot));
+    });
+    runner = `Runner state: runner add → init guide ${guide ? 'shown' : 'not shown'}, Runner names listed: ${listed.length ? listed.join(', ') : 'none'}`;
+    excerpt = `page text: ${JSON.stringify(text.slice(0, 300))}`;
+  }
+  return `${verdict}; views seen: ${viewsSeen(samples)}; ${atDeadline}; ${runner}; ${excerpt}`;
+}
+
+/**
+ * Waits up to `timeoutMs` for the view the Dashboard opens on to be `expected` on two
+ * consecutive reads, without clicking or navigating, since R9.18 is about the view the
+ * Dashboard settles on by itself. Each read is bounded, so a hung page ends the wait at most
+ * one bounded read past the deadline. `openedAt` is the `Date.now()` taken just before the
+ * page was opened; `runnerNames` are the registrations the failure text looks for on the page.
+ */
+export async function waitForEntryView(
+  page: Page,
+  expected: View,
+  opts: { openedAt: number; runnerNames: string[]; timeoutMs?: number; everyMs?: number },
+): Promise<{ settled: boolean; observed: string }> {
+  const { openedAt, runnerNames, timeoutMs = 20_000, everyMs = 500 } = opts;
+  const samples: EntryViewSample[] = [];
+  await until(
+    async () => {
+      samples.push({ at: Date.now() - openedAt, view: await readView(page) });
+      return samples;
+    },
+    (s) => entryViewSettled(s, expected),
+    timeoutMs,
+    everyMs,
+  );
+  if (entryViewSettled(samples, expected)) return { settled: true, observed: `${expected}; views seen: ${viewsSeen(samples)}` };
+  const text = await bounded(bodyText(page), VIEW_READ_MS);
+  return { settled: false, observed: describeEntryView(expected, samples, timeoutMs, { text, runnerNames }) };
+}
+
 /**
  * Whether the page shows one of the repo view's pickers `repoOptions` reads: a `select` with an
  * option, a combobox, a Change button, a repository box (see `repoBoxes`), or, only while the

@@ -21,7 +21,6 @@ import type { SchemaInput } from './checks.ts';
 import { assertQuietSandboxes, blockedBy, ensureFixtures, readIssue, sleep, until } from './github.ts';
 import type { Fixtures } from './github.ts';
 import {
-  activeView,
   bodyText,
   bounded,
   button,
@@ -39,6 +38,7 @@ import {
   podmanPs,
   selectRepo,
   startDashboard,
+  waitForEntryView,
   watchLocalJobStarts,
 } from './support.ts';
 import type { Secrets } from './support.ts';
@@ -714,6 +714,8 @@ async function runnerCycleSteps(
   count: number,
 ) {
   const before = await regs();
+  // The registrations read after the Dashboard's runner add; the last entry-view check looks for their names on the page.
+  let online: { name: string; status: string }[] | undefined;
   let dash = await startDashboard(ctx, secrets);
   try {
     const { page } = await openPage(ctx);
@@ -739,13 +741,10 @@ async function runnerCycleSteps(
   dash = await startDashboard(ctx, secrets);
   try {
     const { page } = await openPage(ctx);
+    const openedAt = Date.now();
     await openDashboard(page, dash);
-    check(
-      (await activeView(page)) === 'runner',
-      'R9.18',
-      'the Runner view first when the host has no Runner',
-      String(await activeView(page)),
-    );
+    const v = await waitForEntryView(page, 'runner', { openedAt, runnerNames: before.map((r) => r.name) });
+    check(v.settled, 'R9.18', 'the Runner view first when the host has no Runner', v.observed);
     const t = await bodyText(page);
     check(/runner add/i.test(t) && /\binit\b/i.test(t), 'R9.18', 'a runner add → init guide', t.slice(0, 300));
     await (await mustButton(page, RUNNER_ADD, 'R9.21', 'the Runner view')).click();
@@ -753,7 +752,7 @@ async function runnerCycleSteps(
     await setField(d, /provider/i, 'claude');
     await setField(d, /count/i, String(count));
     await confirmedRun(page, d, 'R9.21', 'runner add');
-    const online = await until(regs, (x) => x.filter((r) => r.status === 'online').length >= count, 180_000);
+    online = await until(regs, (x) => x.filter((r) => r.status === 'online').length >= count, 180_000);
     check(
       online.filter((r) => r.status === 'online').length === count,
       'R9.22',
@@ -767,13 +766,10 @@ async function runnerCycleSteps(
   dash = await startDashboard(ctx, secrets);
   try {
     const { page } = await openPage(ctx);
+    const openedAt = Date.now();
     await openDashboard(page, dash);
-    check(
-      (await activeView(page)) === 'person',
-      'R9.18',
-      'the person view first when the host has Runners',
-      String(await activeView(page)),
-    );
+    const v = await waitForEntryView(page, 'person', { openedAt, runnerNames: (online ?? before).map((r) => r.name) });
+    check(v.settled, 'R9.18', 'the person view first when the host has Runners', v.observed);
   } finally {
     await dash.stop();
   }
