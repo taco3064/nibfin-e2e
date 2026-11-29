@@ -1,0 +1,194 @@
+// The Dashboard scenarios' confirm-step wait after Preview: when no confirm button appears, the
+// failure names the dialog's state (closed or replaced, planning failure, still planning, an
+// unmatched confirm wording, all No change needed, changed items without a confirm step)
+// instead of Playwright's raw timeout (R9.21, R9.6, R1.14).
+import { equal, match, ok, rejects } from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { join } from 'node:path';
+import { after, before, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright-core';
+import type { BrowserContext, Page } from 'playwright-core';
+import { awaitConfirm, confirmedRun, describeConfirmWait } from '../../scenarios/dashboard/operations.ts';
+import type { ConfirmWaitState, PreviewItem } from '../../scenarios/dashboard/operations.ts';
+import { browserLaunchOptions } from '../../scenarios/dashboard/support.ts';
+import { childEnv } from '../../src/host/exec.ts';
+
+const ROOT = fileURLToPath(new URL('../../', import.meta.url));
+
+const changed: PreviewItem = { text: 'update nibfin-issue.yml State: v1 becomes v2', noChange: false, transition: true };
+const inPlace: PreviewItem = { text: 'create label nibfin:shape No change needed', noChange: true, transition: false };
+
+const base: ConfirmWaitState = {
+  open: true,
+  headingBefore: 'Upgrade',
+  heading: 'Upgrade',
+  confirmHidden: false,
+  planning: false,
+  items: [],
+  buttons: ['Cancel'],
+  excerpt: '',
+  elapsedMs: 180_400,
+};
+const state = (s: Partial<ConfirmWaitState>): ConfirmWaitState => ({ ...base, ...s });
+
+test('still planning names the item being checked and the checked count, under the planning rule', () => {
+  const r = describeConfirmWait(
+    state({ planning: true, checking: 'Checking image (3 s)', items: [inPlace, changed] }),
+    'R9.21',
+    'R9.6',
+  );
+  equal(r.rule, 'R9.6');
+  match(r.observed, /^still planning at the deadline: checking "Checking image \(3 s\)", 2 items checked; /);
+  match(r.observed, /heading "Upgrade"; 1 items change, 1 No change needed; buttons shown: "Cancel"; after 180 s from the Preview click$/);
+  equal(describeConfirmWait(state({ planning: true }), 'R9.21').rule, 'R9.21');
+});
+
+test('a failure code is named with its next step as a Dashboard fault', () => {
+  const r = describeConfirmWait(
+    state({ code: 'permission_denied', nextStep: 'Ask an admin to grant access', planning: true }),
+    'R9.21',
+    'R9.6',
+  );
+  equal(r.rule, 'R9.21');
+  match(r.observed, /^a planning failure with code permission_denied; next step: "Ask an admin to grant access"; this is a gh-nibfin Dashboard fault; /);
+  match(describeConfirmWait(state({ code: 'plan_failed' }), 'R9.21').observed, /next step: none shown/);
+});
+
+test('a preview with every item No change needed and no confirm step', () => {
+  const r = describeConfirmWait(state({ items: [inPlace, inPlace], buttons: ['Close'] }), 'R9.21');
+  match(r.observed, /^a preview with all 2 items No change needed and no confirm step; .*0 items change, 2 No change needed/);
+});
+
+test('a confirm-like button CONFIRM does not match is quoted', () => {
+  const r = describeConfirmWait(state({ items: [changed, inPlace], buttons: ['Cancel', 'Back', 'Execute'] }), 'R9.21');
+  match(r.observed, /^a confirm-like button that CONFIRM .* does not match: "Execute"; /);
+  const hidden = describeConfirmWait(state({ items: [changed], buttons: ['Cancel'], confirmHidden: true }), 'R9.21');
+  match(hidden.observed, /a button CONFIRM matches exists but is hidden/);
+});
+
+test('a closed, replaced or unreadable dialog', () => {
+  match(describeConfirmWait(state({ open: false, heading: undefined }), 'R9.21').observed, /^the dialog closed; /);
+  match(
+    describeConfirmWait(state({ heading: 'Something went wrong' }), 'R9.21').observed,
+    /^the dialog was replaced: heading "Upgrade" → "Something went wrong"; /,
+  );
+  match(describeConfirmWait(state({ open: undefined }), 'R9.21').observed, /^whether a dialog is still open could not be read; /);
+});
+
+test('changed items with no confirm step are named a Dashboard defect', () => {
+  const r = describeConfirmWait(state({ items: [changed, changed, inPlace], buttons: ['Cancel'] }), 'R9.21');
+  match(r.observed, /^a preview with 2 items to change and 1 No change needed but no confirm step; this is a gh-nibfin Dashboard defect; /);
+});
+
+test('the buttons are bounded like the missing-button messages', () => {
+  const many = Array.from({ length: 20 }, (_, i) => `Button number ${i} with a long, long, long label`);
+  const r = describeConfirmWait(state({ buttons: many }), 'R9.21');
+  match(r.observed, /buttons shown: "Button number 0 with a long, long, long…"/);
+  match(r.observed, / … and 5 more;/);
+  match(describeConfirmWait(state({ buttons: undefined }), 'R9.21').observed, /the buttons shown could not be read/);
+});
+
+test('nothing read, or planning with no item, ends with a bounded excerpt of the dialog', () => {
+  const long = `The plan is being prepared. ${'x'.repeat(600)}`;
+  const r = describeConfirmWait(state({ excerpt: long }), 'R9.21');
+  match(r.observed, /^no planning, no failure and no preview item shown; .*; dialog: The plan is being prepared\. x+…$/);
+  ok(r.observed.length < 700, `bounded: ${r.observed.length}`);
+  match(describeConfirmWait(state({ planning: true, excerpt: 'Preparing' }), 'R9.21').observed, /no item with an elapsed time shown, 0 items checked; .*; dialog: Preparing$/);
+  ok(!describeConfirmWait(state({ items: [inPlace], excerpt: 'Preparing' }), 'R9.21').observed.includes('dialog:'));
+});
+
+let context: BrowserContext | undefined;
+let page: Page | undefined;
+let skipped = '';
+
+/** Launches Chrome as `dashboard-preview-items.test.ts` does, with its own short profile directory. */
+async function launch(): Promise<BrowserContext> {
+  const { profileDir, options } = browserLaunchOptions(join(ROOT, '.e2e-work', 'tb-confirm'), childEnv(process.env), {});
+  try {
+    return await chromium.launchPersistentContext(profileDir, { ...options, channel: 'chrome' });
+  } catch (error) {
+    let path: string;
+    try {
+      path = execFileSync('which', ['google-chrome'], { encoding: 'utf8' }).trim();
+    } catch {
+      throw new Error(`cannot launch Google Chrome: ${(error as Error).message.split('\n')[0]}`, { cause: error });
+    }
+    return chromium.launchPersistentContext(profileDir, { ...options, executablePath: path });
+  }
+}
+
+before(async () => {
+  try {
+    context = await launch();
+    page = context.pages()[0] ?? (await context.newPage());
+    page.setDefaultTimeout(5000);
+  } catch (error) {
+    if (process.env.CI) throw error;
+    skipped = `no browser could be launched: ${(error as Error).message.split('\n')[0]}`;
+  }
+});
+
+after(async () => {
+  await context?.close().catch(() => {});
+});
+
+/** A dialog whose Preview button replaces its body with `after` (or removes the dialog when `after` is null). */
+async function dialogWithPreview(after: string | null) {
+  if (!page) throw new Error('no page');
+  const action =
+    after === null
+      ? `document.getElementById('op').remove()`
+      : `document.getElementById('body').innerHTML = ${JSON.stringify(after)}`;
+  await page.setContent(`<div role="dialog" id="op" aria-labelledby="h"><h2 id="h">Runner add</h2>
+<div id="body"><button onclick="${action.replace(/"/g, '&quot;')}">Preview</button></div></div>`);
+  return page.getByRole('dialog').or(page.getByRole('alertdialog')).last();
+}
+
+const NOT_RAW = /Timeout \d+ms exceeded/;
+const thePage = (): Page => {
+  if (!page) throw new Error('no page');
+  return page;
+};
+
+test('confirmedRun fails R9.21 naming an unmatched confirm wording, not a raw timeout', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const d = await dialogWithPreview(
+    '<ul><li data-item="a"><span>update a</span><p data-slot="transition">v1 to v2</p></li></ul><button>Cancel</button><button>Execute</button>',
+  );
+  await rejects(confirmedRun(thePage(), d, 'R9.21', 'runner add', { confirmMs: 300 }), (error: Error) => {
+    match(error.message, /^R9\.21: expected a confirm step in runner add; observed .*"Execute"/);
+    ok(!NOT_RAW.test(error.message), error.message);
+    return true;
+  });
+});
+
+const PLANNING_WAIT = { rule: 'R9.21', planningRule: 'R9.6', what: 'upgrade', timeoutMs: 300 } as const;
+
+test('the upgrade preview wait fails R9.6 while planning is still shown', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const d = await dialogWithPreview('<p>Checking image (3 s)</p><button>Cancel</button>');
+  await d.getByRole('button', { name: 'Preview' }).click();
+  await rejects(
+    awaitConfirm(thePage(), d, { ...PLANNING_WAIT, clickedAt: Date.now(), headingBefore: 'Runner add' }),
+    (error: Error) => {
+      match(error.message, /^R9\.6: expected a confirm step in upgrade; observed still planning at the deadline: checking "Checking image \(3 s\)"/);
+      ok(!NOT_RAW.test(error.message), error.message);
+      return true;
+    },
+  );
+});
+
+test('the upgrade preview wait fails R9.21 when the dialog closed', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const d = await dialogWithPreview(null);
+  await d.getByRole('button', { name: 'Preview' }).click();
+  await rejects(
+    awaitConfirm(thePage(), d, { ...PLANNING_WAIT, clickedAt: Date.now(), headingBefore: 'Runner add' }),
+    (error: Error) => {
+      match(error.message, /^R9\.21: expected a confirm step in upgrade; observed the dialog closed; heading none; /);
+      ok(!NOT_RAW.test(error.message), error.message);
+      return true;
+    },
+  );
+});
