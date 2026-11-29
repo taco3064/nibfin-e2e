@@ -2,6 +2,7 @@
 import type { Locator, Page } from 'playwright-core';
 import type { Outcome, RunContext } from '../../src/types.ts';
 import { resolutionGate } from '../lib/resolution.ts';
+import { readStatusSchema, schemaHasField, statusSchemaPath } from '../lib/schema.ts';
 import {
   check,
   checkRunStats,
@@ -11,6 +12,9 @@ import {
   digestHex12,
   fail,
   hasCount,
+  expectedLights,
+  LIGHT_LOADING,
+  LIGHTS,
   lightProblem,
   localeProblems,
   quote,
@@ -19,12 +23,10 @@ import {
   settledRunStats,
   shiftedBy,
   stageOf,
-  stateOf,
   statusImage,
-  statusValue,
   stripPart,
 } from './checks.ts';
-import type { StripRead } from './checks.ts';
+import type { LightKey, StripRead } from './checks.ts';
 import { blockedBy, ensureFixtures, me, openIssues, readIssue, sleep, until } from './github.ts';
 import type { Fixtures, Issue } from './github.ts';
 import {
@@ -646,6 +648,51 @@ async function personView(page: Page, ctx: RunContext, f: Fixtures, notes: strin
   return features;
 }
 
+/**
+ * A health light's text as a user can read it: its visible text, its own aria-label and the
+ * aria-labels inside it (an icon's label), joined; empty when it cannot be read.
+ */
+async function lightText(light: Locator): Promise<string> {
+  const shown = await visibleText(light).catch(() => '');
+  const own = (await light.getAttribute('aria-label', { timeout: 1_000 }).catch(() => null)) ?? '';
+  const inner = await light
+    .locator('[aria-label]')
+    .evaluateAll((els) => els.map((e) => e.getAttribute('aria-label')).join(' '))
+    .catch(() => '');
+  return `${shown} ${own} ${inner}`.trim();
+}
+
+/**
+ * Waits, with bounded Playwright waits (`page.waitForFunction`) that end by `deadline`, until
+ * `light` shows visible text that no longer matches `LIGHT_LOADING`. The wait reads the text with
+ * the same reader `lightText` uses, so it ends only on text the caller then judges. When the
+ * Dashboard redraws the light as a new element the wait follows the new one. It never throws:
+ * text still loading at the deadline is judged by the caller as not loaded.
+ */
+async function lightLoaded(light: Locator, deadline: number): Promise<void> {
+  type Target = { el: ReadElement & { isConnected: boolean }; loading: [string, string] };
+  // Ends on loaded text, or when the element left the page so the caller's locator finds it again.
+  const done = inPage((t: Target, _arg: unknown, read) => {
+    if (!t.el.isConnected) return true;
+    const text = read.text(t.el);
+    return text.length > 0 && !new RegExp(t.loading[0], t.loading[1]).test(text);
+  });
+  const loading: [string, string] = [LIGHT_LOADING.source, LIGHT_LOADING.flags];
+  while (Date.now() < deadline) {
+    const el = await light.elementHandle({ timeout: Math.max(1, deadline - Date.now()) }).catch(() => null);
+    if (!el) return;
+    const connected = await light
+      .page()
+      .waitForFunction(done as (t: Target) => boolean, { el, loading } as unknown as Target, {
+        timeout: Math.max(1, deadline - Date.now()),
+      })
+      .then(() => el.evaluate((e) => (e as unknown as { isConnected: boolean }).isConnected))
+      .catch(() => false);
+    await el.dispose().catch(() => {});
+    if (connected) return;
+  }
+}
+
 async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[]) {
   const exec = ctx.sandbox.execution;
   await gotoView(page, 'repo');
@@ -686,23 +733,31 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
     () => imageProblems.join('; '),
   );
 
-  // R9.4: three lights with icon or text, each saying the state status --json reports; R9.15 Nibfin-run state.
-  const lights: [string, RegExp, RegExp][] = [
-    ['Nibfin run', /nibfin (run|flow)/i, /^(nibfin_?run\w*|nibfinRun\w*|flow\w*|running|ran|run_?(ok|state|status))$/i],
-    [
-      'image',
-      /image/i,
-      /^(image_?(state|status|ok|current|latest|up_?to_?date)|imageState|imageStatus|imageCurrent|imageUpToDate)$/i,
-    ],
-    [
-      'Workflows',
-      /workflows?/i,
-      /^(workflows?_?(state|status|ok|current|up_?to_?date)?|workflowsState|workflowsStatus|workflowsOk)$/i,
-    ],
+  // R9.4: three lights with icon or text, each saying the state status --json reports, derived
+  // from the fields gh-nibfin's status schema defines (R5.47); R9.15 for the Nibfin-run state.
+  // Each light is judged once it no longer shows loading text; all lights share one draw budget.
+  const schemaPath = statusSchemaPath(ctx.workPath('gh-nibfin'));
+  let schema: unknown;
+  try {
+    schema = readStatusSchema(ctx.workPath('gh-nibfin'));
+  } catch (e) {
+    fail('R9.4', `the status --json schema readable at ${schemaPath}`, (e as Error).message);
+  }
+  const expected = expectedLights((path) => schemaHasField(schema, path), statusDoc);
+  const lights: [LightKey, RegExp, RegExp][] = [
+    ['nibfinRun', /nibfin (run|flow)/i, /^nibfin runs?$/i],
+    ['image', /image/i, /^image$/i],
+    ['workflows', /workflows?/i, /^workflows?$/i],
   ];
   const lightProblems: string[] = [];
-  for (const [label, name, key] of lights) {
-    const light = page
+  const started = Date.now();
+  const left = () => Math.max(1, started + DRAW_WAIT_MS - Date.now());
+  for (const [key, name, title] of lights) {
+    const label = LIGHTS[key].label;
+    // The Dashboard draws each light as a region named by its title; a light found only by the
+    // older roles or a div holding its name and an icon is the fallback.
+    const region = page.getByRole('region', { name: title });
+    const fallback = page
       .getByRole('status', { name })
       .or(page.getByRole('img', { name }))
       .or(
@@ -711,15 +766,13 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
           .filter({ hasText: name })
           .filter({ has: page.locator('svg, [role="img"]') }),
       );
-    await reaches(light.first(), 'attached', DRAW_WAIT_MS);
+    await reaches(region.or(fallback).first(), 'attached', left());
+    const light = (await region.count()) ? region.last() : fallback.last();
     check(await light.count(), 'R9.4', `a ${label} health light with an icon or text`, 'none');
-    const t = `${await visibleText(light.last()).catch(() => '')} ${(await light.last().getAttribute('aria-label')) ?? ''} ${await light
-      .last()
-      .locator('[aria-label]')
-      .evaluateAll((els) => els.map((e) => e.getAttribute('aria-label')).join(' '))
-      .catch(() => '')}`.trim();
+    await lightLoaded(light, started + DRAW_WAIT_MS);
+    const t = await lightText(light);
     check(t.length > 0, 'R9.4', `the ${label} light to say its state in text or an icon label`, 'colour only');
-    const p = lightProblem(label, t, stateOf(statusValue(statusDoc, key)));
+    const p = lightProblem(key, t, expected[key], { schemaPath, waitedMs: Date.now() - started });
     if (p) lightProblems.push(p);
   }
   check(
