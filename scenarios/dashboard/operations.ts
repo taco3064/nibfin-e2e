@@ -51,7 +51,7 @@ export const READ_ONLY_REPO = 'octocat/git-consortium';
 /** Above this many open Issues and PRs the read-only repository is too large to draw. */
 const READ_ONLY_MAX_OPEN = 100;
 
-const PREVIEW = /^(preview|next|continue|plan|check)\b/i;
+export const PREVIEW = /^(preview|next|continue|plan|check)\b/i;
 
 /** Open dialogs only, so controls elsewhere on the page (for example run strips) never count as a confirm step. */
 const openDialogs = (page: Page) => page.getByRole('dialog').or(page.getByRole('alertdialog'));
