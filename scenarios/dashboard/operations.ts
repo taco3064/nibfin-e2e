@@ -42,6 +42,8 @@ import {
   watchLocalJobStarts,
 } from './support.ts';
 import type { Secrets } from './support.ts';
+import { inPage, visibleText, visibleTexts } from './visible-text.ts';
+import type { ReadElement } from './visible-text.ts';
 
 /**
  * A small public repository outside the sandboxes where the gate account has less than
@@ -97,12 +99,10 @@ async function chooseInGroup(group: Locator, label: RegExp, value: string): Prom
   const radio = group.getByRole('radio', { name });
   const item = (await radio.count()) ? radio.first() : group.getByRole('button', { name }).first();
   if (!(await item.count())) {
-    const options = await group
-      .getByRole('radio')
-      .or(group.getByRole('button'))
-      .allTextContents()
-      .catch(() => [] as string[]);
-    const listed = options.map((o) => `"${o.replace(/\s+/g, ' ').trim()}"`).join(', ') || 'none';
+    const options = await visibleTexts(group.getByRole('radio').or(group.getByRole('button'))).catch(
+      () => [] as string[],
+    );
+    const listed = options.map((o) => `"${o}"`).join(', ') || 'none';
     throw new Error(`the ${label} group has no "${value}" option; options: ${listed}`);
   }
   const chosen =
@@ -155,12 +155,14 @@ export type PreviewItem = { text: string; noChange: boolean };
  * not judge what the preview shows.
  */
 export async function readPreviewItems(d: Locator): Promise<PreviewItem[]> {
-  return d.locator('[data-item]').evaluateAll((rows) =>
-    rows.map((row) => {
-      const text = (row.textContent ?? '').replace(/\s+/g, ' ').trim();
-      const noChange = row.querySelector('[data-badge="no-change"]') !== null || /no change needed/i.test(text);
-      return { text, noChange };
-    }),
+  return d.locator('[data-item]').evaluateAll(
+    inPage((rows, _arg: unknown, read) =>
+      (rows as ReadElement[]).map((row) => {
+        const text = read.text(row);
+        const noChange = row.querySelectorAll('[data-badge="no-change"]').length > 0 || /no change needed/i.test(text);
+        return { text, noChange };
+      }),
+    ),
   );
 }
 
@@ -199,7 +201,10 @@ export interface ConfirmWaitState {
   confirmHidden: boolean;
   /** Planning is still shown at the deadline; see {@link stillPlanning}. */
   planning: boolean;
-  /** The dialog line that shows an elapsed time, such as the item being checked. */
+  /**
+   * The text of the first shown dialog element holding text of its own that shows an elapsed
+   * time, such as the item being checked; inline elements inside it are part of that text.
+   */
   checking?: string;
   items: PreviewItem[];
   /** The cause code shown with "failed" or "error", and the next step shown with it. */
@@ -288,11 +293,27 @@ async function dialogHeading(d: Locator): Promise<string | undefined> {
   const read = async () => {
     const h = d.getByRole('heading').first();
     const t = (await h.count())
-      ? await h.innerText({ timeout: STATE_READ_MS })
+      ? await visibleText(h)
       : await d.getAttribute('aria-label', { timeout: STATE_READ_MS });
     return t === null ? undefined : clip(t, 120) || undefined;
   };
   return bounded(read(), STATE_READ_MS);
+}
+
+/**
+ * The visible text of each shown element of the dialog (the dialog included) that holds a
+ * non-empty text node of its own, in document order. Each piece is one paragraph, item or label
+ * as drawn, so a single one can be quoted; inline elements inside it belong to its text.
+ */
+export function dialogSegments(d: Locator): Promise<string[]> {
+  return d.evaluate(
+    inPage((root, _arg: unknown, read) => {
+      const r = root as ReadElement;
+      return [r, ...Array.from(r.querySelectorAll('*'))]
+        .filter((e) => read.shown(e) && read.ownText(e))
+        .map((e) => read.text(e));
+    }),
+  );
 }
 
 /** Reads the dialog's state at the confirm-step deadline; each part is bounded, and an unreadable one is left undefined or empty. */
@@ -305,16 +326,16 @@ async function readConfirmWaitState(
   const elapsedMs = Date.now() - clickedAt;
   const count = await bounded(openDialogs(page).count(), STATE_READ_MS);
   const open = count === undefined ? undefined : count > 0;
-  const text = open ? ((await bounded(d.innerText({ timeout: STATE_READ_MS }), STATE_READ_MS)) ?? '') : '';
+  const text = open ? await dialogText(d) : '';
   const confirm = d.getByRole('button', { name: CONFIRM });
   const confirms = open ? ((await bounded(confirm.count(), STATE_READ_MS)) ?? 0) : 0;
   const confirmHidden =
     confirms > 0 && (await bounded(confirm.first().isVisible(), STATE_READ_MS)) === false;
   const cancel = open ? await bounded(button(d, /^cancel\b/i), STATE_READ_MS) : undefined;
-  const lines = text.split('\n');
+  const segments = open ? ((await bounded(dialogSegments(d), STATE_READ_MS)) ?? []) : [];
   const failed = CAUSE_CODE.test(text) && FAILED.test(text);
-  const nextStep = failed ? lines.find((l) => NEXT_STEP.test(l)) : undefined;
-  const checking = lines.find((l) => ELAPSED.test(l))?.replace(/\s+/g, ' ').trim();
+  const nextStep = failed ? segments.find((t) => NEXT_STEP.test(t)) : undefined;
+  const checking = segments.find((t) => ELAPSED.test(t));
   const items = open ? ((await bounded(readPreviewItems(d), STATE_READ_MS)) ?? []) : [];
   return {
     open,
@@ -325,11 +346,11 @@ async function readConfirmWaitState(
     checking,
     items,
     code: failed ? CAUSE_CODE.exec(text)?.[0] : undefined,
-    nextStep: nextStep?.replace(/\s+/g, ' ').trim(),
+    nextStep,
     buttons: open
       ? await bounded(d.ariaSnapshot({ timeout: STATE_READ_MS }).then(buttonNamesFromAriaSnapshot), STATE_READ_MS)
       : undefined,
-    excerpt: text.replace(/\s+/g, ' ').trim(),
+    excerpt: text,
     elapsedMs,
   };
 }
@@ -374,9 +395,12 @@ async function clickPreview(d: Locator, rule: string, where: string) {
   return { headingBefore, clickedAt };
 }
 
-/** The dialog's text, read once and bounded; empty when it cannot be read (for example after the dialog closed). */
+/**
+ * The dialog's visible text (see `visibleText`), read once and bounded; empty when it cannot be
+ * read (for example after the dialog closed).
+ */
 async function dialogText(d: Locator): Promise<string> {
-  return (await bounded(d.innerText({ timeout: STATE_READ_MS }), STATE_READ_MS)) ?? '';
+  return (await bounded(visibleText(d), STATE_READ_MS)) ?? '';
 }
 
 /** Text the dialog shows at the end of a step: every `has` pattern matches and `not`, when given, does not. */
@@ -387,11 +411,11 @@ const endsIn = (text: string, ends: DialogEnd[]) =>
 
 /**
  * Waits, with one bounded Playwright wait (`page.waitForFunction`), until the open dialog's
- * `innerText` shows one of `ends`, then reads the dialog's text once; at the timeout it reads
- * the text shown then. The wait matches `innerText`, the same text the caller then reads and
- * classifies: the Dashboard puts no whitespace between adjacent elements, so their raw
- * `textContent` (what a locator's `hasText` tests) runs words together and word-boundary
- * patterns would miss them. Each check looks the dialog up again, as `d` does (the last visible
+ * visible text shows one of `ends`, then reads the dialog's text once; at the timeout it reads
+ * the text shown then. The wait and the read use the same reader (see `visibleText`), so the
+ * wait ends only on text the caller then classifies: adjacent elements read with a space between
+ * them, so word-boundary patterns still match where the Dashboard puts no whitespace, and hidden
+ * text never ends the wait. Each check looks the dialog up again, as `d` does (the last visible
  * dialog or alertdialog), so a dialog the page re-draws as a new element is still followed.
  */
 async function waitForDialogText(d: Locator, ends: DialogEnd[], timeoutMs: number): Promise<string> {
@@ -401,21 +425,24 @@ async function waitForDialogText(d: Locator, ends: DialogEnd[], timeoutMs: numbe
     has: e.has.map((r): Source => [r.source, r.flags]),
     not: e.not ? [e.not.source, e.not.flags] : null,
   }));
-  type Shown = { innerText: string; checkVisibility(): boolean };
+  type Shown = ReadElement & { checkVisibility(): boolean };
+  // The page calls this with `sources` as its first argument; the reader is built into it.
+  const ended = inPage((list: typeof sources, _arg: unknown, read) => {
+    const doc = (globalThis as unknown as { document: { querySelectorAll(s: string): Iterable<Shown> } }).document;
+    const open = [...doc.querySelectorAll('[role="dialog"], [role="alertdialog"], dialog')].filter((el) =>
+      el.checkVisibility(),
+    );
+    const el = open.at(-1);
+    if (el === undefined) return false;
+    const t = read.text(el);
+    return list.some(
+      (e) => e.has.every(([s, f]) => new RegExp(s, f).test(t)) && !(e.not && new RegExp(e.not[0], e.not[1]).test(t)),
+    );
+  });
   await d
     .page()
     .waitForFunction(
-      (list: typeof sources) => {
-        const doc = (globalThis as unknown as { document: { querySelectorAll(s: string): Iterable<Shown> } }).document;
-        const open = [...doc.querySelectorAll('[role="dialog"], [role="alertdialog"], dialog')].filter((el) =>
-          el.checkVisibility(),
-        );
-        const t = open.at(-1)?.innerText;
-        if (t === undefined) return false;
-        return list.some(
-          (e) => e.has.every(([s, f]) => new RegExp(s, f).test(t)) && !(e.not && new RegExp(e.not[0], e.not[1]).test(t)),
-        );
-      },
+      ended as (list: typeof sources) => boolean,
       sources,
       { timeout: timeoutMs },
     )
