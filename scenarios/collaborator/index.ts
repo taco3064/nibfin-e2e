@@ -1,13 +1,14 @@
 import { join } from 'node:path';
 import type { Outcome, Scenario } from '../../src/types.ts';
-import { precondition } from '../lib/check.ts';
+import { precondition, redact } from '../lib/check.ts';
 import { createProber } from './hook.ts';
 import type { ProbeCase, ProbeResult } from './hook.ts';
 import { hasLabel, message, registrations } from './observe.ts';
 import type { Registration } from './observe.ts';
+import type { ExecResult } from '../../src/host/exec.ts';
 import { checkStatus, keyBody, parseRequestBody, refusalProblem, requestIssueCount } from './parse.ts';
-import { privatePhase, publicRegistration, publicRemoval, retire } from './phases.ts';
-import type { LocalState, Registered } from './phases.ts';
+import { labelList, privatePhase, publicRegistration, publicRemoval, retire } from './phases.ts';
+import type { Collision, LocalState, Registered, TakeOver } from './phases.ts';
 
 const TEN_MINUTES = 10 * 60_000;
 const base = { platforms: ['linux' as const], requires: ['collaborator'] };
@@ -16,7 +17,7 @@ function outcome(problems: string[], passed: string): Outcome {
   return problems.length ? { status: 'failed', reason: problems.join('; ') } : { status: 'passed', reason: passed };
 }
 
-const tail = (s: string) => s.trim().slice(-1500);
+const tail = (s: string) => redact(s.trim()).slice(-1500);
 const names = (rs: Registration[]) => rs.map((r) => `${r.name} (${r.status})`).join(', ') || 'none';
 
 /**
@@ -43,13 +44,37 @@ function notRegistered(reg: Registered, checks: string, label: string): string {
   ].join('; ');
 }
 
+/** The exit code and the end of each output stream of a command, credentials hidden, also on exit 0. */
+const output = (r: ExecResult) =>
+  `exit ${r.code}; stdout: ${tail(r.stdout) || '(empty)'}; stderr: ${tail(r.stderr) || '(empty)'}`;
+const slots = (reg: Registered) => `local slots: ${reg.localSlots.join(', ') || 'none'}`;
+const takeOver = (t: TakeOver) =>
+  `the collaborator's runner add took over the Owner registration ${t.before.name} (id ${t.before.id}): status ${t.before.status} -> ${t.after.status}, labels ${labelList(t.before)} -> ${labelList(t.after)}`;
+const collision = (c: Collision) =>
+  `new registration ${c.now.name} (id ${c.now.id}, labels ${labelList(c.now)}) has the name of the Owner registration id ${c.owner.id} (labels ${labelList(c.owner)}), which is ${c.ownerListed ? 'still listed' : 'no longer listed'}`;
+
 /** R5.60 for one registration: registered and exited within 10 minutes of the request, the Issue closed completed. */
 function registeredInTime(reg: Registered, login: string, problems: string[]): void {
   const issue = reg.issues[0];
   if (reg.command.code !== 0)
     problems.push(`R5.60: runner add exited ${reg.command.code}: ${tail(reg.command.stderr || reg.command.stdout)}`);
-  if (!reg.added.length)
-    problems.push(`R5.60: no new registration with the collaborator's label; registrations: ${names(reg.after)}`);
+  // A collision or take-over of an Owner registration fails R5.60 even when the collaborator's own registration appeared.
+  const clashes = [...reg.takenOver.map(takeOver), ...reg.collided.map(collision)];
+  if (clashes.length)
+    problems.push(`R5.60: ${clashes.join('; ')} (${slots(reg)}; runner add ${output(reg.command)})`);
+  if (!reg.added.length) {
+    const changed = clashes.length
+      ? 'see the take-over or collision above'
+      : reg.after.length === reg.before.length &&
+          reg.after.every((a) =>
+            reg.before.some((b) => b.id === a.id && b.name === a.name && b.status === a.status && labelList(b) === labelList(a)),
+          )
+        ? 'nothing changed on GitHub'
+        : 'GitHub changed without a registration of the collaborator';
+    problems.push(
+      `R5.60: no new registration with the collaborator's label; registrations: ${names(reg.after)}; ${changed}; ${slots(reg)}${clashes.length ? '' : `; runner add ${output(reg.command)}`}`,
+    );
+  }
   if (!issue) return;
   const took = reg.exitedAt - Date.parse(issue.created_at);
   if (took > TEN_MINUTES)
