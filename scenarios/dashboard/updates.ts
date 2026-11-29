@@ -66,6 +66,8 @@ import {
   watchLocalJobStarts,
 } from './support.ts';
 import type { Secrets, View } from './support.ts';
+import { inPage, visibleText, visibleTexts } from './visible-text.ts';
+import type { ReadElement } from './visible-text.ts';
 import { issueFeatures } from './views.ts';
 
 /** R9.24 checks every 30–60 s; the tolerance covers the push to the browser and rendering. */
@@ -80,32 +82,29 @@ const DRAW_MS = 15_000;
 /** `re` with the global flag, so every match counts. */
 const everyMatch = (re: RegExp) => new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`);
 
-/** The matches of `re` in `text` after whitespace runs are folded to one space, as `bodyText` folds them. */
+/**
+ * The matches of `re` in `text` after whitespace runs are folded to one space, the way the
+ * visible-text reader behind `bodyText` folds them, so text from any source counts alike.
+ */
 export function countMatches(text: string, re: RegExp): number {
   return text.replace(/\s+/g, ' ').match(everyMatch(re))?.length ?? 0;
 }
 
 /**
- * Waits up to `ms` for the page's text to hold more than `after` matches of `re`, so text that
- * was already there before an action does not end the wait, then returns `bodyText`: the text
- * the checks judge, read once the match appeared or at the deadline. Polls by interval, not by
- * animation frame, so it also runs while the page clock is installed. Never throws on a timeout.
+ * Waits up to `ms` for `bodyText` to hold more than `after` matches of `re`, so text that was
+ * already there before an action does not end the wait, then returns the `bodyText` read that
+ * ended it: the text the checks judge, read once the match appeared or at the deadline. Callers
+ * take `after` from `countMatches(await bodyText(page), re)`, so the baseline and the wait count
+ * one reading of the page alike. Polls from Node every 250 ms, so it also runs while the page
+ * clock is installed. Never throws on a timeout.
  */
 export async function awaitText(page: Page, re: RegExp, ms: number, after = 0): Promise<string> {
-  const all = everyMatch(re);
-  await page
-    .waitForFunction(
-      ([source, flags, n]) => {
-        // Only what the in-page code uses; the project's types do not include the DOM.
-        const doc = (globalThis as unknown as { document: { body: { innerText: string } | null } }).document;
-        const text = (doc.body?.innerText ?? '').replace(/\s+/g, ' ');
-        return (text.match(new RegExp(source, flags))?.length ?? 0) > n;
-      },
-      [all.source, all.flags, after] as const,
-      { polling: 250, timeout: ms },
-    )
-    .catch(() => {});
-  return bodyText(page);
+  return until(
+    () => bodyText(page),
+    (t) => countMatches(t, re) > after,
+    ms,
+    250,
+  );
 }
 
 /**
@@ -137,8 +136,7 @@ async function refreshedBy(
 async function headerText(page: Page): Promise<string> {
   const header = page.locator('header, [role="banner"]');
   const scope = (await header.count().catch(() => 0)) ? header : page.locator('main');
-  return scope
-    .allInnerTexts()
+  return visibleTexts(scope)
     .then((t) => t.join(' '))
     .catch(() => '');
 }
@@ -149,27 +147,24 @@ async function headerText(page: Page): Promise<string> {
  * the page cannot be read.
  */
 async function shownIssues(page: Page): Promise<ShownIssue[] | undefined> {
-  // Only what the in-page code uses; the project's types do not include the DOM.
-  interface Link {
-    href: string;
-    textContent: string | null;
-    closest(s: string): { innerText: string } | null;
-  }
   return page
     .locator('a[href]')
-    .evaluateAll((els) => {
-      const SEL = 'li, article, [role="listitem"], [role="row"], [role="article"]';
-      const ISSUE = /^https:\/\/github\.com\/[^/?#]+\/[^/?#]+\/issues\/(\d+)(?=$|[?#])/;
-      const seen = new Map<number, string>();
-      for (const a of els as unknown as Link[]) {
-        const m = ISSUE.exec(a.href ?? '');
-        if (!m) continue;
-        const n = Number(m[1]);
-        if (seen.has(n)) continue;
-        seen.set(n, (a.closest(SEL)?.innerText || a.textContent || '').trim());
-      }
-      return Array.from(seen, ([number, title]) => ({ number, title }));
-    })
+    .evaluateAll(
+      inPage((els, _arg: unknown, read) => {
+        const SEL = 'li, article, [role="listitem"], [role="row"], [role="article"]';
+        const ISSUE = /^https:\/\/github\.com\/[^/?#]+\/[^/?#]+\/issues\/(\d+)(?=$|[?#])/;
+        const seen = new Map<number, string>();
+        for (const a of els as unknown as (ReadElement & { href: string })[]) {
+          const m = ISSUE.exec(a.href ?? '');
+          if (!m) continue;
+          const n = Number(m[1]);
+          if (seen.has(n)) continue;
+          const item = a.closest(SEL);
+          seen.set(n, (item ? read.text(item) : '') || read.text(a));
+        }
+        return Array.from(seen, ([number, title]) => ({ number, title }));
+      }),
+    )
     .catch(() => undefined);
 }
 
@@ -191,20 +186,15 @@ async function freshView(ctx: RunContext, secrets: Secrets, view: View, repo?: s
  * registration names. Never throws.
  */
 async function runnerRead(ctx: RunContext, p: Page): Promise<RunnerRead> {
-  // Only what the in-page code uses; the project's types do not include the DOM.
-  interface Row {
-    innerText: string;
-    querySelector(s: string): { innerText: string } | null;
-  }
   const at = Date.now();
   try {
-    const rows = await p.locator(RUNNER_ROW).evaluateAll((els) =>
-      (els as unknown as Row[]).map((el) => ({
-        text: (el.innerText || '').replace(/\s+/g, ' ').trim(),
-        stage: (el.querySelector('[aria-current="step"], [aria-current="true"]')?.innerText || '')
-          .replace(/\s+/g, ' ')
-          .trim(),
-      })),
+    const rows = await p.locator(RUNNER_ROW).evaluateAll(
+      inPage((els, _arg: unknown, read) =>
+        (els as unknown as ReadElement[]).map((el) => {
+          const step = el.querySelectorAll('[aria-current="step"], [aria-current="true"]')[0];
+          return { text: read.text(el), stage: step ? read.text(step) : '' };
+        }),
+      ),
     );
     return rows.length ? { at, rows } : { at, rows, excerpt: await runnerExcerpt(ctx, p) };
   } catch (e) {
@@ -289,7 +279,7 @@ async function pauseView(p: Page, title: string): Promise<PauseView> {
   const missing: PauseView = { present: false, text: '', pauseControls: 0, resumeControls: 0 };
   const el = issueElement(p, title);
   if (!(await el.count().catch(() => 0))) return missing;
-  const text = await el.innerText().catch(() => undefined);
+  const text = await visibleText(el).catch(() => undefined);
   if (text === undefined) return missing;
   const count = (name: RegExp) =>
     el
@@ -567,13 +557,9 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
     const busyWithE = async (p: Page = runner) => {
       const row = p.locator(RUNNER_ROW).filter({ hasText: issueRef(issue.number) }).filter({ hasText: BUSY_WORD }).last();
       if (!(await row.count())) return false;
-      const t = (await row.innerText()).replace(/\s+/g, ' ');
+      const t = await visibleText(row);
       const stage =
-        (await row
-          .locator('[aria-current="step"], [aria-current="true"]')
-          .first()
-          .innerText()
-          .catch(() => '')) || t;
+        (await visibleText(row.locator('[aria-current="step"], [aria-current="true"]')).catch(() => '')) || t;
       return SHAPE_STAGE.test(stage) && ROW_TIME.test(t);
     };
     // A live Runner view learns of the Job from podman events (R9.23), so its 20 s count from
@@ -684,9 +670,7 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
     // of the Job start and that appearance, since an unlisted Issue cannot show a strip.
     const startedAt = Math.max(jobStart, Date.now());
     const elementText = async (p: Page) =>
-      `${await issueElement(p, issue.title)
-        .innerText()
-        .catch(() => '')} ${await issueElement(p, issue.title)
+      `${await visibleText(issueElement(p, issue.title)).catch(() => '')} ${await issueElement(p, issue.title)
         .locator('[aria-label]')
         .evaluateAll((els) => els.map((e) => e.getAttribute('aria-label')).join(' '))
         .catch(() => '')}`;
@@ -824,12 +808,7 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
     const runnerRows = (p: Page) =>
       p.locator('li, [role="listitem"], [role="row"], article, section').filter({ hasText: busyRunner });
     const idle = async (p: Page = runner) => {
-      const row = (
-        await runnerRows(p)
-          .last()
-          .innerText()
-          .catch(() => '')
-      ).replace(/\s+/g, ' ');
+      const row = await visibleText(runnerRows(p).last()).catch(() => '');
       return /\bidle\b/i.test(row) && !new RegExp(`#${issue.number}\\b`).test(row);
     };
     if (markers.runner === 'live') {
@@ -1013,7 +992,7 @@ async function failures(ctx: RunContext, secrets: Secrets, markers: Record<strin
     check(await control.count(), 'R9.34', 'a Pause or Resume control on D to try without a server', 'none');
     // The locator matched the accessible name; a text-less button carries it in aria-label.
     const label =
-      (await control.innerText().catch(() => '')) || (await control.getAttribute('aria-label').catch(() => '')) || '';
+      (await visibleText(control).catch(() => '')) || (await control.getAttribute('aria-label').catch(() => '')) || '';
     const controlName = /^\s*resume/i.test(label) ? 'Resume' : 'Pause';
     if (await control.isEnabled()) {
       const FAILED = /fail|error|could not|unable|not sent/i;
@@ -1028,7 +1007,7 @@ async function failures(ctx: RunContext, secrets: Secrets, markers: Record<strin
       );
       check(
         !/\b(paused|resumed|success|succeeded|sent)\b/i.test(
-          (await issueElement(page, f.D.title).innerText()).replace(/not sent/gi, ''),
+          (await visibleText(issueElement(page, f.D.title))).replace(/not sent/gi, ''),
         ),
         'R9.34',
         'no success shown on D',
