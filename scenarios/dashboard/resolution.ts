@@ -20,7 +20,7 @@ import {
 import type { ResolutionRecord } from '../lib/resolution.ts';
 import { requireProvider } from '../lib/runner-env.ts';
 import { withScript } from '../lib/script.ts';
-import { runnerHostOf } from '../lib/runners.ts';
+import { runnerHostOf, withRunnerHistory } from '../lib/runners.ts';
 import { waitFor } from '../lib/wait.ts';
 import type { WaitOptions } from '../lib/wait.ts';
 import { Checks, describeComments, markerOf, time } from '../lib/analysis.ts';
@@ -840,7 +840,7 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
   const notes: string[] = [];
   const watchers: { f: Fixture; w: StateWatcher }[] = [];
   // The fixtures' Jobs must run their scripts, not real AI (Proposal R8.27).
-  await requireProvider(runnerHostOf(ctx), 'scripted');
+  await withRunnerHistory(ctx.github, () => requireProvider(runnerHostOf(ctx), 'scripted'));
   let decision: Fixture | undefined;
   let words: Fixture | undefined;
   let config: Fixture | undefined;

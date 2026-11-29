@@ -266,3 +266,62 @@ export async function restartSlots(host: RunnerHost, slots: string[], count: num
     });
   });
 }
+
+/**
+ * What happened to the Owner's Runner registrations earlier in a run: `lost` when a scenario
+ * found an Owner slot missing, replaced, renamed, offline or taken over; `restored` when a
+ * restore of the Owner's slots returned; `restore-failed` when one threw. `text` names the
+ * scenario, the step and the slot.
+ */
+export interface RunnerEvent {
+  kind: 'lost' | 'restored' | 'restore-failed';
+  text: string;
+}
+
+// Keyed by the run's GitHub client, which every scenario's context and Kit of a run share.
+const runnerHistory = new WeakMap<GitHub, RunnerEvent[]>();
+
+/** Records a Runner event for the run of this GitHub client. */
+export function recordRunnerEvent(gh: GitHub, event: RunnerEvent): void {
+  let events = runnerHistory.get(gh);
+  if (!events) runnerHistory.set(gh, (events = []));
+  events.push(event);
+}
+
+/** The Runner events recorded so far in the run of this GitHub client, oldest first. */
+export function runnerEvents(gh: GitHub): RunnerEvent[] {
+  return [...(runnerHistory.get(gh) ?? [])];
+}
+
+/**
+ * Runs a later scenario's Runner precondition and, when it fails after an earlier scenario of
+ * the run recorded an Owner registration lost or taken over, or a failed restore, rethrows it
+ * as run state naming that earlier scenario, step and slot, so it does not read as a defect of
+ * this scenario. The wording says whether a restore was recorded after the last such event;
+ * the original message follows and the original error is kept as the cause. With no such
+ * event recorded the error is rethrown unchanged.
+ */
+export async function withRunnerHistory<T>(gh: GitHub, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (error) {
+    const events = runnerEvents(gh);
+    const lastCause = events.map((e) => e.kind !== 'restored').lastIndexOf(true);
+    if (lastCause < 0) throw error;
+    const original = (error instanceof Error ? error.message : String(error)).replace(/^run state: /, '');
+    const causes = events
+      .filter((e) => e.kind !== 'restored')
+      .map((e) => e.text)
+      .join('; ');
+    const restores = events.slice(lastCause + 1).map((e) => e.text);
+    if (!restores.length)
+      throw new Error(
+        `run state: an earlier scenario changed the Owner's Runners and no successful restore was recorded after it, so this scenario's checks were not reached: ${causes}; next step: fix the cause named there (the next run starts from the reset sandboxes, Proposal R8.19); this scenario's precondition: ${original}`,
+        { cause: error },
+      );
+    throw new Error(
+      `run state: an earlier scenario changed the Owner's Runners (${causes}); a restore was recorded after it (${restores.join('; ')}), yet this scenario's Runner precondition still fails, so its checks were not reached; next step: check the Runner set the restore left and the cause named in the earlier scenario; this scenario's precondition: ${original}`,
+      { cause: error },
+    );
+  }
+}
