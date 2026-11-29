@@ -367,6 +367,12 @@ export class FakeGitHub {
       this.onCancel?.(repo, run.id, x[2] === 'force-cancel');
       return { status: 202, data: {} };
     }
+    if ((x = /^\/actions\/runs\/(\d+)$/.exec(rest)) && method === 'GET') {
+      const run = repo.runs.find((r) => r.id === Number(x?.[1]));
+      return run
+        ? { status: 200, data: { id: run.id, name: run.name, status: run.status } }
+        : { status: 404, data: { message: 'Not Found' } };
+    }
     if ((x = /^\/actions\/runs\/(\d+)\/jobs$/.exec(rest))) {
       const run = repo.runs.find((r) => r.id === Number(x?.[1]));
       return run ? ok({ jobs: run.jobs ?? [] }, 'jobs') : { status: 404, data: { message: 'Not Found' } };
