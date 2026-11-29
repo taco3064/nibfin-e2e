@@ -29,26 +29,39 @@ const tail = (s: string) => redact(s.trim()).slice(-1500);
 const names = (rs: Registration[]) => rs.map((r) => `${r.name} (${r.status})`).join(', ') || 'none';
 
 /**
- * Why a scenario that needs the shared collaborator Runner stops before its own checks: the one
- * shared public registration, made for collaborator-register, ran `runner add`, which registered
- * no Runner with the collaborator's label. The text names the checks left out first, points to
- * collaborator-register, which judges the registration itself (R5.60), and lists what the
- * registration observed, both of `runner add`'s output streams included, so the original cause
- * stays in the reason (R1.14). For the answer comment it gives only whether one was found, never
- * its body or the decrypted answer. Every scenario that shares the registration uses this text.
+ * Why checks that need a collaborator Runner are not reached: `runner add` registered no Runner
+ * with the collaborator's label. For `'public'`, the registration is the one shared public
+ * registration made for collaborator-register, which judges it itself (R5.60); every scenario
+ * that shares it uses this text. For `'private'`, it is collaborator-private's own private
+ * `runner add`, so the hook probe on main was skipped, and the text also names any take-over or
+ * collision of an Owner registration that command recorded. The text names the checks left out
+ * first and lists what the registration observed, both of `runner add`'s output streams
+ * included, so the original cause stays in the reason (R1.14). For the answer comment it gives
+ * only whether one was found, never its body or the decrypted answer.
  */
-function notRegistered(reg: Registered, checks: string, label: string): string {
+function notRegistered(
+  reg: Registered,
+  checks: string,
+  label: string,
+  which: 'public' | 'private' = 'public',
+): string {
   const stream = (out: string, name: string) => `${tail(out) || 'no output'} (${name})`;
   const output = `${stream(reg.command.stdout, 'stdout')}; ${stream(reg.command.stderr, 'stderr')}`;
   const issues = reg.issues.map((i) => `#${i.number} ${i.state}/${i.state_reason ?? 'none'}`).join(', ') || 'none';
   const run = reg.run ? `${reg.run.id} ${reg.run.conclusion ?? 'no conclusion'}` : 'none';
+  const head =
+    which === 'public'
+      ? `${checks} not reached: the shared public registration made for collaborator-register ran runner add, which registered no Runner with the collaborator's label ${label}; collaborator-register reports the registration itself (R5.60)`
+      : `${checks} not reached: collaborator-private's private runner add registered no Runner with the collaborator's label ${label}, so the hook probe on main was skipped`;
+  const clashes = [...reg.takenOver.map(takeOver), ...reg.collided.map(collision)];
   return [
-    `${checks} not reached: the shared public registration made for collaborator-register ran runner add, which registered no Runner with the collaborator's label ${label}; collaborator-register reports the registration itself (R5.60)`,
+    head,
     `runner add exited ${reg.command.code}: ${output}`,
     `registrations before: ${names(reg.before)}; after: ${names(reg.after)}`,
     `request Issue: ${issues}`,
     `nibfin-runner-request.yml run: ${run}`,
     `registration answer comment: ${reg.answer ? 'found' : 'not found'}`,
+    ...(which === 'private' ? [`take-overs and collisions: ${clashes.join('; ') || 'none'}`] : []),
   ].join('; ');
 }
 
@@ -60,6 +73,15 @@ const takeOver = (t: TakeOver) =>
   `the collaborator's runner add took over the Owner registration ${t.before.name} (id ${t.before.id}): status ${t.before.status} -> ${t.after.status}, labels ${labelList(t.before)} -> ${labelList(t.after)}`;
 const collision = (c: Collision) =>
   `new registration ${c.now.name} (id ${c.now.id}, labels ${labelList(c.now)}) has the name of the Owner registration id ${c.owner.id} (labels ${labelList(c.owner)}), which is ${c.ownerListed ? 'still listed' : 'no longer listed'}`;
+
+/**
+ * A failed outcome for checks that were not reached, keeping the failures of the checks that ran
+ * first; with none, the precondition alone.
+ */
+function notReachedWith(problems: string[], notReached: string): Outcome {
+  if (!problems.length) return precondition(notReached);
+  return { status: 'failed', reason: `${problems.join('; ')}; precondition not reached: ${redact(notReached)}` };
+}
 
 /** R5.60 for one registration: registered and exited within 10 minutes of the request, the Issue closed completed. */
 function registeredInTime(reg: Registered, login: string, problems: string[]): void {
@@ -362,18 +384,22 @@ export const collaboratorPrivate: Scenario = {
     registeredInTime(reg, peer.login, problems);
 
     // R6.8: the hook reads the private repository with that key and accepts the official Job.
-    if (p.visibility !== 'private')
-      problems.push(`R6.8: the execution sandbox read back ${p.visibility} during the probe`);
-    const k = p.probe.classified;
-    if (k.kind === 'refused')
-      problems.push(
-        p.compared
-          ? refusalProblem({ reason: k.reason, mainSha: p.mainSha, ...p.compared })
-          : `R6.8: the official Job on main was refused: ${k.reason}; compared values were not read`,
-      );
-    else if (k.kind !== 'accepted') problems.push(`R6.8: the official Job on main was not classified: ${k.why}`);
-    else if (k.sha !== p.mainSha || k.repo !== ctx.sandbox.execution)
-      problems.push(`R6.8: accepted ${k.repo}@${k.sha}, expected ${ctx.sandbox.execution}@${p.mainSha}`);
+    // Without the collaborator's registration no Job could start, so the probe was skipped.
+    const probe = p.probe;
+    if (probe) {
+      if (p.visibility !== 'private')
+        problems.push(`R6.8: the execution sandbox read back ${p.visibility} during the probe`);
+      const k = probe.classified;
+      if (k.kind === 'refused')
+        problems.push(
+          p.compared
+            ? refusalProblem({ reason: k.reason, mainSha: p.mainSha, ...p.compared })
+            : `R6.8: the official Job on main was refused: ${k.reason}; compared values were not read`,
+        );
+      else if (k.kind !== 'accepted') problems.push(`R6.8: the official Job on main was not classified: ${k.why}`);
+      else if (k.sha !== p.mainSha || k.repo !== ctx.sandbox.execution)
+        problems.push(`R6.8: accepted ${k.repo}@${k.sha}, expected ${ctx.sandbox.execution}@${p.mainSha}`);
+    }
 
     // R5.63: removal is local; the deploy key and the registration stay for the Owner.
     if (p.remove.code !== 0)
@@ -386,6 +412,18 @@ export const collaboratorPrivate: Scenario = {
         problems.push(`R5.63: registration ${a.name} is gone from GitHub after runner remove`);
 
     if (p.cleanup.length) ctx.log(`setup cleanup: ${p.cleanup.join('; ')}`);
+    // With no registration, the R6.8 checks and the R5.63 registration check above had nothing
+    // to judge: they are not reached, named after the failures of the checks that did run.
+    if (!probe)
+      return notReachedWith(
+        problems,
+        notRegistered(
+          reg,
+          "R6.8, R5.63 (the collaborator's registration stays on GitHub after runner remove)",
+          `nibfin-${peer.id}`,
+          'private',
+        ),
+      );
     return outcome(
       problems,
       `private: deploy key ${title} (read-only) from ${keyFile}; hook accepted ${ctx.sandbox.execution}@${p.mainSha}; remove left the key and ${names(reg.added)} on GitHub`,
