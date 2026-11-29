@@ -26,7 +26,9 @@ import {
   RUNNER_ROW,
   runnerBusyMissed,
   SHAPE_STAGE,
-  startsInWindow,
+  selectJobStart,
+  describeLeftOut,
+  jobStartMissing,
 } from './checks.ts';
 import type { ContainerStart, ERun, ERunRecord, ManualRefresh, PauseView, RunnerRead, ShownIssue } from './checks.ts';
 import {
@@ -498,21 +500,34 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
     const from = Date.now();
     E = await createIssue(gh, exec, fixtureTitle('E'), FIXTURE_E.labels, await me(gh), FIXTURE_E_BODY);
     const createdAt = Date.now();
-    const first = await until(
-      async () => watcher.starts().filter((s) => s.at >= from - 5000),
-      (s) => s.length > 0,
+    // Only E's own Job container times the windows below: other Nibfin-image containers (a status
+    // container, another Issue's Job) are left out by their labels, which must name the execution
+    // repository and #E (R9.23).
+    const issue = E;
+    const waitFrom = Date.now();
+    const picked = await until(
+      async () => selectJobStart(watcher.starts(), exec, issue.number, from - 5000),
+      (sel) => sel.start !== undefined,
       20 * 60_000,
       2000,
     );
-    check(
-      first.length,
-      'R9.23',
-      'a local Nibfin Job container to start for fixture E',
-      'no Job container start was seen in 20 min',
-    );
-    const start = first[0] as ContainerStart;
+    if (!picked.start) {
+      const deadlineAt = Date.now();
+      fail(
+        'R9.23',
+        'a local Nibfin Job container for fixture E (labels naming the execution repository and #E) to start',
+        jobStartMissing({
+          issue: issue.number,
+          execution: exec,
+          leftOut: picked.leftOut,
+          waitedMs: deadlineAt - waitFrom,
+          run: await readERun(ctx, issue.number, from - 5000),
+          deadlineAt,
+        }),
+      );
+    }
+    const start: ContainerStart = picked.start;
     const jobStart = Math.min(Date.now(), start.at);
-    const issue = E;
     // Only a Runner row that holds #E: other rows, legends and E's own track may say "busy" or "Shape".
     const busyWithE = async (p: Page = runner) => {
       const row = p.locator(RUNNER_ROW).filter({ hasText: issueRef(issue.number) }).filter({ hasText: BUSY_WORD }).last();
@@ -790,13 +805,14 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
         'still busy or not shown',
       );
     }
-    const starts = startsInWindow(watcher.starts(), from - 5000, Date.now());
-    if (starts.length !== 1) {
+    // Counted among E's labelled starts only; other Nibfin-image starts are named, not counted.
+    const ended = selectJobStart(watcher.starts(), exec, issue.number, from - 5000);
+    if (ended.mine.length !== 1) {
       const open = (await openIssues(gh, exec)).map((i) => `#${i.number} [${i.labels.join(', ')}]`);
       fail(
         'R9.23',
         'exactly one local Job start, for fixture E',
-        `${starts.length} starts (${starts.map((s) => new Date(s.at).toISOString()).join(', ')}); open Issues: ${open.join('; ')}`,
+        `${ended.mine.length} starts (${ended.mine.map((s) => new Date(s.at).toISOString()).join(', ')}); open Issues: ${open.join('; ')}; Nibfin-image starts left out: ${describeLeftOut(ended.leftOut)}`,
       );
     }
     notes.push(
