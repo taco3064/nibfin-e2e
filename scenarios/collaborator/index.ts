@@ -1,6 +1,8 @@
 import { join } from 'node:path';
 import type { Outcome, RunContext, Scenario } from '../../src/types.ts';
 import { precondition, redact } from '../lib/check.ts';
+import { whoami } from '../lib/github.ts';
+import { registrationUser } from '../lib/runners.ts';
 import { createProber } from './hook.ts';
 import type { ProbeCase, ProbeResult } from './hook.ts';
 import { hasLabel, message, registrations } from './observe.ts';
@@ -125,6 +127,69 @@ function registeredInTime(reg: Registered, login: string, problems: string[]): v
     );
 }
 
+const sortedLabels = (r: Registration) =>
+  r.labels
+    .map((l) => l.name)
+    .sort()
+    .join(',') || 'none';
+
+/**
+ * R5.75 on the host the Owner and the collaborator share: every Owner registration read before
+ * the collaborator's `runner add` carries the Owner's User ID in its name, the collaborator's new
+ * registration (found by its `nibfin-<peerId>` label) carries the collaborator's User ID and a
+ * name of its own, and no Owner registration was taken over, collided with, renamed or
+ * relabelled. A take-over or collision is reported with the same texts as R5.60. A `runner add`
+ * that registered nothing and left the Owner's registrations unchanged (for example a refusal
+ * with a collision error) is not a take-over, but leaves the shared host not shown. Status
+ * changes and an Owner id that is simply gone are left to `checkOwner`'s run-state report.
+ * `ownerId` is the Owner's User ID from `GET /user`, or the error reading it.
+ */
+export function sharedHostProblems(reg: Registered, ownerId: number | { error: string }, peerId: number): string[] {
+  const label = `nibfin-${peerId}`;
+  const problems: string[] = [];
+  const owners = reg.before.filter((x) => !hasLabel(x, label));
+  if (typeof ownerId === 'number') {
+    for (const o of owners)
+      if (registrationUser(o.name) !== ownerId)
+        problems.push(
+          `R5.75: the Owner registration ${o.name} (id ${o.id}, labels ${labelList(o)}) read before the collaborator's runner add does not carry the Owner's User ID ${ownerId} in its name (expected …-<hostid>-u${ownerId}-<slot>)`,
+        );
+  } else problems.push(`R5.75: the Owner's User ID could not be read (GET /user): ${ownerId.error}`);
+
+  const ownerIds = new Set(owners.map((o) => o.id));
+  const ownerNow = reg.after.filter((a) => ownerIds.has(a.id));
+  const ownerNames = new Set([...owners, ...ownerNow].map((o) => o.name));
+  const collidedIds = new Set(reg.collided.map((c) => c.now.id));
+  for (const a of reg.added) {
+    if (registrationUser(a.name) !== peerId)
+      problems.push(
+        `R5.75: the collaborator's registration ${a.name} (id ${a.id}, labels ${labelList(a)}) does not carry the collaborator's User ID ${peerId} in its name`,
+      );
+    if (ownerNames.has(a.name) && !collidedIds.has(a.id))
+      problems.push(
+        `R5.75: the collaborator's registration ${a.name} (id ${a.id}, labels ${labelList(a)}) has the name of an Owner registration`,
+      );
+  }
+
+  const takenIds = new Set(reg.takenOver.map((t) => t.before.id));
+  const changed: string[] = [];
+  for (const o of owners) {
+    const now = ownerNow.find((a) => a.id === o.id);
+    if (!now || takenIds.has(o.id)) continue;
+    if (now.name !== o.name || sortedLabels(now) !== sortedLabels(o))
+      changed.push(
+        `the Owner registration ${o.name} (id ${o.id}) was renamed or relabelled by the collaborator's runner add: name ${o.name} -> ${now.name}, labels ${labelList(o)} -> ${labelList(now)}`,
+      );
+  }
+  const clashes = [...reg.takenOver.map(takeOver), ...reg.collided.map(collision), ...changed];
+  if (clashes.length) problems.push(`R5.75: ${clashes.join('; ')} (${slots(reg)}; runner add ${output(reg.command)})`);
+  else if (!reg.added.length)
+    problems.push(
+      `R5.75: not shown: the collaborator's runner add registered no Runner with ${label} on the Owner's host and left the Owner's registrations unchanged (no take-over); runner add ${output(reg.command)}`,
+    );
+  return problems;
+}
+
 /** R5.58: exactly one fixed-format request Issue by the collaborator. */
 function requestIssue(reg: Registered, login: string, keyId: number, problems: string[]): void {
   if (reg.issues.length !== 1) {
@@ -152,7 +217,7 @@ function localCleared(local: LocalState, problems: string[]): void {
 
 export const collaboratorRegister: Scenario = {
   id: 'collaborator-register',
-  rules: ['R5.57', 'R5.58', 'R5.59', 'R5.60', 'R5.62'],
+  rules: ['R5.57', 'R5.58', 'R5.59', 'R5.60', 'R5.62', 'R5.75'],
   ...base,
   async run(ctx) {
     const peer = ctx.peer();
@@ -197,6 +262,16 @@ export const collaboratorRegister: Scenario = {
 
     registeredInTime(reg, peer.login, problems);
 
+    // R5.75: names with each account's User ID, and no take-over on the shared host.
+    let ownerId: number | { error: string };
+    try {
+      ownerId = (await whoami(ctx.github)).id;
+    } catch (error) {
+      ownerId = { error: message(error) };
+    }
+    problems.push(...sharedHostProblems(reg, ownerId, peer.id));
+    const owners = reg.before.filter((x) => !hasLabel(x, label)).map((x) => x.name);
+
     // R5.62: a public execution repository needs no key.
     const issue = reg.issues[0];
     if (issue && parseRequestBody(issue.body).deployKeys.length)
@@ -208,7 +283,7 @@ export const collaboratorRegister: Scenario = {
 
     return outcome(
       problems,
-      `${peer.login} (write) opened request #${issue?.number}, answered by run ${reg.run?.id} on ${reg.job?.runner_name}; registered ${names(reg.added)} with ${label} in ${Math.round((reg.exitedAt - reg.startedAt) / 1000)} s; no deploy key`,
+      `${peer.login} (write) opened request #${issue?.number}, answered by run ${reg.run?.id} on ${reg.job?.runner_name}; registered ${names(reg.added)} with ${label} next to the Owner's ${owners.join(', ') || 'none'} in ${Math.round((reg.exitedAt - reg.startedAt) / 1000)} s; no deploy key`,
     );
   },
 };

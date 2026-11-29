@@ -159,6 +159,7 @@
   { "id": "R5.72", "notE2e": "由 Nibfin 自我開發驗證（R8.15）" },
   { "id": "R5.73", "notE2e": "e2e 的 execution 沙盒 Repository 是 public（R8.19）" },
   { "id": "R5.74", "notE2e": "由 Nibfin 自我開發驗證（R8.15）" },
+  { "id": "R5.75", "platforms": ["linux"], "scenarios": ["collaborator-register"] },
   { "id": "R5.18", "notE2e": "內部設計用語" },
   { "id": "R5.19", "platforms": ["linux"], "scenarios": ["wording"] },
   { "id": "R5.20", "platforms": ["linux"], "scenarios": ["dashboard"] },
