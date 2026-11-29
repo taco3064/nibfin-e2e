@@ -1,6 +1,6 @@
-import { deepEqual, equal } from 'node:assert/strict';
+import { deepEqual, equal, ok } from 'node:assert/strict';
 import { test } from 'node:test';
-import { detectPlatform, run, scenarioGroups } from '../src/run.ts';
+import { DEFAULT_SCENARIO_LIMIT_MS, detectPlatform, run, scenarioGroups } from '../src/run.ts';
 import { select } from '../src/select.ts';
 import type { MapEntry, Outcome, ProvisioningStep, RunContext, RunTarget, Scenario } from '../src/types.ts';
 import { fakeHostContext as host, passed, scenario, step } from './fixtures.ts';
@@ -479,8 +479,52 @@ async function runBudget(list: Scenario[], steps: ProvisioningStep[], logs: stri
     budgetStart: start,
     onLimit: () => limits++,
   });
-  return { r, limits, took: Date.now() - start };
+  return { r, limits, took: Date.now() - start, start };
 }
+
+test('steps get the work limit as workEndsAt, a scenario the earlier of that and its own time limit, and teardown none', async () => {
+  const seen: Record<string, number | undefined> = {};
+  const probe: Scenario = {
+    id: 'probe',
+    rules: ['R1.1'],
+    platforms: ['linux'],
+    requires: ['host'],
+    run: async (ctx) => ((seen.scenario = ctx.workEndsAt), passed),
+  };
+  const host: ProvisioningStep = {
+    id: 'host',
+    run: async (ctx) => ((seen.step = ctx.workEndsAt), passed),
+    teardown: async (ctx) => ((seen.teardown = ctx.workEndsAt), passed),
+  };
+  const { r, start } = await runBudget([probe], [host]);
+  equal(r.scenarios[0]?.status, 'passed');
+  const workEndsAt = start + BUDGET.budgetMs - BUDGET.teardownReserveMs;
+  // The default scenario limit (75 min) is far beyond this budget, so the work limit is the nearer one.
+  deepEqual(seen, { step: workEndsAt, scenario: workEndsAt, teardown: undefined });
+
+  // A scenario whose own time limit comes before the work limit gets its own limit.
+  const own = { at: 0, ends: NaN };
+  const short: Scenario = {
+    ...probe,
+    limitMs: 300,
+    run: async (ctx) => ((own.at = Date.now()), (own.ends = ctx.workEndsAt ?? NaN), passed),
+  };
+  const second = await runBudget([short], [host]);
+  equal(second.r.scenarios[0]?.status, 'passed');
+  ok(own.ends < second.start + BUDGET.budgetMs - BUDGET.teardownReserveMs, `scenario limit ${own.ends} not before the work limit`);
+  ok(own.ends > own.at && own.ends <= own.at + 300, `scenario limit ${own.ends} not its start plus 300 ms (ran at ${own.at})`);
+
+  // Without a budget a step has no limit, and a scenario only its own time limit.
+  const unbounded: Record<string, number | undefined> = {};
+  let ranAt = 0;
+  await runAll(
+    [{ ...probe, run: async (ctx) => ((ranAt = Date.now()), (unbounded.scenario = ctx.workEndsAt), passed) }],
+    [{ ...host, run: async (ctx) => ((unbounded.step = ctx.workEndsAt), passed) }],
+  );
+  equal(unbounded.step, undefined);
+  const ends = unbounded.scenario ?? NaN;
+  ok(ends > ranAt && ends <= ranAt + DEFAULT_SCENARIO_LIMIT_MS, `scenario limit ${ends} not its start plus the default limit`);
+});
 
 test('a provisioning step cut off by the budget fails; its dependants are blocked by it, later work is not run, and teardown runs', async () => {
   const calls: string[] = [];

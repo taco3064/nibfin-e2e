@@ -80,6 +80,16 @@ export interface HostContext extends HostOperations {
 
 /** Context handed to provisioning steps and scenarios. */
 export interface RunContext extends HostContext {
+  /**
+   * The earliest limit that cuts this context's work off, in epoch ms, the moment `signal`
+   * aborts. For a provisioning step it is the harness budget's work limit (the budget's end
+   * minus the teardown reserve); for a scenario the earlier of that and the scenario's own
+   * time limit (its start plus `Scenario.limitMs`). Undefined when no limit applies (a step in
+   * a run without a budget) and in a teardown's context, which the work limit does not stop.
+   * Lets a scenario end its own waits early enough to report what it saw before the limit
+   * cuts it off.
+   */
+  workEndsAt?: number;
   target: RunTarget;
   /** Writes a log line to stderr; stdout holds only the JSON result. */
   log(message: string): void;
