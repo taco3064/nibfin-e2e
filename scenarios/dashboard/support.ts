@@ -5,7 +5,7 @@ import { request } from 'node:http';
 import { connect, createServer } from 'node:net';
 import { join } from 'node:path';
 import { chromium, selectors } from 'playwright-core';
-import type { BrowserContext, Locator, Page } from 'playwright-core';
+import type { BrowserContext, ElementHandle, Locator, Page } from 'playwright-core';
 import type { Env, Running } from '../../src/host/exec.ts';
 import type { GitHub } from '../../src/host/github.ts';
 import type { Outcome, RunContext, RuleId, Scenario } from '../../src/types.ts';
@@ -793,20 +793,52 @@ export async function selectRepo(
 const OPEN_POLL_MS = 250;
 
 /**
+ * How long `repoOptions` waits after the switch to the repo view for one of the pickers it reads
+ * to appear, so a view still drawing is not read as one without a picker.
+ */
+const REPO_VIEW_MS = 10_000;
+/** Bound on reading which view is marked active: up to three view-control lookups. */
+const VIEW_READ_MS = 5_000;
+
+/**
+ * What the page showed when `repoOptions` found no picker, for the failure message. Each field
+ * is undefined when its read failed or did not answer in time. `view` is the view whose control
+ * is marked active, or null when none is marked. `dialog` says whether a dialog or alertdialog
+ * is visible and its name. `shown` holds the labels of the visible buttons and links, `entries`
+ * those of them that name an OWNER/REPO, and `boxes` the labels of the repository boxes shown
+ * (see `repoBoxes`).
+ */
+export interface PageState {
+  view?: View | null;
+  dialog?: { open: boolean; name?: string };
+  shown?: string[];
+  entries?: string[];
+  boxes?: string[];
+}
+
+/**
  * How the repo view offered its repositories, as `repoOptions` read them. `names` are the
  * repositories offered, sorted and distinct. `via` is the kind of picker they were read from:
- * a `select`, a combobox's options, the expanded picker's entries, a listbox or navigation's
- * text, or `none` when no picker was found. For the expanded picker, `opened` says whether a
- * repository box or a new button or link appeared after its Change button was clicked, `shown`
- * holds the labels of the buttons and links that appeared, and `controls` those of them that
- * submit a form (the hand-entry OWNER/REPO form's own button), which are not entries.
+ * a `select`, a combobox's options, the expanded picker's entries, a picker that was already
+ * open (`open`), a listbox or navigation's text, or `none` when no picker was found. `waitMs` is
+ * how long `repoOptions` waited for a picker to appear.
+ *
+ * For the expanded picker, `opened` says whether a repository box or a new button or link
+ * appeared after its Change button was clicked and `shown` holds the labels of the buttons and
+ * links that appeared. For an already-open picker, `shown` holds the labels read inside it and
+ * `boxes` the label of its repository box, if it has one. For both, `controls` holds the labels
+ * that submit a form (the hand-entry OWNER/REPO form's own button), which are not entries. For
+ * `none`, `page` holds what the page showed instead.
  */
 export interface RepoList {
   names: string[];
-  via: 'select' | 'combobox' | 'picker' | 'listbox' | 'none';
+  via: 'select' | 'combobox' | 'picker' | 'open' | 'listbox' | 'none';
+  waitMs?: number;
   opened?: boolean;
   shown?: string[];
   controls?: string[];
+  boxes?: string[];
+  page?: PageState;
 }
 
 /** One label of the page's visible buttons and links: how many carry it and whether one submits a form. */
@@ -818,9 +850,9 @@ interface Labelled {
 /**
  * The labels of the page's visible buttons and links (each one's aria-label, or else its text
  * with whitespace collapsed), with how many carry each. Bounded like `openRepo`'s reads, so a
- * vanished page yields no labels instead of hanging.
+ * vanished page yields no labels instead of hanging. `undefined` when the read failed.
  */
-async function snapshot(page: Page): Promise<Map<string, Labelled>> {
+async function snapshotRead(page: Page): Promise<Map<string, Labelled> | undefined> {
   const read = await bounded(
     page
       .getByRole('button')
@@ -834,13 +866,19 @@ async function snapshot(page: Page): Promise<Map<string, Labelled>> {
       ),
     OPEN_READ_MS,
   );
+  if (!read) return undefined;
   const out = new Map<string, Labelled>();
-  for (const { label, submit } of read ?? []) {
+  for (const { label, submit } of read) {
     if (!label) continue;
     const seen = out.get(label) ?? { count: 0, submit: false };
     out.set(label, { count: seen.count + 1, submit: seen.submit || submit });
   }
   return out;
+}
+
+/** `snapshotRead`, with a failed read giving no labels. */
+async function snapshot(page: Page): Promise<Map<string, Labelled>> {
+  return (await snapshotRead(page)) ?? new Map();
 }
 
 /**
@@ -861,18 +899,228 @@ function repoName(label: string): string | undefined {
   return m ? m[0].split('/').slice(-2).join('/') : undefined;
 }
 
+/** A visible entry's label (aria-label, or else its text with whitespace collapsed) and whether it submits a form. */
+interface Entry {
+  label: string;
+  submit: boolean;
+}
+
+/** The minimal DOM the entry reads use; the project has no DOM typings. */
+interface EntryElement {
+  tagName: string;
+  type?: string;
+  form?: unknown;
+  textContent: string | null;
+  parentElement: EntryElement | null;
+  getAttribute(n: string): string | null;
+  getClientRects(): { length: number };
+  closest(s: string): EntryElement | null;
+  querySelectorAll(s: string): ArrayLike<EntryElement>;
+}
+
+/** What a picker entry can be: a button, a link or an option. */
+const ENTRY = 'button, a, [role="button"], [role="link"], [role="option"]';
+/** What a list of entries can be. */
+const LIST = 'ul, ol, [role="list"], [role="listbox"]';
+
 /**
- * The repositories the repo view offers for selection (Proposal R9.16). A `select`, then a
- * combobox's options, are read as they are. Otherwise a picker collapsed to the open repository
- * is expanded through its Change button (see `expandPicker`) and read from the buttons and links
- * the expansion added, waiting up to `PICKER_OPEN_MS` for the first one naming a repository. The
- * collapsed open-repository label is text and the search and OWNER/REPO boxes are inputs, so
- * none of them counts. The picker is then closed again on the same open repository: Escape, and
- * when no Change button returns, re-selecting the open repository; a failure there is left to
- * the next `selectRepo` to report, so it never hides what the picker listed. Without any of
- * these pickers, the text of a listbox or navigation is read.
+ * The visible entries inside each list on the page (see `LIST`, `ENTRY`), one array per list,
+ * with lists that hold no visible entry left out; undefined when the read failed.
  */
-export async function repoOptions(page: Page): Promise<RepoList> {
+async function listEntries(page: Page): Promise<Entry[][] | undefined> {
+  return bounded(
+    page.locator(LIST).evaluateAll(
+      (lists, entry) =>
+        (lists as unknown as EntryElement[])
+          .map((list) =>
+            Array.from(list.querySelectorAll(entry))
+              .filter((el) => el.getClientRects().length > 0)
+              .map((el) => ({
+                label: (el.getAttribute('aria-label') || el.textContent || '').replace(/\s+/g, ' ').trim(),
+                submit: el.type === 'submit' && !!el.form,
+              }))
+              .filter((e) => e.label !== ''),
+          )
+          .filter((entries) => entries.length > 0),
+      ENTRY,
+    ),
+    OPEN_READ_MS,
+  );
+}
+
+/** The entries of the lists that hold at least one entry naming an OWNER/REPO. */
+const repoListEntries = (lists: Entry[][] | undefined): Entry[] =>
+  (lists ?? []).filter((l) => l.some((e) => repoName(e.label) !== undefined)).flat();
+
+/** `activeView`, bounded: null when no view is marked active, undefined when the read failed. */
+const readView = (page: Page): Promise<View | null | undefined> =>
+  bounded(
+    activeView(page).then((v) => v ?? null),
+    VIEW_READ_MS,
+  );
+
+/**
+ * Whether the page shows one of the repo view's pickers `repoOptions` reads: a `select` with an
+ * option, a combobox, a Change button, a repository box (see `repoBoxes`), or, only while the
+ * repo view is marked active, a list holding an entry that names an OWNER/REPO. A listbox or
+ * navigation naming a repository does not count, so neither a link elsewhere on the page nor
+ * another view's Issue lists end the wait.
+ */
+async function pickerShown(page: Page): Promise<boolean> {
+  const count = (l: Locator) => bounded(l.count(), OPEN_READ_MS).then((n) => (n ?? 0) > 0);
+  if (await count(page.locator('select option'))) return true;
+  if (await count(page.getByRole('combobox'))) return true;
+  if (await count(page.getByRole('button', { name: /^change\b/i }))) return true;
+  for (const box of repoBoxes(page)) if (await count(box)) return true;
+  if (!repoListEntries(await listEntries(page)).length) return false;
+  return (await readView(page)) === 'repo';
+}
+
+/**
+ * The labels of the repository boxes shown (see `repoBoxes`): each box's aria-label, or else its
+ * placeholder, or else its kind; undefined when the read failed.
+ */
+async function boxLabels(page: Page): Promise<string[] | undefined> {
+  const [list, entry, search] = repoBoxes(page) as [Locator, Locator, Locator];
+  return bounded(
+    list
+      .or(entry)
+      .or(search)
+      .evaluateAll((els) =>
+        (els as unknown as EntryElement[]).map(
+          (el) => (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.tagName.toLowerCase()).trim(),
+        ),
+      ),
+    OPEN_READ_MS,
+  );
+}
+
+/** Whether a dialog or alertdialog is visible, and its name; undefined when the read failed. */
+async function readDialog(page: Page): Promise<PageState['dialog']> {
+  const d = page.getByRole('dialog').or(page.getByRole('alertdialog')).filter({ visible: true });
+  const n = await bounded(d.count(), OPEN_READ_MS);
+  if (n === undefined) return undefined;
+  if (n === 0) return { open: false };
+  const name = await bounded(
+    d.last().evaluate((el) => {
+      const x = el as unknown as EntryElement;
+      const heading = x.querySelectorAll('h1, h2, h3, h4, h5, h6, [role="heading"]')[0];
+      return (x.getAttribute('aria-label') || heading?.textContent || '').replace(/\s+/g, ' ').trim();
+    }),
+    OPEN_READ_MS,
+  );
+  return name ? { open: true, name } : { open: true };
+}
+
+/** What the page shows, for a `none` result (see `PageState`). */
+async function pageState(page: Page): Promise<PageState> {
+  const view = await readView(page);
+  const dialog = await readDialog(page);
+  const labels = await snapshotRead(page);
+  const shown = labels && [...labels.keys()];
+  const entries = shown?.filter((l) => repoName(l) !== undefined);
+  const boxes = await boxLabels(page);
+  return { view, dialog, shown, entries, boxes };
+}
+
+/**
+ * The picker container around a repository box: its nearest enclosing section, aside, dialog,
+ * fieldset, region, group or dialog role; without one, the box's parent, or the parent of the
+ * form holding it, since the hand-entry form holds the box but not the entries. None when that is
+ * `main`, `body` or `html`, which would take in the whole view. Fixed once, so a list still
+ * drawing cannot widen it and nothing outside the picker is read.
+ */
+async function pickerContainer(box: Locator): Promise<ElementHandle | undefined> {
+  const handle = await bounded(
+    box.evaluateHandle((el) => {
+      const x = el as unknown as EntryElement;
+      const found =
+        x.parentElement?.closest('section, aside, dialog, fieldset, [role="region"], [role="group"], [role="dialog"]') ??
+        (x.closest('form')?.parentElement ?? x.parentElement);
+      return found && !['main', 'body', 'html'].includes(found.tagName.toLowerCase()) ? found : null;
+    }),
+    OPEN_READ_MS,
+  );
+  const container = (handle?.asElement() as ElementHandle | null | undefined) ?? undefined;
+  if (!container) await handle?.dispose().catch(() => {});
+  return container;
+}
+
+/** The visible entries inside a fixed picker container (see `ENTRY`); undefined when the read failed. */
+async function containerEntries(container: ElementHandle): Promise<Entry[] | undefined> {
+  return bounded(
+    container.evaluate(
+      (root, entry) =>
+        Array.from((root as unknown as EntryElement).querySelectorAll(entry))
+          .filter((el) => el.getClientRects().length > 0)
+          .map((el) => ({
+            label: (el.getAttribute('aria-label') || el.textContent || '').replace(/\s+/g, ' ').trim(),
+            submit: el.type === 'submit' && !!el.form,
+          }))
+          .filter((e) => e.label !== ''),
+      ENTRY,
+    ),
+    OPEN_READ_MS,
+  );
+}
+
+/**
+ * Reads a repository picker that is already open, with no Change button: either the picker
+ * container around its repository box (see `pickerContainer`), waiting up to `PICKER_OPEN_MS`
+ * there for an entry naming an OWNER/REPO, or, only while the repo view is marked active, the
+ * lists holding such entries. Undefined when neither applies, so a box with nothing around it
+ * and entries outside a list or another view are never read as the picker.
+ */
+async function readOpenPicker(page: Page): Promise<{ entries: Entry[]; boxes: string[] } | undefined> {
+  const box = await bounded(repoBox(page), OPEN_READ_MS);
+  const container = box && (await pickerContainer(box));
+  if (box && container) {
+    try {
+      // A box's label: its aria-label, or else its placeholder, or else its kind, as `boxLabels` reads it.
+      const label = await bounded(
+        box.evaluate((el) => {
+          const x = el as unknown as EntryElement;
+          return (x.getAttribute('aria-label') || x.getAttribute('placeholder') || x.tagName.toLowerCase()).trim();
+        }),
+        OPEN_READ_MS,
+      );
+      const entries =
+        (await until(
+          () => containerEntries(container),
+          (es) => (es ?? []).some((e) => repoName(e.label) !== undefined),
+          PICKER_OPEN_MS,
+          OPEN_POLL_MS,
+        )) ?? [];
+      return { entries, boxes: label ? [label] : [] };
+    } finally {
+      await container.dispose().catch(() => {});
+    }
+  }
+  if ((await readView(page)) !== 'repo') return undefined;
+  const entries = repoListEntries(await listEntries(page));
+  return entries.length ? { entries, boxes: [] } : undefined;
+}
+
+/**
+ * The repositories the repo view offers for selection (Proposal R9.16). It first waits up to
+ * `waitMs` for one of the pickers below to appear (see `pickerShown`), so a view still drawing
+ * is not read as one without a picker; the wait never fails on its own.
+ *
+ * A `select`, then a combobox's options, are read as they are. Otherwise a picker collapsed to
+ * the open repository is expanded through its Change button (see `expandPicker`) and read from
+ * the buttons and links the expansion added, waiting up to `PICKER_OPEN_MS` for the first one
+ * naming a repository. The collapsed open-repository label is text and the search and
+ * OWNER/REPO boxes are inputs, so none of them counts. Without a Change button, a picker that is
+ * already open is read from inside it (see `readOpenPicker`). Either picker is then closed again
+ * on the same open repository: Escape, and when no Change button returns, re-selecting the open
+ * repository; a failure there is left to the next `selectRepo` to report, so it never hides what
+ * the picker listed. Without any of these pickers, the text of a listbox or navigation is read,
+ * and failing that the result is `none` with what the page showed (see `PageState`).
+ */
+export async function repoOptions(
+  page: Page,
+  { waitMs = REPO_VIEW_MS }: { waitMs?: number } = {},
+): Promise<RepoList> {
   const names = new Set<string>();
   const add = (t: string) => {
     for (const m of t.matchAll(/\b[\w.-]+\/[\w.-]+\b/g)) if (!m[0].includes('://')) names.add(m[0]);
@@ -880,8 +1128,15 @@ export async function repoOptions(page: Page): Promise<RepoList> {
   const result = (via: RepoList['via'], extra: Partial<RepoList> = {}): RepoList => ({
     names: [...names].sort(),
     via,
+    waitMs,
     ...extra,
   });
+  await until(
+    () => pickerShown(page).catch(() => false),
+    (shown) => shown,
+    waitMs,
+    OPEN_POLL_MS,
+  );
   const select = page.locator('select');
   if (await select.count()) for (const t of await select.first().locator('option').allInnerTexts()) add(t);
   if (names.size) return result('select');
@@ -908,8 +1163,21 @@ export async function repoOptions(page: Page): Promise<RepoList> {
     await closePicker(page, open);
     return result('picker', { opened: boxShown || shown.length > 0, shown, controls });
   }
+  const open = await openRepo(page);
+  const picker = await readOpenPicker(page);
+  if (picker) {
+    for (const { label } of picker.entries) {
+      const name = repoName(label);
+      if (name) names.add(name);
+    }
+    const shown = [...new Set(picker.entries.map((e) => e.label))];
+    const controls = [...new Set(picker.entries.filter((e) => e.submit && !repoName(e.label)).map((e) => e.label))];
+    await closePicker(page, open);
+    return result('open', { shown, controls, boxes: picker.boxes });
+  }
   for (const t of await page.getByRole('listbox').or(page.getByRole('navigation')).allInnerTexts()) add(t);
-  return result(names.size ? 'listbox' : 'none');
+  if (names.size) return result('listbox');
+  return result('none', { page: await pageState(page) });
 }
 
 /**
@@ -937,10 +1205,55 @@ const quoted = (labels: string[]) =>
     .join(', ') + (labels.length > MAX_QUOTED ? ', …' : '');
 
 /**
+ * The observations a `none` result's page state supports, each with its next step, in a fixed
+ * order: a dialog open, another view or no view marked active, a repository box with no picker
+ * around it, repository entries outside any picker or list, and fields that could not be read.
+ * None of them asserts or rules out a Dashboard defect; when none applies, the page is plainly
+ * the repo view with no picker, which `describeRepoList` names a gh-nibfin Dashboard defect.
+ */
+function pageObservations(state: PageState): string[] {
+  const out: string[] = [];
+  const unread: string[] = [];
+  if (state.dialog === undefined) unread.push('whether a dialog is open');
+  else if (state.dialog.open)
+    out.push(
+      `a dialog${state.dialog.name ? ` ${JSON.stringify(state.dialog.name)}` : ''} is open over the view, so the repo view's picker was not checked; next step: find which earlier step left the dialog open and close it before switching views`,
+    );
+  if (state.view === undefined) unread.push('which view is marked active');
+  else if (state.view === null)
+    out.push(
+      'no view control is marked active, so the harness cannot tell whether the repo view is shown, and list entries are not read as its repositories; next step: check the switch to the repo view and whether the Dashboard marks its active view',
+    );
+  else if (state.view !== 'repo')
+    out.push(
+      `the ${state.view} view is marked active, so the repo view was not reached; next step: check the switch to the repo view`,
+    );
+  if (state.boxes === undefined) unread.push('the repository boxes');
+  else if (state.boxes.length)
+    out.push(
+      `a repository box is shown (${quoted(state.boxes)}) but the harness found no picker container or list of repository entries around it; next step: check how the Dashboard lays out its picker around that box and adapt the harness's picker reading to it`,
+    );
+  if (state.shown === undefined) unread.push('the visible buttons and links');
+  else if (state.entries?.length)
+    out.push(
+      `buttons or links naming repositories are visible (${quoted(state.entries)}) but not inside a picker or list the harness reads; next step: check how the Dashboard draws those entries and adapt the harness's picker reading to it`,
+    );
+  if (unread.length)
+    out.push(
+      `${unread.join(', ')} could not be read; next step: check whether the Dashboard page is still open and answering`,
+    );
+  return out;
+}
+
+/**
  * What the repo view's repository list showed, for a failed R9.16 check (Proposal R1.14): which
- * picker was read and the repositories it listed; for the expanded picker, whether it opened and,
- * when no entry named an OWNER/REPO, the labels it showed with the next step. Only an opened
- * picker that showed nothing but its own controls is named a gh-nibfin Dashboard defect.
+ * picker was read and the repositories it listed; for the expanded or already-open picker,
+ * whether it opened and, when no entry named an OWNER/REPO, the labels it showed with the next
+ * step. When no picker was found, every observation of the page state that applies, each with
+ * its next step, then the active view, the dialog, the visible buttons and links and the
+ * repository boxes. Only a picker that showed nothing but its own controls, or a page that is
+ * plainly the repo view (marked active, no dialog, no repository box or entry) with no picker, is
+ * named a gh-nibfin Dashboard defect.
  */
 export function describeRepoList(list: RepoList): string {
   const within = `within ${PICKER_OPEN_MS / 1000} s`;
@@ -954,8 +1267,43 @@ export function describeRepoList(list: RepoList): string {
       return `the repository picker opened but listed no repository ${within}; this is a gh-nibfin Dashboard defect`;
     return `the repository picker opened and showed ${quoted(shown)} but none names an OWNER/REPO; if these are the repositories, the harness's entry reading must follow the Dashboard's entry format`;
   }
-  if (list.via === 'none')
-    return 'no repository picker found: no select, combobox or Change button, and no listbox or navigation naming a repository';
+  if (list.via === 'open') {
+    if (list.names.length) return `the open repository picker listed ${list.names.join(', ')}`;
+    const shown = list.shown ?? [];
+    const entries = shown.filter((l) => !(list.controls ?? []).includes(l));
+    const around = `the open repository picker around the repository box ${quoted(list.boxes ?? [])}`;
+    if (!entries.length)
+      return `${around} listed no repository ${within} (it showed ${shown.length ? quoted(shown) : 'no button or link'}); this is a gh-nibfin Dashboard defect`;
+    return `${around} showed ${quoted(shown)} ${within} but none names an OWNER/REPO; if these are the repositories, the harness's entry reading must follow the Dashboard's entry format`;
+  }
+  if (list.via === 'none') {
+    const state = list.page ?? {};
+    const waited = list.waitMs === undefined ? '' : ` within ${list.waitMs / 1000} s`;
+    const observed = pageObservations(state);
+    const cause = observed.length
+      ? observed
+      : ['this is a gh-nibfin Dashboard defect: the repo view shows no repository picker or list (R9.16)'];
+    const view =
+      state.view === undefined ? 'could not be read' : state.view === null ? 'none marked' : state.view;
+    const dialog =
+      state.dialog === undefined
+        ? 'could not be read'
+        : state.dialog.open
+          ? `open${state.dialog.name ? ` (${JSON.stringify(state.dialog.name)})` : ''}`
+          : 'none open';
+    const shown =
+      state.shown === undefined ? 'could not be read' : state.shown.length ? quoted(state.shown) : 'none';
+    const boxes =
+      state.boxes === undefined ? 'could not be read' : state.boxes.length ? quoted(state.boxes) : 'none';
+    return [
+      `no repository picker found${waited} (no select, combobox, Change button, or picker or list of repository entries the harness reads)`,
+      ...cause,
+      `active view: ${view}`,
+      `dialog: ${dialog}`,
+      `visible buttons and links: ${shown}`,
+      `repository boxes: ${boxes}`,
+    ].join('; ');
+  }
   return `the repository ${list.via} listed ${list.names.join(', ') || 'nothing'}`;
 }
 
