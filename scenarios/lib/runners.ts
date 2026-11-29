@@ -60,10 +60,12 @@ export interface SlotRegistration {
   name: string;
   status: string;
   busy?: boolean;
+  /** The registration's labels, as GitHub's runners list returns them. */
+  labels?: { name: string }[];
 }
 
 /** Registrations as `localRunners` lists them in its messages: `name (status[, busy])`, or none. */
-const listed = (rs: SlotRegistration[]) =>
+export const listed = (rs: SlotRegistration[]) =>
   rs.map((r) => `${r.name} (${r.status}${r.busy ? ', busy' : ''})`).join(', ') || 'none';
 
 /** How the execution sandbox's registrations differ from the slots claude-1 … claude-<count>, all online. */
@@ -72,18 +74,31 @@ export interface SlotGaps {
   missing: string[];
   /** Slots whose registrations are all not online, with the first one's name and status. */
   offline: { slot: string; name: string; status: string }[];
+  /**
+   * Online slots none of whose online registrations carries the Owner's routing label `want`,
+   * with the first one's name and labels: another account took the registration over, so the
+   * Owner's Jobs no longer reach that slot (Proposal R4.18).
+   */
+  foreign: { slot: string; name: string; labels: string[]; want: string }[];
   /** Registrations outside claude-1 … claude-<count>, and every further one for a slot. */
   extra: string[];
+  /** Slots an earlier step recorded as changed, which a restore re-creates even when they read healthy. */
+  recorded: string[];
   /** Every registration listed, in `localRunners`' format. */
   seen: string;
 }
 
+/** A registration's label names, in GitHub's order. */
+export const labelNames = (r: SlotRegistration): string[] => (r.labels ?? []).map((l) => l.name);
+
 /**
  * Which of the slots claude-1 … claude-<count> are missing or offline among `registrations`,
- * and which registrations do not belong to them. Undefined exactly when `localRunners` would
- * accept the set and every slot is online.
+ * which registrations do not belong to them and, when the Owner's routing label `ownerLabel`
+ * (`nibfin-<Owner User ID>`) is given, which online slots no Owner registration serves.
+ * Undefined exactly when `localRunners` would accept the set, every slot is online and, with
+ * `ownerLabel`, carries that label. `recorded` is always empty here; `restoreOwnerSlots` fills it.
  */
-export function slotGaps(registrations: SlotRegistration[], count: number): SlotGaps | undefined {
+export function slotGaps(registrations: SlotRegistration[], count: number, ownerLabel?: string): SlotGaps | undefined {
   const want = slotsOf(count);
   const bySlot = new Map<string, SlotRegistration[]>();
   const extra: string[] = [];
@@ -94,6 +109,7 @@ export function slotGaps(registrations: SlotRegistration[], count: number): Slot
   }
   const missing: string[] = [];
   const offline: SlotGaps['offline'] = [];
+  const foreign: SlotGaps['foreign'] = [];
   for (const slot of want) {
     const rs = bySlot.get(slot) ?? [];
     const first = rs[0];
@@ -102,18 +118,38 @@ export function slotGaps(registrations: SlotRegistration[], count: number): Slot
       continue;
     }
     extra.push(...rs.slice(1).map((r) => r.name));
-    if (!rs.some((r) => r.status === 'online')) offline.push({ slot, name: first.name, status: first.status });
+    const online = rs.filter((r) => r.status === 'online');
+    const served = online[0];
+    if (!served) offline.push({ slot, name: first.name, status: first.status });
+    else if (ownerLabel !== undefined && !online.some((r) => labelNames(r).includes(ownerLabel)))
+      foreign.push({ slot, name: served.name, labels: labelNames(served), want: ownerLabel });
   }
-  if (!missing.length && !offline.length && !extra.length) return undefined;
-  return { missing, offline, extra, seen: listed(registrations) };
+  if (!missing.length && !offline.length && !foreign.length && !extra.length) return undefined;
+  return { missing, offline, foreign, extra, recorded: [], seen: listed(registrations) };
 }
 
-/** A gap as text: `missing: …; offline: …[; extra: …]; listed: …`. */
+/** A gap as text: `missing: …; offline: …[; taken over: …][; extra: …][; recorded changes: …]; listed: …`. */
 export function gapText(gaps: SlotGaps): string {
   const offline = gaps.offline.map((o) => `${o.slot} (registration ${o.name} is ${o.status})`).join(', ') || 'none';
+  const foreign = gaps.foreign.length
+    ? `; taken over: ${gaps.foreign.map((f) => `${f.slot} (registration ${f.name} has labels ${f.labels.join(',') || 'none'}, not ${f.want})`).join(', ')}`
+    : '';
   const extra = gaps.extra.length ? `; extra: ${gaps.extra.join(', ')}` : '';
-  return `missing: ${gaps.missing.join(', ') || 'none'}; offline: ${offline}${extra}; listed: ${gaps.seen}`;
+  const recorded = gaps.recorded.length ? `; recorded changes: ${gaps.recorded.join(', ')}` : '';
+  return `missing: ${gaps.missing.join(', ') || 'none'}; offline: ${offline}${foreign}${extra}${recorded}; listed: ${gaps.seen}`;
 }
+
+/**
+ * Registrations as a Runner precondition names them, so its failure tells the cases apart:
+ * `name (id N, status[, busy], labels a,b,…)`, or none.
+ */
+export const describeRegistrations = (rs: SlotRegistration[]) =>
+  rs
+    .map(
+      (r) =>
+        `${r.name} (id ${r.id ?? 'unknown'}, ${r.status}${r.busy ? ', busy' : ''}, labels ${labelNames(r).join(',') || 'none'})`,
+    )
+    .join(', ') || 'none';
 
 /**
  * Stops or starts the systemd user services of the given Runner slots
@@ -137,13 +173,33 @@ export async function setSlotServices(
       throw new Error(`systemctl --user ${action} ${unit} exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(-1000)}`);
   }
   const want = action === 'start' ? ['active'] : ['inactive', 'failed'];
-  const wrong: string[] = [];
-  for (const unit of units) {
-    const r = await exec(['systemctl', '--user', 'is-active', unit], options);
-    const state = r.stdout.trim() || `unknown (exit ${r.code})`;
-    if (!want.includes(state)) wrong.push(`${unit} is ${state}`);
-  }
+  const states = await slotServiceStates(exec, env, slots);
+  const wrong = slots
+    .map((slot) => ({ unit: `nibfin-runner-${slot}.service`, state: states.get(slot) ?? 'unknown' }))
+    .filter((x) => !want.includes(x.state))
+    .map((x) => `${x.unit} is ${x.state}`);
   if (wrong.length) throw new Error(`after systemctl --user ${action}: ${wrong.join('; ')}`);
+}
+
+/**
+ * Each slot's systemd user service state on this host (`systemctl --user is-active
+ * nibfin-runner-<slot>.service`), keyed by slot: `active`, `inactive`, `failed` and so on, or
+ * `unknown (exit N)` when the command printed nothing. The user manager's runtime directory
+ * is passed as in `setSlotServices`.
+ */
+export async function slotServiceStates(
+  exec: (argv: string[], options?: { env?: Record<string, string> }) => Promise<ExecResult>,
+  env: Env,
+  slots: string[],
+): Promise<Map<string, string>> {
+  const runtime = userRuntimeDir(env);
+  const options = runtime === undefined ? {} : { env: { XDG_RUNTIME_DIR: runtime } };
+  const out = new Map<string, string>();
+  for (const slot of slots) {
+    const r = await exec(['systemctl', '--user', 'is-active', `nibfin-runner-${slot}.service`], options);
+    out.set(slot, r.stdout.trim() || `unknown (exit ${r.code})`);
+  }
+  return out;
 }
 
 /** The problem naming every Runner that is not online and idle, or undefined when all are. */

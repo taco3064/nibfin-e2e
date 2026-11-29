@@ -652,9 +652,11 @@ export function ownerSlotCause(slot: string, made: Made[], owner: Registration[]
 }
 
 /**
- * One note per Owner slot the restore found missing or offline, with its cause; one for extra
- * registrations only. A slot a collaborator step already changed (`changes`) cites that first
- * step and says the slot was restored, so the note does not read as a new finding.
+ * One note per Owner slot the restore found missing, offline or carrying no Owner routing
+ * label, with its cause; one per slot a collaborator step recorded as changed (`changes`) that
+ * read healthy before the restore, citing that change; one for extra registrations only when
+ * there is nothing else. A slot a collaborator step already changed cites that first step and
+ * says the slot was restored, so the note does not read as a new finding.
  */
 function restoreNotes(gaps: SlotGaps, made: Made[], owner: Registration[] | undefined, changes: OwnerChange[]): string[] {
   const first = (slot: string) => {
@@ -667,7 +669,16 @@ function restoreNotes(gaps: SlotGaps, made: Made[], owner: Registration[] | unde
       (o) =>
         `${o.slot} was offline (registration ${o.name} is ${o.status}): ${ownerSlotCause(o.slot, made, owner)}${first(o.slot)}`,
     ),
+    ...gaps.foreign.map(
+      (x) =>
+        `${x.slot} carried labels ${x.labels.join(',') || 'none'} without ${x.want} (registration ${x.name}): ${ownerSlotCause(x.slot, made, owner)}${first(x.slot)}`,
+    ),
   ];
+  const named = new Set([...gaps.missing, ...gaps.offline.map((o) => o.slot), ...gaps.foreign.map((x) => x.slot)]);
+  for (const slot of gaps.recorded) {
+    const c = changes.find((x) => x.slot === slot);
+    if (!named.has(slot) && c) notes.push(`${slot} had a recorded change: ${c.text}; restored`);
+  }
   if (!notes.length) notes.push(`registrations outside the Owner's slots were listed: ${gaps.extra.join(', ')}`);
   return notes.map((n) => `${n} (listed before the restore: ${gaps.seen})`);
 }
@@ -679,7 +690,8 @@ function restoreNotes(gaps: SlotGaps, made: Made[], owner: Registration[] | unde
  * scenarios count only the Owner's Runners. It then checks the Owner's slots once more on a
  * fresh read (`checkOwner`, so a change by this clean-up is named at `retire`). Then, through
  * the Owner's own CLI, it restores the Owner's slots claude-1 … claude-<count> when one is
- * missing or offline (`restoreOwnerSlots`), even after a clean-up problem, so the later
+ * missing, offline or carries no Owner routing label, or a collaborator step recorded a change
+ * of it (`restoreOwnerSlots`), even after a clean-up problem, so the later
  * scenarios start with exactly those Runners, and records whether the restore succeeded for
  * their Runner precondition (`withRunnerHistory`). Nothing to do when no phase started.
  * Returns the problems left (a failed restore is one) and a note naming each restored slot's
@@ -699,7 +711,10 @@ export async function retire(ctx: RunContext): Promise<{ problems: string[]; not
   checkOwner(ctx, 'retire', await registrations(ctx.github, ctx.sandbox.execution));
   const scenario = m.scenario ?? 'the collaborator scenarios';
   try {
-    const gaps = await restoreOwnerSlots(runnerHostOf(ctx), ctx.ghNibfin, runnerCount(ctx.facts));
+    // Every slot change a collaborator step recorded is restored, not only what a read right after
+    // the collaborator's runner remove shows: GitHub can still list a lost Owner slot online then.
+    const recorded = m.changes.map((c) => ({ slot: c.slot, text: c.text }));
+    const gaps = await restoreOwnerSlots(runnerHostOf(ctx), ctx.ghNibfin, runnerCount(ctx.facts), recorded);
     recordRunnerEvent(ctx.github, {
       kind: 'restored',
       text: `the Owner's slots were restored after ${scenario}${gaps ? `: ${gapText(gaps)}` : ' (nothing was missing)'}`,
