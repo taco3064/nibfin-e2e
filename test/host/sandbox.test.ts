@@ -3,7 +3,15 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { createHostContext } from '../../src/host/context.ts';
 import { createGitHub } from '../../src/host/github.ts';
-import { planHasNoRulesets, readTemplate, resetSandbox, setVisibility, treeSha } from '../../src/host/sandbox.ts';
+import {
+  commitOnMain,
+  createTree,
+  planHasNoRulesets,
+  readTemplate,
+  resetSandbox,
+  setVisibility,
+  treeSha,
+} from '../../src/host/sandbox.ts';
 import type { HostServices } from '../../src/host/services.ts';
 import { FakeGitHub, cleanRepo, fakeExec } from './fakes.ts';
 
@@ -332,4 +340,48 @@ test('a run that finished before its cancel arrives (409) is accepted and logged
   deepEqual(logs, [
     'o/exec: cancel requested for workflow run 42 (Nibfin, queued); GitHub answered 409: refused by fake',
   ]);
+});
+
+/** A retrying client whose fetch answers each `METHOD path` from its own queue of statuses (then 201). */
+function gitData(answers: Record<string, number[]>) {
+  const calls: string[] = [];
+  const lines: string[] = [];
+  const fetchFn: typeof fetch = async (input, init) => {
+    const key = `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`;
+    calls.push(key);
+    const status = answers[key]?.shift() ?? 201;
+    const body = status >= 400 ? { message: 'Server Error' } : { sha: key.includes('trees') ? 'tree1' : 'commit1' };
+    return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+  };
+  const gh = createGitHub(() => 'tok', fetchFn, 'https://api.example', undefined, {
+    log: (l) => void lines.push(l),
+    sleep: async () => {},
+  });
+  return { gh, calls, lines };
+}
+
+test('createTree and commitOnMain send their tree and commit POSTs again after one 502', async () => {
+  const { gh, calls, lines } = gitData({
+    'POST /repos/o/exec/git/trees': [502],
+    'POST /repos/o/exec/git/commits': [502],
+  });
+  equal(await createTree(gh, 'o/exec', [{ path: 'a', mode: '100644', content: 'a' }]), 'tree1');
+  equal(await commitOnMain(gh, 'o/exec', 'tree1', 'p', 'm'), 'commit1');
+  deepEqual(calls, [
+    'POST /repos/o/exec/git/trees',
+    'POST /repos/o/exec/git/trees',
+    'POST /repos/o/exec/git/commits',
+    'POST /repos/o/exec/git/commits',
+    'PATCH /repos/o/exec/git/refs/heads/main',
+  ]);
+  equal(lines.length, 2);
+});
+
+test("commitOnMain's ref PATCH that gets a 502 is not sent again", async () => {
+  const { gh, calls } = gitData({ 'PATCH /repos/o/exec/git/refs/heads/main': [502, 502] });
+  await rejects(
+    commitOnMain(gh, 'o/exec', 'tree1', 'p', 'm'),
+    /^Error: GitHub PATCH \/repos\/o\/exec\/git\/refs\/heads\/main returned 502: Server Error$/,
+  );
+  deepEqual(calls, ['POST /repos/o/exec/git/commits', 'PATCH /repos/o/exec/git/refs/heads/main']);
 });
