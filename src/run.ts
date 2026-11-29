@@ -175,7 +175,7 @@ interface OwnLimit {
   endsAt: number;
   own: AbortController;
   limitMs: number;
-  /** The failure reason, built when the limit runs out. */
+  /** The failure reason, built when the limit runs out, before the abort. */
   reason(): string;
 }
 
@@ -273,13 +273,15 @@ export async function run(input: RunInput): Promise<RunResult> {
       // When the run-wide signal aborted first, the work was cut off by the work limit: the run-wide path below reports it.
       if (!got && !controller.signal.aborted) {
         input.log(`time limit of ${minutes(limit.limitMs)} ran out during ${label}`);
+        // Built before the abort, so lines the work logs while it unwinds do not replace where it stopped.
+        const ownReason = limit.reason();
         limit.own.abort(new Error(`time limit of ${minutes(limit.limitMs)} ran out`));
         if (!(await before(work, Date.now() + settleMs))) {
           input.log(`${label} did not settle within ${Math.round(settleMs / 1000)} s after its time limit ran out`);
           // The cut-off work may hold the event loop; let the caller exit once the result is written.
           input.onLimit?.();
         }
-        return { status: 'failed', reason: limit.reason() };
+        return { status: 'failed', reason: ownReason };
       }
     }
     if (workEndsAt === undefined) return work;

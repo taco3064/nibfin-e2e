@@ -1,5 +1,6 @@
-// Helpers for the run-wide abort signal: the harness budget aborts it once, at the work
-// limit, so that waits inside the stuck work unwind through their own `finally` blocks.
+// Helpers for a scenario's or step's abort signal: the harness budget aborts it at the work
+// limit, and a scenario's own time limit aborts that scenario's, so that waits inside the
+// stuck work unwind through their own `finally` blocks.
 
 /** A signal that never aborts, for contexts the budget does not stop (tests, teardown). */
 export const NEVER: AbortSignal = new AbortController().signal;

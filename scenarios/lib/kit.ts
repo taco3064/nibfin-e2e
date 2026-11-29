@@ -33,7 +33,7 @@ export interface Kit {
   now(): number;
   /** Rejects with the abort reason once `signal` aborts. */
   sleep(ms: number): Promise<void>;
-  /** The run's signal; aborted when the harness budget's work limit passes. */
+  /** The scenario's signal; aborted when the harness budget's work limit passes or the scenario's own time limit runs out. */
   signal: AbortSignal;
 }
 
