@@ -1339,7 +1339,7 @@ export async function settledRunStats(
 const DETAIL_MAX = 1200;
 
 /** Joins `items` as `; `-separated text within `max`, ending with how many were left out. */
-function listWithin(items: string[], max: number, noun: string): string {
+export function listWithin(items: string[], max: number, noun: string): string {
   const out: string[] = [];
   let len = 0;
   for (const item of items) {

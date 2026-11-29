@@ -10,6 +10,7 @@ import {
   commandSchemaFrom,
   fail,
   fieldProblems,
+  listWithin,
   pauseResumePreconditions,
   sessionFrom,
   startsInWindow,
@@ -142,6 +143,53 @@ export async function setField(d: Locator, label: RegExp, value: string | boolea
   return 'set';
 }
 
+/** One item of an operation preview as the Dashboard draws it (`<li data-item>`). */
+export type PreviewItem = { text: string; noChange: boolean; transition: boolean };
+
+/**
+ * Reads each `[data-item]` row of the dialog. A row shows its transition when it holds a
+ * `[data-slot="transition"]` element with a value besides its screen-reader words, or its own
+ * text reads "State: <current> becomes <next>". The Dashboard draws the arrow as an aria-hidden
+ * icon and puts no space between the elements, so the text holds no arrow glyph and nothing
+ * marks a word boundary before "becomes".
+ */
+export async function readPreviewItems(d: Locator): Promise<PreviewItem[]> {
+  return d.locator('[data-item]').evaluateAll((rows) =>
+    rows.map((row) => {
+      const text = (row.textContent ?? '').replace(/\s+/g, ' ').trim();
+      const noChange = row.querySelector('[data-badge="no-change"]') !== null || /no change needed/i.test(text);
+      const slot = [...row.querySelectorAll('[data-slot="transition"]')].some((t) =>
+        /\S/.test((t.textContent ?? '').replace(/state:|becomes/gi, '')),
+      );
+      return { text, noChange, transition: slot || /State:\s*\S[\s\S]*?becomes\s*\S/i.test(text) };
+    }),
+  );
+}
+
+/** Why a preview fails R9.21 (no changed item, or a changed item without current → next), or undefined. */
+export function previewProblem(items: PreviewItem[]): string | undefined {
+  const n = items.length;
+  if (!n) return '0 items read (no [data-item] element in the dialog)';
+  const changed = items.filter((i) => !i.noChange);
+  if (!changed.length) return `${n} items read, none changes (all marked No change needed)`;
+  const missing = changed.filter((i) => !i.transition);
+  if (!missing.length) return undefined;
+  return `${n} items read, ${changed.length} change, ${missing.length} without current → next: ${listWithin(
+    missing.map((i) => i.text),
+    600,
+    'items',
+  )}`;
+}
+
+/** Proposal R9.21: each changed item of the `what` preview shows its current → next; names the items that do not (R1.14). */
+export async function checkPreviewItems(d: Locator, what: string): Promise<void> {
+  const items = await readPreviewItems(d);
+  const problem = previewProblem(items);
+  if (problem === undefined) return;
+  const excerpt = items.length ? '' : `; dialog: ${(await d.innerText().catch(() => '')).slice(0, 300)}`;
+  fail('R9.21', `each changed item of the ${what} preview to show its current → next`, problem + excerpt);
+}
+
 /** Preview → confirm → progress → read-back; returns the dialog's final text (Proposal R9.21, R9.22). */
 export async function confirmedRun(page: Page, d: Locator, rule: string, what: string): Promise<string> {
   await (await mustButton(d, PREVIEW, rule, `the ${what} dialog`)).click();
@@ -149,8 +197,7 @@ export async function confirmedRun(page: Page, d: Locator, rule: string, what: s
   await confirm
     .waitFor({ state: 'visible', timeout: 180_000 })
     .catch(() => fail(rule, `a confirm step in ${what}`, 'none after the preview'));
-  const preview = await d.innerText();
-  check(/→|->/.test(preview), 'R9.21', `the ${what} preview to show current → next per item`, preview.slice(0, 300));
+  await checkPreviewItems(d, what);
   await confirm.click();
   const end = Date.now() + 15 * 60_000;
   let text: string;
@@ -281,7 +328,7 @@ async function planningProgress(page: Page, ctx: RunContext, notes: string[]) {
   await (await mustButton(d, PREVIEW, 'R9.6', 'the upgrade dialog')).click();
   await d.getByRole('button', { name: CONFIRM }).first().waitFor({ state: 'visible', timeout: 180_000 });
   const preview = await d.innerText();
-  check(/→|->/.test(preview), 'R9.21', 'each preview item as current → next', preview.slice(0, 300));
+  await checkPreviewItems(d, 'upgrade');
   check(
     /no change needed/i.test(preview),
     'R9.21',
