@@ -25,6 +25,7 @@ import {
   ROW_TIME,
   RUNNER_ROW,
   runnerBusyMissed,
+  runnerIssueMissing,
   busyWithin,
   judgeRunnerRows,
   SHAPE_STAGE,
@@ -192,15 +193,15 @@ async function freshView(ctx: RunContext, secrets: Secrets, view: View, repo?: s
 }
 
 /**
- * One read of the Runner view for a failed Runner-busy check: each element the check may take as a
- * Runner row (its collapsed text and `aria-current` step text) or the reason it could not be read.
- * With no row at all it adds an excerpt of the view's text around the execution repository's
- * registration names. Never throws.
+ * One read of the Runner view for a failed Runner check: each element the check may take as a
+ * Runner row (its collapsed text and `aria-current` step text, and with `issueUrl` whether it
+ * links to that Issue) or the reason it could not be read. With no row at all it adds an excerpt
+ * of the view's text around the execution repository's registration names. Never throws.
  */
-async function runnerRead(ctx: RunContext, p: Page): Promise<RunnerRead> {
+async function runnerRead(ctx: RunContext, p: Page, issueUrl?: string): Promise<RunnerRead> {
   const at = Date.now();
   try {
-    const rows = await readRunnerRows(p);
+    const rows = await readRunnerRows(p, issueUrl);
     return rows.length ? { at, rows } : { at, rows, excerpt: await runnerExcerpt(ctx, p) };
   } catch (e) {
     return { at, rows: undefined, error: (e as Error).message };
@@ -700,6 +701,8 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
     }
     // The page the Runner view is read on: the live page, or a manually refreshed one.
     let runnerPage = runner;
+    // How a manual Runner view was refreshed, for the R9.2 failure text.
+    let runnerRefresh: ManualRefresh | undefined;
     if (markers.runner === 'live') {
       const busy = await runnerBusy;
       const reloaded = busy.ms !== undefined && !(await sameDocument(runner));
@@ -730,6 +733,7 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
       const r = await refreshedBy(ctx, secrets, runner, 'runner');
       const refreshedAt = Date.now();
       runnerPage = r.page;
+      runnerRefresh = { method: r.method, atMs: refreshedAt - createdAt };
       // Wait for a row with everything the busy check needs, so it does not judge a half-drawn view.
       await runnerPage
         .locator(RUNNER_ROW)
@@ -762,8 +766,29 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
     }
 
     // R9.2: the same Issue element in the Runner view while a Runner is busy with it.
+    // Wait a bounded time for it to be drawn on the page the busy check used, then judge once.
     const inRunner = issueElement(runnerPage, issue.title);
-    check(await inRunner.count(), 'R9.2', `E's Issue element in the Runner view while busy`, 'only other text');
+    const runnerWaitFrom = Date.now();
+    await inRunner.waitFor({ state: 'attached', timeout: DRAW_MS }).catch(() => {});
+    if (!(await inRunner.count().catch(() => 0))) {
+      const waitedMs = Date.now() - runnerWaitFrom;
+      fail(
+        'R9.2',
+        `E's Issue element in the Runner view while busy`,
+        runnerIssueMissing({
+          issue: issue.number,
+          title: issue.title,
+          url: issue.html_url,
+          read: await runnerRead(ctx, runnerPage, issue.html_url),
+          marker: markers.runner,
+          markerAfter: await readUpdateMarker(runnerPage).catch((e: Error) => `unreadable (${e.message})`),
+          ...(runnerRefresh ? { refresh: runnerRefresh } : {}),
+          waitedMs,
+          boundMs: DRAW_MS,
+          run: await readERun(ctx, issue.number, runsSince),
+        }),
+      );
+    }
     const runnerFeatures = await issueFeatures(inRunner, issue);
     const repoFeatures = await issueFeatures(issueElement(repoPage, issue.title), issue);
     check(

@@ -126,3 +126,19 @@ test('a row the page completes partway through the window is judged on a fresh r
   equal(reads[0]?.matched, false);
   deepEqual(reads[0]?.misses, ['stage not Shape (read: none)', 'no time']);
 });
+
+test("given E's Issue URL, each row says whether it links to it, with a query or fragment but not a longer number", async (t) => {
+  const url = 'https://github.com/o/sandbox/issues/967';
+  const p = await render(
+    t,
+    `<ul><li>a <a href="${url}">#967</a></li><li>b <a href="${url}?x=1">#967</a></li>` +
+      `<li>c <a href="${url}#top">#967</a></li><li>d <a href="${url}0">#9670</a></li><li>e busy #967</li></ul>`,
+  );
+  if (!p) return;
+  const rows = await readRunnerRows(p, url);
+  deepEqual(
+    rows.map((r) => r.link),
+    [true, true, true, false, false],
+  );
+  deepEqual((await readRunnerRows(p))[0], { text: 'a #967', stage: '' });
+});
