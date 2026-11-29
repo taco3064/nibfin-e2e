@@ -1,4 +1,3 @@
 node_modules/
 .e2e-work/
 relay/.wrangler/
-.npm-cache/
