@@ -40,6 +40,11 @@ export interface UsableResult {
   provisioning: Entry[];
   scenarios: (Entry & { rules: RuleId[] })[];
   teardown: Entry[];
+  /**
+   * Present when the harness stopped before its end: the lists above hold only what finished,
+   * and `notRun` names the rest. It never decides whether the job was cancelled.
+   */
+  interrupted?: { reason: string; notRun: { provisioning: string[]; scenarios: string[]; teardown: string[] } };
 }
 
 export interface Registry {
@@ -108,7 +113,7 @@ export function validateResult(path: string, text: string, registry: Registry): 
   if (typeof scenarios === 'string') return { error: scenarios };
   const teardown = entries('teardown', stepIds, false);
   if (typeof teardown === 'string') return { error: teardown };
-  return {
+  const usable: UsableResult = {
     path,
     platform: meta.platform as Platform,
     runner: typeof meta.runner === 'string' ? meta.runner : null,
@@ -116,6 +121,25 @@ export function validateResult(path: string, text: string, registry: Registry): 
     scenarios: scenarios as UsableResult['scenarios'],
     teardown,
   };
+  const interrupted = raw.interrupted;
+  if (interrupted !== undefined) {
+    if (!isObject(interrupted) || typeof interrupted.reason !== 'string')
+      return { error: 'interrupted must be {reason, notRun}' };
+    const notRun = interrupted.notRun;
+    if (!isObject(notRun)) return { error: 'interrupted.notRun must be {provisioning, scenarios, teardown}' };
+    const ids = (key: string, known: Set<string>): string[] | undefined => {
+      const list = notRun[key];
+      return Array.isArray(list) && list.every((id) => typeof id === 'string' && known.has(id))
+        ? [...(list as string[])]
+        : undefined;
+    };
+    const p = ids('provisioning', stepIds);
+    const sc = ids('scenarios', scenarioIds);
+    const t = ids('teardown', stepIds);
+    if (!p || !sc || !t) return { error: 'interrupted.notRun lists must hold registry ids' };
+    usable.interrupted = { reason: interrupted.reason, notRun: { provisioning: p, scenarios: sc, teardown: t } };
+  }
+  return usable;
 }
 
 /** The rules of the scenarios a step blocked, directly or through other steps. */
@@ -328,8 +352,18 @@ export interface ReportInput {
   leg?: { runner: string };
 }
 
-/** Title and body of a `Job failed` request; both modes build it here, so they file the same title. */
-function jobFailed(job: Job, runLine: string, ended: string, stepsLabel: string, steps: string[]): Subject {
+/**
+ * Title and body of a `Job failed` request; both modes build it here, so they file the same title.
+ * `partial` says the job left an interrupted result, whose recorded failures are filed on their own.
+ */
+function jobFailed(
+  job: Job,
+  runLine: string,
+  ended: string,
+  stepsLabel: string,
+  steps: string[],
+  partial = false,
+): Subject {
   const name = cap(job.name ?? 'unnamed job', 200).replace(/\s+/g, ' ');
   const body = [
     runLine,
@@ -338,7 +372,9 @@ function jobFailed(job: Job, runLine: string, ended: string, stepsLabel: string,
     '',
     `- Job: ${job.html_url ?? 'no link'}`,
     `- Runner: ${job.runner_name ? `\`${job.runner_name.replace(/`/g, "'")}\`` : 'none assigned'}`,
-    '- Related rules: none recorded (no result)',
+    partial
+      ? '- Related rules: see the recorded failures, filed on their own'
+      : '- Related rules: none recorded (no result)',
     `- ${stepsLabel}:`,
     '',
     fence(cap(steps.join('\n') || 'none reported')),
@@ -346,6 +382,25 @@ function jobFailed(job: Job, runLine: string, ended: string, stepsLabel: string,
     FOOTER,
   ].join('\n');
   return { title: `Job failed: ${name}`, body };
+}
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+/** Steps of a job that ended badly so far; steps still running or queued have no conclusion yet. */
+const badSteps = (job: Job) =>
+  (job.steps ?? [])
+    .filter((s) => s.conclusion && s.conclusion !== 'success' && s.conclusion !== 'skipped')
+    .map((s) => `${s.name ?? 'unnamed step'}: ${s.conclusion}`);
+
+/**
+ * Whether a job was cancelled, from GitHub's own record of it, never from the result. The final
+ * report reads the job's conclusion. A leg reads its own job while it still runs, so the job has
+ * no conclusion yet: there any of its ended steps with conclusion `cancelled` counts. A
+ * `timed_out` job is not cancelled: the harness budget is meant to end the run before the job's
+ * timeout, so reaching it is a failure to file (Proposal R8.20).
+ */
+function cancelled(job: Job, leg: boolean): boolean {
+  return leg ? (job.steps ?? []).some((s) => s.conclusion === 'cancelled') : job.conclusion === 'cancelled';
 }
 
 /** Turns a run's results, its jobs and its plan into `request` Issues, and reports every decision. */
@@ -376,6 +431,8 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
   if (typeof run.created_at !== 'string') throw new Error(`GitHub GET run ${env.runId}: no created_at`);
   const allJobs = await gh.list<Job>(`/repos/${E2E_REPO}/actions/runs/${env.runId}/jobs?filter=latest`, 'jobs');
   const jobs = allJobs.filter((j) => j.status === 'completed');
+  // Any status: a leg's own job is still in progress when its final step files.
+  const jobOf = (runner: string | null) => (runner === null ? undefined : allJobs.find((j) => j.runner_name === runner));
 
   const usable: UsableResult[] = [];
   for (const file of input.results) {
@@ -384,19 +441,42 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
     if ('error' in r) decisions.push({ subject: file.path, decision: 'no result', reason: r.error });
     else {
       usable.push(r);
-      decisions.push({
-        subject: file.path,
-        decision: 'result used',
-        reason: `${r.platform}, runner ${r.runner ?? 'unknown'}`,
-      });
+      let reason = `${r.platform}, runner ${r.runner ?? 'unknown'}`;
+      if (r.interrupted) {
+        const own = jobOf(leg ? leg.runner : r.runner);
+        const state = !own
+          ? 'its job was not found'
+          : cancelled(own, leg !== undefined)
+            ? leg
+              ? 'its job has a cancelled step'
+              : 'its job was cancelled'
+            : leg
+              ? 'no step of its job ended cancelled'
+              : `its job ended ${own.conclusion ?? 'without a conclusion'}, not cancelled`;
+        reason += `; interrupted: ${cap(r.interrupted.reason, 200)}; ${state}; ${plural(r.interrupted.notRun.scenarios.length, 'scenario')} not run`;
+      }
+      decisions.push({ subject: file.path, decision: 'result used', reason });
+      // Work the interruption kept from finishing is listed, never filed as a failure or a gap (Proposal R8.28).
+      const notRun = r.interrupted?.notRun;
+      const listed = (kind: string, ids: string[]) => {
+        for (const id of ids)
+          decisions.push({
+            subject: `${kind} ${id} (${r.platform})`,
+            decision: 'not run: interrupted, not filed',
+            reason: cap(r.interrupted?.reason ?? '', 200),
+          });
+      };
+      if (notRun) {
+        listed('provisioning step', notRun.provisioning);
+        listed('scenario', notRun.scenarios);
+        listed('teardown', notRun.teardown);
+      }
     }
   }
   if (input.results.length === 0)
     decisions.push({ subject: 'results', decision: 'no result files', reason: 'the job conclusions are used' });
 
-  // Any status: a leg's own job is still in progress when its final step files.
-  const jobFor = (runner: string | null) =>
-    runner === null ? null : (allJobs.find((j) => j.runner_name === runner)?.html_url ?? null);
+  const jobFor = (runner: string | null) => jobOf(runner)?.html_url ?? null;
   const failures = new Map<string, Occurrence[]>();
   const add = (title: string, o: Occurrence) => failures.set(title, [...(failures.get(title) ?? []), o]);
   for (const r of usable) {
@@ -462,53 +542,75 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
   }
 
   if (!leg) {
-    const resultRunners = new Set(usable.map((r) => r.runner).filter((r) => r !== null));
+    // A complete result explains its job's ending. An interrupted one does so only when the job was
+    // cancelled (Proposal R8.28); otherwise the harness stopped on its own and the job is filed too.
+    const complete = new Set(usable.filter((r) => !r.interrupted).map((r) => r.runner));
+    const partial = new Map(usable.filter((r) => r.interrupted).map((r) => [r.runner, r]));
     for (const job of jobs) {
       if (!['failure', 'cancelled', 'timed_out'].includes(job.conclusion ?? '')) continue;
-      if (job.runner_name && resultRunners.has(job.runner_name)) continue;
+      const runner = job.runner_name ?? null;
+      if (runner !== null && complete.has(runner)) continue;
+      const left = runner === null ? undefined : partial.get(runner);
+      if (left && cancelled(job, false)) continue;
       const steps = (job.steps ?? [])
         .filter((s) => s.conclusion !== 'success' && s.conclusion !== 'skipped')
         .map((s) => `${s.name ?? 'unnamed step'}: ${s.conclusion ?? 'no conclusion'}`);
-      const subject = jobFailed(
-        job,
-        runLine,
-        `A job ended with conclusion \`${job.conclusion}\` and left no usable result.`,
-        'Steps that did not succeed',
-        steps,
-      );
+      const ended = left
+        ? `A job ended with conclusion \`${job.conclusion}\` before its harness reached its end; its recorded failures are filed on their own, and ${plural(left.interrupted?.notRun.scenarios.length ?? 0, 'scenario')} did not run.`
+        : `A job ended with conclusion \`${job.conclusion}\` and left no usable result.`;
+      const subject = jobFailed(job, runLine, ended, 'Steps that did not succeed', steps, left !== undefined);
       subjects.push(subject);
       decisions.push({
         subject: subject.title,
         decision: 'failure: request',
-        reason: `conclusion ${job.conclusion}; no result from runner ${job.runner_name ?? 'none'}`,
+        reason: left
+          ? `conclusion ${job.conclusion}; runner ${runner} left an interrupted result`
+          : `conclusion ${job.conclusion}; no result from runner ${job.runner_name ?? 'none'}`,
       });
     }
-  } else if (usable.length === 0) {
-    const own = allJobs.find((j) => j.runner_name === leg.runner);
-    if (!own) {
-      decisions.push({
-        subject: `job on runner ${leg.runner}`,
-        decision: 'not found, left to the final report',
-        reason: 'no job of this run has this runner name',
-      });
-    } else {
-      // Steps still running or queued have no conclusion yet; list only the ones that ended badly.
-      const steps = (own.steps ?? [])
-        .filter((s) => s.conclusion && s.conclusion !== 'success' && s.conclusion !== 'skipped')
-        .map((s) => `${s.name ?? 'unnamed step'}: ${s.conclusion}`);
-      const subject = jobFailed(
-        own,
-        runLine,
-        'This job left no usable result; its leg filed this from its final step, before the job ended.',
-        'Steps that did not succeed so far',
-        steps,
-      );
-      subjects.push(subject);
-      decisions.push({
-        subject: subject.title,
-        decision: 'failure: request',
-        reason: `no usable result from runner ${leg.runner}`,
-      });
+  } else {
+    // The leg's job is filed when it left no usable result, or only an interrupted one while none
+    // of its steps ended cancelled: then the harness stopped on its own (Proposal R8.20, R8.28).
+    const own = jobOf(leg.runner);
+    const left = usable.some((r) => !r.interrupted) ? undefined : usable.find((r) => r.interrupted);
+    if (usable.length === 0 || left) {
+      if (!own) {
+        decisions.push({
+          subject: `job on runner ${leg.runner}`,
+          decision: 'not found, left to the final report',
+          reason: 'no job of this run has this runner name',
+        });
+      } else if (!left) {
+        const subject = jobFailed(
+          own,
+          runLine,
+          'This job left no usable result; its leg filed this from its final step, before the job ended.',
+          'Steps that did not succeed so far',
+          badSteps(own),
+        );
+        subjects.push(subject);
+        decisions.push({
+          subject: subject.title,
+          decision: 'failure: request',
+          reason: `no usable result from runner ${leg.runner}`,
+        });
+      } else if (!cancelled(own, true)) {
+        const steps = badSteps(own);
+        const subject = jobFailed(
+          own,
+          runLine,
+          `This job's harness did not reach its end, and none of the job's steps ended \`cancelled\` so far; its recorded failures are filed on their own, and ${plural(left.interrupted?.notRun.scenarios.length ?? 0, 'scenario')} did not run. Its leg filed this from its final step, before the job ended.`,
+          'Steps that did not succeed so far',
+          steps,
+          true,
+        );
+        subjects.push(subject);
+        decisions.push({
+          subject: subject.title,
+          decision: 'failure: request',
+          reason: `runner ${leg.runner} left an interrupted result and no step of its job ended cancelled`,
+        });
+      }
     }
   }
   const failureCount = subjects.length;
