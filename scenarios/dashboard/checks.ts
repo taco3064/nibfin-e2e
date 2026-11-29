@@ -2009,3 +2009,88 @@ export function decisionStopNotExercised(
 export function elementMissing(f: { name: string; n: number; title: string }, where: string): string {
   return `the ${f.name} fixture #${f.n}'s element "${briefRecord(f.title, 120)}" was not found in the ${where}`;
 }
+
+/** The image pin `gh nibfin status -R <repo> --json` reports for that repository. */
+export interface StatusImage {
+  /** The image reference read from the repository's execution workflow, when a valid pin was found. */
+  ref?: string;
+  /** Where the pin was looked for: `execution`, `peer` or `none`. */
+  set?: string;
+  /** The text of the error that kept the pin from being read. */
+  error?: string;
+}
+
+/**
+ * Reads the top-level `image` object of a `status -R --json` document. It never walks the
+ * rest of the document, so `latestImage.ref` (the newest released image) cannot stand in for
+ * the repository's own pin. A missing or malformed `image` gives `{}`.
+ */
+export function statusImage(status: unknown): StatusImage {
+  const image = (status as { image?: unknown } | null)?.image;
+  if (!image || typeof image !== 'object') return {};
+  const { ref, set, error } = image as { ref?: unknown; set?: unknown; error?: unknown };
+  const out: StatusImage = {};
+  if (typeof ref === 'string' && ref) out.ref = ref;
+  if (typeof set === 'string' && set) out.set = set;
+  if (error !== undefined && error !== null) {
+    const e = error as { message?: unknown; code?: unknown };
+    out.error =
+      typeof error === 'string'
+        ? error
+        : [e.code, e.message].filter((x) => typeof x === 'string' && x).join(': ') || JSON.stringify(error);
+  }
+  return out;
+}
+
+/** The first 12 hex characters after `sha256:` in an image reference or digest, as the views show them. */
+export function digestHex12(refOrDigest: string): string | undefined {
+  const m = /sha256:([0-9a-f]{12})/i.exec(refOrDigest);
+  return m?.[1]?.toLowerCase();
+}
+
+const IMAGE_TEXT = /[\w.\-/:]*@?sha256:[0-9a-f]{7,64}/gi;
+
+/**
+ * Names the image text a view shows: every image reference or digest found, or, when there is
+ * none, the text that starts at the first "image" word (such as "Reading the image pin…" or
+ * "No valid image pin"), so a failure says what the view showed instead.
+ */
+export function shownImageText(pageText: string): string {
+  const found = [...new Set(pageText.match(IMAGE_TEXT) ?? [])];
+  if (found.length) return listWithin(found, 300, 'image texts');
+  const at = pageText.search(/\bimage\b/i);
+  return at < 0 ? 'no image or digest text found' : `no image or digest text found, near ${quote(pageText.slice(at), 120)}`;
+}
+
+/** How a status image reads in a failure: its reference, or that there is none with its set and error. */
+export function describeStatusImage(s: StatusImage): string {
+  if (s.ref) return s.ref;
+  const extra = [s.set && `set ${s.set}`, s.error && `error ${quote(s.error, 200)}`].filter(Boolean).join(', ');
+  return `no image${extra ? ` (${extra})` : ''}`;
+}
+
+/**
+ * Every problem with the repo view's image (Proposal R9.15) judged against the image
+ * `status --json` reports and the digest provisioning recorded. The display problem and the
+ * agreement problem are both evaluated, so neither hides the other. The view is expected to
+ * show the status image; the provisioning digest is used only when status names no digest.
+ */
+export function repoImageProblems(o: { shown: string; status: StatusImage; provisioned: string }): string[] {
+  const problems: string[] = [];
+  const statusHex = o.status.ref ? digestHex12(o.status.ref) : undefined;
+  const provisionedHex = o.provisioned ? digestHex12(o.provisioned) : undefined;
+  const provisioned = o.provisioned || 'no image digest (the provisioning fact is missing)';
+  const status = describeStatusImage(o.status);
+  const expected = statusHex ?? provisionedHex;
+  if (!expected)
+    problems.push(
+      `no image to look for in the repo view: status --json reports ${status}; provisioning recorded ${provisioned}`,
+    );
+  else if (!o.shown.toLowerCase().includes(expected))
+    problems.push(
+      `the repo view shows ${shownImageText(o.shown)}; status --json reports ${status}; provisioning recorded ${provisioned}`,
+    );
+  if (!statusHex || statusHex !== provisionedHex)
+    problems.push(`status --json reports ${status} for the execution sandbox, provisioning recorded ${provisioned}`);
+  return problems;
+}

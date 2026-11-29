@@ -540,6 +540,16 @@ export function reaches(
   );
 }
 
+/**
+ * Waits up to `ms` for the page to show `expectedHex` (an image digest's leading hex) and then
+ * reads the page text, so an image section drawn after a load is judged once it is drawn. The
+ * wait never throws; with no hex to look for, the page is read at once.
+ */
+export async function repoImageRead(page: Page, expectedHex: string | undefined, ms: number): Promise<string> {
+  if (expectedHex) await reaches(page.getByText(expectedHex).first(), 'visible', ms);
+  return bodyText(page);
+}
+
 /** The open dialog, after it appears. */
 export async function dialog(page: Page): Promise<Locator> {
   const d = page.getByRole('dialog').or(page.getByRole('alertdialog')).last();
