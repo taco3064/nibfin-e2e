@@ -10,7 +10,7 @@ import type { ProvisioningStep, RunContext, RunTarget } from '../src/types.ts';
 import { collaboratorScenarios } from '../scenarios/collaborator/index.ts';
 import { until } from '../scenarios/collaborator/observe.ts';
 import { mainDigest } from '../scenarios/lib/image.ts';
-import { retire } from '../scenarios/collaborator/phases.ts';
+import { classify, retire } from '../scenarios/collaborator/phases.ts';
 import {
   checkStatus,
   classifyJob,
@@ -358,12 +358,25 @@ test('the collaborator step is blocked when nibfin failed, and its scenarios fai
 });
 
 /**
- * A host with a collaborator whose `runner add` registers one online Runner; GitHub calls and peer
- * commands are recorded in order. With `registers: false`, `runner add` exits 0 and registers
- * nothing; with `request` as well, it leaves an open request Issue #7 and a completed
- * nibfin-runner-request.yml run 9001 that failed.
+/**
+ * What the fake collaborator `runner add` does to GitHub: 'a' registers a new id with the
+ * collaborator's label; 'b-labelled' replaces the Owner's id 1 with a new id of the same name
+ * and the collaborator's label; 'b-unlabelled' adds a new id with the Owner's name and label;
+ * 'c' puts the collaborator's label on the Owner's id 1; 'c+a' does 'c' and 'a'; 'none'
+ * changes nothing and prints known text.
  */
-function retireHost(options: { registers?: boolean; request?: boolean } = {}) {
+type AddEffect = 'a' | 'b-labelled' | 'b-unlabelled' | 'c' | 'c+a' | 'none';
+
+/**
+ * A host with a collaborator whose `runner add` registers one online Runner; GitHub calls and peer
+ * commands are recorded in order. `owner` names the Owner's registration id 1 and `add` picks
+ * what `runner add` does to GitHub. With `registers: false`, `runner add` exits 0, registers
+ * nothing and leaves no slot; with `request` as well, it leaves an open request Issue #7 and a
+ * completed nibfin-runner-request.yml run 9001 that failed.
+ */
+function retireHost(options: { owner?: string; add?: AddEffect; registers?: boolean; request?: boolean } = {}) {
+  const ownerName = options.owner ?? 'owner-1';
+  const effect = options.add ?? 'a';
   const registers = options.registers ?? true;
   let requested = false;
   const events: string[] = [];
@@ -374,7 +387,7 @@ function retireHost(options: { registers?: boolean; request?: boolean } = {}) {
     busy: false,
     labels: [{ name: label }],
   });
-  let runners = [reg(1, 'owner-1', 'nibfin')];
+  let runners = [reg(1, ownerName, 'nibfin')];
   let local = 0;
   const github: GitHub = {
     ...fakeHostContext.github,
@@ -434,7 +447,12 @@ function retireHost(options: { registers?: boolean; request?: boolean } = {}) {
       }
       if (args[0] === 'runner' && args[1] === 'add') {
         local = 1;
-        runners = [...runners, reg(2, 'peer-1', 'nibfin-42')];
+        if (effect === 'b-labelled') runners = [...runners.filter((r) => r.id !== 1), reg(3, ownerName, 'nibfin-42')];
+        if (effect === 'b-unlabelled') runners = [...runners, reg(3, ownerName, 'nibfin')];
+        if (effect === 'c' || effect === 'c+a')
+          runners = runners.map((r) => (r.id === 1 ? { ...r, labels: [{ name: 'nibfin-42' }] } : r));
+        if (effect === 'a' || effect === 'c+a') runners = [...runners, reg(2, 'peer-1', 'nibfin-42')];
+        if (effect === 'none') return { code: 0, stdout: 'registering claude-1', stderr: 'warning: runner config said x' };
         return { code: 0, stdout: '', stderr: '' };
       }
       if (args[0] === 'runner' && args[1] === 'remove') {
@@ -673,4 +691,102 @@ test('a nonzero exit that registered nothing gives its stderr and shows no reque
     match(s.reason, /runner add exited 1: no output \(stdout\); request_failed: could not open the request Issue \(stderr\)/);
     match(s.reason, /request Issue: none; nibfin-runner-request\.yml run: none; registration answer comment: not found/);
   }
+});
+
+const r = (id: number, name: string, ...labels: string[]) => ({
+  id,
+  name,
+  status: 'online',
+  busy: false,
+  labels: labels.map((name) => ({ name })),
+});
+
+test("classify tells the collaborator's registration from a collision and a take-over of the Owner's", () => {
+  const owner = r(1, 'host-1-claude-1', 'self-hosted', 'nibfin');
+  const before = [owner, r(5, 'old-claude-1', 'nibfin-42')];
+  // (a) a new id with the collaborator's label and a name of its own.
+  const a = r(2, 'peer-claude-1', 'nibfin-42');
+  deepEqual(classify(before, [...before, a], 'nibfin-42'), { added: [a], collided: [], takenOver: [] });
+  // (b) labelled: the Owner's id is replaced by a new one with the same name.
+  const b = r(3, 'host-1-claude-1', 'nibfin-42');
+  deepEqual(classify(before, [before[1] as typeof owner, b], 'nibfin-42'), {
+    added: [b],
+    collided: [{ now: b, owner, ownerListed: false }],
+    takenOver: [],
+  });
+  // (b) unlabelled: a new id with the Owner's name next to the Owner's own.
+  const u = r(3, 'host-1-claude-1', 'nibfin');
+  deepEqual(classify(before, [...before, u], 'nibfin-42'), {
+    added: [],
+    collided: [{ now: u, owner, ownerListed: true }],
+    takenOver: [],
+  });
+  // (c) the Owner's id now carries the collaborator's label; the old collaborator id 5 is not the Owner's.
+  const c = { ...owner, status: 'offline', labels: [{ name: 'nibfin-42' }] };
+  deepEqual(classify(before, [c, before[1] as typeof owner], 'nibfin-42'), {
+    added: [],
+    collided: [],
+    takenOver: [{ before: owner, after: c }],
+  });
+});
+
+const registerReason = async (add: AddEffect) => {
+  const { host } = retireHost({ owner: 'host-1-claude-1', add });
+  const out = await runCollaborator(['R5.60'], host);
+  const s = out.scenarios.find((x) => x.id === 'collaborator-register');
+  return { status: s?.status, reason: s?.reason ?? '' };
+};
+
+test('R5.60 names a collision even when the collaborator registration appeared', async () => {
+  const { status, reason } = await registerReason('b-labelled');
+  equal(status, 'failed');
+  match(
+    reason,
+    /R5\.60: new registration host-1-claude-1 \(id 3, labels nibfin-42\) has the name of the Owner registration id 1 \(labels nibfin\), which is no longer listed \(local slots: claude-1; runner add exit 0;/,
+  );
+  equal(/no new registration with the collaborator's label/.test(reason), false, reason);
+});
+
+test('R5.60 names an unlabelled collision and a take-over with ids, labels and the local slot', async () => {
+  const b = await registerReason('b-unlabelled');
+  match(
+    b.reason,
+    /new registration host-1-claude-1 \(id 3, labels nibfin\) has the name of the Owner registration id 1 \(labels nibfin\), which is still listed \(local slots: claude-1;/,
+  );
+  match(b.reason, /R5\.60: no new registration with the collaborator's label; registrations: .*; see the take-over or collision above; local slots: claude-1/);
+  const c = await registerReason('c');
+  match(
+    c.reason,
+    /R5\.60: the collaborator's runner add took over the Owner registration host-1-claude-1 \(id 1\): status online -> online, labels nibfin -> nibfin-42 \(local slots: claude-1;/,
+  );
+});
+
+test('R5.60 without any GitHub change says so and keeps runner add output on exit 0', async () => {
+  const { reason } = await registerReason('none');
+  match(
+    reason,
+    /R5\.60: no new registration with the collaborator's label; registrations: host-1-claude-1 \(online\); nothing changed on GitHub; local slots: claude-1; runner add exit 0; stdout: registering claude-1; stderr: warning: runner config said x/,
+  );
+});
+
+test('a normal registration has no collision or take-over at R5.60', async () => {
+  const { reason } = await registerReason('a');
+  equal(/took over|has the name of the Owner|no new registration/.test(reason), false, reason);
+});
+
+test("clean-up deletes the collaborator's own registration and leaves a taken-over Owner registration in place", async () => {
+  const { host, events, runners } = retireHost({ owner: 'host-1-claude-1', add: 'c+a' });
+  const out = await runCollaborator(['R5.57'], host);
+  deepEqual(
+    events.filter((e) => e.startsWith('DELETE')),
+    ['DELETE /repos/o/exec/actions/runners/2'],
+  );
+  deepEqual(
+    runners().map((x) => x.id),
+    [1],
+  );
+  match(
+    out.scenarios[0]?.reason ?? '',
+    /not retired after the collaborator scenarios: registration host-1-claude-1 \(id 1\) was the Owner's before the collaborator's runner add \(labels nibfin\) and now carries nibfin-42 \(labels nibfin-42\): the collaborator took over an Owner registration; left in place/,
+  );
 });
