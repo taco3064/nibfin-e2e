@@ -265,16 +265,17 @@ const WAIT_MS = 360_000;
 /** How often the reset reads the runner registrations again while it waits. */
 const POLL_MS = 10_000;
 /** After this long with a registration still busy, runs that had a plain cancel get one force-cancel. */
-const FORCE_AFTER_MS = 60_000;
+export const FORCE_AFTER_MS = 60_000;
 
-interface Run {
+/** A workflow run as the harness keeps it: its id, its name (which names the Nibfin stage) and its status. */
+export interface Run {
   id: number;
   name: string;
   status: string;
 }
 
 /** The sandbox's workflow runs that have not completed, one list call per status, by id. */
-async function unfinishedRuns(gh: GitHub, repo: string): Promise<Run[]> {
+export async function unfinishedRuns(gh: GitHub, repo: string): Promise<Run[]> {
   const runs = new Map<number, Run>();
   for (const status of UNFINISHED) {
     for (const run of await gh.list<Run>(`/repos/${repo}/actions/runs?status=${status}`, 'workflow_runs')) {
@@ -285,7 +286,12 @@ async function unfinishedRuns(gh: GitHub, repo: string): Promise<Run[]> {
 }
 
 /** Sends a cancel (or force-cancel) for the run and logs it; a 409 (already finished) is accepted. */
-async function cancelRun(deps: SandboxDeps, repo: string, run: Run, force: boolean): Promise<void> {
+export async function cancelRun(
+  deps: Pick<SandboxDeps, 'github' | 'log'>,
+  repo: string,
+  run: Run,
+  force: boolean,
+): Promise<void> {
   const kind = force ? 'force-cancel' : 'cancel';
   const r = await deps.github.rest<{ message?: string }>(
     'POST',
