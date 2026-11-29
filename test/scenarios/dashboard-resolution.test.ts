@@ -32,11 +32,15 @@ import {
   logQuote,
   notReached,
   RECORD_RESERVE_MS,
+  REPLY_CONFIRM_MS,
+  replyConfirmMissing,
+  replyStep,
   RESOLUTION_LIMIT_MS,
   recordWaitFailure,
   repairCase,
   repairRunsText,
   runsAfterPending,
+  stepsLine,
   waitBudget,
   waitLimit,
   waitNotStarted,
@@ -695,4 +699,51 @@ test('recordWaitFailure adds the runs after pending before the limit, and leaves
   match(without, /Dashboard states seen: none; limit: the stage deadline of 15 min$/);
   match(recordWaitFailure({ ...base, runs: 'no run of the fixture; case: no repair Job was dispatched' }),
     /Dashboard states seen: none; runs after pending: no run of the fixture; case: no repair Job was dispatched; limit: the stage deadline of 15 min$/);
+});
+
+test('replyStep previews the reply before sending it, and sends directly when the dialog has no preview step (R9.21, R9.54)', () => {
+  deepEqual(replyStep(['Cancel', 'Preview reply', 'Close']), { kind: 'preview', name: 'Preview reply' });
+  deepEqual(replyStep(['Send reply', 'Preview reply', 'Cancel']), { kind: 'preview', name: 'Preview reply' });
+  for (const name of ['Submit', 'Confirm', 'Send reply', 'Apply', 'Proceed'])
+    deepEqual(replyStep(['Cancel', name, 'Close']), { kind: 'submit', name });
+  equal(replyStep(['Cancel', 'Close', '(unnamed)']), undefined);
+  equal(replyStep(['Back', 'Dismiss']), undefined);
+  equal(replyStep([]), undefined);
+});
+
+test('stepsLine finds the dialog step list and ignores ordinary text', () => {
+  equal(stepsLine('排除 #802\n  Inputs ›  Preview › Progress › Read-back \nChoose an option'), 'Inputs › Preview › Progress › Read-back');
+  equal(stepsLine('Inputs > Progress > Read-back'), 'Inputs > Progress > Read-back');
+  equal(stepsLine('Option 1 › recommended\nReply in your own words'), undefined);
+  equal(stepsLine(''), undefined);
+});
+
+test('replyConfirmMissing names the dialog state when no confirm step appears after the preview (R9.54, R1.14)', () => {
+  const base = {
+    where: 'the 「排除」 dialog of #802',
+    steps: 'Inputs › Preview › Progress › Read-back',
+    heading: '排除 #802',
+    buttons: ['Cancel', 'Preview reply', 'Close'],
+    preview: { name: 'Preview reply', elapsedMs: 31_200 },
+    waitedMs: REPLY_CONFIRM_MS + 1_200,
+    text: `Inputs › Preview › Progress › Read-back\n${'y'.repeat(1000)}`,
+  };
+  const m = replyConfirmMissing(base);
+  match(m, /^expected a submit or confirm control \(.*submit.* or .*confirm.*\) in the 「排除」 dialog of #802; observed none within 31 s after clicking "Preview reply" 31 s ago/);
+  match(m, /step list "Inputs › Preview › Progress › Read-back"/);
+  match(m, /heading "排除 #802"/);
+  match(m, /buttons shown: "Cancel", "Preview reply", "Close"/);
+  match(m, /dialog: "Inputs › Preview/);
+  ok(!m.includes('y'.repeat(400)));
+  doesNotMatch(m, /Timeout|exceeded/);
+
+  const bare = replyConfirmMissing({ ...base, steps: undefined, heading: undefined, buttons: undefined, preview: undefined, waitedMs: 15_000 });
+  match(bare, /observed none within 15 s with no preview control clicked/);
+  match(bare, /no step list shown/);
+  match(bare, /heading none/);
+  match(bare, /the buttons shown could not be read/);
+
+  const c = new Checks();
+  c.fail('R9.54', m);
+  match(c.outcome('ok').reason, /^R9\.54: expected a submit or confirm control/);
 });

@@ -37,6 +37,7 @@ import {
   buttonNamesFromAriaSnapshot,
   causeShown,
   chooseDialogProblems,
+  CONFIRM,
   controlsFromAriaSnapshot,
   decisionOption,
   decisionStopNotExercised,
@@ -44,11 +45,12 @@ import {
   nextStepLines,
   ownWordsComment,
   ownWordsIndex,
+  shownButtons,
   stateOfRecord,
 } from './checks.ts';
 import type { ResolutionState } from './checks.ts';
 import { sleep, until } from './github.ts';
-import { READ_ONLY_REPO, readOnlyPrecondition } from './operations.ts';
+import { PREVIEW, READ_ONLY_REPO, readOnlyPrecondition } from './operations.ts';
 import type { Secrets } from './support.ts';
 import {
   bodyText,
@@ -75,6 +77,76 @@ const SCENARIO = 'dashboard-resolution';
 export const REPAIR = /排除|^\s*(repair|resolve)\b/i;
 /** The control that submits the chosen option. */
 const SUBMIT = /^\s*(submit|apply|decide|choose|confirm|send|送出|確認|確定)/i;
+/** How long the 「排除」 dialog may take to show its preview or submit control after the choice (the wait `mustButton` has). */
+const REPLY_STEP_MS = 15_000;
+/**
+ * How long the 「排除」 dialog may take to show its submit or confirm control after its preview
+ * was clicked. A reply preview only composes the reply (no planning reads, unlike an
+ * operation's confirm wait), so 30 s is generous; `RECORD_RESERVE_MS` counts it.
+ */
+export const REPLY_CONFIRM_MS = 30_000;
+const REPLY_POLL_MS = 500;
+
+/** The 「排除」 dialog's next step: its preview control, or the control that sends the reply. */
+export type ReplyStep = { kind: 'preview' | 'submit'; name: string };
+
+/** Whether a button sends the reply: the dialog's submit wording, or the confirm wording other dialogs use after a preview. */
+const sendsReply = (name: string) => SUBMIT.test(name) || CONFIRM.test(name.trim());
+
+/**
+ * The step to take among the dialog's button names: the first preview control, so the reply
+ * is previewed before it is sent (Proposal R9.21), else the first submit or confirm control,
+ * else undefined. Unnamed buttons and names such as Cancel or Close never match.
+ */
+export function replyStep(buttons: string[]): ReplyStep | undefined {
+  const named = buttons.filter((b) => b !== '(unnamed)');
+  const preview = named.find((b) => PREVIEW.test(b.trim()));
+  if (preview !== undefined) return { kind: 'preview', name: preview };
+  const submit = named.find((b) => sendsReply(b));
+  return submit === undefined ? undefined : { kind: 'submit', name: submit };
+}
+
+/** The dialog's step list, such as "Inputs › Preview › Progress › Read-back": the first line with two or more › or > separators. */
+export function stepsLine(text: string): string | undefined {
+  for (const line of text.split('\n')) {
+    const t = line.replace(/\s+/g, ' ').trim();
+    if ((t.match(/[›>]/g) ?? []).length >= 2) return t;
+  }
+  return undefined;
+}
+
+/** What the 「排除」 dialog showed when its submit or confirm control never appeared. */
+export interface ReplyConfirmState {
+  where: string;
+  /** The step-list line, or undefined when none was shown. */
+  steps: string | undefined;
+  heading: string | undefined;
+  /** The button names, or undefined when they could not be read. */
+  buttons: string[] | undefined;
+  /** The preview control clicked and how long ago, or undefined when none was clicked. */
+  preview: { name: string; elapsedMs: number } | undefined;
+  waitedMs: number;
+  text: string;
+}
+
+const secs = (ms: number) => Math.round(ms / 1000);
+
+/**
+ * The R9.54 failure (without its rule prefix, which `Checks.fail` adds) for a 「排除」 dialog
+ * whose submit or confirm control never appeared, naming the dialog's state (Proposal R1.14).
+ */
+export function replyConfirmMissing(s: ReplyConfirmState): string {
+  const after = s.preview
+    ? `after clicking "${s.preview.name}" ${secs(s.preview.elapsedMs)} s ago`
+    : 'with no preview control clicked';
+  return [
+    `expected a submit or confirm control (${SUBMIT} or ${CONFIRM}) in ${s.where}; observed none within ${secs(s.waitedMs)} s ${after}`,
+    s.steps === undefined ? 'no step list shown' : `step list ${quote(s.steps, 120)}`,
+    s.heading === undefined ? 'heading none' : `heading ${quote(s.heading, 120)}`,
+    shownButtons(s.buttons),
+    `dialog: ${quote(s.text, 400)}`,
+  ].join('; ');
+}
 /** The only buttons a next-steps dialog may offer (R9.55): closing it, or resume. */
 const HANDLE_BUTTONS = /^\s*(close|cancel|done|dismiss|resume|關閉|取消|完成)\b/i;
 /** A control that would handle several Issues at once (R9.54 forbids it). */
@@ -275,8 +347,9 @@ export async function awaitRecord(
  * or the scenario's own time limit, whichever comes first) cuts it off. After the last record wait
  * come the failure reports (a snapshot and an Issue read, about 1 min), checkShown for three
  * fixtures (up to 90 s each), readAutoShown (a few reads), handleDialog (about 1.5 min), chooseDialog
- * for two fixtures (120 s + 90 s plus reads each), readOnlyRepair (up to 60 s plus reads) and the
- * clean-up (pause, delete, stopping the Dashboard): about 17 min, so 20 min leaves a margin.
+ * for two fixtures (15 s + 30 s for the preview → confirm step (`REPLY_CONFIRM_MS`) + 120 s + 90 s
+ * plus reads each), readOnlyRepair (up to 60 s plus reads) and the clean-up (pause, delete,
+ * stopping the Dashboard): about 18 min, so 20 min leaves a margin of about 2 min.
  */
 export const RECORD_RESERVE_MS = 20 * MIN;
 
@@ -915,8 +988,10 @@ async function chooseDialog(
     await fields.nth(at).fill(mode.reply);
   }
 
+  const send = await replyControl(page, d, c, `the 「排除」 dialog of #${f.n}`);
+  if (!send) return;
   const submitAt = Date.now();
-  await (await mustButton(d, SUBMIT, 'R9.54', `the 「排除」 dialog of #${f.n}`)).click();
+  await send.click();
   const isDecision = (x: Comment, records: Comment[]) =>
     x.user?.login === me &&
     time(x.created_at) >= submitAt - 10_000 &&
@@ -979,6 +1054,83 @@ async function chooseDialog(
     !/\bpending\b/i.test(after),
     `the Dashboard still shows #${f.n} with pending 90 s after the decision: ${quote(after)}`,
   );
+}
+
+/** The dialog's button names, or undefined when they cannot be read within `STATE_READ_MS`. */
+const replyButtons = (d: Locator) =>
+  boundedRead<string[] | undefined>(
+    d.ariaSnapshot({ timeout: STATE_READ_MS }).then(buttonNamesFromAriaSnapshot),
+    undefined,
+  );
+
+/** The dialog's heading, else its accessible label, or undefined when neither can be read. */
+async function replyHeading(d: Locator): Promise<string | undefined> {
+  const read = async () => {
+    const h = d.getByRole('heading').first();
+    const t = (await h.count())
+      ? await h.innerText({ timeout: STATE_READ_MS })
+      : await d.getAttribute('aria-label', { timeout: STATE_READ_MS });
+    return t?.replace(/\s+/g, ' ').trim() || undefined;
+  };
+  return boundedRead(read(), undefined);
+}
+
+/**
+ * Takes the 「排除」 dialog to its send step (Proposal R9.21): clicks its preview control when
+ * one is shown, then waits up to `REPLY_CONFIRM_MS` for a visible submit or confirm control.
+ * A dialog with a submit control and no preview step is sent directly. Returns the control
+ * that sends the reply; when none appears, records an R9.54 failure naming the dialog's
+ * state, closes the dialog so the later steps start clean, and returns undefined.
+ */
+async function replyControl(page: Page, d: Locator, c: Checks, where: string): Promise<Locator | undefined> {
+  const named = (name: string) => d.getByRole('button', { name, exact: true }).first();
+  const startedAt = Date.now();
+  let step = await until(
+    async () => replyStep((await replyButtons(d)) ?? []),
+    (x) => x !== undefined,
+    REPLY_STEP_MS,
+    REPLY_POLL_MS,
+  );
+  let preview: { name: string; at: number } | undefined;
+  if (step?.kind === 'preview') {
+    const at = Date.now();
+    // A preview control that vanished before the click leaves no preview clicked; the failure says so.
+    const clicked = await named(step.name)
+      .click({ timeout: 10_000 })
+      .then(
+        () => true,
+        () => false,
+      );
+    if (clicked) preview = { name: step.name, at };
+    const sendName = async () => {
+      for (const name of (await replyButtons(d)) ?? []) {
+        if (name === '(unnamed)' || !sendsReply(name)) continue;
+        if (await boundedRead(named(name).isVisible(), false)) return name;
+      }
+      return undefined;
+    };
+    const name = clicked ? await until(sendName, (x) => x !== undefined, REPLY_CONFIRM_MS, REPLY_POLL_MS) : undefined;
+    step = name === undefined ? undefined : { kind: 'submit', name };
+  }
+  if (step?.kind === 'submit') return named(step.name);
+
+  const text = await boundedRead(d.innerText({ timeout: STATE_READ_MS }), '');
+  const heading = await replyHeading(d);
+  const buttons = await replyButtons(d);
+  c.fail(
+    'R9.54',
+    replyConfirmMissing({
+      where,
+      steps: stepsLine(text),
+      heading,
+      buttons,
+      preview: preview && { name: preview.name, elapsedMs: Date.now() - preview.at },
+      waitedMs: Date.now() - (preview?.at ?? startedAt),
+      text,
+    }),
+  );
+  await closeDialog(page);
+  return undefined;
 }
 
 /** A visible dialog or alertdialog, the same match `closeDialog` uses. */
