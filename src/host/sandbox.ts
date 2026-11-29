@@ -211,7 +211,11 @@ export interface TreeEntry {
   content: string;
 }
 
-/** Creates a tree from the entries, on top of `baseTree` when given, and returns its sha. */
+/**
+ * Creates a tree from the entries, on top of `baseTree` when given, and returns its sha.
+ * The tree POST creates a Git object only, so a client with `retry` sends it again after a
+ * transient server error (see `isRepeatable`).
+ */
 export async function createTree(gh: GitHub, repo: string, entries: TreeEntry[], baseTree?: string): Promise<string> {
   const tree = entries.map((e) => ({ path: e.path, mode: e.mode, type: 'blob', content: e.content }));
   const body = baseTree === undefined ? { tree } : { base_tree: baseTree, tree };
@@ -219,7 +223,11 @@ export async function createTree(gh: GitHub, repo: string, entries: TreeEntry[],
   return data.sha;
 }
 
-/** Commits the tree on `parent` and fast-forwards main to it (`force: false`, so a moved main is refused). */
+/**
+ * Commits the tree on `parent` and fast-forwards main to it (`force: false`, so a moved main
+ * is refused). With a client that has `retry`, the commit POST is sent again after a
+ * transient server error, since it moves no ref; the ref PATCH is sent once and never resent.
+ */
 export async function commitOnMain(
   gh: GitHub,
   repo: string,
