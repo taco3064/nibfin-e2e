@@ -45,8 +45,9 @@ export interface HostContext extends HostOperations {
   /** The two fixed sandboxes (Proposal R8.19). */
   sandbox: { execution: string; peer: string };
   /**
-   * Aborted once when the harness budget's work limit passes; waits reject with its
-   * reason so the stuck work unwinds. Teardown gets a signal that never aborts.
+   * Aborted once when the harness budget's work limit passes, and for a scenario also when
+   * its own time limit (`Scenario.limitMs`) runs out; waits reject with its reason so the
+   * stuck work unwinds. Teardown gets a signal that never aborts.
    */
   signal: AbortSignal;
   /** The clone of the execution sandbox where `runner add` ran. */
@@ -124,6 +125,14 @@ export interface Scenario {
    * cover as not run in this mode. Defaults to off.
    */
   realAi?: boolean;
+  /**
+   * How long the scenario may run, in ms, before only it is cut off: its signal aborts, it
+   * gets the settle time, its cleanups run and it fails with its last log line, while the
+   * scenarios after and beside it keep running. Without it the harness default
+   * (`DEFAULT_SCENARIO_LIMIT_MS` in `run.ts`) applies. A limit later than the run-wide work
+   * limit has no effect, because the work limit comes first.
+   */
+  limitMs?: number;
   run(ctx: RunContext): Promise<Outcome>;
 }
 

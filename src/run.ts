@@ -159,6 +159,43 @@ async function before<T>(p: Promise<T>, at: number): Promise<{ value: T } | unde
 
 const minutes = (ms: number) => `${Number((ms / 60_000).toFixed(2))} min`;
 
+/**
+ * A scenario's own time limit when it declares none. It is above the longest single
+ * legitimate wait (a rate-limited GitHub read, up to 65 min) plus about 10 min of the
+ * scenario's own work, and leaves room in the run-wide work budget for the scenarios after
+ * a stalled one.
+ */
+export const DEFAULT_SCENARIO_LIMIT_MS = 75 * 60_000;
+
+/** How much of a scenario's last log line its time-limit failure quotes. */
+const LAST_LINE_MAX = 300;
+
+/** A per-scenario limit for `bounded`: when `endsAt` comes before the work limit, only `own` aborts. */
+interface OwnLimit {
+  endsAt: number;
+  own: AbortController;
+  limitMs: number;
+  /** The failure reason, built when the limit runs out. */
+  reason(): string;
+}
+
+/** Records a scenario's latest log line and its time, for the reason given when its time limit runs out. */
+function lastLineRecorder(log: (m: string) => void, startedAt: number) {
+  let last: { line: string; at: number } | undefined;
+  return {
+    log(message: string) {
+      last = { line: message, at: Date.now() };
+      log(message);
+    },
+    /** Where the scenario stopped: its last line and when it logged it, or that it logged nothing since it started. */
+    describe(): string {
+      if (!last) return `it logged nothing since it started at ${new Date(startedAt).toISOString()}`;
+      const line = last.line.length > LAST_LINE_MAX ? `${last.line.slice(0, LAST_LINE_MAX)}…` : last.line;
+      return `its last log line, at ${new Date(last.at).toISOString()}, was: ${JSON.stringify(line)}`;
+    },
+  };
+}
+
 const plain = ({ status, reason }: Outcome): Outcome => ({ status, reason });
 
 /** The first required step that did not pass, failed before waiting. */
@@ -218,9 +255,33 @@ export async function run(input: RunInput): Promise<RunResult> {
   let settleBy = 0;
   const pastWork = () => controller.signal.aborted || (workEndsAt !== undefined && Date.now() >= workEndsAt);
   const notRun = (): Outcome => ({ status: 'failed', reason: `not run: harness budget of ${workBudget} ran out` });
-  /** Runs work until the work limit. When the limit comes first, the run-wide signal aborts (once) and the work gets until the shared settle time to unwind. */
-  const bounded = async (label: string, fn: () => Promise<StepOutcome>, reason: string): Promise<StepOutcome> => {
+  /**
+   * Runs work until the work limit. When the limit comes first, the run-wide signal aborts (once) and the work gets until the shared settle time to unwind.
+   * With `limit`, whose end comes before the work limit (or there is no budget), the work also stops at that end: then only `limit.own`
+   * aborts, the work gets the settle time from then, and it fails with `limit.reason()`; the run-wide signal is not touched.
+   */
+  const bounded = async (
+    label: string,
+    fn: () => Promise<StepOutcome>,
+    reason: string,
+    limit?: OwnLimit,
+  ): Promise<StepOutcome> => {
     const work = attempt(fn);
+    if (limit && (workEndsAt === undefined || limit.endsAt < workEndsAt)) {
+      const got = await before(work, limit.endsAt);
+      if (got && !controller.signal.aborted) return got.value;
+      // When the run-wide signal aborted first, the work was cut off by the work limit: the run-wide path below reports it.
+      if (!got && !controller.signal.aborted) {
+        input.log(`time limit of ${minutes(limit.limitMs)} ran out during ${label}`);
+        limit.own.abort(new Error(`time limit of ${minutes(limit.limitMs)} ran out`));
+        if (!(await before(work, Date.now() + settleMs))) {
+          input.log(`${label} did not settle within ${Math.round(settleMs / 1000)} s after its time limit ran out`);
+          // The cut-off work may hold the event loop; let the caller exit once the result is written.
+          input.onLimit?.();
+        }
+        return { status: 'failed', reason: limit.reason() };
+      }
+    }
     if (workEndsAt === undefined) return work;
     const got = await before(work, workEndsAt);
     // Work that ended only because another piece of work's cut-off aborted the signal was cut off too.
@@ -241,13 +302,14 @@ export async function run(input: RunInput): Promise<RunResult> {
     cleanups: (() => Promise<unknown>)[],
     next: () => number,
     signal: AbortSignal = controller.signal,
+    log: (message: string) => void = input.log,
   ): RunContext => {
     const defer = (fn: () => Promise<unknown>) => void cleanups.push(fn);
     return {
       ...input.host,
       signal,
       target,
-      log: input.log,
+      log,
       facts: (id) => results.get(id)?.facts,
       defer,
       upcoming: () =>
@@ -321,11 +383,26 @@ export async function run(input: RunInput): Promise<RunResult> {
     if (!outcome) {
       input.log(`scenario ${s.id}`);
       const own: (() => Promise<unknown>)[] = [];
+      // The scenario's own signal follows the run-wide one and also aborts at its own time limit, which leaves the run-wide signal alone.
+      const ownAbort = new AbortController();
+      const startedAt = Date.now();
+      const limitMs = s.limitMs ?? DEFAULT_SCENARIO_LIMIT_MS;
+      // Each scenario records its own last line, so concurrent neighbours never see each other's.
+      const recorder = lastLineRecorder(input.log, startedAt);
+      const signal = AbortSignal.any([controller.signal, ownAbort.signal]);
       outcome = plain(
         await bounded(
           `scenario ${s.id}`,
-          () => s.run(contextWith(own, () => next)),
+          () => s.run(contextWith(own, () => next, signal, recorder.log)),
           `harness budget of ${workBudget} ran out during this scenario`,
+          {
+            endsAt: startedAt + limitMs,
+            own: ownAbort,
+            limitMs,
+            reason: () =>
+              `time limit of ${minutes(limitMs)} ran out during this scenario; ${recorder.describe()}. ` +
+              `The last line shows where it stopped; if its normal run needs longer, raise its limitMs.`,
+          },
         ),
       );
       await runCleanups(own, `scenario ${s.id}`, cleanupTimeoutMs, input.log);

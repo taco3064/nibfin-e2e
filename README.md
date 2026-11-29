@@ -121,7 +121,13 @@ run from the harness's start. Provisioning and scenarios stop 30 minutes before
 it: the step or scenarios in progress fail with `harness budget of N min ran out
 during this step` (or `scenario`), get 2 minutes to unwind, and later ones are
 `failed` with `not run: …`. Teardown then runs until the budget ends; a teardown
-step it cuts off fails. The result is always written, so `report` can file
+step it cuts off fails. Each scenario also runs under a time limit of its own:
+75 minutes by default, or the scenario's `limitMs` (dashboard-resolution has 90).
+When it runs out first, only that scenario's signal aborts. The scenario gets the
+same 2 minutes to unwind, and its cleanups run. It then fails with `time limit of N
+min ran out during this scenario`, quoting its last log line and that line's time
+so the failure shows where it stopped. The scenarios after it, and beside it in a
+concurrent group, keep running. The result is always written, so `report` can file
 requests with the rules. A wait of the issue-fixture kit also fails as soon as the sandboxes
 show its goal is out of reach (`gave up waiting for …`), and after 20 minutes
 without sandbox activity (`no sandbox activity for N min while waiting for …`).
