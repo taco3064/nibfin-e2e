@@ -9,7 +9,7 @@ import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import type { BrowserContext, Page } from 'playwright-core';
-import { awaitConfirm, confirmedRun, describeConfirmWait } from '../../scenarios/dashboard/operations.ts';
+import { awaitConfirm, confirmedRun, describeConfirmWait, stillPlanning } from '../../scenarios/dashboard/operations.ts';
 import type { ConfirmWaitState, PreviewItem } from '../../scenarios/dashboard/operations.ts';
 import { browserLaunchOptions } from '../../scenarios/dashboard/support.ts';
 import { childEnv } from '../../src/host/exec.ts';
@@ -31,6 +31,15 @@ const base: ConfirmWaitState = {
   elapsedMs: 180_400,
 };
 const state = (s: Partial<ConfirmWaitState>): ConfirmWaitState => ({ ...base, ...s });
+
+test('still planning needs Cancel, no confirm, and no preview row yet or an elapsed-time line', () => {
+  equal(stillPlanning({ cancel: true, confirms: 0, items: 0 }), true);
+  equal(stillPlanning({ cancel: true, confirms: 0, items: 2, checking: 'Checking image (3 s)' }), true);
+  // A finished preview keeps its Cancel button: rows without an elapsed time are a preview.
+  equal(stillPlanning({ cancel: true, confirms: 0, items: 2 }), false);
+  equal(stillPlanning({ cancel: false, confirms: 0, items: 0 }), false);
+  equal(stillPlanning({ cancel: true, confirms: 1, items: 0 }), false);
+});
 
 test('still planning names the item being checked and the checked count, under the planning rule', () => {
   const r = describeConfirmWait(
@@ -157,7 +166,10 @@ test('confirmedRun fails R9.21 naming an unmatched confirm wording, not a raw ti
     '<ul><li data-item="a"><span>update a</span><p data-slot="transition">v1 to v2</p></li></ul><button>Cancel</button><button>Execute</button>',
   );
   await rejects(confirmedRun(thePage(), d, 'R9.21', 'runner add', { confirmMs: 300 }), (error: Error) => {
-    match(error.message, /^R9\.21: expected a confirm step in runner add; observed .*"Execute"/);
+    match(
+      error.message,
+      /^R9\.21: expected a confirm step in runner add; observed a confirm-like button that CONFIRM .* does not match: "Execute"; /,
+    );
     ok(!NOT_RAW.test(error.message), error.message);
     return true;
   });
@@ -173,6 +185,25 @@ test('the upgrade preview wait fails R9.6 while planning is still shown', async 
     awaitConfirm(thePage(), d, { ...PLANNING_WAIT, clickedAt: Date.now(), headingBefore: 'Runner add' }),
     (error: Error) => {
       match(error.message, /^R9\.6: expected a confirm step in upgrade; observed still planning at the deadline: checking "Checking image \(3 s\)"/);
+      ok(!NOT_RAW.test(error.message), error.message);
+      return true;
+    },
+  );
+});
+
+test('the upgrade preview wait fails R9.21, not R9.6, for a finished preview with all items No change needed', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const d = await dialogWithPreview(
+    '<ul><li data-item="a"><span>create label nibfin:shape</span><span data-badge="no-change">No change needed</span></li></ul><button>Cancel</button>',
+  );
+  await d.getByRole('button', { name: 'Preview' }).click();
+  await rejects(
+    awaitConfirm(thePage(), d, { ...PLANNING_WAIT, clickedAt: Date.now(), headingBefore: 'Runner add' }),
+    (error: Error) => {
+      match(
+        error.message,
+        /^R9\.21: expected a confirm step in upgrade; observed a preview with all 1 items No change needed and no confirm step; /,
+      );
       ok(!NOT_RAW.test(error.message), error.message);
       return true;
     },
