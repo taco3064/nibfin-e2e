@@ -5,6 +5,7 @@ import type { FixtureState } from '../../scenarios/lib/fixture.ts';
 import {
   localRunners,
   recordRunnerEvent,
+  registrationUser,
   runnerSlot,
   setSlotServices,
   slotsOf,
@@ -21,6 +22,21 @@ test('runnerSlot reads the slot from the registration suffix only', () => {
   equal(runnerSlot('claude-1'), undefined);
   equal(runnerSlot('x-codex-1'), undefined);
   equal(runnerSlot('x-claude-0'), undefined);
+  // Names with the running account's User ID keep the slot as the suffix, also without a node part.
+  equal(runnerSlot('ip-10-0-128-241-ca1872b2-u333159609-claude-1'), 'claude-1');
+  equal(runnerSlot('ip-10-0-128-241-ca1872b2-u333159609-claude-12'), 'claude-12');
+  equal(runnerSlot('ca1872b2-u127829492-claude-2'), 'claude-2');
+});
+
+test('registrationUser reads the User ID after the host ID, and nothing from older or other names', () => {
+  equal(registrationUser('ip-10-0-128-241-ca1872b2-u333159609-claude-1'), 333159609);
+  equal(registrationUser('ca1872b2-u127829492-claude-2'), 127829492);
+  equal(registrationUser('myhost-1a2b3c4d-claude-1'), undefined);
+  equal(registrationUser('ip-10-0-128-241-ca1872b2-claude-1'), undefined);
+  equal(registrationUser('claude-1'), undefined);
+  equal(registrationUser('myhost-u12-claude-1'), undefined);
+  equal(registrationUser('x-u1-codex-1'), undefined);
+  equal(registrationUser('ca1872b2-u0-claude-1'), undefined);
 });
 
 test('slotsOf lists claude-1 to claude-<count>', () => {

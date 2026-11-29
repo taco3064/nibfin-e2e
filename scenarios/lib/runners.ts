@@ -9,10 +9,24 @@ import { DEADLINE, remoteWait } from './waits.ts';
 
 /**
  * The Runner slot (`claude-<n>`, its directory and service name) of a registration.
- * gh-nibfin names registrations `<hostname>-<hostid>-<slot>`, so only the suffix is fixed.
+ * gh-nibfin names registrations `<node>-<hostid>-u<User ID>-<slot>` (older releases used
+ * `<node>-<hostid>-<slot>`), and it shortens or drops the node part to fit GitHub's length
+ * limit, so only the slot suffix is read; both forms give the same slot.
  */
 export function runnerSlot(registrationName: string): string | undefined {
   return /-(claude-[1-9][0-9]*)$/.exec(registrationName)?.[1];
+}
+
+/**
+ * The GitHub User ID in a registration name of the form `<node>-<hostid>-u<User ID>-<slot>`,
+ * where `<hostid>` is 8 lowercase hex digits and the node part may be missing; undefined for
+ * the older `<node>-<hostid>-<slot>` form and for any other name. Requiring the host ID right
+ * before the `u<digits>` token keeps a host name that happens to contain `-u<digits>-` from
+ * being read as a User ID.
+ */
+export function registrationUser(registrationName: string): number | undefined {
+  const m = /(?:^|-)[0-9a-f]{8}-u([1-9][0-9]*)-claude-[1-9][0-9]*$/.exec(registrationName);
+  return m ? Number(m[1]) : undefined;
 }
 
 export interface LocalRunner {
