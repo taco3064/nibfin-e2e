@@ -13,6 +13,7 @@ import {
   lightProblem,
   localeProblems,
   quote,
+  sameRepo,
   settledRunStats,
   shiftedBy,
   stageOf,
@@ -29,6 +30,7 @@ import {
   closeDialog,
   currentStage,
   defineScenario,
+  describeRepoList,
   dialog,
   escapeRe,
   gotoView,
@@ -611,11 +613,16 @@ async function personView(page: Page, ctx: RunContext, f: Fixtures, notes: strin
 async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[]) {
   const exec = ctx.sandbox.execution;
   await gotoView(page, 'repo');
-  // R9.16
-  const options = await repoOptions(page);
+  // R9.16: the list is read from the picker itself; a failure names what the picker showed.
+  const list = await repoOptions(page);
   for (const r of [exec, ctx.sandbox.peer])
-    check(options.includes(r), 'R9.16', `${r} in the repository list`, options.join(', ') || 'empty');
-  for (const r of options) {
+    check(
+      list.names.some((n) => sameRepo(n, r)),
+      'R9.16',
+      `${r} in the repository list`,
+      () => describeRepoList(list),
+    );
+  for (const r of list.names) {
     const { status } = await ctx.github.rest(
       'GET',
       `/repos/${r}/contents/.github/workflows/nibfin-issue.yml`,

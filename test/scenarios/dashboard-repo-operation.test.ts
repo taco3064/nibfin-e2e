@@ -1,6 +1,6 @@
 // The Dashboard scenarios' repo-view operation lookup (Proposal R9.12, R9.15, R9.16): Init on a
 // repository not using Nibfin yet, typed by hand as OWNER/REPO, and Upgrade on one that uses it.
-import { equal, match, ok, rejects } from 'node:assert/strict';
+import { deepEqual, equal, match, ok, rejects } from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -10,8 +10,10 @@ import type { BrowserContext, Page } from 'playwright-core';
 import { REPO_OPERATION, repoOperation } from '../../scenarios/dashboard/operations.ts';
 import {
   browserLaunchOptions,
+  describeRepoList,
   mustRepoButton,
   registerIssueEngine,
+  repoOptions,
   selectRepo,
 } from '../../scenarios/dashboard/support.ts';
 import { childEnv } from '../../src/host/exec.ts';
@@ -73,6 +75,9 @@ after(async () => {
  * With `delayMs`, a submitted repository collapses the picker back to the previous one, which
  * stays shown with its buttons until the new one appears after that delay; with `ignoreSubmit`,
  * the previous one stays shown for good.
+ * The expanded list holds one button per label of `entries` (default `o/sandbox`); with
+ * `entriesDelayMs`, the list is empty at first and filled after that delay. With `outsideLink`,
+ * a link named for that repository sits outside the picker.
  */
 function repoView(
   open: string,
@@ -82,10 +87,22 @@ function repoView(
     listOnly = false,
     delayMs = 0,
     ignoreSubmit = false,
-  }: { issueFilter?: boolean; listOnly?: boolean; delayMs?: number; ignoreSubmit?: boolean } = {},
+    entries = ['o/sandbox'],
+    entriesDelayMs = 0,
+    outsideLink,
+  }: {
+    issueFilter?: boolean;
+    listOnly?: boolean;
+    delayMs?: number;
+    ignoreSubmit?: boolean;
+    entries?: string[];
+    entriesDelayMs?: number;
+    outsideLink?: string;
+  } = {},
 ): string {
   return `<main>
   ${issueFilter ? '<section id="graph"><input type="search" aria-label="Search Issues"></section>' : ''}
+  ${outsideLink ? `<nav><a href="#">${outsideLink}</a></nav>` : ''}
   <section id="picker"></section>
   <section id="ops"></section>
   <script>
@@ -94,6 +111,23 @@ function repoView(
     const picker = document.getElementById('picker');
     const ops = document.getElementById('ops');
     let current;
+    const entries = ${JSON.stringify(entries)};
+    function list() {
+      const ul = document.createElement('ul');
+      const fill = () => {
+        for (const e of entries) {
+          const li = document.createElement('li');
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.textContent = e;
+          li.append(b);
+          ul.append(li);
+        }
+      };
+      if (${entriesDelayMs} > 0) setTimeout(fill, ${entriesDelayMs});
+      else fill();
+      return ul;
+    }
     function show(repo) {
       current = repo;
       picker.innerHTML =
@@ -108,14 +142,14 @@ function repoView(
     }
     function expand() {
       if (${listOnly}) {
-        picker.innerHTML = '<ul><li><button type="button">o/sandbox</button></li></ul>';
+        picker.replaceChildren(list());
         return;
       }
       picker.innerHTML =
-        '<input type="search" aria-label="Search repositories">' +
-        '<ul><li><button type="button">o/sandbox</button></li></ul>' +
+        '<input type="search" aria-label="Search repositories"><ul></ul>' +
         '<form aria-label="Open another repository"><input type="text" aria-label="Repository" placeholder="OWNER/REPO">' +
         '<button type="submit">Open</button></form>';
+      picker.querySelector('ul').replaceWith(list());
       picker.querySelector('form').onsubmit = (e) => {
         e.preventDefault();
         const next = picker.querySelector('input[type=text]').value;
@@ -323,4 +357,77 @@ test('a missing repo-view button names the open repository and its not-in-Nibfin
     ok(error.message.includes('"Change"'), error.message);
     return true;
   });
+});
+
+test('repoOptions reads a collapsed picker and leaves it collapsed on the open repository', async (t) => {
+  const p = await render(t, repoView('o/sandbox', false, { entries: ['o/sandbox', 'o/peer'] }));
+  if (!p) return;
+  const list = await repoOptions(p);
+  deepEqual(list.names, ['o/peer', 'o/sandbox']);
+  equal(list.via, 'picker');
+  equal(list.opened, true);
+  equal(await p.getByRole('button', { name: 'Change' }).count(), 1);
+  equal(await p.locator('#name').innerText(), 'o/sandbox');
+  await selectRepo(p, 'o/new');
+  equal(await p.locator('#name').innerText(), 'o/new');
+});
+
+test('repoOptions reports neither the open-repository label nor a repository link outside the picker', async (t) => {
+  const p = await render(t, repoView('o/new', false, { entries: ['o/sandbox'], outsideLink: 'o/outside' }));
+  if (!p) return;
+  deepEqual((await repoOptions(p)).names, ['o/sandbox']);
+});
+
+test('an opened picker listing nothing is described as a gh-nibfin Dashboard defect', async (t) => {
+  const p = await render(t, repoView('o/sandbox', false, { entries: [] }));
+  if (!p) return;
+  const list = await repoOptions(p);
+  deepEqual(list.names, []);
+  equal(list.opened, true);
+  const text = describeRepoList(list);
+  match(text, /opened but listed no repository within 5 s/);
+  match(text, /gh-nibfin Dashboard defect/);
+});
+
+test('repoOptions waits for entries that appear after the picker opens', async (t) => {
+  const p = await render(t, repoView('o/sandbox', false, { entries: ['o/sandbox', 'o/peer'], entriesDelayMs: 1500 }));
+  if (!p) return;
+  const list = await repoOptions(p);
+  deepEqual(list.names, ['o/peer', 'o/sandbox']);
+  equal(list.opened, true);
+});
+
+test('repoOptions reads a picker that shows only its list and does not throw closing it', async (t) => {
+  const p = await render(t, repoView('o/sandbox', false, { listOnly: true }));
+  if (!p) return;
+  const list = await repoOptions(p);
+  deepEqual(list.names, ['o/sandbox']);
+  equal(list.opened, true);
+  equal(describeRepoList(list), 'the expanded repository picker listed o/sandbox');
+});
+
+test('repoOptions still reads a picker that is only a select', async (t) => {
+  const p = await render(t, '<select aria-label="Repository"><option>o/a</option><option>o/b</option></select>');
+  if (!p) return;
+  const list = await repoOptions(p);
+  deepEqual(list.names, ['o/a', 'o/b']);
+  equal(list.via, 'select');
+});
+
+test('repoOptions reads the repository inside entry labels with extra text or a host prefix', async (t) => {
+  const p = await render(t, repoView('o/sandbox', false, { entries: ['o/sandbox (open)', 'github.com/o/peer', 'Private o/x'] }));
+  if (!p) return;
+  deepEqual((await repoOptions(p)).names, ['o/peer', 'o/sandbox', 'o/x']);
+});
+
+test('entries naming no OWNER/REPO are quoted and not called a Dashboard defect', async (t) => {
+  const p = await render(t, repoView('o/sandbox', false, { entries: ['sandbox', 'peer'] }));
+  if (!p) return;
+  const list = await repoOptions(p);
+  deepEqual(list.names, []);
+  equal(list.opened, true);
+  const text = describeRepoList(list);
+  ok(text.includes('"sandbox"') && text.includes('"peer"'), text);
+  match(text, /none names an OWNER\/REPO/);
+  ok(!text.includes('Dashboard defect'), text);
 });
