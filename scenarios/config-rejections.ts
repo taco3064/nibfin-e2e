@@ -3,9 +3,9 @@ import type { KitFor } from './lib/kit.ts';
 import type { RuleId, Scenario } from '../src/types.ts';
 import { Checks } from './lib/checks.ts';
 import { json } from './lib/files.ts';
-import type { FixtureFile } from './lib/fixture.ts';
+import type { Comment, FixtureFile } from './lib/fixture.ts';
 import { close, comments, labels, prepareFixture, writeFixtureContent } from './lib/fixture.ts';
-import { agentRan } from './lib/analysis.ts';
+import { agentRan, describeComments } from './lib/analysis.ts';
 import { runnerCount } from './lib/github.ts';
 import { message } from './lib/kit.ts';
 import type { Kit } from './lib/kit.ts';
@@ -100,10 +100,21 @@ type Hold = Parameters<Checks['hold']>;
 export const MAX_ATTEMPTS = 3;
 
 /**
- * The longest one attempt takes: its Job (DEADLINE.rejected), the lookup of its run when its
- * container was gone before it could be inspected, and the wait for its log (DEADLINE.jobLog each).
+ * How long after a case's stage Job was seen completed its R7 checks wait for Nibfin's rejection
+ * (`pending` and a comment naming the case's items) to show on the Issue: the bound for a Job's
+ * results showing on GitHub.
  */
-const ATTEMPT_BOUND = DEADLINE.rejected + 2 * DEADLINE.jobLog;
+export const REJECTION_WAIT = DEADLINE.jobLog;
+
+/** How often the rejection wait re-reads the Issue's labels and comments. */
+const REJECTION_INTERVAL = 10_000;
+
+/**
+ * The longest one attempt takes: its Job (DEADLINE.rejected), the lookup of its run when its
+ * container was gone before it could be inspected or reported another Issue's run, the wait for
+ * its log, and the wait for its rejection (DEADLINE.jobLog each).
+ */
+const ATTEMPT_BOUND = DEADLINE.rejected + 3 * DEADLINE.jobLog;
 
 /**
  * What one attempt found. A Job reads the `.nibfin.json` of its run's head commit, so it is
@@ -141,8 +152,12 @@ function where(repo: string, n: number, run: FirstRun | undefined, sha: string |
  * whichever case that is, and that case's checks are made on this attempt's Issue. Which commit
  * Nibfin's run uses is Nibfin's automatic workflow, which e2e does not judge, so a Job that
  * cannot be paired with a case not yet judged is returned as `unattributed`, never as a
- * failure. It never rejects, and always closes the Issue it opened. `onStarted` is called once
- * the Job container started, so the caller may then write the next case.
+ * failure. Once paired, the Issue's labels and comments are re-read until it shows `pending` and
+ * a comment naming the case's items, or an agent is seen to have run, up to REJECTION_WAIT after
+ * the stage Job was seen completed and never past `workEndsAt`; the checks are made on the last
+ * read, and a failing one names that read and when it was made. It never rejects, and always
+ * closes the Issue it opened. `onStarted` is called once the Job container started, so the
+ * caller may then write the next case.
  */
 async function runAttempt(
   kit: Kit,
@@ -151,6 +166,7 @@ async function runAttempt(
   commit: string,
   claim: Claim,
   onStarted: () => void,
+  workEndsAt: number | undefined,
 ): Promise<Attempt> {
   let n: number | undefined;
   let owner: { caseIndex: number; at: string } | undefined;
@@ -165,6 +181,8 @@ async function runAttempt(
       onOpen: (i) => (n = i),
       onStarted,
     });
+    // A Job with a log was read as completed: the rejection wait counts from here.
+    const completedAt = kit.now();
     n = job.issue;
     const sha = job.log?.job.headSha || undefined;
     const at = where(repo, n, job.run, sha);
@@ -179,16 +197,23 @@ async function runAttempt(
     if (typeof c === 'string') return { kind: 'unattributed', detail: `${at}: ${c} (this case's commit is ${commit})` };
     owner = { caseIndex: c, at };
     const o = CASES[c] as RejectionCase;
-    const l = await labels(kit, repo, n);
-    const cs = await comments(kit, repo, n);
-    const text = cs.map((x) => x.body).join('\n');
-    const holds: Hold[] = [[o.rule, `${o.name}: the Issue gets pending`, l.includes('pending'), l.join(', ')]];
-    const missing = o.names.filter((s) => !names(text, s));
+    const read = await rejection(kit, repo, n, o, completedAt, workEndsAt);
+    const { labels: l, comments: cs, missing } = read;
+    const when = readTime(read, completedAt);
+    const pending = l.includes('pending');
+    const holds: Hold[] = [
+      [
+        o.rule,
+        `${o.name}: the Issue gets pending`,
+        pending,
+        pending ? l.join(', ') : `labels: ${l.join(', ') || 'none'}; ${when}`,
+      ],
+    ];
     holds.push([
       o.rule,
       `${o.name}: the comment names ${o.names.join(', ')}`,
       missing.length === 0,
-      missing.length ? `missing ${missing.join(', ')}` : 'all named',
+      missing.length ? `missing ${missing.join(', ')}; ${describeComments(cs)}; ${when}` : 'all named',
     ]);
     const ran = agentRan(l, cs);
     holds.push([o.rule, `${o.name}: no agent ran`, ran === undefined, ran ?? 'no shaped label, no Shape comment']);
@@ -198,6 +223,62 @@ async function runAttempt(
   } finally {
     if (n !== undefined) await close(kit, repo, n).catch(() => {});
   }
+}
+
+/** The last labels and comments the rejection wait read, when, and how its wait ended. */
+interface RejectionRead {
+  labels: string[];
+  comments: Comment[];
+  /** The case's items no comment names. */
+  missing: string[];
+  /** kit.now() of the read. */
+  at: number;
+  /** When the wait would have ended at the latest. */
+  waitEnd: number;
+  /** Whether the scenario's work limit, not REJECTION_WAIT, set waitEnd. */
+  cutByWorkLimit: boolean;
+  /** Whether the wait ended before waitEnd: the rejection showed, or an agent ran. */
+  early: boolean;
+}
+
+/**
+ * Re-reads case `o`'s Issue every REJECTION_INTERVAL until it shows `pending` and a comment naming
+ * every one of `o.names`, or an agent is seen to have run (no rejection follows then), up to
+ * REJECTION_WAIT after `completedAt` and never past `workEndsAt`; at that bound it returns the
+ * last read instead of failing. It reads at least once. An abort or a failed read rejects.
+ */
+async function rejection(
+  kit: Kit,
+  repo: string,
+  n: number,
+  o: RejectionCase,
+  completedAt: number,
+  workEndsAt: number | undefined,
+): Promise<RejectionRead> {
+  const full = completedAt + REJECTION_WAIT;
+  const cutByWorkLimit = workEndsAt !== undefined && workEndsAt < full;
+  const waitEnd = cutByWorkLimit ? (workEndsAt as number) : full;
+  for (;;) {
+    throwIfAborted(kit.signal);
+    const l = await labels(kit, repo, n);
+    const cs = await comments(kit, repo, n);
+    const at = kit.now();
+    const text = cs.map((x) => x.body).join('\n');
+    const missing = o.names.filter((s) => !names(text, s));
+    const early = (l.includes('pending') && missing.length === 0) || agentRan(l, cs) !== undefined;
+    if (early || at >= waitEnd) return { labels: l, comments: cs, missing, at, waitEnd, cutByWorkLimit, early };
+    await kit.sleep(Math.min(REJECTION_INTERVAL, waitEnd - at));
+  }
+}
+
+const seconds = (ms: number) => Math.max(0, Math.round(ms / 1000));
+
+/** When a rejection read was made, relative to the stage Job's completion, and how long the wait could last. */
+function readTime(r: RejectionRead, completedAt: number): string {
+  const after = `read ${seconds(r.at - completedAt)} s after the stage Job was seen completed`;
+  if (r.cutByWorkLimit && !r.early)
+    return `${after} (wait cut at the scenario's work limit after ${seconds(r.waitEnd - completedAt)} s of ${seconds(REJECTION_WAIT)} s)`;
+  return `${after} (waited up to ${seconds(REJECTION_WAIT)} s)`;
 }
 
 /**
@@ -331,7 +412,7 @@ async function runCases(kit: Kit, repo: string, limit: number, workEndsAt?: numb
     onMain = i;
     let started = () => {};
     const start = new Promise<void>((resolve) => (started = resolve));
-    const task: Promise<void> = runAttempt(kit, repo, k, commit, claim, () => started())
+    const task: Promise<void> = runAttempt(kit, repo, k, commit, claim, () => started(), workEndsAt)
       .then((result) => settle(i, result))
       .finally(() => inFlight.delete(task));
     inFlight.add(task);

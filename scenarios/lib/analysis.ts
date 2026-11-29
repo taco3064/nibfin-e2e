@@ -131,7 +131,10 @@ export const markerOf = (body: string | undefined) => (body ? MARKER.exec(body)?
  * comment also names its created and updated times and its URL, so two comments with
  * the same key can be told apart. Secrets are not handled here.
  */
-export function describeComments(comments: Comment[], options: { stamps?: boolean } = {}): string {
+export function describeComments(
+  comments: (Pick<Comment, 'body'> & Partial<Pick<Comment, 'created_at' | 'updated_at' | 'html_url'>>)[],
+  options: { stamps?: boolean } = {},
+): string {
   const head = `read ${comments.length} comment${comments.length === 1 ? '' : 's'}`;
   if (!comments.length) return head;
   const each = comments.map((c, i) => {
