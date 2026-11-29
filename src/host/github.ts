@@ -54,6 +54,8 @@ export interface GitHub {
    * Authorization header, and its URL is never put into an error or a log.
    */
   download(path: string, allow?: number[]): Promise<{ status: number; text: string }>;
+  /** A binary download such as an artifact's zip archive, with the redirect rules of `download`. */
+  downloadBytes(path: string, allow?: number[]): Promise<{ status: number; bytes: Uint8Array }>;
 }
 
 /** Opt-in wait for a rate-limited read: a `GET` that GitHub answers with a rate-limit 403 or 429. */
@@ -434,6 +436,66 @@ export function createGitHub(
     );
   }
 
+  /**
+   * A download that GitHub may answer with a redirect to storage. Only the API-host response can
+   * be waited out; the redirected one never is. The API-host step reads its body unless it
+   * redirects (a redirect's body is dropped); the redirect is followed without the Authorization
+   * header, and its URL never enters an error or a log. `text` turns a body into error text.
+   */
+  async function redirectedGet<R>(
+    path: string,
+    allow: number[],
+    read: (res: Response) => Promise<R>,
+    empty: R,
+    text: (value: R) => string,
+  ): Promise<{ status: number; value: R }> {
+    const first = await attempt('GET', path, async () => {
+      const { res, value } = await send(
+        'GET',
+        path,
+        api + path,
+        () => ({ method: 'GET', headers: headers(), redirect: 'manual' }),
+        async (r) => {
+          if (r.status >= 300 && r.status < 400) {
+            await r.body?.cancel();
+            return empty;
+          }
+          return read(r);
+        },
+      );
+      const result = { res, value };
+      if (res.ok || (res.status >= 300 && res.status < 400) || allow.includes(res.status)) {
+        return { res, data: undefined, error: undefined, result };
+      }
+      const body = text(value);
+      const error = new GitHubError('GET', path, res.status, body.slice(0, 500));
+      return { res, data: parseBody(body), error, result };
+    });
+    let final = first;
+    if (first.res.status >= 300 && first.res.status < 400) {
+      const location = first.res.headers.get('location');
+      if (!location) throw new GitHubError('GET', path, first.res.status, 'redirect without a Location header');
+      final = await send(
+        'GET',
+        path,
+        location,
+        () => ({ method: 'GET', headers: { 'User-Agent': 'nibfin-e2e' } }),
+        read,
+        true,
+      );
+    }
+    const { res: out, value } = final;
+    if (!out.ok && !allow.includes(out.status)) {
+      throw new GitHubError(
+        'GET',
+        path,
+        out.status,
+        final === first ? text(value).slice(0, 500) : 'the redirected download failed',
+      );
+    }
+    return { status: out.status, value };
+  }
+
   const gh: GitHub = {
     async rest<T>(method: string, path: string, body?: unknown, allow: number[] = [], options: RestOptions = {}) {
       const r = await call(method, path, body, allow, options.repeatable === true);
@@ -472,53 +534,18 @@ export function createGitHub(
       return d.data as T;
     },
     async download(path: string, allow: number[] = []) {
-      // Only the API-host response can be waited out; the redirected one never is.
-      // The API-host step reads its body unless it redirects; a redirect's body is dropped.
-      const first = await attempt('GET', path, async () => {
-        const { res, value } = await send(
-          'GET',
-          path,
-          api + path,
-          () => ({ method: 'GET', headers: headers(), redirect: 'manual' }),
-          async (r) => {
-            if (r.status >= 300 && r.status < 400) {
-              await r.body?.cancel();
-              return '';
-            }
-            return r.text();
-          },
-        );
-        const result = { res, text: value };
-        if (res.ok || (res.status >= 300 && res.status < 400) || allow.includes(res.status)) {
-          return { res, data: undefined, error: undefined, result };
-        }
-        const error = new GitHubError('GET', path, res.status, value.slice(0, 500));
-        return { res, data: parseBody(value), error, result };
-      });
-      let final = first;
-      if (first.res.status >= 300 && first.res.status < 400) {
-        const location = first.res.headers.get('location');
-        if (!location) throw new GitHubError('GET', path, first.res.status, 'redirect without a Location header');
-        const r = await send(
-          'GET',
-          path,
-          location,
-          () => ({ method: 'GET', headers: { 'User-Agent': 'nibfin-e2e' } }),
-          (res) => res.text(),
-          true,
-        );
-        final = { res: r.res, text: r.value };
-      }
-      const { res: out, text } = final;
-      if (!out.ok && !allow.includes(out.status)) {
-        throw new GitHubError(
-          'GET',
-          path,
-          out.status,
-          final === first ? text.slice(0, 500) : 'the redirected download failed',
-        );
-      }
-      return { status: out.status, text };
+      const { status, value } = await redirectedGet(path, allow, (r) => r.text(), '', (text) => text);
+      return { status, text: value };
+    },
+    async downloadBytes(path: string, allow: number[] = []) {
+      const { status, value } = await redirectedGet(
+        path,
+        allow,
+        async (r) => new Uint8Array(await r.arrayBuffer()),
+        new Uint8Array(),
+        (bytes) => new TextDecoder().decode(bytes.subarray(0, 500)),
+      );
+      return { status, bytes: value };
     },
   };
   return gh;
