@@ -1159,6 +1159,171 @@ export function countNear(text: string, word: RegExp): number | undefined {
   return undefined;
 }
 
+// ---- Run statistics (Proposal R9.1, R9.2, R9.19) ----------------------------------
+
+/**
+ * The Runs summary tile's legend buckets (Proposal R9.1), each with the strip tally names
+ * it sums. The tile shows skipped and cancelled runs as one count.
+ */
+export const RUN_BUCKETS: [string, RegExp, string[]][] = [
+  ['succeeded', /succeeded/, ['success']],
+  ['failed', /failed/, ['failure']],
+  ['running', /running/, ['in progress']],
+  ['skipped or cancelled', /skipped or cancell?ed/, ['skipped', 'cancelled']],
+];
+
+/** Dashboard text in a failure: whitespace collapsed, trimmed and cut to `max` characters. */
+export const quote = (t: string, max = 200) => `"${t.replace(/\s+/g, ' ').trim().slice(0, max)}"`;
+
+/**
+ * What the harness read from one listed Issue's run strip. `issue` is `repo#number`.
+ * `notRead` says why no conclusions were read; `part` says why the read covers only part of
+ * the Issue's runs.
+ */
+export interface StripRead {
+  issue: string;
+  conclusions: string[];
+  notRead?: string;
+  part?: string;
+}
+
+// Dialog notes that say the list holds only part of the Issue's runs.
+const PART_NOTE =
+  /older runs may be missing|only the newest|could not be read|were not read|not read in full|cut short|incomplete|\bshowing \d+ of \d+\b|\bmore runs\b/i;
+// The run count a strip control's name states, with what follows it: "(3 runs, incomplete)".
+const STRIP_COUNT = /\((\d+)\s+runs?\b([^)]*)\)/i;
+
+/**
+ * Why a strip's dialog read covers only part of the Issue's runs, or `undefined` when nothing
+ * says so. The signs are the strip control's name (an "incomplete" mark, or a stated run count
+ * other than the `rows` read) and the dialog's notes outside its title, description and rows.
+ * A name that states no count is no sign by itself.
+ */
+export function stripPart(name: string, rows: number, notes: string[]): string | undefined {
+  const m = STRIP_COUNT.exec(name);
+  if (m && /\bincomplete\b/i.test(m[2] ?? '')) return `strip control says its runs are incomplete: ${quote(name, 120)}`;
+  if (m && Number(m[1]) !== rows) return `dialog listed ${rows} of the ${m[1]} runs the strip names`;
+  const note = notes.find((n) => PART_NOTE.test(n));
+  return note === undefined ? undefined : `dialog note: ${quote(note, 120)}`;
+}
+
+/** The Runs tile as read: its text, the count next to each bucket and the total, and its lower-bound note. */
+export interface RunsTile {
+  text: string;
+  counts: Record<string, number | undefined>;
+  lowerBound: boolean;
+}
+
+const LOWER_BOUND = /\blower bound\b|\bcut short\b|\bnot read\b/i;
+
+export function runsTile(text: string): RunsTile {
+  const counts: Record<string, number | undefined> = { runs: countNear(text, /runs?/) };
+  for (const [name, word] of RUN_BUCKETS) counts[name] = countNear(text, word);
+  return { text, counts, lowerBound: LOWER_BOUND.test(text) };
+}
+
+/** Two tile reads are the same when their counts and lower-bound note are; layout whitespace is ignored. */
+export const sameRunsTile = (a: RunsTile, b: RunsTile) =>
+  a.lowerBound === b.lowerBound && Object.keys({ ...a.counts, ...b.counts }).every((k) => a.counts[k] === b.counts[k]);
+
+/**
+ * Reads the Runs tile, the listed Issues' strips and the tile again, until both tile reads
+ * agree, for at most `rounds` rounds; runs that finish while the strips are read would
+ * otherwise look like a miscount. Each read is itself bounded in time. Fails R9.1 quoting the
+ * last round's two tile reads when the counts kept changing.
+ */
+export async function settledRunStats(
+  readTile: () => Promise<string>,
+  readStrips: () => Promise<StripRead[]>,
+  rounds = 3,
+): Promise<{ reads: StripRead[]; tile: RunsTile }> {
+  let before = runsTile('');
+  let after = before;
+  for (let round = 0; round < rounds; round++) {
+    before = runsTile(await readTile());
+    const reads = await readStrips();
+    after = runsTile(await readTile());
+    if (sameRunsTile(before, after)) return { reads, tile: after };
+  }
+  fail(
+    'R9.1',
+    "the Runs tile to hold still while the listed Issues' run strips are read",
+    `its counts kept changing over ${rounds} rounds (last round, before the strips: ${quote(before.text)}; after: ${quote(after.text)}); rerun once the listed Issues' runs have finished`,
+  );
+}
+
+const DETAIL_MAX = 1200;
+
+/** Joins `items` as `; `-separated text within `max`, ending with how many were left out. */
+function listWithin(items: string[], max: number, noun: string): string {
+  const out: string[] = [];
+  let len = 0;
+  for (const item of items) {
+    const text = item.replace(/\s+/g, ' ').trim();
+    if (len + text.length + 2 > max && out.length) break;
+    out.push(text.slice(0, max));
+    len += text.length + 2;
+  }
+  const more = items.length - out.length;
+  return out.join('; ') + (more ? ` … (${more} more ${noun})` : '');
+}
+
+/** One Issue's strip tally in the tile's bucket names, zero buckets left out. */
+function stripCounts(r: StripRead): string {
+  const parts = RUN_BUCKETS.map(([name, , names]) => [name, r.conclusions.filter((c) => names.includes(c)).length] as const)
+    .filter(([, n]) => n > 0)
+    .map(([name, n]) => `${name} ${n}`);
+  const other = r.conclusions.filter((c) => !RUN_BUCKETS.some(([, , names]) => names.includes(c))).length;
+  if (other) parts.push(`other ${other}`);
+  return `${r.issue} ${parts.length ? parts.join(', ') : 'no runs'}`;
+}
+
+/**
+ * The R9.1 run statistics: every listed Issue's strip was read, every run shows a known
+ * conclusion, and each Runs tile bucket equals the strips' tally. A mismatch names each
+ * Issue's counts, the Issues read in part and whether the tile called its counts a lower bound.
+ */
+export function checkRunStats(reads: StripRead[], tile: RunsTile): void {
+  const notRead = reads.filter((r) => r.notRead !== undefined);
+  check(
+    !notRead.length,
+    'R9.1',
+    "every listed Issue's run strip read (the run statistics are compared with their tally)",
+    () =>
+      `not read: ${listWithin(
+        notRead.map((r) => `${r.issue} (${r.notRead})`),
+        DETAIL_MAX,
+        'Issues',
+      )}; this is a gap in the harness's evidence, so the Runs tile was not compared; check that these Issue elements and their run strips render and can be opened (R9.19)`,
+  );
+  const tally = new Map<string, number>();
+  for (const r of reads) for (const c of r.conclusions) tally.set(c, (tally.get(c) ?? 0) + 1);
+  const unknown = [...tally.keys()].filter((c) => c.startsWith('unknown:'));
+  check(!unknown.length, 'R9.1', 'each listed run to show its conclusion', unknown.join(' | '));
+  const part = reads.filter((r) => r.part !== undefined);
+  for (const [name, , names] of RUN_BUCKETS) {
+    const want = names.reduce((n, c) => n + (tally.get(c) ?? 0), 0);
+    const got = tile.counts[name];
+    if (want || got !== undefined)
+      check(
+        (got ?? 0) === want,
+        'R9.1',
+        `the run statistics to show ${want} ${name} (from the listed Issues' run strips)`,
+        () => {
+          const detail = [
+            `strips: ${listWithin(reads.map(stripCounts), DETAIL_MAX, 'Issues')}`,
+            `read in part: ${part.length ? listWithin(part.map((r) => `${r.issue} (${r.part})`), DETAIL_MAX, 'Issues') : 'none'}`,
+            `the tile ${tile.lowerBound ? 'says' : 'does not say'} its counts are a lower bound`,
+            part.length
+              ? `this is a gap in the harness's evidence for the Issues read in part, not a Dashboard miscount`
+              : "next: compare the named Issues' run lists on GitHub with the tile, to decide whether gh-nibfin or R9.1/R9.2 needs a change",
+          ];
+          return `${got} (tile: ${quote(tile.text)}); ${detail.join('; ')}`;
+        },
+      );
+  }
+}
+
 // ---- Pending resolution states (Proposal R9.52–R9.56, R9.1) ----------------------
 
 /** The Dashboard's three states of an Issue with `pending` (R9.52): 自動排除中, 等你選擇, 需要你處理. */
