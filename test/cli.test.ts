@@ -308,3 +308,104 @@ test('--list shows the mode and the rules not run in it; a real-AI plan runs the
   );
   deepEqual(real.json.notInMode, []);
 });
+
+/**
+ * Runs an execution with fake files and an injectable signal. Scenario `a` passes, or with
+ * `signals` sends them through the registered handler and then waits for the run-wide abort.
+ */
+async function signalCli(argv: string[], signals?: string[]) {
+  let stdout = '';
+  let stderr = '';
+  const ops: string[] = [];
+  const disk = new Map<string, string>();
+  const written: string[] = [];
+  const exits: number[] = [];
+  let handler: (name: string) => void = () => {};
+  const a: Scenario = {
+    ...scenarioA,
+    run: (ctx) =>
+      signals === undefined
+        ? Promise.resolve(passed)
+        : new Promise((_resolve, reject) => {
+            ctx.signal.addEventListener('abort', () => reject(ctx.signal.reason as Error));
+            for (const s of signals) handler(s);
+          }),
+  };
+  const code = await main(argv, {
+    loadMap: () => ({ entries: map, errors: [] }),
+    scenarios: [a, scenarioB],
+    steps: [step('host', passed)],
+    host: fakeHostContext,
+    nodePlatform: 'linux',
+    stdout: (t) => (stdout += t),
+    stderr: (t) => (stderr += t),
+    exit: (c) => exits.push(c),
+    onSignal: (h) => (handler = h),
+    files: {
+      write: (path, text) => (ops.push(`write ${path}`), disk.set(path, text)),
+      rename: (from, to) => {
+        ops.push(`rename ${from} ${to}`);
+        disk.set(to, disk.get(from) as string);
+        written.push(disk.get(to) as string);
+        disk.delete(from);
+      },
+    },
+  });
+  return { code, stdout, stderr, ops, disk, exits, written: written.map((w) => JSON.parse(w)) };
+}
+
+test('--result writes each checkpoint and the final result by a rename onto the file, and nothing to stdout', async () => {
+  const r = await signalCli(['--rule', 'R3.1', ...commit, '--result', 'out/result.json']);
+  equal(r.code, 0);
+  equal(r.stdout, '');
+  equal(r.stderr, 'writing the result to out/result.json\nscenario a\n');
+  // A checkpoint before the first step and one after scenario a, then the final result; each a write, then a rename.
+  equal(r.ops.length, 6);
+  for (let i = 0; i < r.ops.length; i += 2) {
+    equal(r.ops[i], 'write out/result.json.tmp');
+    equal(r.ops[i + 1], 'rename out/result.json.tmp out/result.json');
+  }
+  deepEqual(
+    r.written.map((w) => [w.interrupted?.reason ?? null, w.scenarios.length]),
+    [
+      ['the run did not reach its end', 0],
+      ['the run did not reach its end', 1],
+      [null, 1],
+    ],
+  );
+  deepEqual([...r.disk.keys()], ['out/result.json']);
+  equal('interrupted' in JSON.parse(r.disk.get('out/result.json') as string), false);
+  deepEqual(r.exits, []);
+});
+
+test('a signal interrupts the run: the interrupted result is written, to the --result file or stdout, and the exit code is 1', async () => {
+  const file = await signalCli(['--rule', 'R3.1', ...commit, '--result', 'result.json'], ['SIGTERM']);
+  equal(file.code, 1);
+  deepEqual(file.exits, [1]);
+  equal(file.stdout, '');
+  match(file.stderr, /SIGTERM: interrupting the run\n/);
+  const last = JSON.parse(file.disk.get('result.json') as string);
+  deepEqual(last.interrupted, {
+    reason: 'interrupted by SIGTERM',
+    notRun: { provisioning: [], scenarios: ['a'], teardown: [] },
+  });
+  deepEqual(last.scenarios, []);
+
+  const out = await signalCli(['--rule', 'R3.1', ...commit], ['SIGINT']);
+  equal(out.code, 1);
+  deepEqual(out.ops, []);
+  equal(JSON.parse(out.stdout).interrupted.reason, 'interrupted by SIGINT');
+
+  // A second signal exits at once, before the run settles.
+  const twice = await signalCli(['--rule', 'R3.1', ...commit], ['SIGINT', 'SIGTERM']);
+  deepEqual(twice.exits, [1, 1]);
+  match(twice.stderr, /SIGTERM again: exiting now/);
+});
+
+test('--result is only for execution', async () => {
+  for (const argv of [['--list', '--result', 'r.json'], ['--uncovered', '--result', 'r.json']]) {
+    const r = await cli(argv);
+    equal(r.code, 2, argv.join(' '));
+    match(r.json.error.messages.join('\n'), /--result is only for execution/);
+  }
+});
