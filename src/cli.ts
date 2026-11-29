@@ -1,9 +1,9 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { computeCoverage, crossCheck, loadMap, validateRegistry } from './coverage.ts';
 import { host, provisioning, scenarios } from './registry.ts';
 import { detectPlatform, run } from './run.ts';
-import type { WaitingRule } from './run.ts';
+import type { RunResult, WaitingRule } from './run.ts';
 import { select } from './select.ts';
 import type { Selection } from './select.ts';
 import type { HostContext, MapEntry, ProvisioningStep, Scenario } from './types.ts';
@@ -30,6 +30,13 @@ export interface CliDeps {
   exit?: (code: number) => void;
   /** Overrides the budget's teardown reserve and settle time (tests). */
   budget?: { teardownReserveMs?: number; settleMs?: number };
+  /** Writes and renames the `--result` file and its temporary copy (default: node:fs, synchronous). */
+  files?: { write(path: string, text: string): void; rename(from: string, to: string): void };
+  /**
+   * Registers `handler` for the signals that interrupt a run (SIGINT and SIGTERM in the real CLI).
+   * Called only for an execution, right before it starts.
+   */
+  onSignal?: (handler: (signal: string) => void) => void;
 }
 
 /** The harness budget when `--budget-minutes` is absent: 20 min below the 240-min job timeout of `e2e.yml`. */
@@ -41,16 +48,23 @@ export const SETTLE_MS = 2 * 60_000;
 
 const COMMIT = /^[0-9a-f]{40}$/;
 
-export const USAGE = `usage: npm run e2e -- <selection> [--list | --uncovered | --gh-nibfin-commit <sha> [--budget-minutes <n>]]
+export const USAGE = `usage: npm run e2e -- <selection> [--list | --uncovered | --gh-nibfin-commit <sha> [--budget-minutes <n>] [--result <path>]]
   selection: --all [--real-ai], or one or more of --rule R<section>.<n> and --section <n> (repeatable, union),
              or --plan <path> (the gate's plan: its selection, mode and waiting rules)
   --real-ai             only with --all: also run the real-AI smoke scenarios with real Claude (Proposal R8.27);
                         without it they are left out and their rules are listed as not run in this mode
   --list, --uncovered   report without running anything (default selection: --all)
   --budget-minutes <n>  the harness's final limit from its start (default ${DEFAULT_BUDGET_MINUTES}): provisioning and
-                        scenarios stop ${TEARDOWN_RESERVE_MINUTES} min before it, teardown at it, and the result is written`;
+                        scenarios stop ${TEARDOWN_RESERVE_MINUTES} min before it, teardown at it, and the result is written
+  --result <path>       write the result to <path> instead of stdout: a checkpoint marked "interrupted" before the
+                        first step and after each finished step, scenario and teardown, then the final result; each
+                        write replaces the file whole (written to <path>.tmp, then renamed)
+  SIGINT or SIGTERM during a run stops it: the result so far, marked "interrupted", is written and the exit code is 1`;
 
-/** Runs the CLI and returns the exit code: 0 ok, 1 a scenario, a teardown or the gate failed, 2 usage or validation error. */
+/**
+ * Runs the CLI and returns the exit code: 0 ok, 1 a scenario, a teardown or the gate failed or the
+ * run was interrupted, 2 usage or validation error.
+ */
 export async function main(argv: string[], deps: CliDeps): Promise<number> {
   const print = (doc: unknown) => deps.stdout(JSON.stringify(doc, null, 2) + '\n');
   const fail = (kind: 'usage' | 'validation', messages: string[]) => {
@@ -76,6 +90,7 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
         'gh-nibfin-commit': { type: 'string' },
         plan: { type: 'string' },
         'budget-minutes': { type: 'string' },
+        result: { type: 'string' },
       },
     }));
   } catch (error) {
@@ -101,6 +116,7 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
   if (report) {
     if (commit !== undefined) usage.push('--gh-nibfin-commit is only for execution');
     if (budgetArg !== undefined) usage.push('--budget-minutes is only for execution');
+    if (values.result !== undefined) usage.push('--result is only for execution');
   } else {
     if (!(budgetMinutes > TEARDOWN_RESERVE_MINUTES))
       usage.push(`--budget-minutes must be an integer above the teardown reserve of ${TEARDOWN_RESERVE_MINUTES}`);
@@ -155,6 +171,36 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     return 0;
   }
 
+  const resultPath = values.result;
+  const files = deps.files ?? { write: (path, text) => writeFileSync(path, text), rename: renameSync };
+  /** Writes the result where it goes: stdout, or the `--result` file replaced whole by a rename. */
+  const write = (doc: RunResult) => {
+    if (resultPath === undefined) return print(doc);
+    files.write(`${resultPath}.tmp`, JSON.stringify(doc, null, 2) + '\n');
+    files.rename(`${resultPath}.tmp`, resultPath);
+  };
+  // A checkpoint that cannot be written is logged; the run goes on and the final write tries again.
+  const checkpoint = (partial: RunResult) => {
+    try {
+      write(partial);
+    } catch (error) {
+      deps.stderr(`cannot write a checkpoint to ${resultPath}: ${(error as Error).message}\n`);
+    }
+  };
+  if (resultPath !== undefined) deps.stderr(`writing the result to ${resultPath}\n`);
+
+  // The first signal interrupts the run, which then settles with its partial result; a second one exits at once.
+  const interrupt = new AbortController();
+  deps.onSignal?.((signal) => {
+    if (interrupt.signal.aborted) {
+      deps.stderr(`${signal} again: exiting now\n`);
+      deps.exit?.(1);
+      return;
+    }
+    deps.stderr(`${signal}: interrupting the run\n`);
+    interrupt.abort(new Error(`interrupted by ${signal}`));
+  });
+
   const startedAt = deps.startedAt ?? Date.now();
   let limitHit = false;
   const result = await run({
@@ -172,11 +218,20 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     settleMs: deps.budget?.settleMs ?? SETTLE_MS,
     budgetStart: startedAt,
     onLimit: () => (limitHit = true),
+    onProgress: resultPath === undefined ? undefined : checkpoint,
+    interrupt: interrupt.signal,
   });
-  print(result);
+  let written = true;
+  try {
+    write(result);
+  } catch (error) {
+    written = false;
+    deps.stderr(`cannot write the result to ${resultPath}: ${(error as Error).message}\n`);
+  }
   const anyFailed = [...result.scenarios, ...result.teardown].some((s) => s.status === 'failed');
-  const code = anyFailed || result.gate?.passed === false ? 1 : 0;
-  if (limitHit) deps.exit?.(code);
+  const code = !written || result.interrupted || anyFailed || result.gate?.passed === false ? 1 : 0;
+  // Work an interruption or a budget limit cut off may still hold the event loop; exit once the result is written.
+  if (limitHit || result.interrupted) deps.exit?.(code);
   return code;
 }
 
@@ -229,5 +284,8 @@ if (import.meta.main) {
     startedAt: Date.now() - Math.round(process.uptime() * 1000),
     // Flush the result first, then exit even if cut-off work still holds the event loop.
     exit: (code) => void process.stdout.write('', () => process.exit(code)),
+    onSignal: (handler) => {
+      for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, () => handler(signal));
+    },
   });
 }
