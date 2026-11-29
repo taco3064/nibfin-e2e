@@ -25,6 +25,8 @@ import {
   lightProblem,
   stateOf,
   statusValue,
+  afterManualRefresh,
+  issueNotListed,
   manualPauseMissed,
   pauseAfterManualRefresh,
   pauseAppeared,
@@ -832,4 +834,137 @@ test('a pause never shown after manual refreshes names the method, times, marker
   ok(freshMsg.includes('update marker after the last read: unreadable (R9.8: …)'), freshMsg);
   ok(freshMsg.includes('header: (none)'), freshMsg);
   ok(manualPauseMissed({ outcome: fresh, before: D_BEFORE, boundMs: 60_000, marker: 'manual', header: 'x'.repeat(250) }).includes(`"${'x'.repeat(200)}…"`));
+});
+
+/** A scripted refresh-and-read of the repo view for fixture E: a fake clock and sleep, reads in order. */
+function listedRun(reads: boolean[], methods: ('Refresh control' | 'fresh view')[] = ['fresh view']) {
+  let t = 10_000;
+  let r = 0;
+  let m = 0;
+  const calls = { reads: 0, refreshes: 0 };
+  const run = afterManualRefresh({
+    refresh: async () => {
+      calls.refreshes++;
+      t += 3_000;
+      return methods[Math.min(m++, methods.length - 1)] as 'Refresh control' | 'fresh view';
+    },
+    read: async () => {
+      calls.reads++;
+      return { listed: reads[Math.min(r++, reads.length - 1)] as boolean };
+    },
+    seen: (v) => v.listed,
+    initial: { listed: false },
+    since: 5_000,
+    boundMs: 60_000,
+    everyMs: 2_000,
+    attempts: 2,
+    now: () => t,
+    sleep: async (ms) => {
+      t += ms;
+    },
+  });
+  return { run, calls };
+}
+
+test('E listed on a read after the first manual refresh needs one refresh', async () => {
+  const { run, calls } = listedRun([false, true]);
+  const o = await run;
+  equal(o.seen, true);
+  equal(calls.refreshes, 1);
+  equal(calls.reads, 2);
+  deepEqual(o.refreshes, [{ method: 'fresh view', atMs: 8_000 }]);
+  equal(o.waitedMs, 2_000);
+  deepEqual(o.last, { listed: true });
+});
+
+test('E listed only after the retry uses the same refresh method twice', async () => {
+  // 31 reads cover the first refresh's 60 s bound at 2 s intervals.
+  const { run, calls } = listedRun([...Array<boolean>(31).fill(false), true]);
+  const o = await run;
+  equal(o.seen, true);
+  equal(calls.refreshes, 2);
+  deepEqual(
+    o.refreshes.map((r) => r.method),
+    ['fresh view', 'fresh view'],
+  );
+  equal(calls.reads, 32);
+});
+
+test('E never listed after manual refreshes waits out both bounds', async () => {
+  const { run, calls } = listedRun([false], ['Refresh control']);
+  const o = await run;
+  equal(o.seen, false);
+  equal(calls.refreshes, 2);
+  equal(o.refreshes.length, 2);
+  ok(o.waitedMs >= 2 * 60_000, `waited ${o.waitedMs}`);
+  deepEqual(o.last, { listed: false });
+});
+
+test('E not listed in a Live view names the markers, header, Issues shown and timing', () => {
+  const msg = issueNotListed({
+    marker: 'live',
+    markerAfter: 'live',
+    header: 'Repo  view\n Live  owner/exec',
+    shown: [
+      { number: 12, title: 'nibfin-e2e fixture A\nShape Deliver Done' },
+      { number: 15, title: 'x'.repeat(60) },
+    ],
+    sinceCreatedMs: 95_400,
+    sinceJobStartMs: 91_000,
+  });
+  ok(msg.startsWith('not listed; update marker: live (after the last read: live); '), msg);
+  ok(msg.includes('header: "Repo view Live owner/exec"'), msg);
+  ok(msg.includes(`Issues shown: #12 "nibfin-e2e fixture A Shape Deliver Done", #15 "${'x'.repeat(39)}…"`), msg);
+  ok(msg.endsWith('E created 95.4 s ago, its Job started 91 s ago'), msg);
+  ok(!msg.includes('refreshes:'), msg);
+});
+
+test('E not listed in a manual view also names each refresh, the wait and the bound', () => {
+  const msg = issueNotListed({
+    marker: 'manual',
+    markerAfter: 'unreadable (R9.8: no marker)',
+    header: '',
+    shown: [],
+    refreshes: [
+      { method: 'Refresh control', atMs: 4_000 },
+      { method: 'Refresh control', atMs: 67_000 },
+    ],
+    waitedMs: 123_000,
+    boundMs: 60_000,
+    sinceCreatedMs: 130_000,
+    sinceJobStartMs: 120_000,
+  });
+  ok(msg.includes('update marker: manual (after the last read: unreadable (R9.8: no marker))'), msg);
+  ok(msg.includes('header: (none)'), msg);
+  ok(msg.includes('Issues shown: none;'), msg);
+  ok(
+    msg.includes(
+      'refreshes: Refresh control at +4 s, Refresh control at +67 s after E was created; waited 123 s in total (bound 60 s after each refresh)',
+    ),
+    msg,
+  );
+  ok(msg.endsWith('E created 130 s ago, its Job started 120 s ago'), msg);
+});
+
+test('E not listed with unreadable Issues, a long header and many Issues is trimmed', () => {
+  const unread = issueNotListed({
+    marker: 'live',
+    markerAfter: 'live',
+    header: 'h'.repeat(250),
+    shown: undefined,
+    sinceCreatedMs: 0,
+    sinceJobStartMs: 0,
+  });
+  ok(unread.includes('Issues shown: could not be read;'), unread);
+  ok(unread.includes(`header: "${'h'.repeat(200)}…"`), unread);
+  const many = issueNotListed({
+    marker: 'live',
+    markerAfter: 'live',
+    header: 'h',
+    shown: Array.from({ length: 17 }, (_, i) => ({ number: i + 1, title: `T${i + 1}` })),
+    sinceCreatedMs: 0,
+    sinceJobStartMs: 0,
+  });
+  ok(many.includes('#15 "T15" … and 2 more;'), many);
+  ok(!many.includes('#16'), many);
 });

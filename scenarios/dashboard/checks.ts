@@ -954,11 +954,15 @@ export function describePauseView(v: PauseView): string {
   return `${v.pauseControls} Pause and ${v.resumeControls} Resume control(s), text "${t.length > 200 ? `${t.slice(0, 200)}…` : t}"`;
 }
 
-/** How long a manual view may take to show a pause after each manual refresh (R9.8), and how often it is read. */
-export const MANUAL_PAUSE_WAIT_MS = 60_000;
-export const MANUAL_PAUSE_POLL_MS = 2_000;
+/** How long a manual view may take to show a change after each manual refresh (R9.8), and how often it is read. */
+export const MANUAL_REFRESH_WAIT_MS = 60_000;
+export const MANUAL_REFRESH_POLL_MS = 2_000;
 /** Manual refreshes allowed: the first one and one retry with the same method. */
-export const MANUAL_PAUSE_REFRESHES = 2;
+export const MANUAL_REFRESH_ATTEMPTS = 2;
+/** The same bounds, as used for a pause made on GitHub. */
+export const MANUAL_PAUSE_WAIT_MS = MANUAL_REFRESH_WAIT_MS;
+export const MANUAL_PAUSE_POLL_MS = MANUAL_REFRESH_POLL_MS;
+export const MANUAL_PAUSE_REFRESHES = MANUAL_REFRESH_ATTEMPTS;
 
 /** One manual refresh: how it was done and when, in ms after the edit. */
 export interface ManualRefresh {
@@ -966,34 +970,38 @@ export interface ManualRefresh {
   atMs: number;
 }
 
-export interface ManualPauseOutcome {
+/** What a manual refresh-and-read sequence observed. */
+export interface ManualReadOutcome<T> {
   seen: boolean;
   refreshes: ManualRefresh[];
   /** What the last read showed. */
-  last: PauseView;
+  last: T;
   /** From the first refresh to the last read. */
   waitedMs: number;
 }
 
+export type ManualPauseOutcome = ManualReadOutcome<PauseView>;
+
 /**
- * Refreshes a manual view and reads the Issue element until it shows a pause that was not
- * there `before` (`pauseAppeared`) or `boundMs` passed since that refresh; then refreshes
- * once more, up to `attempts` refreshes in all. Each refresh's read is made at least once.
- * The clock and sleep are injected so the sequence can be tested without real waiting.
+ * Refreshes a manual view and reads it until `seen` holds for a read or `boundMs` passed since
+ * that refresh; then refreshes once more, up to `attempts` refreshes in all. Each refresh's read
+ * is made at least once, and `last` is `initial` until the first read. The clock and sleep are
+ * injected so the sequence can be tested without real waiting.
  */
-export async function pauseAfterManualRefresh(o: {
-  before: PauseView;
+export async function afterManualRefresh<T>(o: {
   refresh: () => Promise<ManualRefresh['method']>;
-  read: () => Promise<PauseView>;
+  read: () => Promise<T>;
+  seen: (v: T) => boolean;
+  initial: T;
   since: number;
   boundMs: number;
   everyMs: number;
   attempts: number;
   now: () => number;
   sleep: (ms: number) => Promise<unknown>;
-}): Promise<ManualPauseOutcome> {
+}): Promise<ManualReadOutcome<T>> {
   const refreshes: ManualRefresh[] = [];
-  let last: PauseView = { present: false, text: '', pauseControls: 0, resumeControls: 0 };
+  let last = o.initial;
   let first: number | undefined;
   let lastRead = o.now();
   for (let i = 0; i < Math.max(1, o.attempts); i++) {
@@ -1004,12 +1012,36 @@ export async function pauseAfterManualRefresh(o: {
     for (;;) {
       last = await o.read();
       lastRead = o.now();
-      if (pauseAppeared(o.before, last)) return { seen: true, refreshes, last, waitedMs: lastRead - first };
+      if (o.seen(last)) return { seen: true, refreshes, last, waitedMs: lastRead - first };
       if (lastRead - at >= o.boundMs) break;
       await o.sleep(o.everyMs);
     }
   }
   return { seen: false, refreshes, last, waitedMs: lastRead - (first ?? lastRead) };
+}
+
+/**
+ * Refreshes a manual view and reads the Issue element until it shows a pause that was not
+ * there `before` (`pauseAppeared`) or `boundMs` passed since that refresh; then refreshes
+ * once more, up to `attempts` refreshes in all. Each refresh's read is made at least once.
+ */
+export function pauseAfterManualRefresh(o: {
+  before: PauseView;
+  refresh: () => Promise<ManualRefresh['method']>;
+  read: () => Promise<PauseView>;
+  since: number;
+  boundMs: number;
+  everyMs: number;
+  attempts: number;
+  now: () => number;
+  sleep: (ms: number) => Promise<unknown>;
+}): Promise<ManualPauseOutcome> {
+  const { before, ...rest } = o;
+  return afterManualRefresh({
+    ...rest,
+    seen: (v) => pauseAppeared(before, v),
+    initial: { present: false, text: '', pauseControls: 0, resumeControls: 0 },
+  });
 }
 
 /** The observed text of an R9.8 failure when a manual view never showed the pause after its refreshes. */
@@ -1022,14 +1054,66 @@ export function manualPauseMissed(o: {
 }): string {
   const { refreshes, waitedMs, last } = o.outcome;
   const how = refreshes.map((r) => `${r.method} at +${seconds(r.atMs)}`).join(', ');
-  const h = o.header.replace(/\s+/g, ' ').trim();
-  const header = h ? `"${h.length > 200 ? `${h.slice(0, 200)}…` : h}"` : '(none)';
+  const header = quotedHeader(o.header);
   return (
     `not shown after ${refreshes.length} refresh(es): ${how} after the edit; ` +
     `waited ${seconds(waitedMs)} in total (bound ${seconds(o.boundMs)} after each refresh); ` +
     `update marker after the last read: ${o.marker}; header: ${header}; ` +
     `before the edit: ${describePauseView(o.before)}; after the last read: ${describePauseView(last)}`
   );
+}
+
+/** A view's header text for a failure message: whitespace-collapsed, quoted, trimmed to 200 characters, or "(none)". */
+function quotedHeader(text: string): string {
+  const h = text.replace(/\s+/g, ' ').trim();
+  return h ? `"${h.length > 200 ? `${h.slice(0, 200)}…` : h}"` : '(none)';
+}
+
+/** An Issue a Dashboard view showed: its number and the text it showed for it. */
+export interface ShownIssue {
+  number: number;
+  title: string;
+}
+
+/**
+ * The observed text of a failure when a view did not list a newly created Issue (R9.24 for a
+ * Live view, R9.8 for a manual one, R1.14): the view's update marker at the start and after the
+ * last read, its header, the Issues it showed, any manual refreshes and how long the Issue and
+ * its Job had existed. `shown` is undefined when the view's Issues could not be read.
+ */
+export function issueNotListed(o: {
+  marker: string;
+  markerAfter: string;
+  header: string;
+  shown: ShownIssue[] | undefined;
+  refreshes?: ManualRefresh[];
+  waitedMs?: number;
+  boundMs?: number;
+  sinceCreatedMs: number;
+  sinceJobStartMs: number;
+}): string {
+  const issues = o.shown === undefined ? 'could not be read' : o.shown.length ? numberedNames(o.shown) : 'none';
+  const parts = [
+    'not listed',
+    `update marker: ${o.marker} (after the last read: ${o.markerAfter})`,
+    `header: ${quotedHeader(o.header)}`,
+    `Issues shown: ${issues}`,
+  ];
+  if (o.refreshes?.length) {
+    const how = o.refreshes.map((r) => `${r.method} at +${seconds(r.atMs)}`).join(', ');
+    parts.push(
+      `refreshes: ${how} after E was created; waited ${seconds(o.waitedMs ?? 0)} in total (bound ${seconds(o.boundMs ?? 0)} after each refresh)`,
+    );
+  }
+  parts.push(`E created ${seconds(o.sinceCreatedMs)} ago, its Job started ${seconds(o.sinceJobStartMs)} ago`);
+  return parts.join('; ');
+}
+
+/** Issues quoted for a reason as `#n "title"`, with the trimming rule of `quotedNames`. */
+function numberedNames(issues: ShownIssue[]): string {
+  const items = issues.slice(0, SHOWN_MAX).map((i) => `#${i.number} ${quotedNames([i.title])}`);
+  const more = issues.length > SHOWN_MAX ? ` … and ${issues.length - SHOWN_MAX} more` : '';
+  return `${items.join(', ')}${more}`;
 }
 
 /** The first primitive value in a JSON document under a key matching `key`. */
