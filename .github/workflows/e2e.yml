@@ -22,6 +22,11 @@ on:
         description: gh-nibfin branch, tag or commit to build
         required: false
         default: main
+      real_ai:
+        description: "Full run only: run the real-AI smoke scenarios with real Claude"
+        type: boolean
+        required: false
+        default: true
   # issue-delivered: sent by nibfin-e2e-notify.yml in nibfin-core, gh-nibfin and this repository
   # (client_payload: repository, issue). proposal-updated: sent by the Notion relay
   # in relay/ (client_payload: page_id, block_ids, timestamp).
@@ -108,6 +113,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           RULES: ${{ inputs.rules }}
           SECTIONS: ${{ inputs.sections }}
+          REAL_AI: ${{ inputs.real_ai }}
           DELIVERED_REPO: ${{ github.event.client_payload.repository }}
           DELIVERED_ISSUE: ${{ github.event.client_payload.issue }}
         run: |
@@ -126,7 +132,10 @@ jobs:
               [[ "$s" =~ ^[0-9]+$ ]] || { echo "::error::invalid section: $s"; exit 2; }
               args+=(--section "$s")
             done
-            [[ ${#args[@]} -gt 0 ]] || args=(--all)
+            if [[ ${#args[@]} -eq 0 ]]; then
+              args=(--all)
+              [[ "$REAL_AI" == true ]] && args+=(--real-ai)
+            fi
           fi
           npm run --silent gate -- select "${args[@]}" > plan.json
           code=$?
