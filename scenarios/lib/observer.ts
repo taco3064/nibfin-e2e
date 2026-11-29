@@ -121,6 +121,8 @@ export class Observer {
   private lastActivityAt?: number;
   /** When a refresh last failed: a failed read shows nothing, so the stall check counts calm only from after it. */
   private lastFailedAt?: number;
+  /** The latest failed refresh: when and why. An abort of the run is never recorded here. */
+  private lastFailure?: { at: number; message: string };
   readonly now: () => number;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly interval: number;
@@ -150,7 +152,13 @@ export class Observer {
         this.snap = s;
         return s;
       } catch (error) {
+        // An abort of the run is not a failed read: it is neither logged nor recorded.
+        if (this.opts.signal?.aborted) throw error;
+        const message = error instanceof Error ? error.message : String(error);
         this.lastFailedAt = this.now();
+        this.lastFailure = { at: this.lastFailedAt, message };
+        // Logged once per read, however many waits share it.
+        this.opts.log?.(`observer: snapshot read failed: ${message}`);
         throw error;
       } finally {
         this.lastAt = this.now();
@@ -235,8 +243,10 @@ export class Observer {
       this.opts.log?.(
         `observer: snapshot ${s.gen}, ${runs.length} runs; GitHub API: ${core.used ?? '?'} used, ${core.remaining ?? '?'} remaining of ${core.limit ?? '?'} this hour, resets at ${reset}`,
       );
-    } catch {
-      // The rate limit is only logged.
+    } catch (error) {
+      // The rate limit is only logged; the snapshot is still used.
+      const message = error instanceof Error ? error.message : String(error);
+      this.opts.log?.(`observer: snapshot ${s.gen}: reading the GitHub API rate limit failed: ${message}`);
     }
     return s;
   }
@@ -258,9 +268,14 @@ export class Observer {
    * At the deadline it fails naming what it waited for and, through `show`, the last
    * observed state. It ends with the abort reason once the run's signal aborts.
    *
-   * A wait only reads, so a failed read (a refresh or a read inside `fn`, `gonePast`
-   * or the hold check) is logged and the wait goes on to its next snapshot; the last such
-   * error is named if the deadline passes. Harness writes are never repeated.
+   * A wait only reads, so a failed read is logged and the wait goes on to its next
+   * snapshot; the last such error is named if the wait fails. A failed refresh is logged
+   * once by the refresh itself, a failed read inside `fn`, `gonePast` or the hold check
+   * once per wait. With `stallMs`, also for a `quiet` wait, snapshots that stopped end
+   * the wait: when the latest refresh failed and no snapshot was read for `stallMs`
+   * since the later of the last snapshot and the wait's start, it fails naming the last
+   * snapshot and the time and cause of the last failed read. Harness writes are never
+   * repeated.
    */
   async until<T>(
     desc: string,
@@ -303,6 +318,26 @@ export class Observer {
       const err = lastError ? `; last read error: ${lastError}` : '';
       throw new Error(`${message}${state ? `; observed: ${state}` : ''}${err}`);
     };
+    // A failed refresh logs itself; the wait keeps only its message. An abort ends the wait.
+    const snapshotError = (error: unknown) => {
+      if (signal?.aborted) throw abortError(signal);
+      lastError = error instanceof Error ? error.message : String(error);
+    };
+    const isoAt = (ms: number) => new Date(ms).toISOString();
+    // Snapshots stopped: the latest refresh failed after the last snapshot, and none was read for `stallMs`.
+    const stopped = async (stall: number) => {
+      const failure = this.lastFailure;
+      const snap = this.snap;
+      if (!failure || failure.at <= (snap?.at ?? -Infinity)) return;
+      const since = Math.max(snap?.at ?? start, start);
+      if (this.now() - since < stall) return;
+      const lastSnap = snap
+        ? `last snapshot ${snap.gen} at ${isoAt(snap.at)}`
+        : 'no snapshot read since the wait began';
+      await fail(
+        `snapshots stopped while waiting for ${desc}: no snapshot read for ${Math.round((this.now() - since) / 60_000)} min (${lastSnap}); last failed read at ${isoAt(failure.at)}: ${failure.message}; check GitHub's status and the runner's network`,
+      );
+    };
     const readError = (error: unknown) => {
       if (signal?.aborted) throw abortError(signal);
       lastError = error instanceof Error ? error.message : String(error);
@@ -332,13 +367,20 @@ export class Observer {
         const s = await this.next(seen);
         seen = s.gen;
         last = fresh = s;
-        const v = await fn(s);
-        if (v !== undefined) return v;
       } catch (error) {
-        readError(error);
+        snapshotError(error);
+      }
+      if (fresh) {
+        try {
+          const v = await fn(fresh);
+          if (v !== undefined) return v;
+        } catch (error) {
+          readError(error);
+        }
       }
       if (fresh && fresh.gen > staleUpTo && (await judge(fresh))) checkedAt = Math.max(checkedAt, fresh.startedAt);
       const stall = this.opts.stallMs;
+      if (stall !== undefined) await stopped(stall);
       if (stall !== undefined && !opts.quiet && this.now() - calmSince() >= stall) {
         if (checkedAt >= this.now() - this.interval) await stalled();
         // No recent judged snapshot: read one that starts after this decision, judge it, and fail only if the calm still lasts.
@@ -348,7 +390,7 @@ export class Observer {
           do s = await this.next(decidedUpTo);
           while (s.gen <= decidedUpTo);
         } catch (error) {
-          readError(error);
+          snapshotError(error);
           s = undefined;
         }
         if (s) {
