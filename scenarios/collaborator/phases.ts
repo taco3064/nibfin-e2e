@@ -39,11 +39,58 @@ export interface Registered {
   /** Every registration after the command, and the collaborator's new ones. */
   after: Registration[];
   added: Registration[];
+  /** New registrations named like an Owner registration listed before the command (see `classify`). */
+  collided: Collision[];
+  /** Owner registrations listed before the command that now carry the collaborator's label. */
+  takenOver: TakeOver[];
+  /** The collaborator's local `claude-<n>` slot directories, read right after the command. */
+  localSlots: string[];
   /** The added registrations reached online (null when none appeared). */
   online: string | null;
   deployKeys: DeployKey[];
   /** The dedicated deploy key directory of this execution repository on the collaborator's host. */
   deployKeyDir: string;
+}
+
+export interface Collision {
+  now: Registration;
+  owner: Registration;
+  /** Whether the Owner registration's id is still listed after the command. */
+  ownerListed: boolean;
+}
+
+export interface TakeOver {
+  before: Registration;
+  after: Registration;
+}
+
+/**
+ * What the collaborator's `runner add` did to GitHub's registrations, from the lists before
+ * and after it. An Owner registration is one in `before` without the collaborator's label.
+ * `added`: new ids with the collaborator's label (the expected registration).
+ * `collided`: new ids, labelled or not, named like an Owner registration; a new id is both
+ * added and collided when the runner replaced the Owner's registration with its own.
+ * `takenOver`: Owner ids still listed that now carry the collaborator's label.
+ */
+export function classify(
+  before: Registration[],
+  after: Registration[],
+  label: string,
+): { added: Registration[]; collided: Collision[]; takenOver: TakeOver[] } {
+  const known = new Set(before.map((x) => x.id));
+  const listed = new Set(after.map((x) => x.id));
+  const owners = before.filter((x) => !hasLabel(x, label));
+  const fresh = after.filter((x) => !known.has(x.id));
+  const collided: Collision[] = [];
+  for (const now of fresh)
+    for (const owner of owners)
+      if (owner.name === now.name) collided.push({ now, owner, ownerListed: listed.has(owner.id) });
+  const takenOver: TakeOver[] = [];
+  for (const owner of owners) {
+    const now = after.find((x) => x.id === owner.id);
+    if (now && hasLabel(now, label)) takenOver.push({ before: owner, after: now });
+  }
+  return { added: fresh.filter((x) => hasLabel(x, label)), collided, takenOver };
 }
 
 export interface LocalState {
@@ -110,6 +157,11 @@ interface Memo {
   registration?: Promise<Registered>;
   removal?: Promise<Removed>;
   private?: Promise<PrivateResult>;
+  /**
+   * The Owner's registrations (those without the collaborator's label) before the run's
+   * first collaborator `runner add`; clean-up never deletes one of these ids.
+   */
+  owner?: Registration[];
 }
 
 // Keyed by the run's GitHub client: each scenario gets its own context, the client is the run's.
@@ -141,12 +193,14 @@ export async function register(ctx: RunContext, clock: Clock = realClock): Promi
     `/repos/${repo}/collaborators/${encodeURIComponent(peer.login)}/permission`,
   );
   const before = await registrations(gh, repo);
+  memo(ctx).owner ??= before.filter((x) => !hasLabel(x, label));
   const startedAt = clock.now();
   // Request Issues already there (an earlier phase's) are not this command's.
   const earlier = new Set((await requestIssues(gh, repo, peer.login, startedAt - 24 * 3600_000)).map((i) => i.number));
   const command = await peer.ghNibfin(['runner', 'add', 'claude', '--count', '1', '--yes']);
   const exitedAt = clock.now();
   ctx.log(`collaborator runner add exited ${command.code}`);
+  const localSlots = (await localState(ctx)).runnerDirs;
 
   const issues = (await requestIssues(gh, repo, peer.login, startedAt)).filter((i) => !earlier.has(i.number));
   const issue = issues[0];
@@ -186,9 +240,8 @@ export async function register(ctx: RunContext, clock: Clock = realClock): Promi
     }
   }
 
-  const known = new Set(before.map((x) => x.id));
   let after = await registrations(gh, repo);
-  let added = after.filter((x) => !known.has(x.id) && hasLabel(x, label));
+  let { added } = classify(before, after, label);
   let online: string | null = null;
   if (added.length) {
     try {
@@ -196,7 +249,7 @@ export async function register(ctx: RunContext, clock: Clock = realClock): Promi
         `the collaborator's registrations online`,
         async () => {
           after = await registrations(gh, repo);
-          added = after.filter((x) => !known.has(x.id) && hasLabel(x, label));
+          added = classify(before, after, label).added;
           const state = added.map((x) => `${x.name} ${x.status}`).join(', ');
           return { value: added.every((x) => x.status === 'online') ? state : undefined, state };
         },
@@ -208,6 +261,7 @@ export async function register(ctx: RunContext, clock: Clock = realClock): Promi
       ctx.log(message(error));
     }
   }
+  const { collided, takenOver } = classify(before, after, label);
   if (added.length) await peerOnScripted(ctx, added, clock);
   const [owner, name] = repo.split('/') as [string, string];
   return {
@@ -223,6 +277,9 @@ export async function register(ctx: RunContext, clock: Clock = realClock): Promi
     job,
     after,
     added,
+    collided,
+    takenOver,
+    localSlots,
     online,
     deployKeys: await deployKeys(gh, repo),
     deployKeyDir: join(peer.dataHome, 'nibfin', 'deploy-keys', 'github.com', owner, name),
@@ -288,20 +345,38 @@ async function peerOnScripted(ctx: RunContext, added: Registration[], clock: Clo
 /** The public registration, once per run. */
 export const publicRegistration = (ctx: RunContext) => (memo(ctx).registration ??= register(ctx));
 
+/** A registration's labels as a comma list, for reasons. */
+export const labelList = (r: Registration) => r.labels.map((l) => l.name).join(',') || 'none';
+
 /**
  * Setup only: deletes the collaborator's registrations as the Owner would in Settings (out
  * of scope), so a later `runner add` meets no registration of the same name and the later
- * Dashboard scenarios (Issue #298) count only the Owner's Runners (see `retire`). Returns what is left.
+ * Dashboard scenarios (Issue #298) count only the Owner's Runners (see `retire`). An id
+ * that was the Owner's before the run's first collaborator `runner add` is never deleted,
+ * even when it now carries the collaborator's label (Proposal R5.63: the Owner deletes
+ * registrations); it is left in place and named as a problem. Returns what is left.
  */
 async function deleteStale(ctx: RunContext, runners: Registration[]): Promise<string[]> {
   const gh = ctx.github;
   const repo = ctx.sandbox.execution;
   const label = `nibfin-${ctx.peer().id}`;
-  for (const x of runners.filter((y) => hasLabel(y, label)))
+  const owner = new Map((memo(ctx).owner ?? []).map((x) => [x.id, x]));
+  const problems: string[] = [];
+  const deleted = new Set<number>();
+  for (const x of runners.filter((y) => hasLabel(y, label))) {
+    const was = owner.get(x.id);
+    if (was) {
+      problems.push(
+        `registration ${x.name} (id ${x.id}) was the Owner's before the collaborator's runner add (labels ${labelList(was)}) and now carries ${label} (labels ${labelList(x)}): the collaborator took over an Owner registration; left in place`,
+      );
+      continue;
+    }
     await gh.rest('DELETE', `/repos/${repo}/actions/runners/${x.id}`, undefined, [404]);
-  return (await registrations(gh, repo))
-    .filter((y) => hasLabel(y, label))
-    .map((x) => `registration ${x.name} is still on GitHub after deleting it`);
+    deleted.add(x.id);
+  }
+  for (const x of await registrations(gh, repo))
+    if (deleted.has(x.id)) problems.push(`registration ${x.name} is still on GitHub after deleting it`);
+  return problems;
 }
 
 /** The collaborator's `runner remove` after the public registration, once per run. */
