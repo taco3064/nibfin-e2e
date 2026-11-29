@@ -20,18 +20,21 @@ const tail = (s: string) => s.trim().slice(-1500);
 const names = (rs: Registration[]) => rs.map((r) => `${r.name} (${r.status})`).join(', ') || 'none';
 
 /**
- * Why a scenario that needs the shared collaborator Runner stops before its own checks: the
- * shared `runner add` registered no Runner with the collaborator's label. The text names the
- * checks left out, points to collaborator-register, which judges the registration itself
- * (R5.60), and lists what the registration observed, so the original cause stays in the
- * reason (R1.14). Every scenario that shares the registration uses this one text.
+ * Why a scenario that needs the shared collaborator Runner stops before its own checks: the one
+ * shared public registration, made for collaborator-register, ran `runner add`, which registered
+ * no Runner with the collaborator's label. The text names the checks left out first, points to
+ * collaborator-register, which judges the registration itself (R5.60), and lists what the
+ * registration observed, both of `runner add`'s output streams included, so the original cause
+ * stays in the reason (R1.14). For the answer comment it gives only whether one was found, never
+ * its body or the decrypted answer. Every scenario that shares the registration uses this text.
  */
 function notRegistered(reg: Registered, checks: string, label: string): string {
-  const output = tail(reg.command.stderr || reg.command.stdout) || 'no output';
+  const stream = (out: string, name: string) => `${tail(out) || 'no output'} (${name})`;
+  const output = `${stream(reg.command.stdout, 'stdout')}; ${stream(reg.command.stderr, 'stderr')}`;
   const issues = reg.issues.map((i) => `#${i.number} ${i.state}/${i.state_reason ?? 'none'}`).join(', ') || 'none';
   const run = reg.run ? `${reg.run.id} ${reg.run.conclusion ?? 'no conclusion'}` : 'none';
   return [
-    `${checks} not reached: the shared collaborator runner add registered no Runner with the collaborator's label ${label}; collaborator-register reports the registration itself (R5.60)`,
+    `${checks} not reached: the shared public registration made for collaborator-register ran runner add, which registered no Runner with the collaborator's label ${label}; collaborator-register reports the registration itself (R5.60)`,
     `runner add exited ${reg.command.code}: ${output}`,
     `registrations before: ${names(reg.before)}; after: ${names(reg.after)}`,
     `request Issue: ${issues}`,
