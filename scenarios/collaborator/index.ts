@@ -193,7 +193,7 @@ export function sharedHostProblems(reg: Registered, ownerId: number | { error: s
 /** R5.58: exactly one fixed-format request Issue by the collaborator. */
 function requestIssue(reg: Registered, login: string, keyId: number, problems: string[]): void {
   if (reg.issues.length !== 1) {
-    problems.push(requestIssueCount(reg.issues, login, reg.startedAt, reg.exitedAt));
+    problems.push(requestIssueCount(reg.issues, login, reg.startedAt, reg.exitedAt, reg.leftOut));
     return;
   }
   const issue = reg.issues[0] as Registered['issues'][number];

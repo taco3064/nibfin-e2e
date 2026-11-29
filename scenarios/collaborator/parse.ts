@@ -183,17 +183,27 @@ interface ListedIssue {
 
 /**
  * R5.58's message when `runner add` did not leave exactly one request Issue: every Issue
- * found, with its creation time, state and author, and the command's start and exit, so a
- * reader can see each was opened while the command ran (a duplicate request, not a miscount).
+ * counted, with its creation time, state and author; every Issue the read returned but left
+ * out of the count, with its creation time and why (another phase's request, or one listed
+ * before the command); and the command's start and exit. A reader can then see whether the
+ * counted Issues were all opened while the command ran (a duplicate request, not a
+ * miscount) and that none left out belongs to this command.
  */
-export function requestIssueCount(issues: ListedIssue[], login: string, startedAt: number, exitedAt: number): string {
+export function requestIssueCount(
+  issues: ListedIssue[],
+  login: string,
+  startedAt: number,
+  exitedAt: number,
+  leftOut: { issue: Pick<ListedIssue, 'number' | 'created_at'>; why: string }[] = [],
+): string {
   const listed =
     issues
       .map(
         (i) => `#${i.number} (created ${i.created_at}, ${i.state}/${String(i.state_reason)}, by ${i.user.login})`,
       )
       .join(', ') || 'none';
-  return `R5.58: expected exactly one "Nibfin runner request" Issue by ${login}, found ${issues.length}: ${listed}; runner add ran from ${new Date(startedAt).toISOString()} to ${new Date(exitedAt).toISOString()}`;
+  const left = leftOut.map((l) => `#${l.issue.number} (created ${l.issue.created_at}, ${l.why})`).join(', ') || 'none';
+  return `R5.58: expected exactly one "Nibfin runner request" Issue by ${login}, found ${issues.length}: ${listed}; left out: ${left}; runner add ran from ${new Date(startedAt).toISOString()} to ${new Date(exitedAt).toISOString()}`;
 }
 
 /** An official Nibfin image reference; the same text works as a grep -E pattern and a RegExp. */

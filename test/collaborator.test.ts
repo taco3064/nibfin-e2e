@@ -183,6 +183,33 @@ test('R5.58 names every request Issue found and the runner add window (Proposal 
   match(text, /#12 \(created 2026-11-28T10:01:30Z, open\/null, by june-shoal\)/);
   match(text, /runner add ran from 2026-11-28T10:00:00\.000Z to 2026-11-28T10:03:00\.000Z$/);
   match(requestIssueCount([], 'june-shoal', started, started), /found 0: none;/);
+  match(text, /; left out: none; runner add ran from /);
+});
+
+test('R5.58 names each request Issue left out of the count, with its creation time and why (Proposal R1.14)', () => {
+  const issue = (n: number, at: string) => ({
+    number: n,
+    created_at: at,
+    state: 'open',
+    state_reason: null,
+    user: { login: 'june-shoal' },
+  });
+  const started = Date.parse('2026-11-28T07:44:57Z');
+  const text = requestIssueCount(
+    [issue(792, '2026-11-28T07:45:01Z'), issue(793, '2026-11-28T07:45:20Z')],
+    'june-shoal',
+    started,
+    started + 55_000,
+    [
+      { issue: issue(791, '2026-11-28T07:44:15Z'), why: 'recorded by the public runner add' },
+      { issue: issue(790, '2026-11-28T07:44:20Z'), why: 'listed before the command' },
+    ],
+  );
+  match(text, /found 2: #792 \(created 2026-11-28T07:45:01Z, open\/null, by june-shoal\), #793 /);
+  match(
+    text,
+    /; left out: #791 \(created 2026-11-28T07:44:15Z, recorded by the public runner add\), #790 \(created 2026-11-28T07:44:20Z, listed before the command\); runner add ran from 2026-11-28T07:44:57\.000Z to 2026-11-28T07:45:52\.000Z$/,
+  );
 });
 
 const REF = (d: string) => `ghcr.io/taco3064/nibfin@${d}`;
@@ -1225,6 +1252,83 @@ function privateHost(options: Parameters<typeof retireHost>[0] = {}) {
   const peer: PeerHandle = { ...host.peer(), github };
   return { host: { ...host, github, peer: () => peer }, events, runners };
 }
+
+/**
+ * `privateHost` (a `runner add` that registers nothing and requests) whose request Issue list follows the collaborator's `runner add` calls: the
+ * public one opens request #20 (created 42 s before it, inside the one-minute skew allowance
+ * of the private read), the private one opens #21 (and #22 with `twoPrivate`). The read the
+ * private `register` makes before its command misses #20, as the release gate's list did;
+ * every other read lists all Issues opened so far. #20's body has two deploy-key lines, so
+ * an R5.61 check reading it would fail; #21's is a well-formed private request.
+ */
+function phasesHost(options: { twoPrivate?: boolean } = {}) {
+  const base = privateHost({ registers: false, request: true });
+  const inner = base.host.peer();
+  let adds = 0;
+  let readsSinceAdd = 0;
+  const opened: { number: number; created_at: string; body: string }[] = [];
+  const body = (...keys: string[]) =>
+    ['<!-- nibfin:runner-request -->', 'ssh-key-id: 77', ...keys.map((k) => `deploy-key: ssh-ed25519 ${k}`)].join('\n');
+  const github: GitHub = {
+    ...base.host.github,
+    async list<T>(path: string, key?: string) {
+      if (!/\/issues\?state=all&creator=/.test(path)) return base.host.github.list<T>(path, key);
+      readsSinceAdd++;
+      // The second read after the public add is the private register's before-command read.
+      const listed = adds === 1 && readsSinceAdd > 1 ? [] : opened;
+      return listed.map((i) => ({
+        ...i,
+        title: 'Nibfin runner request',
+        state: 'open',
+        state_reason: null,
+        user: { login: 'peer-login' },
+      })) as T[];
+    },
+  };
+  const peer: PeerHandle = {
+    ...inner,
+    github,
+    async ghNibfin(args) {
+      const r = await inner.ghNibfin(args);
+      if (args[0] === 'runner' && args[1] === 'add') {
+        adds++;
+        readsSinceAdd = 0;
+        const now = Date.now();
+        if (adds === 1) opened.push({ number: 20, created_at: new Date(now - 42_000).toISOString(), body: body('AAAA', 'AAAB') });
+        if (adds === 2) {
+          opened.push({ number: 21, created_at: new Date(now).toISOString(), body: body('BBBB') });
+          if (options.twoPrivate) opened.push({ number: 22, created_at: new Date(now).toISOString(), body: body('CCCC') });
+        }
+      }
+      return r;
+    },
+  };
+  return { ...base, host: { ...base.host, github, peer: () => peer } };
+}
+
+test("the private phase never counts the public runner add's request Issue, even one its before-command read missed (R5.58)", async () => {
+  const { host } = phasesHost();
+  const r = await runCollaborator(['R5.58', 'R6.8'], host, ['collaborator-register', 'collaborator-private']);
+  const priv = r.scenarios.find((s) => s.id === 'collaborator-private');
+  const reason = priv?.reason ?? '';
+  equal(/R5\.58: expected exactly one/.test(reason), false, reason);
+  equal(/R5\.58: request Issue/.test(reason), false, reason);
+  // #21, not #20, is the request the R5.61 deploy-key check read.
+  equal(/R5\.61: request has deploy-key lines/.test(reason), false, reason);
+  // The public phase still counts its own request as one.
+  const pub = r.scenarios.find((s) => s.id === 'collaborator-register');
+  equal(/R5\.58: expected exactly one/.test(pub?.reason ?? ''), false, pub?.reason);
+});
+
+test('two request Issues the private runner add opened still fail R5.58, naming the public request left out (R1.14)', async () => {
+  const { host } = phasesHost({ twoPrivate: true });
+  const r = await runCollaborator(['R5.58', 'R6.8'], host, ['collaborator-register', 'collaborator-private']);
+  const reason = r.scenarios.find((s) => s.id === 'collaborator-private')?.reason ?? '';
+  match(
+    reason,
+    /R5\.58: expected exactly one "Nibfin runner request" Issue by peer-login, found 2: #21 \(created [^)]+\), #22 \(created [^)]+\); left out: #20 \(created [^,]+, recorded by the public runner add\); runner add ran from /,
+  );
+});
 
 const PRIVATE_NOT_REACHED =
   "precondition not reached: R6.8, R5.63 (the collaborator's registration stays on GitHub after runner remove) not reached: collaborator-private's private runner add registered no Runner with the collaborator's label nibfin-42, so the hook probe on main was skipped";
