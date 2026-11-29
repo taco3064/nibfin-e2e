@@ -33,8 +33,17 @@ export interface Registered {
   exitedAt: number;
   command: ExecResult;
   before: Registration[];
-  /** Request Issues the collaborator opened since the command started, read after it exited. */
+  /**
+   * Request Issues the collaborator opened since the command started, read after it exited,
+   * without those in `leftOut`.
+   */
   issues: Issue[];
+  /**
+   * Request Issues the after-command read returned that are not counted as this command's:
+   * one an earlier `runner add` of this run recorded (the public phase's request, which the
+   * read's clock-skew allowance can still return), or one already listed before the command.
+   */
+  leftOut: LeftOut[];
   comments: Comment[];
   answer?: { comment: Comment; parsed: RegistrationComment };
   run?: Run;
@@ -53,6 +62,12 @@ export interface Registered {
   deployKeys: DeployKey[];
   /** The dedicated deploy key directory of this execution repository on the collaborator's host. */
   deployKeyDir: string;
+}
+
+/** A request Issue `register` did not count as its command's, and why. */
+export interface LeftOut {
+  issue: Issue;
+  why: 'recorded by the public runner add' | 'listed before the command';
 }
 
 export interface Collision {
@@ -311,8 +326,17 @@ export async function localState(ctx: RunContext): Promise<LocalState> {
   };
 }
 
-/** `runner add claude --count 1` from the collaborator's clone, with what it left on GitHub. */
-export async function register(ctx: RunContext, step: OwnerStep, clock: Clock = realClock): Promise<Registered> {
+/**
+ * `runner add claude --count 1` from the collaborator's clone, with what it left on GitHub.
+ * `recorded` holds the request Issue numbers the public `runner add` of this run recorded;
+ * they are never counted as this command's, whatever the reads before and after return.
+ */
+export async function register(
+  ctx: RunContext,
+  step: OwnerStep,
+  clock: Clock = realClock,
+  recorded: readonly number[] = [],
+): Promise<Registered> {
   const peer = ctx.peer();
   const gh = ctx.github;
   const repo = ctx.sandbox.execution;
@@ -331,7 +355,13 @@ export async function register(ctx: RunContext, step: OwnerStep, clock: Clock = 
   ctx.log(`collaborator runner add exited ${command.code}`);
   const localSlots = (await localState(ctx)).runnerDirs;
 
-  const issues = (await requestIssues(gh, repo, peer.login, startedAt)).filter((i) => !earlier.has(i.number));
+  const issues: Issue[] = [];
+  const leftOut: LeftOut[] = [];
+  for (const i of await requestIssues(gh, repo, peer.login, startedAt)) {
+    if (recorded.includes(i.number)) leftOut.push({ issue: i, why: 'recorded by the public runner add' });
+    else if (earlier.has(i.number)) leftOut.push({ issue: i, why: 'listed before the command' });
+    else issues.push(i);
+  }
   const issue = issues[0];
   const all = issue ? await comments(gh, repo, issue.number) : [];
   let answer: Registered['answer'];
@@ -401,6 +431,7 @@ export async function register(ctx: RunContext, step: OwnerStep, clock: Clock = 
     command,
     before,
     issues,
+    leftOut,
     comments: all,
     answer,
     run,
@@ -592,7 +623,10 @@ export function privatePhase(ctx: RunContext, fetchFn: typeof fetch = fetch): Pr
     const repo = ctx.sandbox.execution;
     const peer = ctx.peer();
     return ctx.withExecutionVisibility('private', async () => {
-      const reg = await register(ctx, 'private runner add');
+      // The public phase's request can fall inside the after-command read's skew allowance
+      // while the read before the command missed it; its memoised result names it.
+      const recorded = m.registration ? (await m.registration).issues.map((i) => i.number) : [];
+      const reg = await register(ctx, 'private runner add', realClock, recorded);
       const prober = createProber(ctx);
       try {
         const { data } = await gh.rest<{ visibility?: string }>('GET', `/repos/${repo}`);
