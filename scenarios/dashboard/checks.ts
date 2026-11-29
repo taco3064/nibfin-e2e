@@ -506,7 +506,7 @@ function quotedNames(names: string[]): string {
 }
 
 /** The buttons a scope showed, as a missing-button reason states them. */
-function shownButtons(shown: string[] | undefined): string {
+export function shownButtons(shown: string[] | undefined): string {
   if (shown === undefined) return 'the buttons shown could not be read';
   if (!shown.length) return 'no buttons shown';
   return `buttons shown: ${quotedNames(shown)}`;

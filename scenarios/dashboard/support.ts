@@ -628,7 +628,7 @@ const OPEN_READ_MS = 2_000;
 const OWNER_REPO = /(?:[\w.-]+\/)?[\w.-]+\/[\w.-]+/;
 
 /** `p`'s value, or undefined when it rejects or has not settled within `ms`. */
-function bounded<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
+export function bounded<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<undefined>((resolve) => {
     timer = setTimeout(() => resolve(undefined), ms);
