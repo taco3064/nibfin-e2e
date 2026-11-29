@@ -409,3 +409,149 @@ test('a no-response retry does not count against the rate-limit wait', async () 
   deepEqual(w.slept, [61_000]);
   deepEqual(r.slept, [3000, 3000]);
 });
+
+/** A response timer that fires on the next turn of the event loop and records the bound it was given. */
+function timeoutHarness() {
+  const bounds: number[] = [];
+  return {
+    bounds,
+    timer: (ms: number, fire: () => void) => {
+      bounds.push(ms);
+      const t = setImmediate(fire);
+      return () => clearImmediate(t);
+    },
+  };
+}
+
+/** A fake fetch whose every call never settles; records method and URL. */
+function hanging() {
+  const calls: string[] = [];
+  const fetchFn: typeof fetch = (input, init) => {
+    calls.push(`${init?.method ?? 'GET'} ${String(input)}`);
+    return new Promise<Response>(() => {});
+  };
+  return { calls, fetchFn };
+}
+
+/** A response whose body never finishes. */
+const endlessBody = () => new Response(new ReadableStream({ start() {} }), { status: 200 });
+
+test('a read whose fetch never answers times out, is sent again, and fails naming the timeout and the tries', async () => {
+  const { slept, lines, retry } = retryHarness();
+  const t = timeoutHarness();
+  const { calls, fetchFn } = hanging();
+  const gh = createGitHub(() => 'tok', fetchFn, 'https://api.example', undefined, retry, { timer: t.timer });
+  const err = await gh.rest('GET', '/repos/o/r/issues').catch((e: unknown) => e);
+  ok(err instanceof GitHubNoResponse);
+  equal(err.message, 'GitHub GET /repos/o/r/issues got no response: timed out after 60 s (after 3 tries)');
+  equal(calls.length, 3);
+  deepEqual(t.bounds, [60_000, 60_000, 60_000]);
+  deepEqual(slept, [3000, 3000]);
+  deepEqual(lines, [
+    'GitHub GET /repos/o/r/issues got no response (timed out after 60 s); trying again in 3 s (try 2 of 3)',
+    'GitHub GET /repos/o/r/issues got no response (timed out after 60 s); trying again in 3 s (try 3 of 3)',
+  ]);
+});
+
+test('the timeout can be set and a timed-out read that answers on a later try returns that answer', async () => {
+  const { retry } = retryHarness();
+  const t = timeoutHarness();
+  let n = 0;
+  const fetchFn: typeof fetch = () => (n++ === 0 ? new Promise<Response>(() => {}) : Promise.resolve(json({ ok: 1 })));
+  const gh = createGitHub(() => 'tok', fetchFn, 'https://api.example', undefined, retry, { ms: 5000, timer: t.timer });
+  deepEqual(await gh.rest('GET', '/x'), { status: 200, data: { ok: 1 } });
+  deepEqual(t.bounds, [5000, 5000]);
+});
+
+test('a read whose body never finishes times out the same way', async () => {
+  const { lines, retry } = retryHarness();
+  const t = timeoutHarness();
+  const calls: string[] = [];
+  const fetchFn: typeof fetch = async (input) => {
+    calls.push(String(input));
+    return endlessBody();
+  };
+  const gh = createGitHub(() => 'tok', fetchFn, 'https://api.example', undefined, retry, { timer: t.timer });
+  await rejects(gh.rest('GET', '/x'), (e: unknown) => {
+    ok(e instanceof GitHubNoResponse);
+    equal(e.message, 'GitHub GET /x got no response: timed out after 60 s (after 3 tries)');
+    return true;
+  });
+  equal(calls.length, 3);
+  equal(lines.length, 2);
+  const dl = createGitHub(() => 'tok', async () => endlessBody(), 'https://api.example', undefined, undefined, {
+    timer: t.timer,
+  });
+  await rejects(dl.download('/l'), /^GitHubNoResponse: GitHub GET \/l got no response: timed out after 60 s$/);
+});
+
+test('a write or GraphQL call that times out is tried once and says its outcome is unknown', async () => {
+  const { slept, lines, retry } = retryHarness();
+  const t = timeoutHarness();
+  const post = hanging();
+  const gh = createGitHub(() => 'tok', post.fetchFn, 'https://api.example', undefined, retry, { timer: t.timer });
+  await rejects(gh.rest('POST', '/repos/o/r/issues', { title: 't' }), (e: unknown) => {
+    ok(e instanceof GitHubNoResponse);
+    equal(
+      e.message,
+      'GitHub POST /repos/o/r/issues got no response: timed out after 60 s; its outcome on GitHub is unknown, so read it back before repeating it',
+    );
+    return true;
+  });
+  equal(post.calls.length, 1);
+  const gql = hanging();
+  const g2 = createGitHub(() => 'tok', gql.fetchFn, 'https://api.example', undefined, retry, { timer: t.timer });
+  await rejects(
+    g2.graphql('{ viewer { login } }', {}),
+    /^GitHubNoResponse: GitHub POST \/graphql got no response: timed out after 60 s; its outcome on GitHub is unknown/,
+  );
+  equal(gql.calls.length, 1);
+  deepEqual(slept, []);
+  deepEqual(lines, []);
+});
+
+test('a redirected download that times out keeps the redirect URL out of the message', async () => {
+  const t = timeoutHarness();
+  let n = 0;
+  const fetchFn: typeof fetch = () =>
+    n++ === 0
+      ? Promise.resolve(new Response(null, { status: 302, headers: { Location: 'https://logs.example/s?sig=secret' } }))
+      : new Promise<Response>(() => {});
+  const gh = createGitHub(() => 'tok', fetchFn, 'https://api.example', undefined, undefined, { timer: t.timer });
+  await rejects(gh.download('/l'), (e: unknown) => {
+    ok(e instanceof GitHubNoResponse);
+    equal(e.message, 'GitHub GET /l: the redirected download got no response: timed out after 60 s');
+    return true;
+  });
+});
+
+test('an abort of the caller signal while fetch hangs is rethrown as the abort and not retried', async () => {
+  const { slept, lines, retry } = retryHarness();
+  const caller = new AbortController();
+  const reason = new Error('harness budget of 190 min ran out');
+  const { calls, fetchFn } = hanging();
+  const gh = createGitHub(() => 'tok', fetchFn, 'https://api.example', undefined, retry, {
+    timer: () => () => {},
+    signal: caller.signal,
+  });
+  const pending = gh.rest('GET', '/x').catch((e: unknown) => e);
+  setImmediate(() => caller.abort(reason));
+  equal(await pending, reason);
+  equal(calls.length, 1);
+  deepEqual(slept, []);
+  deepEqual(lines, []);
+  await rejects(gh.rest('GET', '/y'), (e: unknown) => e === reason);
+  equal(calls.length, 1, 'a call after the abort is not sent');
+});
+
+test('a fetch given the timeout gets a signal that aborts when the timer fires', async () => {
+  const t = timeoutHarness();
+  let seen: AbortSignal | undefined;
+  const fetchFn: typeof fetch = (_input, init) => {
+    seen = init?.signal ?? undefined;
+    return new Promise<Response>(() => {});
+  };
+  const gh = createGitHub(() => 'tok', fetchFn, 'https://api.example', undefined, undefined, { timer: t.timer });
+  await rejects(gh.rest('GET', '/x'), GitHubNoResponse);
+  equal(seen?.aborted, true);
+});
