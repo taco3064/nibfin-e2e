@@ -219,6 +219,54 @@ test('command inputs keep only those with a param; dialog fields are compared by
   );
 });
 
+test('a required mark in a dialog field name counts as marked required and plays no part in matching', () => {
+  const inputs = [
+    { name: 'provider', required: true, values: ['claude', 'codex'] },
+    { name: 'count', required: false, values: [] },
+  ];
+  const marked = fieldsFromAriaSnapshot(
+    '- dialog "Runner add":\n  - radiogroup "provider <provider> (required)":\n    - radio "claude"\n    - radio "codex"\n  - spinbutton "count <count>"',
+  );
+  deepEqual(marked, [
+    { role: 'radiogroup', name: 'provider <provider> (required)', options: ['claude', 'codex'] },
+    { role: 'spinbutton', name: 'count <count>' },
+  ]);
+  // The element carries neither `required` nor `aria-required`; the mark in the name shows it.
+  deepEqual(
+    fieldProblems(
+      'runner add',
+      inputs,
+      marked.map((f) => ({ ...f, required: false })),
+    ),
+    [],
+  );
+  // The mark on an optional input is still reported, naming the field as shown.
+  deepEqual(
+    fieldProblems('runner add', inputs, [
+      { role: 'radiogroup', name: 'provider <provider> (required)', required: false, options: ['claude', 'codex'] },
+      { role: 'spinbutton', name: 'count <count> ( Required )', required: false },
+    ]),
+    ['runner add: field count <count> ( Required ) is marked required, the schema says optional'],
+  );
+  // A required input whose field shows neither the mark nor an attribute is still reported.
+  deepEqual(
+    fieldProblems('runner add', inputs, [
+      { role: 'radiogroup', name: 'provider <provider>', required: false, options: ['claude', 'codex'] },
+      { role: 'spinbutton', name: 'count <count>', required: false },
+    ]),
+    ['runner add: field provider <provider> is not marked required'],
+  );
+  // The mark cannot pair a field with an input whose name is part of "required".
+  deepEqual(
+    fieldProblems(
+      'x',
+      [{ name: 'quire', required: true, values: [] }],
+      [{ role: 'textbox', name: 'model (required)', required: false }],
+    ),
+    ['x: no field for input quire', 'x: field model (required) is not in the parameter schema'],
+  );
+});
+
 test('Live checks find runner names, host-name keys and token patterns, and ignore empty values', () => {
   equal(
     liveLeaks({ result: { repos: [{ runners: [{ state: 'busy' }] }], hostname: '' } }, ['laptop-runner-1']).length,

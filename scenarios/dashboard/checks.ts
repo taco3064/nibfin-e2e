@@ -333,12 +333,25 @@ export interface FormField {
   options?: string[];
 }
 
-/** Differences between a dialog's fields and the command's schema inputs (Proposal R9.13). */
+/** A visible required mark in a field's accessible name, such as "provider <provider> (required)". */
+export const REQUIRED_MARK = /\(\s*required\s*\)/i;
+
+export const hasRequiredMark = (name: string) => REQUIRED_MARK.test(name);
+
+/** The name with its required mark removed, so the mark plays no part in matching names. */
+export const withoutRequiredMark = (name: string) => name.replace(REQUIRED_MARK, ' ').trim();
+
+/**
+ * Differences between a dialog's fields and the command's schema inputs (Proposal R9.13).
+ * A field counts as marked required when its element is (`required`, `aria-required`)
+ * or when its name shows a required mark such as "(required)". Fields are matched to
+ * inputs by name without that mark; messages name the field as the dialog shows it.
+ */
 export function fieldProblems(command: string, inputs: SchemaInput[], fields: FormField[]): string[] {
   const out: string[] = [];
   const matches = (input: SchemaInput, f: FormField) => {
     const a = normalizeName(input.name);
-    const b = normalizeName(f.name);
+    const b = normalizeName(withoutRequiredMark(f.name));
     return a !== '' && b !== '' && (a === b || b.includes(a) || a.includes(b));
   };
   for (const input of inputs) {
@@ -347,8 +360,9 @@ export function fieldProblems(command: string, inputs: SchemaInput[], fields: Fo
       out.push(`${command}: no field for input ${input.name}`);
       continue;
     }
-    if (input.required && f.required === false) out.push(`${command}: field ${f.name} is not marked required`);
-    if (!input.required && f.required === true)
+    const required = hasRequiredMark(f.name) ? true : f.required;
+    if (input.required && required === false) out.push(`${command}: field ${f.name} is not marked required`);
+    if (!input.required && required === true)
       out.push(`${command}: field ${f.name} is marked required, the schema says optional`);
     if (input.values.length && !f.options)
       out.push(`${command}: field ${f.name} offers no choice of ${input.values.join(', ')}`);
