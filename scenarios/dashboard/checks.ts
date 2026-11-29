@@ -112,10 +112,15 @@ export const issueRef = (n: number) => new RegExp(`#${n}\\b`);
 /** The elements a Runner row may be. */
 export const RUNNER_ROW = 'li, [role="row"], [role="listitem"], article';
 
-/** One Runner row as read: its whitespace-collapsed text and its `aria-current` step text ('' when it has none). */
+/**
+ * One Runner row as read: its whitespace-collapsed text and its `aria-current` step text ('' when it
+ * has none). `link` is present only when the read was given an Issue URL: whether the row holds a
+ * link to that Issue. The busy check ignores it.
+ */
 export interface RunnerRow {
   text: string;
   stage: string;
+  link?: boolean;
 }
 
 /** What the harness took from one Runner row, and which parts of the busy-with-#n check it missed. */
@@ -438,6 +443,62 @@ export function runnerBusyMissed(o: {
   parts.push(`Runner view reads after the Job start: ${reads.join(', ')}`);
   if (o.judgeReads) parts.push(`busy-check reads: ${describeJudgeReads(o.judgeReads, o.start.at)}`);
   parts.push(`E's run: ${describeERun(o.run, o.deadlineAt)}`);
+  return parts.join('; ');
+}
+
+/**
+ * The observed text when fixture E's Issue element did not appear in the Runner view while a
+ * Runner was busy with it (Proposal R9.2, R9.5, R1.14): how long the check waited, the view's
+ * update marker before and after (and, for a manual view, how it was refreshed), each distinct
+ * Runner row with whether it holds E's link, E's title and `#n`, whether any row holds E's link
+ * or title, and E's run. Each part is bounded like `runnerBusyMissed`.
+ */
+export function runnerIssueMissing(o: {
+  issue: number;
+  title: string;
+  url: string;
+  read: RunnerRead;
+  marker: string;
+  markerAfter: string;
+  refresh?: ManualRefresh;
+  waitedMs: number;
+  boundMs: number;
+  run: ERun;
+}): string {
+  // Collapsed and case-insensitive, as the Issue selector engine compares titles.
+  const norm = (s: string) => s.replace(/\s+/g, ' ').trim().toLowerCase();
+  const title = norm(o.title);
+  const hasTitle = (r: RunnerRow) => title !== '' && norm(r.text).includes(title);
+  const yes = (b: boolean | undefined) => (b === undefined ? 'unknown' : b ? 'yes' : 'no');
+  const parts = [
+    `not found within ${seconds(o.waitedMs)} (bound ${seconds(o.boundMs)})`,
+    `Runner view update marker: ${o.marker} (after the wait: ${o.markerAfter})`,
+  ];
+  if (o.refresh) parts.push(`refreshed by ${o.refresh.method} at +${seconds(o.refresh.atMs)} after E was created`);
+  const rows = o.read.rows;
+  if (rows === undefined) parts.push(`Runner rows could not be read (${o.read.error ?? 'unknown error'})`);
+  else if (!rows.length)
+    parts.push(
+      `no Runner row (0 elements matched ${RUNNER_ROW}); view text: ${o.read.excerpt === undefined ? '(none)' : `"${o.read.excerpt}"`}`,
+    );
+  else {
+    // Nested elements repeat their parent's text: each text and link flag is listed once.
+    const unique = rows.filter((r, i, all) => all.findIndex((x) => x.text === r.text && x.link === r.link) === i);
+    const items = unique.slice(0, RUNNER_ROWS_MAX).map((r, i) => {
+      const text = r.text.length > 300 ? `${r.text.slice(0, 300)}…` : r.text;
+      return `[${i + 1}] "${text}" (E's link: ${yes(r.link)}, E's title: ${yes(hasTitle(r))}, #${o.issue}: ${yes(issueRef(o.issue).test(r.text))})`;
+    });
+    const more = unique.length > RUNNER_ROWS_MAX ? ` … and ${unique.length - RUNNER_ROWS_MAX} more` : '';
+    parts.push(`Runner rows: ${rows.length} element(s), ${unique.length} distinct: ${items.join(' ')}${more}`);
+  }
+  // Without link flags (a read given no URL) a row's link is unknown, not absent.
+  let link: string;
+  if (rows === undefined) link = 'unknown';
+  else if (rows.some((r) => r.link)) link = 'yes';
+  else link = rows.some((r) => r.link === undefined) ? 'unknown' : 'no';
+  const titled = rows === undefined ? 'unknown' : yes(rows.some(hasTitle));
+  parts.push(`a row with E's link (${o.url}): ${link}; a row with E's title "${o.title}": ${titled}`);
+  parts.push(`E's run: ${describeERun(o.run, o.read.at)}`);
   return parts.join('; ');
 }
 

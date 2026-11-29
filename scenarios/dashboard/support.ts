@@ -343,17 +343,26 @@ export async function bodyText(page: Page): Promise<string> {
 /**
  * Every element the Runner-busy check may take as a Runner row (`RUNNER_ROW`), in document
  * order: its visible text and the text of its first `aria-current` step ('' when it has none).
- * One `evaluateAll`, so it never waits for a row or a step element to appear; it throws only
- * when the page cannot be evaluated.
+ * Given `issueUrl`, each row also says whether it holds an `a[href]` whose absolute URL is
+ * `issueUrl`, optionally followed by a query or fragment, the URL rule of the Issue selector
+ * engine. One `evaluateAll`, so it never waits for a row or a step element to appear; it throws
+ * only when the page cannot be evaluated.
  */
-export function readRunnerRows(p: Page): Promise<RunnerRow[]> {
+export function readRunnerRows(p: Page, issueUrl?: string): Promise<RunnerRow[]> {
   return p.locator(RUNNER_ROW).evaluateAll(
-    inPage((els, _arg: unknown, read) =>
+    inPage((els, url: string | null, read) =>
       (els as unknown as ReadElement[]).map((el) => {
         const step = el.querySelectorAll('[aria-current="step"], [aria-current="true"]')[0];
-        return { text: read.text(el), stage: step ? read.text(step) : '' };
+        const row = { text: read.text(el), stage: step ? read.text(step) : '' };
+        if (url === null) return row;
+        const link = Array.from(el.querySelectorAll('a[href]')).some((a) => {
+          const href = (a as unknown as { href?: string }).href ?? '';
+          return href === url || href.startsWith(`${url}?`) || href.startsWith(`${url}#`);
+        });
+        return { ...row, link };
       }),
     ),
+    issueUrl ?? null,
   );
 }
 
