@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import type { Outcome, RunContext, Scenario } from '../../src/types.ts';
+import type { Outcome, RunContext, Scenario, ScenarioOutcome } from '../../src/types.ts';
 import { precondition, redact } from '../lib/check.ts';
 import { createProber } from './hook.ts';
 import type { ProbeCase, ProbeResult } from './hook.ts';
@@ -220,7 +220,7 @@ export const collaboratorStatus: Scenario = {
   async run(ctx) {
     const peer = ctx.peer();
     const reg = await publicRegistration(ctx);
-    if (!reg.added.length) return precondition(notRegistered(reg, 'R5.64', `nibfin-${peer.id}`));
+    if (!reg.added.length) return precondition(notRegistered(reg, 'R5.64', `nibfin-${peer.id}`), collaboratorRegister.id);
     const r = await peer.ghNibfin(['status', '--json']);
     if (r.code !== 0)
       return {
@@ -260,7 +260,7 @@ export const collaboratorHook: Scenario = {
   ...base,
   async run(ctx) {
     const reg = await publicRegistration(ctx);
-    if (!reg.added.length) return precondition(notRegistered(reg, 'R6.7, R5.65', `nibfin-${ctx.peer().id}`));
+    if (!reg.added.length) return precondition(notRegistered(reg, 'R6.7, R5.65', `nibfin-${ctx.peer().id}`), collaboratorRegister.id);
     const digest = ctx.facts('nibfin')?.imageDigest;
     const prober = createProber(ctx);
     const results: ProbeResult[] = [];
@@ -311,7 +311,7 @@ export const collaboratorRemove: Scenario = {
   async run(ctx) {
     const peer = ctx.peer();
     const rm = await publicRemoval(ctx);
-    if (!rm.reg.added.length) return precondition(notRegistered(rm.reg, 'R5.63', `nibfin-${peer.id}`));
+    if (!rm.reg.added.length) return precondition(notRegistered(rm.reg, 'R5.63', `nibfin-${peer.id}`), collaboratorRegister.id);
     const problems: string[] = [];
     if (rm.command.code !== 0)
       problems.push(`R5.63: runner remove exited ${rm.command.code}: ${tail(rm.command.stderr || rm.command.stdout)}`);
@@ -465,7 +465,9 @@ export function retiring(s: Scenario): Scenario {
     ...s,
     async run(ctx) {
       enterScenario(ctx, s.id);
-      let out: Outcome;
+      // An unchanged outcome and the restore note keep `causedBy`; `failWith` drops it, because the
+      // scenario then has a failure of its own beyond the precondition and is filed on its own.
+      let out: ScenarioOutcome;
       try {
         out = await s.run(ctx);
       } catch (error) {

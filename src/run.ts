@@ -11,6 +11,7 @@ import type {
   RunTarget,
   RuleId,
   Scenario,
+  ScenarioOutcome,
   StepOutcome,
 } from './types.ts';
 
@@ -38,7 +39,7 @@ export interface TeardownResult extends Outcome {
   id: string;
 }
 
-export interface ScenarioResult extends Outcome {
+export interface ScenarioResult extends ScenarioOutcome {
   id: string;
   rules: RuleId[];
   /** The required step whose failure or waiting kept this scenario from running. */
@@ -101,14 +102,19 @@ export interface RunInput {
   onLimit?: () => void;
 }
 
+/** What `attempt` keeps of an outcome; steps drop `causedBy` and scenarios drop `facts`. */
+type Attempted = StepOutcome & ScenarioOutcome;
+
 /** Runs one step, teardown or scenario; a throw or a malformed outcome becomes `failed`. */
-async function attempt(fn: () => Promise<StepOutcome>): Promise<StepOutcome> {
+async function attempt(fn: () => Promise<Attempted>): Promise<Attempted> {
   try {
     const out: unknown = await fn();
-    const o = out as Partial<StepOutcome> | null;
+    const o = out as Partial<Attempted> | null;
     if (o && (STATUSES as readonly unknown[]).includes(o.status) && typeof o.reason === 'string') {
       const facts = typeof o.facts === 'object' && o.facts !== null ? { facts: o.facts } : {};
-      return { status: o.status as Outcome['status'], reason: o.reason, ...facts };
+      // Only a string names a scenario; anything else is dropped, and the gate checks the id.
+      const causedBy = typeof o.causedBy === 'string' ? { causedBy: o.causedBy } : {};
+      return { status: o.status as Outcome['status'], reason: o.reason, ...facts, ...causedBy };
     }
     return { status: 'failed', reason: `invalid outcome: ${JSON.stringify(out)}` };
   } catch (error) {
@@ -197,6 +203,12 @@ function lastLineRecorder(log: (m: string) => void, startedAt: number) {
 }
 
 const plain = ({ status, reason }: Outcome): Outcome => ({ status, reason });
+/** A scenario's outcome as the result keeps it: status, reason and `causedBy` when given. */
+const scenarioPlain = ({ status, reason, causedBy }: ScenarioOutcome): ScenarioOutcome =>
+  causedBy === undefined ? { status, reason } : { status, reason, causedBy };
+/** A step's outcome as the result keeps it: a step never names a causing scenario. */
+const stepPlain = ({ status, reason, facts }: Attempted): StepOutcome =>
+  facts === undefined ? { status, reason } : { status, reason, facts };
 
 /** The first required step that did not pass, failed before waiting. */
 function blocker(required: string[], results: Map<string, StepResult>): (Outcome & { blockedBy: string }) | undefined {
@@ -262,10 +274,10 @@ export async function run(input: RunInput): Promise<RunResult> {
    */
   const bounded = async (
     label: string,
-    fn: () => Promise<StepOutcome>,
+    fn: () => Promise<Attempted>,
     reason: string,
     limit?: OwnLimit,
-  ): Promise<StepOutcome> => {
+  ): Promise<Attempted> => {
     const work = attempt(fn);
     if (limit && (workEndsAt === undefined || limit.endsAt < workEndsAt)) {
       const got = await before(work, limit.endsAt);
@@ -374,10 +386,12 @@ export async function run(input: RunInput): Promise<RunResult> {
     else {
       input.log(`provisioning ${step.id}`);
       ran.push(step);
-      outcome = await bounded(
-        `step ${step.id}`,
-        () => step.run(ctx),
-        `harness budget of ${workBudget} ran out during this step`,
+      outcome = stepPlain(
+        await bounded(
+          `step ${step.id}`,
+          () => step.run(ctx),
+          `harness budget of ${workBudget} ran out during this step`,
+        ),
       );
       await runCleanups(cleanups, `step ${step.id}`, cleanupTimeoutMs, input.log);
     }
@@ -387,7 +401,7 @@ export async function run(input: RunInput): Promise<RunResult> {
   }
 
   const runScenario = async (s: Scenario, next: number): Promise<ScenarioResult> => {
-    let outcome: (Outcome & { blockedBy?: string }) | undefined = blocker(s.requires ?? [], results);
+    let outcome: (ScenarioOutcome & { blockedBy?: string }) | undefined = blocker(s.requires ?? [], results);
     if (!outcome && pastWork()) outcome = notRun();
     if (!outcome) {
       input.log(`scenario ${s.id}`);
@@ -401,7 +415,7 @@ export async function run(input: RunInput): Promise<RunResult> {
       const signal = AbortSignal.any([controller.signal, ownAbort.signal]);
       // The scenario's work ends at whichever comes first: its own time limit or the run-wide work limit.
       const endsAt = Math.min(startedAt + limitMs, workEndsAt ?? Infinity);
-      outcome = plain(
+      outcome = scenarioPlain(
         await bounded(
           `scenario ${s.id}`,
           () => s.run(contextWith(own, () => next, endsAt, signal, recorder.log)),

@@ -19,6 +19,13 @@ export interface Outcome {
   reason: string;
 }
 
+/**
+ * A scenario's outcome. `causedBy` names the scenario whose failure in the same run left this
+ * scenario's precondition unmet; the gate lists such a scenario in that scenario's request
+ * instead of filing it on its own (Proposal R8.20). The harness keeps it only for scenarios.
+ */
+export type ScenarioOutcome = Outcome & { causedBy?: string };
+
 /** A provisioning step's outcome, with facts later steps, scenarios and the result read. */
 export type StepOutcome = Outcome & { facts?: Record<string, unknown> };
 
@@ -143,7 +150,7 @@ export interface Scenario {
    * limit has no effect, because the work limit comes first.
    */
   limitMs?: number;
-  run(ctx: RunContext): Promise<Outcome>;
+  run(ctx: RunContext): Promise<ScenarioOutcome>;
 }
 
 /** One coverage map entry: a covered rule, or a rule the coverage map does not test, with its reason. */

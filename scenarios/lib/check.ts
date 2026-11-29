@@ -1,5 +1,5 @@
 import type { ExecResult } from '../../src/host/exec.ts';
-import type { Outcome } from '../../src/types.ts';
+import type { Outcome, ScenarioOutcome } from '../../src/types.ts';
 
 /** Hides values that must never reach a reason or a log. */
 export function redact(text: string): string {
@@ -46,7 +46,13 @@ export class Check {
   }
 }
 
-/** `failed` with "precondition not reached": the scenario asserts nothing about the product. */
-export function precondition(reason: string): Outcome {
-  return { status: 'failed', reason: `precondition not reached: ${redact(reason)}` };
+/**
+ * `failed` with "precondition not reached": the scenario asserts nothing about the product.
+ * `causedBy` names the scenario whose product in the same run this precondition needed, so the
+ * gate lists this scenario in that scenario's request when that one failed too (Proposal R8.20).
+ */
+export function precondition(reason: string, causedBy?: string): ScenarioOutcome {
+  const out: ScenarioOutcome = { status: 'failed', reason: `precondition not reached: ${redact(reason)}` };
+  if (causedBy !== undefined) out.causedBy = causedBy;
+  return out;
 }

@@ -658,6 +658,8 @@ test('a runner add that exits 0 and registers nothing stops status, hook and rem
     match(s.reason, /request Issue: #7 open\/none/);
     match(s.reason, /nibfin-runner-request\.yml run: 9001 failure/);
     match(s.reason, /registration answer comment: not found/);
+    // The result names the scenario whose registration they needed, so the gate lists them in its request (R8.20).
+    equal(s.causedBy, 'collaborator-register', s.id);
     rest.add(s.reason.replace(own, '<rules>'));
   }
   // One helper builds the text, so only the rule part differs.
@@ -1123,6 +1125,8 @@ test('a private runner add that registers nothing names the missing registration
   const r = await runCollaborator(['R6.8'], host, ['collaborator-private']);
   const s = r.scenarios[0];
   equal(s?.status, 'failed');
+  // Its own private runner add is not another scenario's product: no cause is named.
+  equal(s?.causedBy, undefined);
   const reason = s?.reason ?? '';
   // Ordinary failures of the checks that ran come first, then the precondition.
   match(reason, /^R5\.58: /);
