@@ -524,9 +524,10 @@ export async function closeDialog(page: Page): Promise<void> {
 }
 
 /**
- * A dialog's form fields by role and accessible name, each with its required flag
- * (`required` or `aria-required`) and its options: a select's options, nested options
- * or radios, or the listbox a combobox opens.
+ * A dialog's form fields by role and accessible name, each with its element's required
+ * flag (`required` or `aria-required`) and its options: a select's options, nested options
+ * or radios, or the listbox a combobox opens. A required mark in the name, such as
+ * "(required)", is read by `fieldProblems`, not here.
  */
 export async function dialogFields(d: Locator): Promise<FormField[]> {
   const fields = fieldsFromAriaSnapshot(await d.ariaSnapshot());
