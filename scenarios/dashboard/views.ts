@@ -4,6 +4,7 @@ import type { Outcome, RunContext } from '../../src/types.ts';
 import { resolutionGate } from '../lib/resolution.ts';
 import {
   check,
+  checkRunStats,
   countNear,
   needsExpected,
   dateTexts,
@@ -11,11 +12,15 @@ import {
   hasCount,
   lightProblem,
   localeProblems,
+  quote,
+  settledRunStats,
   shiftedBy,
   stageOf,
   stateOf,
   statusValue,
+  stripPart,
 } from './checks.ts';
+import type { StripRead } from './checks.ts';
 import { blockedBy, ensureFixtures, me, openIssues, readIssue, sleep, until } from './github.ts';
 import type { Fixtures, Issue } from './github.ts';
 import {
@@ -108,6 +113,16 @@ export const runsMissing = (s: RunStrip) =>
     : 'finished loading with no run control';
 
 /**
+ * Why an Issue's run strip cannot be opened for the R9.1 run statistics, or `undefined` when
+ * it can. A run control that is only a link (no button that opens the run list) is named as
+ * such, not as a missing control.
+ */
+export function stripNotRead(s: Pick<RunStrip, 'state' | 'waitedMs' | 'strip'>): string | undefined {
+  if (s.state === 'shown') return s.strip ? undefined : 'run control shown but it is not a button the harness can open';
+  return runsMissing(s);
+}
+
+/**
  * Features every Issue element must offer (Proposal R9.19); compared across views. Every
  * feature is read after the run-strip wait, so each view is compared once it has loaded.
  */
@@ -184,19 +199,6 @@ const CONCLUSIONS: [string, RegExp][] = [
 ];
 
 /**
- * The Runs summary tile's legend buckets (Proposal R9.1), each with the strip tally names
- * it sums. The tile shows skipped and cancelled runs as one count.
- */
-const RUN_BUCKETS: [string, RegExp, string[]][] = [
-  ['succeeded', /succeeded/, ['success']],
-  ['failed', /failed/, ['failure']],
-  ['running', /running/, ['in progress']],
-  ['skipped or cancelled', /skipped or cancell?ed/, ['skipped', 'cancelled']],
-];
-
-const quote = (t: string) => `"${t.replace(/\s+/g, ' ').trim().slice(0, 200)}"`;
-
-/**
  * The text of one R9.1 summary tile: the region named by its title. Re-read until it shows
  * a standalone count (the tile may still be loading); never the whole view.
  */
@@ -238,16 +240,31 @@ export function runConclusion(parts: string[]): string {
   return CONCLUSIONS.find(([, re]) => re.test(text))?.[0] ?? `unknown:${text.slice(-80)}`;
 }
 
+/** An Issue's run strip and, when it could be opened, what its run list showed. */
+interface StripView {
+  strip: RunStrip;
+  conclusions?: string[];
+  /** The strip control's accessible name, which may state the run count. */
+  name?: string;
+  /** The open dialog's texts other than its headings, description and run rows. */
+  notes?: string[];
+}
+
 /**
- * Conclusions of the runs an Issue's run strip lists, read from each run row's text or label.
+ * Conclusions of the runs an Issue's run strip lists, read from each run row's text or label,
+ * with the strip control's name and the dialog's notes (which may say the list is partial).
  * Each text node of the row is its own part, so the text of adjacent elements (a conclusion
- * badge and the start time after it) never merges into one word.
+ * badge and the start time after it) never merges into one word. Nothing is clicked and no
+ * conclusions are read when `stripNotRead` names a reason.
  */
-async function stripConclusions(page: Page, el: Locator): Promise<string[] | undefined> {
-  const { strip } = await runStrip(el);
-  if (!strip) return undefined;
-  await strip.click();
+async function stripConclusions(page: Page, el: Locator): Promise<StripView> {
+  const strip = await runStrip(el);
+  const control = strip.strip;
+  if (stripNotRead(strip) !== undefined || !control) return { strip };
+  const name = (await control.getAttribute('aria-label')) || (await control.innerText().catch(() => ''));
+  await control.click();
   await sleep(500);
+  const notes = await dialogNotes(page);
   const rows = await page
     .locator('a[href*="/actions/runs/"]')
     .filter({ visible: true })
@@ -277,7 +294,61 @@ async function stripConclusions(page: Page, el: Locator): Promise<string[] | und
     });
   await closeDialog(page);
   await page.keyboard.press('Escape');
-  return rows.map(runConclusion);
+  return { strip, conclusions: rows.map(runConclusion), name, notes };
+}
+
+/**
+ * The open run-list dialog's own texts: its leaf elements outside headings, the element its
+ * `aria-describedby` names (the Issue title) and the run rows, so an Issue title that says
+ * "not read" is never taken for a note.
+ */
+async function dialogNotes(page: Page): Promise<string[]> {
+  const dlg = page.getByRole('dialog').last();
+  if (!(await dlg.count())) return [];
+  return dlg
+    .evaluate((root) => {
+      interface El {
+        children: ArrayLike<El>;
+        textContent: string | null;
+        getAttribute(name: string): string | null;
+        closest(s: string): El | null;
+        querySelector(s: string): El | null;
+        querySelectorAll(s: string): ArrayLike<El>;
+      }
+      const r = root as unknown as El;
+      const described = (r.getAttribute('aria-describedby') ?? '').split(/\s+/).filter(Boolean);
+      const ROWS = 'li, tr, [role="row"], [role="listitem"], a[href*="/actions/runs/"]';
+      const skip = (e: El) =>
+        e.closest('h1, h2, h3, h4, h5, h6, [role="heading"]') !== null ||
+        e.closest(ROWS) !== null ||
+        described.some((id) => e.closest(`[id="${id}"]`) !== null);
+      return Array.from(r.querySelectorAll('*'))
+        .filter((e) => e.children.length === 0 && !skip(e))
+        .map((e) => (e.textContent ?? '').trim())
+        .filter(Boolean);
+    })
+    .catch(() => []);
+}
+
+/** What the harness reads from each listed Issue's run strip for the R9.1 run statistics. */
+async function readStrips(page: Page, listed: Issue[]): Promise<StripRead[]> {
+  const out: StripRead[] = [];
+  for (const i of listed) {
+    const issue = `${i.repo}${num(i)}`;
+    const el = issueElement(page, i.title);
+    if (!(await el.count())) {
+      out.push({ issue, conclusions: [], notRead: 'no Issue element on the page' });
+      continue;
+    }
+    const view = await stripConclusions(page, el);
+    if (!view.conclusions) {
+      out.push({ issue, conclusions: [], notRead: stripNotRead(view.strip) ?? 'run list not read' });
+      continue;
+    }
+    const part = stripPart(view.name ?? '', view.conclusions.length, view.notes ?? []);
+    out.push({ issue, conclusions: view.conclusions, ...(part === undefined ? {} : { part }) });
+  }
+  return out;
 }
 
 /**
@@ -422,27 +493,12 @@ async function personView(page: Page, ctx: RunContext, f: Fixtures, notes: strin
       `${i.repo}${num(i)} listed again after the needs-intervention filter is off`,
       'missing',
     );
-  // Run-conclusion statistics equal the listed Issues' run strips.
-  const tally = new Map<string, number>();
-  for (const i of listed) {
-    const el = issueElement(page, i.title);
-    if (!(await el.count())) continue;
-    for (const c of (await stripConclusions(page, el)) ?? []) tally.set(c, (tally.get(c) ?? 0) + 1);
-  }
-  const unknown = [...tally.keys()].filter((c) => c.startsWith('unknown:'));
-  check(!unknown.length, 'R9.1', 'each listed run to show its conclusion', unknown.join(' | '));
-  const runsTile = await summaryTile(page, 'Runs', /^runs?\b/i);
-  for (const [name, word, names] of RUN_BUCKETS) {
-    const want = names.reduce((n, c) => n + (tally.get(c) ?? 0), 0);
-    const got = countNear(runsTile, word);
-    if (want || got !== undefined)
-      check(
-        (got ?? 0) === want,
-        'R9.1',
-        `the run statistics to show ${want} ${name} (from the listed Issues' run strips)`,
-        () => `${got} (tile: ${quote(runsTile)})`,
-      );
-  }
+  // Run-conclusion statistics equal the listed Issues' run strips, against one settled tile state.
+  const { reads, tile } = await settledRunStats(
+    () => summaryTile(page, 'Runs', /^runs?\b/i),
+    () => readStrips(page, listed),
+  );
+  checkRunStats(reads, tile);
   const runnersTile = await summaryTile(page, 'Runners', /^runners?\b/i);
   check(
     countNear(runnersTile, /online/) !== undefined && countNear(runnersTile, /busy/) !== undefined,
