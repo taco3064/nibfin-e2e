@@ -8,7 +8,8 @@ export class GitHubError extends Error {
 
 /**
  * A request that got no response at all: `fetch` rejected before any status arrived
- * (DNS, a reset connection, a connect timeout, TLS). Deliberately not a `GitHubError`,
+ * (DNS, a reset connection, a connect timeout, TLS), or no response and body arrived
+ * within the client's response timeout. Deliberately not a `GitHubError`,
  * so callers that branch on `instanceof GitHubError` keep treating it as "no status".
  * The message names the call and the lowest-level cause; the original rejection stays
  * attached as `cause`.
@@ -65,6 +66,38 @@ export interface NoResponseRetry {
   delayMs?: number;
   /** Defaults to a timer; tests inject one that does not really wait. */
   sleep?: (ms: number) => Promise<void>;
+}
+
+/** The bound on each try of a request: its response headers and its body together. */
+export interface ResponseTimeout {
+  /** Most one try may take until its body is read; default `DEFAULT_RESPONSE_TIMEOUT_MS`. */
+  ms?: number;
+  /**
+   * Starts a timer that calls `fire` after `ms` and returns its cancel. Defaults to
+   * `setTimeout`; tests inject one that fires at once or on demand.
+   */
+  timer?: (ms: number, fire: () => void) => () => void;
+  /** A caller's abort signal: once it aborts, the call ends with its reason and is never retried. */
+  signal?: AbortSignal;
+}
+
+/** The default bound on one try of a request: one minute for the headers and the body. */
+export const DEFAULT_RESPONSE_TIMEOUT_MS = 60_000;
+
+const defaultTimer = (ms: number, fire: () => void) => {
+  const id = setTimeout(fire, ms);
+  return () => clearTimeout(id);
+};
+
+/** Raised inside a try when the client's own response timer fired; `send` turns it into a no-response. */
+class ResponseTimedOut extends Error {}
+
+/** A body read that failed after the response arrived: propagated as it is, never a no-response. */
+class BodyReadFailed {
+  readonly error: unknown;
+  constructor(error: unknown) {
+    this.error = error;
+  }
 }
 
 const DEFAULT_NO_RESPONSE_TRIES = 3;
@@ -160,6 +193,12 @@ interface Attempt<R> {
  * that gets no response is sent again, up to `tries` times in total with `delayMs`
  * between tries; that bound is separate from the rate-limit wait. Writes, responses of
  * any status and aborts are never retried this way.
+ * Every try is bounded by `timeout` (by default `DEFAULT_RESPONSE_TIMEOUT_MS`, for the
+ * response headers and the body read together), so a call whose `fetch` or body never
+ * settles still ends. A timed-out `GET` is a no-response like any other and, with
+ * `retry`, is sent again. A timed-out write is never sent again: it fails naming the
+ * timeout and that its outcome on GitHub is unknown, so the caller's read-back decides.
+ * An abort of `timeout.signal` ends the call with its reason and is never retried.
  */
 export function createGitHub(
   token: () => string,
@@ -167,6 +206,7 @@ export function createGitHub(
   api = 'https://api.github.com',
   wait?: RateLimitWait,
   retry?: NoResponseRetry,
+  timeout?: ResponseTimeout,
 ): GitHub {
   const sleep = wait?.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const now = wait?.now ?? Date.now;
@@ -182,22 +222,82 @@ export function createGitHub(
     retry?.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const retryTries = Math.max(1, retry?.tries ?? DEFAULT_NO_RESPONSE_TRIES);
   const retryDelayMs = retry?.delayMs ?? DEFAULT_NO_RESPONSE_DELAY_MS;
+  const timeoutMs = timeout?.ms ?? DEFAULT_RESPONSE_TIMEOUT_MS;
+  const timer = timeout?.timer ?? defaultTimer;
+  const caller = timeout?.signal;
   /**
-   * One `fetchFn` call that turns a rejection into a `GitHubNoResponse` and, with
-   * `retry`, repeats a `GET` that got no response. Any response, of any status, is
-   * returned at once. `init` is built per try, so the token is read per call. For the
-   * redirected download step only the cause code is used, so nothing from the signed URL
-   * can enter a message or a log line.
+   * One try: the `fetchFn` call and `read` of its response, both raced against the
+   * response timer and the caller's signal, so the try ends even when `fetchFn` or the
+   * body ignores the signal it is given. A body-read failure is wrapped as
+   * `BodyReadFailed`, so only a rejection before any response counts as a no-response.
    */
-  async function send(method: string, path: string, url: string, init: () => RequestInit, redirected = false) {
+  async function timedTry<R>(url: string, init: RequestInit, read: (res: Response) => Promise<R>) {
+    if (caller?.aborted) throw caller.reason;
+    const own = new AbortController();
+    let stop: (error: unknown) => void = () => {};
+    const stopped = new Promise<never>((_, reject) => (stop = reject));
+    stopped.catch(() => {});
+    const onCaller = () => stop(caller?.reason);
+    caller?.addEventListener('abort', onCaller, { once: true });
+    const cancel = timer(timeoutMs, () => {
+      const e = new ResponseTimedOut(`timed out after ${seconds(timeoutMs)} s`);
+      own.abort(e);
+      stop(e);
+    });
+    try {
+      const signal = caller ? AbortSignal.any([own.signal, caller]) : own.signal;
+      const res = await Promise.race([fetchFn(url, { ...init, signal }), stopped]);
+      try {
+        return { res, value: await Promise.race([read(res), stopped]) };
+      } catch (error) {
+        if (error instanceof ResponseTimedOut || caller?.aborted) {
+          res.body?.cancel().catch(() => {});
+          throw error;
+        }
+        throw new BodyReadFailed(error);
+      }
+    } finally {
+      cancel();
+      caller?.removeEventListener('abort', onCaller);
+    }
+  }
+  /**
+   * One request, made of timed tries: a rejection before any response, or the response
+   * timer firing, becomes a `GitHubNoResponse`, and with `retry` a `GET` that got no
+   * response is sent again. Any response, of any status, is returned at once with what
+   * `read` read of it. `init` is built per try, so the token is read per call. For the
+   * redirected download step only the cause code or the fixed timeout text is used, so
+   * nothing from the signed URL can enter a message or a log line.
+   */
+  async function send<R>(
+    method: string,
+    path: string,
+    url: string,
+    init: () => RequestInit,
+    read: (res: Response) => Promise<R>,
+    redirected = false,
+  ): Promise<{ res: Response; value: R }> {
     const call = redirected ? `GitHub ${method} ${path}: the redirected download` : `GitHub ${method} ${path}`;
     for (let tryNo = 1; ; tryNo++) {
       try {
-        return await fetchFn(url, init());
+        return await timedTry(url, init(), read);
       } catch (error) {
-        if (isAbort(error)) throw error;
+        if (error instanceof BodyReadFailed) throw error.error;
+        if (caller?.aborted) throw caller.reason;
+        const timedOut = error instanceof ResponseTimedOut;
+        if (!timedOut && isAbort(error)) throw error;
         const root = rootCause(error);
-        const cause = redirected ? (root.code ?? 'no error code') : (root.code ?? root.message ?? 'unknown cause');
+        const cause = timedOut
+          ? error.message
+          : redirected
+            ? (root.code ?? 'no error code')
+            : (root.code ?? root.message ?? 'unknown cause');
+        if (timedOut && method !== 'GET') {
+          throw new GitHubNoResponse(
+            `${call} got no response: ${cause}; its outcome on GitHub is unknown, so read it back before repeating it`,
+            { cause: error },
+          );
+        }
         if (retry && method === 'GET' && tryNo < retryTries) {
           retry.log(
             `${call} got no response (${cause}); trying again in ${seconds(retryDelayMs)} s (try ${tryNo + 1} of ${retryTries})`,
@@ -245,12 +345,17 @@ export function createGitHub(
   }
   async function callUrl(method: string, url: string, path: string, body: unknown, allow: number[]) {
     return attempt(method, path, async () => {
-      const res = await send(method, path, url, () => ({
+      const { res, value: text } = await send(
         method,
-        headers: headers(body === undefined ? {} : { 'Content-Type': 'application/json' }),
-        body: body === undefined ? undefined : JSON.stringify(body),
-      }));
-      const text = await res.text();
+        path,
+        url,
+        () => ({
+          method,
+          headers: headers(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+          body: body === undefined ? undefined : JSON.stringify(body),
+        }),
+        (r) => r.text(),
+      );
       const data = parseBody(text);
       let error: GitHubError | undefined;
       if (!res.ok && !allow.includes(res.status)) {
@@ -300,32 +405,52 @@ export function createGitHub(
     },
     async download(path: string, allow: number[] = []) {
       // Only the API-host response can be waited out; the redirected one never is.
+      // The API-host step reads its body unless it redirects; a redirect's body is dropped.
       const first = await attempt('GET', path, async () => {
-        const res = await send('GET', path, api + path, () => ({ method: 'GET', headers: headers(), redirect: 'manual' }));
+        const { res, value } = await send(
+          'GET',
+          path,
+          api + path,
+          () => ({ method: 'GET', headers: headers(), redirect: 'manual' }),
+          async (r) => {
+            if (r.status >= 300 && r.status < 400) {
+              await r.body?.cancel();
+              return '';
+            }
+            return r.text();
+          },
+        );
+        const result = { res, text: value };
         if (res.ok || (res.status >= 300 && res.status < 400) || allow.includes(res.status)) {
-          return { res, data: undefined, error: undefined, result: res };
+          return { res, data: undefined, error: undefined, result };
         }
-        const text = await res.text();
-        const error = new GitHubError('GET', path, res.status, text.slice(0, 500));
-        return { res, data: parseBody(text), error, result: res };
+        const error = new GitHubError('GET', path, res.status, value.slice(0, 500));
+        return { res, data: parseBody(value), error, result };
       });
       let final = first;
-      if (final.status >= 300 && final.status < 400) {
-        const location = final.headers.get('location');
-        await final.body?.cancel();
-        if (!location) throw new GitHubError('GET', path, final.status, 'redirect without a Location header');
-        final = await send('GET', path, location, () => ({ method: 'GET', headers: { 'User-Agent': 'nibfin-e2e' } }), true);
+      if (first.res.status >= 300 && first.res.status < 400) {
+        const location = first.res.headers.get('location');
+        if (!location) throw new GitHubError('GET', path, first.res.status, 'redirect without a Location header');
+        const r = await send(
+          'GET',
+          path,
+          location,
+          () => ({ method: 'GET', headers: { 'User-Agent': 'nibfin-e2e' } }),
+          (res) => res.text(),
+          true,
+        );
+        final = { res: r.res, text: r.value };
       }
-      const text = await final.text();
-      if (!final.ok && !allow.includes(final.status)) {
+      const { res: out, text } = final;
+      if (!out.ok && !allow.includes(out.status)) {
         throw new GitHubError(
           'GET',
           path,
-          final.status,
+          out.status,
           final === first ? text.slice(0, 500) : 'the redirected download failed',
         );
       }
-      return { status: final.status, text };
+      return { status: out.status, text };
     },
   };
   return gh;
