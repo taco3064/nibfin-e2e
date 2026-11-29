@@ -132,7 +132,7 @@ test('lastRetestStart skips cancelled, Proposal-update, unfinished and own runs,
   equal(await lastRetestStart(gh, '3'), '2026-11-26T08:00:00.000Z');
   equal(await lastRetestStart(gh), '2026-11-27T10:00:00.000Z');
   equal(
-    gh.reads.filter((r) => r.includes('/actions/workflows/e2e.yml/runs?event=repository_dispatch&status=completed'))
+    gh.reads.filter((r) => r.includes('/actions/workflows/e2e.yml/runs?event=repository_dispatch&per_page=100'))
       .length,
     3,
   );
