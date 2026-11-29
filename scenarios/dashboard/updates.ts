@@ -35,8 +35,10 @@ import {
   sleep,
   until,
 } from './github.ts';
+import { runnerCount } from '../lib/github.ts';
 import { requireProvider } from '../lib/runner-env.ts';
-import { runnerHostOf, withRunnerHistory } from '../lib/runners.ts';
+import { describeRegistrations, runnerHostOf, slotServiceStates, slotsOf, withRunnerHistory } from '../lib/runners.ts';
+import type { SlotRegistration } from '../lib/runners.ts';
 import { withScript } from '../lib/script.ts';
 import type { Issue } from './github.ts';
 import {
@@ -335,16 +337,40 @@ async function remoteChange(ctx: RunContext, secrets: Secrets, markers: Record<s
  */
 export const FIXTURE_E_BODY = withScript(FIXTURE_BODY, { 'shape-author': { delay: 20 * 60 } });
 
+/**
+ * dashboard-updates' Runner precondition: at least two online claude Runners before fixture E is
+ * dispatched. The failure names each registration read (id, status, labels) and, on Linux, each
+ * Owner slot's local service state, so a stopped host service reads apart from a registration
+ * GitHub only lists as offline; inside the podman machine VM on Windows the states are not read.
+ * After an earlier scenario recorded a Runner change, the failure is run state naming that
+ * change, any restore after it and the next step (`withRunnerHistory`).
+ */
+export async function localRunnerPrecondition(ctx: RunContext): Promise<void> {
+  await withRunnerHistory(ctx.github, async () => {
+    const regs = await ctx.github.list<SlotRegistration>(`/repos/${ctx.sandbox.execution}/actions/runners`, 'runners');
+    if (regs.filter((r) => r.status === 'online').length >= 2) return;
+    let units = '';
+    if (ctx.target.platform === 'linux') {
+      const host = runnerHostOf(ctx);
+      // A failed read is named in the text; it never replaces the precondition itself.
+      units = await Promise.resolve()
+        .then(() => slotServiceStates(host.exec, host.env, slotsOf(runnerCount(ctx.facts))))
+        .then(
+          (states) => `; local units: ${[...states].map(([slot, state]) => `nibfin-runner-${slot}.service is ${state}`).join(', ')}`,
+          (error: unknown) => `; local units not read: ${error instanceof Error ? error.message : String(error)}`,
+        );
+    }
+    throw new Error(
+      `precondition: two online claude Runners are needed before dispatch, found ${describeRegistrations(regs)}${units}; nothing was created and nothing is asserted about the product`,
+    );
+  });
+}
+
 /** The single local Job for fixture E: busy, back to idle, then its timeline interval (R9.23, R9.5). */
 async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<string, string>, notes: string[]) {
   const gh = ctx.github;
   const exec = ctx.sandbox.execution;
-  const regs = await gh.list<{ name: string; status: string }>(`/repos/${exec}/actions/runners`, 'runners');
-  if (regs.filter((r) => r.status === 'online').length < 2) {
-    throw new Error(
-      `precondition: two online claude Runners are needed before dispatch, found ${regs.map((r) => `${r.name} ${r.status}`).join(', ') || 'none'}; nothing was created and nothing is asserted about the product`,
-    );
-  }
+  await localRunnerPrecondition(ctx);
   if (await findByTitle(gh, exec, fixtureTitle('E')))
     throw new Error(
       'precondition: fixture E already exists in this run; nothing was created and nothing is asserted about the product',
