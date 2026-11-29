@@ -24,7 +24,8 @@ import {
   startDashboard,
   statusJson,
 } from './support.ts';
-import { RUNNER_LOGIN, setField } from './operations.ts';
+import { dialogSegments, RUNNER_LOGIN, setField } from './operations.ts';
+import { visibleText } from './visible-text.ts';
 
 /** Deliberately invalid: no authorization can happen, so no person is needed. */
 const BOGUS_CODE = 'nibfin-e2e-298-invalid-code';
@@ -56,10 +57,9 @@ async function snapshotOf(d: Locator): Promise<{ buttons?: string[]; fields?: Fo
   }
 }
 
-/** A control's accessible label: its aria-label, else its whitespace-collapsed text. */
+/** A control's accessible label: its non-empty aria-label, else its visible text (see `visibleText`). */
 async function labelOf(b: Locator): Promise<string> {
-  const label = (await b.getAttribute('aria-label')) ?? (await b.textContent()) ?? '';
-  return label.replace(/\s+/g, ' ').trim();
+  return (await b.getAttribute('aria-label'))?.replace(/\s+/g, ' ').trim() || (await visibleText(b));
 }
 
 /** Whether the dialog shows a text field other than the provider, that is the field for the pasted code. */
@@ -68,14 +68,17 @@ async function codeFieldShown(d: Locator): Promise<boolean> {
   return fields.some((f) => f.role === 'textbox' && !PROVIDER.test(f.name));
 }
 
-/** The https URL the dialog shows: a link's href, else the first https URL in its text. */
+/**
+ * The https URL the dialog shows: a link's href, else the first https URL in its visible text.
+ * Separate elements read with a space between them, so text drawn after the URL never joins it.
+ */
 async function shownUrl(d: Locator): Promise<string | undefined> {
   const link = d.locator('a[href^="https://"]').first();
   if (await link.count().catch(() => 0)) {
     const href = await link.getAttribute('href').catch(() => null);
     if (href?.startsWith('https://')) return href;
   }
-  return /https:\/\/\S+/.exec(await d.innerText().catch(() => ''))?.[0];
+  return /https:\/\/\S+/.exec(await visibleText(d).catch(() => ''))?.[0];
 }
 
 /**
@@ -141,12 +144,23 @@ export async function relayedLoginUrl(d: Locator, waits = RELAY_WAITS): Promise<
   const waitedMs = Date.now() - waitedFrom;
   const { buttons, fields } = await snapshotOf(d);
   confirm ??= { kind: 'none', waitedMs, shown: buttons };
-  const text = await d.innerText().catch(() => '');
+  // One line per shown element with text of its own, so the reason can quote the single line
+  // that reports an existing login; its tail is whitespace-collapsed like the reader's text.
+  const text = (await dialogSegments(d).catch(() => [] as string[])).join('\n');
   fail(
     'R6.16',
     'the dialog to relay the URL the CLI printed',
     noRelayedUrlObserved({ provider, start, confirm, waitedMs, buttons, fields, text }),
   );
+}
+
+/**
+ * Waits up to `waitMs` (180 s by default) for the dialog's visible text (see `visibleText`) to
+ * show {@link REJECTION} wording and returns that text, or the text shown at the deadline. Hidden
+ * text never ends the wait, so what the caller judges is the text that ended it.
+ */
+export function rejectionText(d: Locator, waitMs = REJECTION_WAIT_MS, pollMs = RELAY_WAITS.pollMs): Promise<string> {
+  return until(() => visibleText(d).catch(() => ''), (t) => REJECTION.test(t), waitMs, pollMs);
 }
 
 export const dashboardLoginRelay = defineScenario({
@@ -181,8 +195,7 @@ export const dashboardLoginRelay = defineScenario({
       );
       await boxes.first().fill(BOGUS_CODE);
       await (await mustButton(d, /^(submit|send|continue|log ?in|confirm)\b/i, 'R6.16', 'the code step')).click();
-      await reaches(d.filter({ hasText: REJECTION }), 'attached', REJECTION_WAIT_MS);
-      const text = await d.innerText().catch(() => '');
+      const text = await rejectionText(d);
       check(
         REJECTION.test(text),
         'R6.16',

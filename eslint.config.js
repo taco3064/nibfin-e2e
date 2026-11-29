@@ -39,9 +39,6 @@ export default tseslint.config(
     ignores: [
       // The reader itself.
       'scenarios/dashboard/visible-text.ts',
-      // Not yet moved onto the reader; the change that moves a file removes its line.
-      'scenarios/dashboard/operations.ts',
-      'scenarios/dashboard/login-relay.ts',
     ],
     rules: {
       'no-restricted-properties': [
