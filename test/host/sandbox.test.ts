@@ -2,7 +2,7 @@ import { deepEqual, equal, match, rejects } from 'node:assert/strict';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createHostContext } from '../../src/host/context.ts';
-import { createGitHub } from '../../src/host/github.ts';
+import { GitHubNoResponse, createGitHub } from '../../src/host/github.ts';
 import {
   commitOnMain,
   createTree,
@@ -164,6 +164,98 @@ test('a GitHub refusal fails with its message', async () => {
     resetSandbox(deps, 'o/exec', 'public'),
     /DELETE \/repos\/o\/exec\/keys\/1 returned 403: refused by fake/,
   );
+});
+
+const count = (writes: string[], w: string) => writes.filter((x) => x === w).length;
+
+test('a deleteIssue that applies but loses its response is read again and not sent twice', async () => {
+  const { fake, repo, deps, logs } = setup();
+  repo.issues.push({ number: 1, node_id: 'I1' });
+  repo.labels.push('scope');
+  fake.lost.set('POST /graphql', { applied: true, times: 1 });
+  deepEqual(await resetSandbox(deps, 'o/exec', 'public'), []);
+  deepEqual([repo.issues, repo.labels], [[], []]);
+  equal(count(fake.writes, 'POST /graphql'), 1);
+  equal(count(fake.writes, 'DELETE /repos/o/exec/labels/scope'), 1);
+  deepEqual(logs, [
+    'o/exec: GitHub POST /graphql got no response: UND_ERR_SOCKET; reading the sandbox again and converging from what it reports (pass 2 of 3)',
+  ]);
+});
+
+test('a deleteIssue that loses its response without applying is sent again on the next pass', async () => {
+  const { fake, repo, deps, logs } = setup();
+  repo.issues.push({ number: 1, node_id: 'I1' });
+  fake.lost.set('POST /graphql', { applied: false, times: 1 });
+  deepEqual(await resetSandbox(deps, 'o/exec', 'public'), []);
+  deepEqual(repo.issues, []);
+  equal(count(fake.writes, 'POST /graphql'), 2);
+  equal(logs.length, 1);
+  match(logs[0] as string, /POST \/graphql got no response: UND_ERR_SOCKET.*\(pass 2 of 3\)/);
+});
+
+for (const applied of [true, false]) {
+  test(`a REST DELETE that loses its response (${applied ? 'applied' : 'not applied'}) converges on the next pass`, async () => {
+    const { fake, repo, deps, logs } = setup();
+    repo.branches.set('nibfin/issue-1', 'c0');
+    repo.labels.push('scope');
+    fake.lost.set('DELETE /repos/o/exec/git/refs/heads/nibfin/issue-1', { applied, times: 1 });
+    deepEqual(await resetSandbox(deps, 'o/exec', 'public'), []);
+    deepEqual([[...repo.branches.keys()], repo.labels], [['main'], []]);
+    equal(count(fake.writes, 'DELETE /repos/o/exec/git/refs/heads/nibfin/issue-1'), applied ? 1 : 2);
+    equal(logs.length, 1);
+    match(logs[0] as string, /DELETE \/repos\/o\/exec\/git\/refs\/heads\/nibfin\/issue-1 got no response: UND_ERR_SOCKET/);
+  });
+}
+
+test('a template commit whose main ref PATCH applies but loses its response is not committed again', async () => {
+  const { fake, repo, deps } = setup();
+  repo.commits.set('c0', { tree: 'old', parents: [] });
+  fake.lost.set('PATCH /repos/o/exec/git/refs/heads/main', { applied: true, times: 1 });
+  deepEqual(await resetSandbox(deps, 'o/exec', 'public'), []);
+  equal(count(fake.writes, 'PATCH /repos/o/exec/git/refs/heads/main'), 1);
+  const head = repo.branches.get('main') as string;
+  deepEqual(repo.commits.get(head), { tree, parents: ['c0'] });
+});
+
+test('a write that gets no response on every pass fails naming the call, its cause and the pass count', async () => {
+  const { fake, repo, deps, logs } = setup();
+  repo.labels.push('scope');
+  fake.lost.set('DELETE /repos/o/exec/labels/scope', { applied: false });
+  await rejects(resetSandbox(deps, 'o/exec', 'public'), (e: unknown) => {
+    equal(e instanceof GitHubNoResponse, true);
+    equal(
+      (e as Error).message,
+      'o/exec: the reset got no response in each of 3 passes; last: GitHub DELETE /repos/o/exec/labels/scope got no response: UND_ERR_SOCKET',
+    );
+    const cause = (e as Error).cause;
+    equal(cause instanceof GitHubNoResponse, true);
+    match(String((cause as Error).message), /UND_ERR_SOCKET/);
+    return true;
+  });
+  equal(count(fake.writes, 'DELETE /repos/o/exec/labels/scope'), 3);
+  equal(logs.length, 2);
+});
+
+test('a read that gets no response is retried by a new pass', async () => {
+  const { fake, repo, deps, logs } = setup();
+  repo.labels.push('scope');
+  fake.lost.set('GET /repos/o/exec', { applied: false, times: 1 });
+  deepEqual(await resetSandbox(deps, 'o/exec', 'public'), []);
+  deepEqual(repo.labels, []);
+  equal(logs.length, 1);
+  match(logs[0] as string, /GET \/repos\/o\/exec got no response: UND_ERR_SOCKET.*\(pass 2 of 3\)/);
+});
+
+test('an HTTP error still fails the reset at once, without another pass', async () => {
+  const { fake, repo, deps, logs } = setup();
+  repo.labels.push('scope');
+  fake.failures.set('DELETE /repos/o/exec/labels/scope', 403);
+  await rejects(
+    resetSandbox(deps, 'o/exec', 'public'),
+    /^Error: GitHub DELETE \/repos\/o\/exec\/labels\/scope returned 403: refused by fake$/,
+  );
+  equal(count(fake.writes, 'DELETE /repos/o/exec/labels/scope'), 1);
+  deepEqual(logs, []);
 });
 
 test('setVisibility reads the visibility back', async () => {
