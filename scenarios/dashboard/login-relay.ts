@@ -20,6 +20,7 @@ import {
   mustButton,
   openDashboard,
   openPage,
+  reaches,
   startDashboard,
   statusJson,
 } from './support.ts';
@@ -27,6 +28,12 @@ import { RUNNER_LOGIN, setField } from './operations.ts';
 
 /** Deliberately invalid: no authorization can happen, so no person is needed. */
 const BOGUS_CODE = 'nibfin-e2e-298-invalid-code';
+/** Wording by which the dialog shows that the CLI rejected the code. */
+const REJECTION = /invalid|fail|error|rejected|denied|could not/i;
+/** How long the dialog may take to show the CLI's rejection of the code. */
+const REJECTION_WAIT_MS = 180_000;
+/** How long the code step's field may take to be drawn after the URL is relayed. */
+const CODE_FIELD_WAIT_MS = 10_000;
 
 /**
  * How long the login dialog's start control is awaited, how long its confirm step and
@@ -159,6 +166,7 @@ export const dashboardLoginRelay = defineScenario({
       const href = await relayedLoginUrl(d);
       secrets.add(href);
       const boxes = d.getByRole('textbox');
+      await reaches(boxes.first(), 'visible', CODE_FIELD_WAIT_MS);
       check(
         (await boxes.count()) === 1,
         'R6.16',
@@ -173,15 +181,10 @@ export const dashboardLoginRelay = defineScenario({
       );
       await boxes.first().fill(BOGUS_CODE);
       await (await mustButton(d, /^(submit|send|continue|log ?in|confirm)\b/i, 'R6.16', 'the code step')).click();
-      let text = '';
-      const end = Date.now() + 180_000;
-      while (Date.now() < end) {
-        text = await d.innerText().catch(() => '');
-        if (/invalid|fail|error|rejected|denied|could not/i.test(text)) break;
-        await sleep(1000);
-      }
+      await reaches(d.filter({ hasText: REJECTION }), 'attached', REJECTION_WAIT_MS);
+      const text = await d.innerText().catch(() => '');
       check(
-        /invalid|fail|error|rejected|denied|could not/i.test(text),
+        REJECTION.test(text),
         'R6.16',
         "the CLI's rejection of an invalid code shown as a failure",
         text.slice(-300),
