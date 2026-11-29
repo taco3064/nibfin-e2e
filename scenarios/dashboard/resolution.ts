@@ -268,7 +268,8 @@ export async function awaitRecord(
 
 /**
  * The time kept after a record wait for the scenario's remaining work, so it finishes and reports
- * its own outcome before the harness budget's work limit cuts it off. After the last record wait
+ * its own outcome before its work limit (`RunContext.workEndsAt`: the harness budget's work limit
+ * or the scenario's own time limit, whichever comes first) cuts it off. After the last record wait
  * come the failure reports (a snapshot and an Issue read, about 1 min), checkShown for three
  * fixtures (up to 90 s each), readAutoShown (a few reads), handleDialog (about 1.5 min), chooseDialog
  * for two fixtures (120 s + 90 s plus reads each), readOnlyRepair (up to 60 s plus reads) and the
@@ -276,48 +277,76 @@ export async function awaitRecord(
  */
 export const RECORD_RESERVE_MS = 20 * MIN;
 
+/** The scenario's own time limit (`Scenario.limitMs`). */
+export const RESOLUTION_LIMIT_MS = 90 * MIN;
+
+/** Which limit `workEndsAt` is: the harness budget's work limit or the scenario's own time limit. */
+export type CutBy = 'budget' | 'scenario';
+
+/**
+ * The harness starts the scenario's clock before its gate runs, so the scenario's own limit lies up
+ * to the gate's reads before `runStartedAt + limitMs`; this is how much that may be.
+ */
+export const GATE_SLACK_MS = 2 * MIN;
+
+/**
+ * Which limit `workEndsAt` is. `runStartedAt` is when the scenario's run began (after its gate),
+ * so its own limit lies in the `GATE_SLACK_MS` before `runStartedAt + limitMs`; a work limit
+ * earlier than that is the harness budget's.
+ */
+export function cutBy(workEndsAt: number, runStartedAt: number, limitMs: number): CutBy {
+  return workEndsAt < runStartedAt + limitMs - GATE_SLACK_MS ? 'budget' : 'scenario';
+}
+
 /** How long a wait may run: its own deadline, or less when the work limit leaves less after the reserve. */
 export interface WaitBudget {
   ms: number;
-  /** Which bound is the smaller: the wait's own deadline or the harness budget. */
-  limit: 'stage' | 'budget';
-  /** Time left before the work limit, when the run has one. */
+  /** Which bound is the smaller: the wait's own deadline, the harness budget or the scenario's own time limit. */
+  limit: 'stage' | CutBy;
+  /** Time left before the work limit, when there is one. */
   leftMs?: number;
 }
 
 /**
- * The smaller of `deadlineMs` and the time left before `workEndsAt` minus `RECORD_RESERVE_MS`.
- * Without a work limit the deadline alone. `ms <= 0` means there is no time to wait at all.
+ * The smaller of `deadlineMs` and the time left before `workEndsAt` minus `RECORD_RESERVE_MS`;
+ * `by` names which limit `workEndsAt` is. Without a work limit the deadline alone. `ms <= 0`
+ * means there is no time to wait at all.
  */
-export function waitBudget(deadlineMs: number, workEndsAt: number | undefined, now: number): WaitBudget {
+export function waitBudget(deadlineMs: number, workEndsAt: number | undefined, now: number, by: CutBy = 'budget'): WaitBudget {
   if (workEndsAt === undefined) return { ms: deadlineMs, limit: 'stage' };
   const leftMs = workEndsAt - now;
-  const byBudget = leftMs - RECORD_RESERVE_MS;
-  return byBudget < deadlineMs ? { ms: byBudget, limit: 'budget', leftMs } : { ms: deadlineMs, limit: 'stage', leftMs };
+  const byLimit = leftMs - RECORD_RESERVE_MS;
+  return byLimit < deadlineMs ? { ms: byLimit, limit: by, leftMs } : { ms: deadlineMs, limit: 'stage', leftMs };
 }
 
 /** The limit a failed wait ran into, for its failure text. */
-export type WaitLimit = { by: 'stage'; deadlineMs: number } | { by: 'budget'; leftMs: number; reserveMs: number };
+export type WaitLimit = { by: 'stage'; deadlineMs: number } | { by: CutBy; leftMs: number; reserveMs: number };
 
 export function waitLimit(b: WaitBudget, deadlineMs: number): WaitLimit {
-  return b.limit === 'budget'
-    ? { by: 'budget', leftMs: b.leftMs ?? 0, reserveMs: RECORD_RESERVE_MS }
-    : { by: 'stage', deadlineMs };
+  return b.limit === 'stage'
+    ? { by: 'stage', deadlineMs }
+    : { by: b.limit, leftMs: b.leftMs ?? 0, reserveMs: RECORD_RESERVE_MS };
 }
 
 const mins = (ms: number) => Math.max(0, Math.round(ms / MIN));
-const budgetText = (leftMs: number, reserveMs = RECORD_RESERVE_MS) =>
-  `${mins(leftMs)} min left before the work limit, ${mins(reserveMs)} min kept for the scenario's remaining work`;
+const LIMIT_NAME: Record<CutBy, string> = {
+  budget: 'the harness budget',
+  scenario: "the scenario's own time limit",
+};
+const budgetText = (by: CutBy, leftMs: number, reserveMs = RECORD_RESERVE_MS) =>
+  `${mins(leftMs)} min left before ${by === 'budget' ? 'the work limit' : `the scenario's own time limit of ${mins(RESOLUTION_LIMIT_MS)} min`}, ` +
+  `${mins(reserveMs)} min kept for the scenario's remaining work`;
+const lackOf = (by: CutBy) => (by === 'budget' ? 'harness budget' : "time within the scenario's own time limit");
 
 /** A fixture not started because the time left before the work limit is no more than the reserve. */
-export function notReached(name: string, n: number | undefined, leftMs: number | undefined): string {
+export function notReached(name: string, n: number | undefined, leftMs: number | undefined, by: CutBy = 'budget'): string {
   const which = n === undefined ? `the ${name} fixture` : `the ${name} fixture #${n}`;
-  return `${which} was not reached for lack of harness budget: ${budgetText(leftMs ?? 0)}${n === undefined ? ', so it was not filed' : ''}`;
+  return `${which} was not reached for lack of ${lackOf(by)}: ${budgetText(by, leftMs ?? 0)}${n === undefined ? ', so it was not filed' : ''}`;
 }
 
 /** The cause of a wait not started because no time was left for it. */
-export const waitNotStarted = (leftMs: number | undefined) =>
-  `the wait was not started for lack of harness budget: ${budgetText(leftMs ?? 0)}`;
+export const waitNotStarted = (leftMs: number | undefined, by: CutBy = 'budget') =>
+  `the wait was not started for lack of ${lackOf(by)}: ${budgetText(by, leftMs ?? 0)}`;
 
 /**
  * The R9.52 failure of a fixture that reached no finished resolution record, naming what was
@@ -347,7 +376,7 @@ export function recordWaitFailure(r: {
   const limit =
     r.limit.by === 'stage'
       ? `the stage deadline of ${mins(r.limit.deadlineMs)} min`
-      : `the harness budget: ${budgetText(r.limit.leftMs, r.limit.reserveMs)}`;
+      : `${LIMIT_NAME[r.limit.by]}: ${budgetText(r.limit.by, r.limit.leftMs, r.limit.reserveMs)}`;
   return [
     `the ${r.fixture.name} fixture #${r.fixture.n} reached no finished resolution record: ${r.cause}`,
     pending,
@@ -802,6 +831,8 @@ export function invalidConfigBody(repo: string): string {
 }
 
 async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
+  // Which limit ctx.workEndsAt is, read as the run begins: the harness budget or the scenario's own time limit.
+  const by: CutBy = ctx.workEndsAt === undefined ? 'budget' : cutBy(ctx.workEndsAt, Date.now(), RESOLUTION_LIMIT_MS);
   const c = new Checks();
   const k = kitFor(ctx);
   const exec = k.exec;
@@ -824,9 +855,9 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
       /** The wait's bounded deadline; throws without starting it when no time is left. */
       bound(ms: number): number {
         throwIfAborted(ctx.signal);
-        const b = waitBudget(ms, ctx.workEndsAt, Date.now());
+        const b = waitBudget(ms, ctx.workEndsAt, Date.now(), by);
         limit = waitLimit(b, ms);
-        if (b.ms <= 0) throw new Error(waitNotStarted(b.leftMs));
+        if (b.ms <= 0) throw new Error(waitNotStarted(b.leftMs, by));
         return b.ms;
       },
     };
@@ -839,9 +870,9 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
   const decisionRecord = async (f: Fixture, w: StateWatcher): Promise<void> => {
     try {
       throwIfAborted(ctx.signal);
-      const start = waitBudget(DEADLINE.stage, ctx.workEndsAt, Date.now());
+      const start = waitBudget(DEADLINE.stage, ctx.workEndsAt, Date.now(), by);
       if (start.ms <= 0) {
-        c.fail('R9.52', notReached(f.name, f.n, start.leftMs));
+        c.fail('R9.52', notReached(f.name, f.n, start.leftMs, by));
         return;
       }
       // awaitDecisionStop keeps its own stage deadline; only the record wait is bounded here.
@@ -899,8 +930,8 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
     // 需要你處理: Core refuses the Job for an invalid .nibfin.json (R7.2). Not started, so neither
     // the file is put nor the Issue filed, when the budget leaves no time to wait for its record.
     throwIfAborted(ctx.signal);
-    const startC = waitBudget(15 * MIN, ctx.workEndsAt, Date.now());
-    if (startC.ms <= 0) c.fail('R9.52', notReached('invalid-config', undefined, startC.leftMs));
+    const startC = waitBudget(15 * MIN, ctx.workEndsAt, Date.now(), by);
+    if (startC.ms <= 0) c.fail('R9.52', notReached('invalid-config', undefined, startC.leftMs, by));
     else {
       await putFile(k.gh, exec, '.nibfin.json', '{"tools": 1}\n', `nibfin-e2e ${SCENARIO}: add an invalid .nibfin.json`);
       filePut = true;
@@ -1064,7 +1095,7 @@ export const dashboardResolution = defineScenario({
   requires: ['nibfin'],
   // Its normal run spans two decision Shapes and their resolution records, the
   // invalid-config fixture and the Dashboard checks: longer than the harness default.
-  limitMs: 90 * MIN,
+  limitMs: RESOLUTION_LIMIT_MS,
   gate: (ctx) => resolutionGate(ctx.github, 'dashboard'),
   run,
 });

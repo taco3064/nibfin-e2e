@@ -26,9 +26,11 @@ import {
 import type { LabelEvent } from '../../scenarios/dashboard/checks.ts';
 import {
   awaitRecord,
+  cutBy,
   failUnlessAborted,
   notReached,
   RECORD_RESERVE_MS,
+  RESOLUTION_LIMIT_MS,
   recordWaitFailure,
   waitBudget,
   waitLimit,
@@ -429,6 +431,31 @@ test('a fixture or wait skipped for lack of budget names the minutes left and th
   match(notReached('product-decision', 668, left), /product-decision fixture #668 was not reached for lack of harness budget: 12 min left before the work limit, 20 min kept/);
   match(notReached('invalid-config', undefined, left), /the invalid-config fixture was not reached .*, so it was not filed$/);
   match(waitNotStarted(left), /the wait was not started for lack of harness budget: 12 min left/);
+  match(
+    notReached('own-words decision', 669, left, 'scenario'),
+    /#669 was not reached for lack of time within the scenario's own time limit: 12 min left before the scenario's own time limit of 90 min, 20 min kept/,
+  );
+});
+
+test('the work limit is named as the scenario own time limit or the harness budget', () => {
+  equal(RESOLUTION_LIMIT_MS, 90 * MIN);
+  // The scenario's own limit, counted from the harness's start a few seconds before the run began.
+  equal(cutBy(T0 - 5_000 + RESOLUTION_LIMIT_MS, T0, RESOLUTION_LIMIT_MS), 'scenario');
+  // A work limit well before that is the harness budget's.
+  equal(cutBy(T0 + 40 * MIN, T0, RESOLUTION_LIMIT_MS), 'budget');
+  const b = waitBudget(STAGE, T0 + 50 * MIN, T0, 'scenario');
+  deepEqual(b, { ms: 30 * MIN, limit: 'scenario', leftMs: 50 * MIN });
+  deepEqual(waitLimit(b, STAGE), { by: 'scenario', leftMs: 50 * MIN, reserveMs: RECORD_RESERVE_MS });
+  const m = recordWaitFailure({
+    fixture: { name: 'product-decision', n: 668 },
+    cause: 'no record',
+    now: T0,
+    issue: 'open',
+    record: undefined,
+    states: 'none',
+    limit: waitLimit(b, STAGE),
+  });
+  match(m, /limit: the scenario's own time limit: 50 min left before the scenario's own time limit of 90 min, 20 min kept/);
 });
 
 test('recordWaitFailure names the fixture, pending age, labels and runs, the record, the states and the limit', () => {
