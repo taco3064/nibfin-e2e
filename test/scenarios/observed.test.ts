@@ -317,6 +317,8 @@ test('only a Nibfin comment saying an approving review is missing counts', () =>
 test('observed-job runs on the scripted provider; with real AI it switches every slot to Claude for its Jobs and back after', async () => {
   const scripted = await simulate();
   match(scripted.providerAtOpen, /^NIBFIN_PROVIDER=scripted$/m);
+  // The facts name the provider the Jobs ran on, for the scenarios that read it.
+  equal((scripted.out.facts as unknown as ObservedFacts).provider, 'scripted');
   equal(
     scripted.h.calls.some((c) => c.argv[0] === 'systemctl'),
     false,
@@ -325,6 +327,7 @@ test('observed-job runs on the scripted provider; with real AI it switches every
   const real = await simulate(PROBE, { realAi: true });
   equal(real.out.status, 'passed', real.out.reason);
   match(real.providerAtOpen, /^NIBFIN_PROVIDER=claude$/m);
+  equal((real.out.facts as unknown as ObservedFacts).provider, 'claude');
   for (const slot of ['claude-1', 'claude-2'])
     match(readFileSync(join(real.h.dataHome, 'nibfin', 'runners', slot, '.env'), 'utf8'), /^NIBFIN_PROVIDER=scripted$/m);
   equal(real.h.calls.filter((c) => c.argv[0] === 'systemctl' && c.argv[2] === 'restart').length, 4);

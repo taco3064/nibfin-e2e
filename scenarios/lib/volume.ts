@@ -1,6 +1,7 @@
-import { CLAUDE_VOLUME, HELPER_IMAGE } from '../../src/host/config.ts';
+import { CLAUDE_VOLUME, HELPER_IMAGE, SCRIPTED_VOLUME } from '../../src/host/config.ts';
 import type { Exec } from '../../src/host/exec.ts';
 import { readClaudeSettings, updateClaudeSettings } from '../../src/host/login.ts';
+import type { SandboxProvider } from './runner-env.ts';
 
 /** What scenarios learn from the login volume's settings.json: derived values only, never a token. */
 export interface LoginFacts {
@@ -147,4 +148,10 @@ export async function inspectVolume(exec: Exec, name: string): Promise<VolumeInf
   return { name: String(v.Name ?? ''), driver: String(v.Driver ?? ''), mountpoint: String(v.Mountpoint ?? '') };
 }
 
-export { CLAUDE_VOLUME };
+export { CLAUDE_VOLUME, SCRIPTED_VOLUME };
+
+/** Each provider's home volume, which a Job on that provider mounts (Proposal R6.12). */
+const HOME_VOLUMES: Record<SandboxProvider, string> = { scripted: SCRIPTED_VOLUME, claude: CLAUDE_VOLUME };
+
+/** The home volume a Job on `provider` mounts at its CLI home (Proposal R6.12, R8.26). */
+export const homeVolume = (provider: SandboxProvider): string => HOME_VOLUMES[provider];

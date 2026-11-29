@@ -31,6 +31,12 @@ export const CLAUDE_VOLUME = 'nibfin-home-claude';
 /** The CLI's login volume for Codex (Proposal R6.12, R6.21). */
 export const CODEX_VOLUME = 'nibfin-home-codex';
 
+/**
+ * The home volume of the test-only `scripted` provider: Core mounts `nibfin-home-<provider>` at
+ * the Job's CLI home, so a `scripted` Job mounts this one (Proposal R6.12, R8.26).
+ */
+export const SCRIPTED_VOLUME = 'nibfin-home-scripted';
+
 /** The OS user that holds the collaborator's Runners, apart from the Owner's (Issue #300). */
 export const PEER_USER = 'e2epeer';
 
