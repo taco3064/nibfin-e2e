@@ -12,6 +12,7 @@ import {
   briefRecord,
   classIn,
   isFinishedRecord,
+  optionLines,
   pendingAddedAt,
   resolutionGate,
   resolutionRecord,
@@ -1435,7 +1436,7 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
       c.check(
         'R9.53',
         f.record.options.length === DECISION_OPTIONS.length && f.record.recommended === f.record.options[0]?.n,
-        `the record ${f.record.url} of #${f.n} shows ${f.record.options.length} options with option ${f.record.recommended ?? 'none'} recommended; its nibfin-script gives ${DECISION_OPTIONS.length} with the first recommended`,
+        `the record ${f.record.url} of #${f.n} shows ${f.record.options.length} options with option ${f.record.recommended ?? 'none'} recommended; its nibfin-script gives ${DECISION_OPTIONS.length} with the first recommended; read as options: ${optionLines(f.record)}`,
       );
       throwIfAborted(ctx.signal);
       try {

@@ -6,11 +6,13 @@ import {
   classIn,
   isFinishedRecord,
   labelAddedAt,
+  optionLines,
   RESOLUTION_ISSUES,
   resolutionGate,
   resolutionRecord,
   resolutionRecords,
 } from '../../scenarios/lib/resolution.ts';
+import { DECISION_OPTIONS } from '../../scenarios/dashboard/decision.ts';
 import { routes } from './fake.ts';
 
 const PENDING_AT = Date.parse('2026-11-27T10:00:00Z');
@@ -317,4 +319,96 @@ test('a record of another class that mentions an Issue correction keeps its own 
   equal(classIn('This is a product decision. No Issue correction is needed.'), 'product-decision');
   equal(classIn('外部暫時性問題：GitHub 回 502，不需要 Issue correction。'), 'external-temporary');
   equal(classIn('The test was corrected; nothing else changed.'), undefined);
+});
+
+/** A product-decision record in the form Core's repair record writes for the fixture's options. */
+const CORE_OPTIONS = [
+  '<!-- nibfin:repair -->',
+  '- Category: E, Product decision',
+  '- Reason: How exact halves round is an open product decision the Owner has not made.',
+  "- Evidence: the Shape stage's blocked result.",
+  '- Done: nothing; the Issue keeps pending.',
+  '- Advice: choose one of the options below.',
+  '',
+  '### Options',
+  '',
+  ...DECISION_OPTIONS.flatMap((o, i) => [
+    `${i + 1}. **${o.title}**${o.recommended ? ' (recommended)' : ''}`,
+    `   ${o.consequence}`,
+    `   Issue change: ${o.issueChange}`,
+  ]),
+].join('\n');
+
+test("Core's options record for the fixture reads as its 2 options, option 1 recommended; consequence lines are not options", () => {
+  const r = resolutionRecord([comment(CORE_OPTIONS, '2026-11-27T10:02:00Z')], PENDING_AT);
+  equal(r?.class, 'product-decision');
+  deepEqual(
+    r?.options.map((o) => [o.n, o.recommended]),
+    [
+      [1, true],
+      [2, false],
+    ],
+  );
+  equal(r?.recommended, 1);
+  equal(r?.options[0]?.line, '1. **Round exact halves away from zero** (recommended)');
+  // Unindented, a "2.5 becomes …" consequence is still not option 2.
+  const flat = resolutionRecord([comment(CORE_OPTIONS.replace(/\n {3}/g, '\n'), '2026-11-27T10:02:00Z')], PENDING_AT);
+  deepEqual(
+    flat?.options.map((o) => o.n),
+    [1, 2],
+  );
+  equal(flat?.recommended, 1);
+});
+
+test('numbered sub-lines, Option N references, repeated numbers and a later numbered list are not options', () => {
+  const body = [
+    '<!-- nibfin:repair -->',
+    '**Category:** Product decision',
+    '**Reason:** two rules are possible.',
+    '',
+    '**Options**',
+    '1. Keep the old rule (recommended)',
+    '   1. sums keep their bias',
+    '   2.5 stays 3',
+    '   Option 2: is the other one',
+    '\t3. a tab-indented step',
+    '2. Use the new rule',
+    '  - Option 3 would be a third rule',
+    '1. Keep the old rule, said again',
+    'Option 2 is cheaper to ship.',
+    '',
+    'How to decide:',
+    '',
+    'Think it over before you reply.',
+    '',
+    '3. Reply on the Issue',
+    '4. Wait for Shape',
+  ].join('\n');
+  const r = resolutionRecord([comment(body, '2026-11-27T10:02:00Z')], PENDING_AT);
+  deepEqual(
+    r?.options.map((o) => [o.n, o.text, o.recommended]),
+    [
+      [1, 'Keep the old rule (recommended)', true],
+      [2, 'Use the new rule', false],
+    ],
+  );
+  equal(r?.recommended, 1);
+});
+
+test('optionLines quotes the lines read as options, capped and with secrets hidden', () => {
+  const r = resolutionRecord([comment(CORE_OPTIONS, '2026-11-27T10:02:00Z')], PENDING_AT);
+  equal(
+    r && optionLines(r),
+    '"1. **Round exact halves away from zero** (recommended)", "2. **Round exact halves to the nearest even integer**"',
+  );
+  const token = 'ghp_' + 'a'.repeat(36);
+  const long = resolutionRecord(
+    [comment(`<!-- nibfin:repair -->\n### Options\n1. use ${token} ${'x'.repeat(200)}`, '2026-11-27T10:02:00Z')],
+    PENDING_AT,
+  );
+  const q = long ? optionLines(long) : '';
+  equal(q.includes(token), false);
+  match(q, /^"1\. use <token> x+…"$/);
+  equal(q.length, 83);
+  equal(optionLines({ options: [] }), 'none');
 });

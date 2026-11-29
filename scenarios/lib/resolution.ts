@@ -145,6 +145,8 @@ export interface ResolutionOption {
   n: number;
   text: string;
   recommended: boolean;
+  /** The record's line this option was read from, trimmed. */
+  line: string;
 }
 
 export interface ResolutionRecord {
@@ -202,6 +204,11 @@ const NEXT_HEADING = /後續建議|下一步|建議步驟|後續步驟|next[\s-]
 const OPTIONS_HEADING = /選項|\boptions?\b|\bchoices?\b/i;
 const NUMBERED = /^(\d+)\s*[.)、:：]\s*(.+)$/;
 const OPTION_LINE = /^(?:選項|option)\s*(\d+)\s*[.)、:：-]?\s*(.*)$/i;
+/**
+ * A numbered option entry: like NUMBERED, but `.` and `)` mark a number only when whitespace
+ * follows, so a line such as "2.5 becomes 3" is not entry 2.
+ */
+const OPTION_NUMBERED = /^(\d+)\s*(?:[.)](?=\s)|[、:：])\s*(.+)$/;
 const RECOMMENDED = /建議|推薦|recommend/i;
 
 /** A line without list, quote, heading and emphasis marks. */
@@ -229,7 +236,27 @@ function headingOf(line: string): string | undefined {
   return undefined;
 }
 
-/** Parses the parts of one record (R4.49); each part may be missing. */
+/**
+ * Whether a raw line starts at the top level: indented by less than 2 columns (a tab counts
+ * as 4), the least markdown needs for a nested item. Lines under an option (its consequence,
+ * how the Issue changes, nested lists) are indented, so they are never option entries.
+ */
+function topLevel(line: string): boolean {
+  let cols = 0;
+  for (const ch of line) {
+    if (ch === ' ') cols += 1;
+    else if (ch === '\t') cols += 4;
+    else break;
+  }
+  return cols < 2;
+}
+
+/**
+ * Parses the parts of one record (R4.49); each part may be missing. An option (R4.45) is a
+ * top-level `option N` / `選項 N` line anywhere, or a top-level numbered line in the options
+ * list, counted once per number. The options list ends at the next heading, or at a top-level
+ * line after a blank line that is neither an option nor a `label: value` field.
+ */
 export function parseRecord(c: Comment): ResolutionRecord {
   const body = c.body ?? '';
   const lines = body.replace(/<!--[\s\S]*?-->/g, '').split(/\r?\n/);
@@ -239,8 +266,14 @@ export function parseRecord(c: Comment): ResolutionRecord {
   const options: ResolutionOption[] = [];
   let section: 'options' | 'next' | 'other' = 'other';
   let wanted: 'class' | 'cause' | undefined;
+  let afterBlank = false;
   for (const line of lines) {
-    if (!line.trim()) continue;
+    if (!line.trim()) {
+      afterBlank = true;
+      continue;
+    }
+    const blankBefore = afterBlank;
+    afterBlank = false;
     const heading = headingOf(line);
     if (heading !== undefined) {
       wanted = CLASS_LABEL.test(heading) ? 'class' : CAUSE_LABEL.test(heading) ? 'cause' : undefined;
@@ -261,11 +294,14 @@ export function parseRecord(c: Comment): ResolutionRecord {
       nextSteps = true;
       continue;
     }
-    const opt = OPTION_LINE.exec(text) ?? (section === 'options' ? NUMBERED.exec(text) : null);
+    const top = topLevel(line);
+    const opt = top ? (OPTION_LINE.exec(text) ?? (section === 'options' ? OPTION_NUMBERED.exec(text) : null)) : null;
     if (opt) {
+      const n = Number(opt[1]);
+      if (options.some((o) => o.n === n)) continue;
       const rest = (opt[2] ?? '').trim();
-      options.push({ n: Number(opt[1]), text: rest, recommended: RECOMMENDED.test(rest) });
-    }
+      options.push({ n, text: rest, recommended: RECOMMENDED.test(rest), line: line.trim() });
+    } else if (top && blankBefore && section === 'options' && options.length && !f) section = 'other';
   }
   const cls = classIn(classLabel ?? body);
   const recommended = options.find((o) => o.recommended)?.n;
@@ -282,6 +318,16 @@ export function parseRecord(c: Comment): ResolutionRecord {
     ...(recommended !== undefined ? { recommended } : {}),
     nextSteps,
   };
+}
+
+/**
+ * The lines a record's options were read from, for a failure message: each quoted, one line,
+ * capped and with secrets hidden; `none` when the record gave no option.
+ */
+export function optionLines(r: Pick<ResolutionRecord, 'options'>, max = 400): string {
+  if (!r.options.length) return 'none';
+  const t = r.options.map((o) => `"${briefRecord(o.line, 80)}"`).join(', ');
+  return t.length > max ? t.slice(0, max) + '…' : t;
 }
 
 /** A record shortened for a failure message: no HTML comments, one line, capped, secrets hidden. */
