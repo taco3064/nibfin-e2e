@@ -112,8 +112,11 @@ every full run reports the release check as failed for that reason. The change:
 3. The `run` job does not change: the plan carries the mode (`realAi`) to `npm run e2e -- --plan`.
 
 `--plan <path>` runs the selection of a gate plan (below) instead of
-`--all`/`--rule`/`--section`. A scenario whose selected rules are all waiting is
-reported `waiting` and not run. A step or scenario held back by a required step
+`--all`/`--rule`/`--section`. When the plan's selection also lists scenarios per leg
+platform (`selection.scenarios: { windows, linux }`, written only after interrupted retests),
+the run executes only the listed scenarios on its platform; coverage and the rules without a
+scenario on the platform still come from the whole rule selection. A scenario whose selected
+rules are all waiting is reported `waiting` and not run. A step or scenario held back by a required step
 names it in `blockedBy`, and `meta.runner` records `RUNNER_NAME`. A scenario that
 stops with a precondition not reached because another scenario's product in the
 same run is missing names that scenario in `causedBy` (for example
@@ -211,10 +214,20 @@ writes no file.
   crashed, a job that never reached it). It exits `1` only for the leg's own
   failures or a failed filing.
 - `select --delivered <owner/repo>#<n> --since-last-retest` plans every Issue delivered
-  since the newest completed retest run of `e2e.yml` that was not cancelled. A retest
-  interrupted by a new delivery ends `cancelled`, so the next round starts from the
-  interrupted round's own baseline: the interrupted round's deliveries plus the new one
-  (Proposal R8.28).
+  since the newest completed retest run of `e2e.yml` that was not cancelled. When retest
+  runs after it were interrupted by a new delivery (cancelled, or not yet completed), it
+  reads each one's `plan` and `result-<os>` artifacts, oldest first (Proposal R8.28):
+  - the new round runs what they left unfinished (`interrupted.notRun`, `waiting`
+    scenarios, and a leg's whole selection when that leg left no result and every leg job
+    has completed), with only the rules that run had selected, plus the impact of the
+    Issues delivered since the newest interrupted run that made a plan was queued;
+  - a scenario they finished, passed or failed, is not run again unless a later delivery
+    affects it; `resumed.leftOut` and a `not rerun` row name the run that finished it,
+    and that run filed its failures;
+  - the plan's `selection.scenarios` lists, per leg platform, exactly what runs;
+  - a run with no artifacts ran nothing and is skipped. An artifact that cannot be read,
+    is invalid or expired, or a leg still running, gives the plan without interrupted
+    runs plus an `interrupted retest` `fallback` row naming the run and the cause.
 - `proposal-updated`: reads the `repository_dispatch` event (`client_payload`:
   `page_id`, `block_ids`, ISO-8601 `timestamp`) and creates or comments on the
   open request titled `Proposal updated`, whose body keeps the earliest and latest
