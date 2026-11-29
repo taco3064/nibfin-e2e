@@ -72,6 +72,8 @@ import {
 } from './support.ts';
 
 const MIN = 60_000;
+/** How long the 「排除」 dialog may take to draw its links after it opens; the page's default action timeout. */
+const DRAW_MS = 15_000;
 const SCENARIO = 'dashboard-resolution';
 /** The 「排除」 control on an Issue element. */
 export const REPAIR = /排除|^\s*(repair|resolve)\b/i;
@@ -159,7 +161,7 @@ const STATE_NAME: Record<ResolutionState, string> = { auto: '自動排除中', c
 const iso = (t: number | undefined) => (t === undefined ? 'unknown' : new Date(t).toISOString());
 const quote = (t: string, max = 300) => `"${t.replace(/\s+/g, ' ').trim().slice(0, max)}"`;
 
-interface Fixture {
+export interface Fixture {
   /** What the fixture is for, in messages. */
   name: string;
   n: number;
@@ -209,8 +211,8 @@ class ViewRefresh {
     // A failed click is not a refresh; the next attempt comes after the interval, as after a click.
     if (!(await control.click().then(() => true, () => false))) return;
     this.count++;
+    // No pause after the click: every caller re-reads the view in its own loop until its deadline.
     this.lastAt = Date.now();
-    await sleep(3000);
   }
 
   /** The view, its update marker and how it was refreshed, for messages. */
@@ -793,13 +795,15 @@ async function checkShown(
 
 /**
  * Opens the fixture's 「排除」 dialog and checks its header (R9.53) and that the control is
- * enabled where pause/resume are (R9.56). Returns the dialog and its text.
+ * enabled where pause/resume are (R9.56). Waits up to `drawMs` for the dialog to draw its run-log
+ * and record-comment links, then judges what it shows. Returns the dialog and its text.
  */
-async function openRepair(
+export async function openRepair(
   page: Page,
   c: Checks,
   f: Fixture,
   r: ResolutionRecord,
+  drawMs = DRAW_MS,
 ): Promise<{ d: Locator; text: string }> {
   const el = issueElement(page, f.title);
   const control = await mustButton(el, REPAIR, 'R9.53', `the ${f.name} fixture #${f.n}`);
@@ -814,7 +818,17 @@ async function openRepair(
   if (disabled) throw new Error(`R9.53: the 「排除」 control of #${f.n} is disabled, so its dialog cannot be opened`);
   await control.click();
   const d = await dialog(page);
-  await sleep(1000);
+  // The links belong to the dialog just opened, so nothing drawn before the click ends the wait.
+  const runLog = d.locator('a[href*="/actions/runs/"]');
+  const record = d.locator(`a[href*="issuecomment-${r.id}"]`);
+  await Promise.all(
+    [runLog, record].map((l) =>
+      l
+        .first()
+        .waitFor({ state: 'attached', timeout: drawMs })
+        .catch(() => {}),
+    ),
+  );
   const text = await d.innerText();
   const brief = briefRecord(r.body);
   if (!r.class) c.fail('R9.53', `the record ${r.url} of #${f.n} names no class of R4.41 to show: ${brief}`);
@@ -833,12 +847,12 @@ async function openRepair(
     );
   c.check(
     'R9.53',
-    (await d.locator('a[href*="/actions/runs/"]').count()) > 0,
+    (await runLog.count()) > 0,
     `the 「排除」 dialog of #${f.n} has no link to a run log`,
   );
   c.check(
     'R9.53',
-    (await d.locator(`a[href*="issuecomment-${r.id}"]`).count()) > 0,
+    (await record.count()) > 0,
     `the 「排除」 dialog of #${f.n} has no link to the record comment ${r.url}`,
   );
   return { d, text };
