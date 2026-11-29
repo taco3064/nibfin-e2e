@@ -2,8 +2,8 @@
 import type { Locator, Page } from 'playwright-core';
 import type { RunContext } from '../../src/types.ts';
 import { nibfinFacts } from '../lib/github.ts';
-import { requireProvider, setRunnerProvider } from '../lib/runner-env.ts';
-import { runnerHostOf, slotsOf } from '../lib/runners.ts';
+import { requireProvider, restoreOwnerSlots, setRunnerProvider } from '../lib/runner-env.ts';
+import { gapText, runnerHostOf, slotsOf } from '../lib/runners.ts';
 import {
   check,
   CONFIRM,
@@ -351,10 +351,11 @@ type Registrations = () => Promise<{ name: string; status: string }[]>;
 
 /**
  * R9.21, R9.22: removes every local Runner through the Dashboard and adds as many back. Whether
- * the cycle passed or failed, the run's end state is restored for the later scenarios: the
- * provisioned number of online Runners (through the CLI when some are missing), all on the
- * scripted provider (Proposal R8.27), because new slots get the provider of the command that
- * created them. A failed restore fails the scenario as run state, naming the slot and its value.
+ * the cycle passed or failed, the run's end state is restored for the later scenarios: exactly
+ * the slots claude-1 … claude-<count> registered and online (re-added through the CLI when one
+ * is missing or offline, see `restoreOwnerSlots`), all on the scripted provider (Proposal
+ * R8.27), because new slots get the provider of the command that created them. A failed
+ * restore fails the scenario as run state, naming the slots and the cause.
  */
 export async function runnerCycle(
   ctx: RunContext,
@@ -367,19 +368,16 @@ export async function runnerCycle(
   // As many Runners as the nibfin step added; the cycle removes them and adds the same number back.
   const count = nibfinFacts(ctx).runnerCount;
   let failure: { error: unknown } | undefined;
+  let restored: Awaited<ReturnType<typeof restoreOwnerSlots>>;
   try {
     await cycle(ctx, secrets, regs, notes, count);
   } catch (error) {
     failure = { error };
   }
   try {
-    const online = (await regs()).filter((r) => r.status === 'online').length;
-    if (online < count) {
-      ctx.log(`restoring claude Runners through the CLI (${online} of ${count} online)`);
-      await ctx.ghNibfin(['runner', 'add', 'claude', '--count', String(count - online), '--yes']);
-    }
     const host = runnerHostOf(ctx);
-    await setRunnerProvider(host, 'scripted', slotsOf(count), count);
+    restored = await restoreOwnerSlots(host, ctx.ghNibfin, count);
+    if (!restored) await setRunnerProvider(host, 'scripted', slotsOf(count), count);
     await requireProvider(host, 'scripted', count);
   } catch (error) {
     const cause = error instanceof Error ? error.message : String(error);
@@ -390,7 +388,11 @@ export async function runnerCycle(
     throw new Error(restore + also, { cause: error });
   }
   if (failure) throw failure.error;
-  notes.push(`the ${count} Runners are back on the scripted provider`);
+  notes.push(
+    restored
+      ? `the Owner's Runner slots were re-added through the CLI after the runner cycle (${gapText(restored)}); the ${count} Runners are back on the scripted provider`
+      : `the ${count} Runners are back on the scripted provider`,
+  );
 }
 
 async function runnerCycleSteps(

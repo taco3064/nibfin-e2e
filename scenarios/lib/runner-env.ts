@@ -1,10 +1,11 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import type { Env } from '../../src/host/exec.ts';
+import type { Env, ExecResult } from '../../src/host/exec.ts';
+import type { RunContext } from '../../src/types.ts';
 import { runnerCount } from './github.ts';
-import { localRunners, restartSlots, waitForIdleRunners } from './runners.ts';
-import type { RunnerHost } from './runners.ts';
+import { gapText, localRunners, restartSlots, slotGaps, slotsOf, waitForIdleRunners } from './runners.ts';
+import type { RunnerHost, SlotGaps, SlotRegistration } from './runners.ts';
 import { readMachine, shQuote, vmExec } from './vm.ts';
 
 /** A Runner slot's directory (gh-nibfin docs: `${XDG_DATA_HOME:-~/.local/share}/nibfin/runners/<provider>-<n>`). */
@@ -144,4 +145,53 @@ export async function requireProvider(
     throw new Error(
       `run state: ${wrong.map((slot) => `Runner ${slot}'s .env has ${PROVIDER_KEY}=${read.get(slot) ?? 'none'}, expected ${provider}`).join('; ')} (Proposal R8.27)`,
     );
+}
+
+/**
+ * Restores the Owner's Runner slots claude-1 … claude-<count> on the execution sandbox when
+ * any is missing or offline, or another registration is listed. `runner add` numbers new
+ * slots after the highest local one, so a single lost slot cannot be added back by name:
+ * the Owner's own `runner remove claude` clears every local claude slot (and the
+ * registrations named like them; `no_runners` counts as removed), `runner add claude
+ * --count <count>` recreates claude-1 … claude-<count>, and the slots are put on the scripted
+ * provider (Proposal R8.27). The harness itself deletes no registration through the API
+ * (Proposal R5.63). Returns the gaps it found before the restore, or undefined when there
+ * were none and nothing ran. A failed step throws as run state naming each missing or
+ * offline slot, what was listed and the step's own cause.
+ */
+export async function restoreOwnerSlots(
+  host: RunnerHost,
+  ghNibfin: RunContext['ghNibfin'],
+  count: number,
+): Promise<SlotGaps | undefined> {
+  const execution = host.sandbox.execution;
+  const gaps = slotGaps(
+    await host.github.list<SlotRegistration>(`/repos/${execution}/actions/runners`, 'runners'),
+    count,
+  );
+  if (!gaps) return undefined;
+  const slots = slotsOf(count);
+  const range = `claude-1…claude-${count}`;
+  host.log(`${execution}: restoring the Owner's Runner slots ${range} through the CLI (${gapText(gaps)})`);
+  try {
+    const out = (r: ExecResult) => (r.stderr || r.stdout).trim().slice(-1000);
+    const removed = await ghNibfin(['runner', 'remove', 'claude', '--yes']);
+    if (removed.code !== 0 && !/no_runners/.test(removed.stdout + removed.stderr))
+      throw new Error(`gh nibfin runner remove claude --yes exited ${removed.code}: ${out(removed)}`);
+    const added = await ghNibfin(['runner', 'add', 'claude', '--count', String(count), '--yes']);
+    if (added.code !== 0)
+      throw new Error(`gh nibfin runner add claude --count ${count} --yes exited ${added.code}: ${out(added)}`);
+    await setRunnerProvider(host, 'scripted', slots, count);
+    await requireProvider(host, 'scripted', count);
+    const off = (await localRunners(host.github, execution, count)).filter((r) => r.status !== 'online');
+    if (off.length)
+      throw new Error(`not online after the restore: ${off.map((r) => `${r.slot} (registration ${r.name}) is ${r.status}`).join('; ')}`);
+  } catch (error) {
+    const cause = (error instanceof Error ? error.message : String(error)).replace(/^run state: /, '');
+    throw new Error(`run state: restoring the Owner's Runner slots ${range} (${gapText(gaps)}): ${cause}`, {
+      cause: error,
+    });
+  }
+  host.log(`${execution}: the Owner's Runner slots ${range} are registered, online and on the scripted provider`);
+  return gaps;
 }

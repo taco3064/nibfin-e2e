@@ -34,11 +34,8 @@ export function slotsOf(count: number): string[] {
  * added; any other set fails, naming the count and listing what was seen.
  */
 export async function localRunners(gh: GitHub, execution: string, count: number): Promise<LocalRunner[]> {
-  const all = await gh.list<{ name: string; status: string; busy?: boolean }>(
-    `/repos/${execution}/actions/runners`,
-    'runners',
-  );
-  const seen = () => all.map((r) => `${r.name} (${r.status}${r.busy ? ', busy' : ''})`).join(', ') || 'none';
+  const all = await gh.list<SlotRegistration>(`/repos/${execution}/actions/runners`, 'runners');
+  const seen = () => listed(all);
   const out: LocalRunner[] = all.map((r) => ({
     slot: runnerSlot(r.name) ?? '',
     name: r.name,
@@ -56,6 +53,67 @@ export async function localRunners(gh: GitHub, execution: string, count: number)
 }
 
 const slotNumber = (slot: string) => Number(slot.slice('claude-'.length));
+
+/** A registration as GitHub lists it, with only the fields the slot checks read. */
+export interface SlotRegistration {
+  id?: number;
+  name: string;
+  status: string;
+  busy?: boolean;
+}
+
+/** Registrations as `localRunners` lists them in its messages: `name (status[, busy])`, or none. */
+const listed = (rs: SlotRegistration[]) =>
+  rs.map((r) => `${r.name} (${r.status}${r.busy ? ', busy' : ''})`).join(', ') || 'none';
+
+/** How the execution sandbox's registrations differ from the slots claude-1 … claude-<count>, all online. */
+export interface SlotGaps {
+  /** Slots with no registration at all. */
+  missing: string[];
+  /** Slots whose registrations are all not online, with the first one's name and status. */
+  offline: { slot: string; name: string; status: string }[];
+  /** Registrations outside claude-1 … claude-<count>, and every further one for a slot. */
+  extra: string[];
+  /** Every registration listed, in `localRunners`' format. */
+  seen: string;
+}
+
+/**
+ * Which of the slots claude-1 … claude-<count> are missing or offline among `registrations`,
+ * and which registrations do not belong to them. Undefined exactly when `localRunners` would
+ * accept the set and every slot is online.
+ */
+export function slotGaps(registrations: SlotRegistration[], count: number): SlotGaps | undefined {
+  const want = slotsOf(count);
+  const bySlot = new Map<string, SlotRegistration[]>();
+  const extra: string[] = [];
+  for (const r of registrations) {
+    const slot = runnerSlot(r.name);
+    if (slot === undefined || !want.includes(slot)) extra.push(r.name);
+    else bySlot.set(slot, [...(bySlot.get(slot) ?? []), r]);
+  }
+  const missing: string[] = [];
+  const offline: SlotGaps['offline'] = [];
+  for (const slot of want) {
+    const rs = bySlot.get(slot) ?? [];
+    const first = rs[0];
+    if (!first) {
+      missing.push(slot);
+      continue;
+    }
+    extra.push(...rs.slice(1).map((r) => r.name));
+    if (!rs.some((r) => r.status === 'online')) offline.push({ slot, name: first.name, status: first.status });
+  }
+  if (!missing.length && !offline.length && !extra.length) return undefined;
+  return { missing, offline, extra, seen: listed(registrations) };
+}
+
+/** A gap as text: `missing: …; offline: …[; extra: …]; listed: …`. */
+export function gapText(gaps: SlotGaps): string {
+  const offline = gaps.offline.map((o) => `${o.slot} (registration ${o.name} is ${o.status})`).join(', ') || 'none';
+  const extra = gaps.extra.length ? `; extra: ${gaps.extra.join(', ')}` : '';
+  return `missing: ${gaps.missing.join(', ') || 'none'}; offline: ${offline}${extra}; listed: ${gaps.seen}`;
+}
 
 /**
  * Stops or starts the systemd user services of the given Runner slots
