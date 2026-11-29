@@ -398,12 +398,9 @@ type Registrations = () => Promise<{ name: string; status: string }[]>;
 
 /**
  * R9.21, R9.22: removes every local Runner through the Dashboard and adds as many back. Whether
- * the cycle passed or failed, the run's end state is restored for the later scenarios: exactly
- * the slots claude-1 … claude-<count> registered and online (re-added through the CLI when one
- * is missing or offline, see `restoreOwnerSlots`), all on the scripted provider (Proposal
- * R8.27), because new slots get the provider of the command that created them. A failed
- * restore fails the scenario as run state, naming the slots and the cause. Whether the restore
- * succeeded is recorded for the later scenarios' Runner precondition (`withRunnerHistory`).
+ * the cycle passed or failed, the run's end state is restored for the later scenarios (see
+ * `leaveOwnerSlots`). A failed restore fails the scenario as run state, naming the slots and
+ * the cause, followed by the cycle's own failure if it had one.
  */
 export async function runnerCycle(
   ctx: RunContext,
@@ -416,31 +413,79 @@ export async function runnerCycle(
   // As many Runners as the nibfin step added; the cycle removes them and adds the same number back.
   const count = nibfinFacts(ctx).runnerCount;
   let failure: { error: unknown } | undefined;
-  let restored: Awaited<ReturnType<typeof restoreOwnerSlots>>;
   try {
     await cycle(ctx, secrets, regs, notes, count);
   } catch (error) {
     failure = { error };
   }
+  await leaveOwnerSlots(ctx, count, notes, 'runner cycle', failure);
+  if (failure) throw failure.error;
+}
+
+/**
+ * Runs the part of dashboard-operations before its runner cycle (`early`). When it fails, the
+ * Owner's Runner slots are still left restored for the later scenarios (see `leaveOwnerSlots`)
+ * and the scenario fails with that first failure, unchanged when the restore succeeded; a
+ * failed restore is appended to it as run state.
+ */
+export async function beforeRunnerCycle<T>(ctx: RunContext, count: number, early: () => Promise<T>): Promise<T> {
+  try {
+    return await early();
+  } catch (error) {
+    await leaveOwnerSlots(ctx, count, [], 'before the runner cycle', { error });
+    throw error;
+  }
+}
+
+const text = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/**
+ * Leaves the run's end state for the later scenarios: exactly the slots claude-1 … claude-<count>
+ * registered, online and labelled for the Owner (re-added through the CLI when one is not, see
+ * `restoreOwnerSlots`), all on the scripted provider (Proposal R8.27). After the runner cycle,
+ * whose new slots get the provider of the command that created them, the provider is set on
+ * every slot even when nothing was re-added; before it, no slot was created, so the provider is
+ * only checked. Whether the restore succeeded is recorded for the later scenarios' Runner
+ * precondition (`withRunnerHistory`). A failed restore throws: after the runner cycle as run
+ * state followed by the cycle's own failure, if any; before it, after the earlier failure,
+ * which stays the scenario's reason and the error's cause.
+ */
+async function leaveOwnerSlots(
+  ctx: RunContext,
+  count: number,
+  notes: string[],
+  after: 'runner cycle' | 'before the runner cycle',
+  failure?: { error: unknown },
+): Promise<void> {
+  const cycled = after === 'runner cycle';
+  const when = cycled ? "dashboard-operations' runner cycle" : 'dashboard-operations failed before its runner cycle';
+  let restored: Awaited<ReturnType<typeof restoreOwnerSlots>>;
+  let failed: { error: unknown } | undefined;
   try {
     const host = runnerHostOf(ctx);
     restored = await restoreOwnerSlots(host, ctx.ghNibfin, count);
     recordRunnerEvent(ctx.github, {
       kind: 'restored',
-      text: `the Owner's slots were restored after dashboard-operations' runner cycle${restored ? `: ${gapText(restored)}` : ' (nothing was missing)'}`,
+      text: `the Owner's slots were restored after ${when}${restored ? `: ${gapText(restored)}` : ' (nothing was missing)'}`,
     });
-    if (!restored) await setRunnerProvider(host, 'scripted', slotsOf(count), count);
+    if (!restored && cycled) await setRunnerProvider(host, 'scripted', slotsOf(count), count);
     await requireProvider(host, 'scripted', count);
   } catch (error) {
-    const cause = error instanceof Error ? error.message : String(error);
-    const restore = `run state: restoring the Runners on the scripted provider after the runner cycle: ${cause.replace(/^run state: /, '')}`;
-    const also = failure
-      ? `; the runner cycle had also failed: ${failure.error instanceof Error ? failure.error.message : String(failure.error)}`
-      : '';
-    recordRunnerEvent(ctx.github, { kind: 'restore-failed', text: restore });
-    throw new Error(restore + also, { cause: error });
+    failed = { error };
   }
-  if (failure) throw failure.error;
+  if (failed) {
+    const cause = text(failed.error).replace(/^run state: /, '');
+    const restore = `run state: restoring the Runners on the scripted provider after ${cycled ? 'the runner cycle' : when}: ${cause}`;
+    recordRunnerEvent(ctx.github, { kind: 'restore-failed', text: restore });
+    // Before the runner cycle the earlier failure stays the scenario's reason and the cause.
+    if (!cycled && failure)
+      throw new Error(`${text(failure.error)}; run state: restoring the Owner's Runners after this failure also failed: ${cause}`, {
+        cause: failure.error,
+      });
+    const also = failure ? `; the runner cycle had also failed: ${text(failure.error)}` : '';
+    throw new Error(restore + also, { cause: failed.error });
+  }
+  if (failure) return;
   notes.push(
     restored
       ? `the Owner's Runner slots were re-added through the CLI after the runner cycle (${gapText(restored)}); the ${count} Runners are back on the scripted provider`
@@ -626,18 +671,23 @@ export const dashboardOperations = defineScenario({
   requires: ['nibfin'],
   async run(ctx, secrets) {
     const notes: string[] = [];
-    const f = await ensureFixtures(ctx.github, ctx.sandbox);
-    const schema = await commandSchema(ctx, secrets);
-    const dash = await startDashboard(ctx, secrets);
-    try {
-      const { page } = await openPage(ctx);
-      await openDashboard(page, dash);
-      await commandDialogs(page, ctx, schema, notes);
-      await planningProgress(page, ctx, notes);
-      await failedPlan(page, ctx, notes);
-    } finally {
-      await dash.stop();
-    }
+    // A failure here, before the runner cycle, still leaves the Owner's Runners restored for the
+    // later Dashboard scenarios.
+    const f = await beforeRunnerCycle(ctx, nibfinFacts(ctx).runnerCount, async () => {
+      const fixtures = await ensureFixtures(ctx.github, ctx.sandbox);
+      const schema = await commandSchema(ctx, secrets);
+      const dash = await startDashboard(ctx, secrets);
+      try {
+        const { page } = await openPage(ctx);
+        await openDashboard(page, dash);
+        await commandDialogs(page, ctx, schema, notes);
+        await planningProgress(page, ctx, notes);
+        await failedPlan(page, ctx, notes);
+      } finally {
+        await dash.stop();
+      }
+      return fixtures;
+    });
     await runnerCycle(ctx, secrets, notes);
     await pauseResume(ctx, secrets, f, notes);
     return notes.join('; ');
