@@ -4,7 +4,10 @@ import type { PeerStat } from '../../src/host/peer.ts';
 import type { RunContext } from '../../src/types.ts';
 import { message as redacted } from '../lib/check.ts';
 import { mainDigest } from '../lib/image.ts';
-import { providerOf } from '../lib/runner-env.ts';
+import { runnerCount } from '../lib/github.ts';
+import { providerOf, restoreOwnerSlots } from '../lib/runner-env.ts';
+import { runnerHostOf, runnerSlot } from '../lib/runners.ts';
+import type { SlotGaps } from '../lib/runners.ts';
 import { createProber } from './hook.ts';
 import type { ProbeResult } from './hook.ts';
 import { IMAGE_REFERENCE, parseRegistrationComment, peerImages, pinnedDigest } from './parse.ts';
@@ -489,22 +492,89 @@ export function privatePhase(ctx: RunContext, fetchFn: typeof fetch = fetch): Pr
   })());
 }
 
+/** One collaborator `runner add` the run made, named for reasons. */
+export interface Made {
+  which: 'public' | 'private';
+  reg: Registered;
+}
+
+/**
+ * Why the Owner's Runner slot `slot` was missing or offline after the collaborator scenarios,
+ * from what the collaborator's `runner add` commands recorded: a new registration named like
+ * the Owner's (a collision, which `--replace` makes replace the Owner's), an Owner id that
+ * came to carry the collaborator's label (a take-over), or, when neither was recorded for
+ * that slot, that the cause is unknown, with the Owner registrations listed before the run's
+ * first collaborator `runner add`.
+ */
+export function ownerSlotCause(slot: string, made: Made[], owner: Registration[] | undefined): string {
+  const causes: string[] = [];
+  for (const { which, reg } of made) {
+    for (const c of reg.collided)
+      if (runnerSlot(c.owner.name) === slot)
+        causes.push(
+          `the collaborator's runner add (${which} registration) collided with the Owner registration ${c.owner.name} (id ${c.owner.id}, labels ${labelList(c.owner)}): new registration id ${c.now.id} (labels ${labelList(c.now)}), Owner id ${c.owner.id} ${c.ownerListed ? 'still' : 'no longer'} listed`,
+        );
+    for (const t of reg.takenOver)
+      if (runnerSlot(t.before.name) === slot)
+        causes.push(
+          `the collaborator's runner add (${which} registration) took over the Owner registration ${t.before.name} (id ${t.before.id}): labels ${labelList(t.before)} -> ${labelList(t.after)}`,
+        );
+  }
+  if (causes.length) return causes.join('; ');
+  return `cause unknown: no collision or take-over of an Owner registration ending in -${slot} was recorded; Owner registrations before the first collaborator runner add: ${owner?.map((x) => x.name).join(', ') || 'none'}`;
+}
+
+/** One note per Owner slot the restore found missing or offline, with its cause; one for extra registrations only. */
+function restoreNotes(gaps: SlotGaps, made: Made[], owner: Registration[] | undefined): string[] {
+  const notes = [
+    ...gaps.missing.map((slot) => `${slot} was missing: ${ownerSlotCause(slot, made, owner)}`),
+    ...gaps.offline.map(
+      (o) => `${o.slot} was offline (registration ${o.name} is ${o.status}): ${ownerSlotCause(o.slot, made, owner)}`,
+    ),
+  ];
+  if (!notes.length) notes.push(`registrations outside the Owner's slots were listed: ${gaps.extra.join(', ')}`);
+  return notes.map((n) => `${n} (listed before the restore: ${gaps.seen})`);
+}
+
 /**
  * Setup only, after the last collaborator scenario of a run whatever the selection: once the
  * phases that started have settled, removes the collaborator's local Runners (`no_runners`
  * counts as done) and deletes its registrations as the Owner would, so the later Dashboard
- * scenarios (Issue #298) count only the Owner's Runners. Nothing to do when no phase started.
- * Returns the problems left.
+ * scenarios count only the Owner's Runners. Then, through the Owner's own CLI, it restores the
+ * Owner's slots claude-1 … claude-<count> when one is missing or offline (`restoreOwnerSlots`),
+ * even after a clean-up problem, so the later scenarios start with exactly those Runners.
+ * Nothing to do when no phase started. Returns the problems left (a failed restore is one)
+ * and a note naming each restored slot's cause.
  */
-export async function retire(ctx: RunContext): Promise<string[]> {
+export async function retire(ctx: RunContext): Promise<{ problems: string[]; notes: string[] }> {
   const m = memos.get(ctx.github);
   const started = [m?.registration, m?.removal, m?.private].filter((p) => p !== undefined);
-  if (!started.length) return [];
+  if (!m || !started.length) return { problems: [], notes: [] };
   await Promise.allSettled(started);
   const problems: string[] = [];
+  const notes: string[] = [];
   const r = await ctx.peer().ghNibfin(['runner', 'remove', 'claude', '--yes']);
   if (r.code !== 0 && !/no_runners/.test(r.stdout + r.stderr))
     problems.push(`runner remove claude --yes exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(-500)}`);
   problems.push(...(await deleteStale(ctx, await registrations(ctx.github, ctx.sandbox.execution))));
-  return problems;
+  try {
+    const gaps = await restoreOwnerSlots(runnerHostOf(ctx), ctx.ghNibfin, runnerCount(ctx.facts));
+    if (gaps) notes.push(...restoreNotes(gaps, await made(m), m.owner));
+  } catch (error) {
+    problems.push(message(error));
+  }
+  return { problems, notes };
+}
+
+/** The collaborator `runner add` commands of the run that finished, public first. */
+async function made(m: Memo): Promise<Made[]> {
+  const settled = await Promise.allSettled([
+    m.registration ?? Promise.reject(new Error('not started')),
+    (m.private ?? Promise.reject(new Error('not started'))).then((p) => p.reg),
+  ]);
+  const out: Made[] = [];
+  const [pub, priv] = settled;
+  if (pub?.status === 'fulfilled') out.push({ which: 'public', reg: pub.value });
+  if (priv?.status === 'fulfilled') out.push({ which: 'private', reg: priv.value });
+  return out;
 }
