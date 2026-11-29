@@ -6,7 +6,7 @@ import { baselineOf } from './kit.ts';
 import type { Kit } from './kit.ts';
 import { requireProvider } from './runner-env.ts';
 import type { SandboxProvider } from './runner-env.ts';
-import { waitForIdleRunners } from './runners.ts';
+import { waitForIdleRunners, withRunnerHistory } from './runners.ts';
 import { DEADLINE } from './waits.ts';
 
 export { waitForIdleRunners } from './runners.ts';
@@ -167,8 +167,12 @@ export async function prepareFixture(kit: Kit, repo: string, state: FixtureState
   // 1. Quiesce. The Runners register only on the execution sandbox, whatever `repo` is.
   await closeOpenIssues(kit, repo);
   await waitForContainers(kit, repo);
-  await waitForIdleRunners(kit);
-  await requireProvider(kit, state.provider ?? 'scripted');
+  // A failure here names an earlier scenario's recorded loss of an Owner Runner, or a failed
+  // restore, as run state (see `withRunnerHistory`).
+  await withRunnerHistory(kit.github, async () => {
+    await waitForIdleRunners(kit);
+    await requireProvider(kit, state.provider ?? 'scripted');
+  });
   // 2. Clear settings: nothing may refuse or change the content write.
   await setVariables(kit, repo, state.variables ?? {});
   await clearE2eRulesets(kit, repo);

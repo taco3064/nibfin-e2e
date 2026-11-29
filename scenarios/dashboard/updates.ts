@@ -36,7 +36,7 @@ import {
   until,
 } from './github.ts';
 import { requireProvider } from '../lib/runner-env.ts';
-import { runnerHostOf } from '../lib/runners.ts';
+import { runnerHostOf, withRunnerHistory } from '../lib/runners.ts';
 import { withScript } from '../lib/script.ts';
 import type { Issue } from './github.ts';
 import {
@@ -351,7 +351,7 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
     );
   await assertQuietSandboxes({ github: gh, sandboxes: ctx.sandbox, podmanPs: () => podmanPs(ctx), log: ctx.log });
   // E's Job must run its script, not real AI (Proposal R8.27).
-  await requireProvider(runnerHostOf(ctx), 'scripted');
+  await withRunnerHistory(ctx.github, () => requireProvider(runnerHostOf(ctx), 'scripted'));
 
   const watcher = await watchLocalJobStarts(ctx);
   const dashP = await startDashboard(ctx, secrets);

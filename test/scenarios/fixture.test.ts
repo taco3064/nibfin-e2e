@@ -2,7 +2,15 @@ import { deepEqual, equal, match, ok, rejects } from 'node:assert/strict';
 import { test } from 'node:test';
 import { approvalRuleset, clearLibraryVariables, prepareFixture } from '../../scenarios/lib/fixture.ts';
 import type { FixtureState } from '../../scenarios/lib/fixture.ts';
-import { localRunners, runnerSlot, setSlotServices, slotsOf } from '../../scenarios/lib/runners.ts';
+import {
+  localRunners,
+  recordRunnerEvent,
+  runnerSlot,
+  setSlotServices,
+  slotsOf,
+  withRunnerHistory,
+} from '../../scenarios/lib/runners.ts';
+import type { RunnerEvent } from '../../scenarios/lib/runners.ts';
 import { DEADLINE } from '../../scenarios/lib/waits.ts';
 import { createGitHub } from '../../src/host/github.ts';
 import { EXEC, PEER, BASE_TREE, mainFiles, runner, setup } from './kit.ts';
@@ -407,4 +415,68 @@ test('order independence: each fixture gets the same writes and tree whichever r
   const w = ab[1]?.writes ?? [];
   const del = w.findIndex((x) => x.startsWith(`DELETE /repos/${EXEC}/rulesets/`));
   ok(del >= 0 && del < w.indexOf(`PATCH /repos/${EXEC}/git/refs/heads/main`), w.join('\n'));
+});
+
+const LOST: RunnerEvent = {
+  kind: 'lost',
+  text: 'claude-1 after the public runner add in collaborator-register: replaced by another id with its name; was host-1-claude-1 (id 1)',
+};
+const RESTORED: RunnerEvent = { kind: 'restored', text: "the Owner's slots were restored after collaborator-private: missing: claude-1" };
+const PRECONDITION = 'o/exec: expected exactly 2 runner registrations ending in -claude-1, -claude-2; saw x-claude-2 (online)';
+
+/** What `withRunnerHistory` throws for a failing precondition after `events` were recorded in the run. */
+async function historyError(events: RunnerEvent[], original: Error = new Error(PRECONDITION)): Promise<Error> {
+  const gh = createGitHub(() => 't');
+  for (const e of events) recordRunnerEvent(gh, e);
+  return withRunnerHistory(gh, () => Promise.reject(original)).then(
+    () => {
+      throw new Error('expected a rejection');
+    },
+    (e: Error) => e,
+  );
+}
+
+test('a later Runner precondition failure after an unrestored loss starts as run state naming the earlier scenario, step and slot', async () => {
+  const original = new Error(PRECONDITION);
+  const err = await historyError([LOST], original);
+  match(
+    err.message,
+    /^run state: an earlier scenario changed the Owner's Runners and no successful restore was recorded after it, so this scenario's checks were not reached: claude-1 after the public runner add in collaborator-register: replaced .*; next step: fix the cause named there \(the next run starts from the reset sandboxes, Proposal R8\.19\); this scenario's precondition: o\/exec: expected exactly 2 runner registrations .*saw x-claude-2 \(online\)$/,
+  );
+  equal(err.cause, original);
+});
+
+test('a later Runner precondition failure after a restored loss is still run state naming the loss and the recorded restore', async () => {
+  const err = await historyError([LOST, RESTORED]);
+  match(
+    err.message,
+    /^run state: an earlier scenario changed the Owner's Runners \(claude-1 after the public runner add in collaborator-register: [^)]*\(id 1\)\); a restore was recorded after it \(the Owner's slots were restored after collaborator-private: missing: claude-1\), yet this scenario's Runner precondition still fails, so its checks were not reached; next step: check the Runner set the restore left and the cause named in the earlier scenario; this scenario's precondition: o\/exec: expected exactly 2 /,
+  );
+  ok(err.message.endsWith(PRECONDITION), err.message);
+});
+
+test('a loss or failed restore after the last restore gives the unresolved wording; one leading run state is not repeated', async () => {
+  match((await historyError([RESTORED, LOST])).message, /^run state: an earlier scenario changed the Owner's Runners and no successful restore was recorded after it/);
+  const failed: RunnerEvent = { kind: 'restore-failed', text: 'restoring the Owner\'s slots after collaborator-register failed: x' };
+  const err = await historyError([failed], new Error('run state: Runner claude-1\'s .env has NIBFIN_PROVIDER=claude'));
+  match(err.message, /no successful restore was recorded after it, so this scenario's checks were not reached: restoring the Owner's slots after collaborator-register failed: x; next step: .*; this scenario's precondition: Runner claude-1's \.env has NIBFIN_PROVIDER=claude$/);
+});
+
+test('with no loss or failed restore recorded the precondition error is rethrown unchanged', async () => {
+  for (const events of [[], [RESTORED]]) {
+    const original = new Error(PRECONDITION);
+    equal(await historyError(events, original), original);
+  }
+  equal(await withRunnerHistory(createGitHub(() => 't'), async () => 7), 7);
+});
+
+test('prepareFixture after a recorded loss names the earlier scenario and step when a slot is missing', async () => {
+  const h = setup();
+  h.repo(EXEC).runners = [runner(2, 'claude-2')];
+  recordRunnerEvent(h.kit.github, LOST);
+  await rejects(
+    prepareFixture(h.kit, EXEC, { files: [{ path: 'a.txt', content: 'a\n' }] }),
+    /^Error: run state: an earlier scenario changed the Owner's Runners and no successful restore was recorded after it, so this scenario's checks were not reached: claude-1 after the public runner add in collaborator-register: .*this scenario's precondition: o\/exec: expected exactly 2 runner registrations ending in -claude-1, -claude-2/,
+  );
+  deepEqual(h.fake.writes, []);
 });

@@ -3,7 +3,7 @@ import type { Locator, Page } from 'playwright-core';
 import type { RunContext } from '../../src/types.ts';
 import { nibfinFacts } from '../lib/github.ts';
 import { requireProvider, restoreOwnerSlots, setRunnerProvider } from '../lib/runner-env.ts';
-import { gapText, runnerHostOf, slotsOf } from '../lib/runners.ts';
+import { gapText, recordRunnerEvent, runnerHostOf, slotsOf } from '../lib/runners.ts';
 import {
   check,
   CONFIRM,
@@ -355,7 +355,8 @@ type Registrations = () => Promise<{ name: string; status: string }[]>;
  * the slots claude-1 … claude-<count> registered and online (re-added through the CLI when one
  * is missing or offline, see `restoreOwnerSlots`), all on the scripted provider (Proposal
  * R8.27), because new slots get the provider of the command that created them. A failed
- * restore fails the scenario as run state, naming the slots and the cause.
+ * restore fails the scenario as run state, naming the slots and the cause. Whether the restore
+ * succeeded is recorded for the later scenarios' Runner precondition (`withRunnerHistory`).
  */
 export async function runnerCycle(
   ctx: RunContext,
@@ -377,6 +378,10 @@ export async function runnerCycle(
   try {
     const host = runnerHostOf(ctx);
     restored = await restoreOwnerSlots(host, ctx.ghNibfin, count);
+    recordRunnerEvent(ctx.github, {
+      kind: 'restored',
+      text: `the Owner's slots were restored after dashboard-operations' runner cycle${restored ? `: ${gapText(restored)}` : ' (nothing was missing)'}`,
+    });
     if (!restored) await setRunnerProvider(host, 'scripted', slotsOf(count), count);
     await requireProvider(host, 'scripted', count);
   } catch (error) {
@@ -385,6 +390,7 @@ export async function runnerCycle(
     const also = failure
       ? `; the runner cycle had also failed: ${failure.error instanceof Error ? failure.error.message : String(failure.error)}`
       : '';
+    recordRunnerEvent(ctx.github, { kind: 'restore-failed', text: restore });
     throw new Error(restore + also, { cause: error });
   }
   if (failure) throw failure.error;

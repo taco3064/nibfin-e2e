@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { runnerCycle } from '../../scenarios/dashboard/operations.ts';
+import { runnerEvents } from '../../scenarios/lib/runners.ts';
 import type { ExecResult } from '../../src/host/exec.ts';
 import type { RunContext } from '../../src/types.ts';
 import { fakeHostContext } from '../host/fakes.ts';
@@ -133,4 +134,28 @@ test('a restore that cannot reach exactly claude-1 … claude-N fails as run sta
     );
     return true;
   });
+});
+
+test("a runner cycle whose restore succeeds records it for the later scenarios' Runner precondition", async () => {
+  const h = cycleHost({ slots: ['claude-2', 'claude-3'] });
+  await runnerCycle(h.ctx, { add: () => {} }, [], async () => {});
+  deepEqual(runnerEvents(h.ctx.github), [
+    {
+      kind: 'restored',
+      text: "the Owner's slots were restored after dashboard-operations' runner cycle: missing: claude-1; offline: none; extra: myhost-1a2b3c4d-claude-3; listed: myhost-1a2b3c4d-claude-2 (online), myhost-1a2b3c4d-claude-3 (online)",
+    },
+  ]);
+  const healthy = cycleHost();
+  await runnerCycle(healthy.ctx, { add: () => {} }, [], async () => {});
+  deepEqual(runnerEvents(healthy.ctx.github), [
+    { kind: 'restored', text: "the Owner's slots were restored after dashboard-operations' runner cycle (nothing was missing)" },
+  ]);
+});
+
+test('a runner cycle whose restore fails records the failure with the message it throws', async () => {
+  const h = cycleHost({ slots: ['claude-2'], addWrong: true });
+  const thrown = await runnerCycle(h.ctx, { add: () => {} }, [], async () => {}).catch((e: Error) => e);
+  const events = runnerEvents(h.ctx.github);
+  deepEqual(events.map((e) => e.kind), ['restore-failed']);
+  equal(events[0]?.text, (thrown as Error).message);
 });
