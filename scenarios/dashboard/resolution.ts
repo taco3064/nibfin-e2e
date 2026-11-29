@@ -52,6 +52,8 @@ import type { ResolutionState } from './checks.ts';
 import { sleep, until } from './github.ts';
 import { PREVIEW, READ_ONLY_REPO, readOnlyPrecondition } from './operations.ts';
 import type { Secrets } from './support.ts';
+import { inPage, visibleText, visibleTexts } from './visible-text.ts';
+import type { ReadElement } from './visible-text.ts';
 import {
   bodyText,
   button,
@@ -108,13 +110,19 @@ export function replyStep(buttons: string[]): ReplyStep | undefined {
   return submit === undefined ? undefined : { kind: 'submit', name: submit };
 }
 
-/** The dialog's step list, such as "Inputs › Preview › Progress › Read-back": the first line with two or more › or > separators. */
-export function stepsLine(text: string): string | undefined {
-  for (const line of text.split('\n')) {
-    const t = line.replace(/\s+/g, ' ').trim();
-    if ((t.match(/[›>]/g) ?? []).length >= 2) return t;
+/**
+ * The dialog's step list, such as "Inputs › Preview › Progress › Read-back", from the visible
+ * texts of the dialog's elements: the shortest text, whitespace-collapsed, with two or more › or
+ * > separators. That is the innermost element holding the whole list, wherever the Dashboard
+ * places it. Undefined when no element shows two separators.
+ */
+export function stepsLine(texts: string[]): string | undefined {
+  let best: string | undefined;
+  for (const text of texts) {
+    const t = text.replace(/\s+/g, ' ').trim();
+    if ((t.match(/[›>]/g) ?? []).length >= 2 && (best === undefined || t.length < best.length)) best = t;
   }
-  return undefined;
+  return best;
 }
 
 /** What the 「排除」 dialog showed when its submit or confirm control never appeared. */
@@ -829,7 +837,7 @@ export async function openRepair(
         .catch(() => {}),
     ),
   );
-  const text = await d.innerText();
+  const text = await visibleText(d);
   const brief = briefRecord(r.body);
   if (!r.class) c.fail('R9.53', `the record ${r.url} of #${f.n} names no class of R4.41 to show: ${brief}`);
   else
@@ -927,23 +935,21 @@ async function handleDialog(page: Page, k: Kit, c: Checks, f: Fixture, r: Resolu
 /** How `chooseDialog` decides: submit the preselected recommended option, or reply in the person's own words (R4.51). */
 type ChooseMode = { kind: 'option' } | { kind: 'words'; reply: string };
 
-/** A choice's accessible name: its aria-label, else its label's, parent's or own text. */
-const choiceName = (ch: Locator) =>
-  ch.evaluate((el) => {
-    const e = el as unknown as {
-      closest(s: string): { textContent: string | null } | null;
-      getAttribute(n: string): string | null;
-      textContent: string | null;
-      parentElement: { textContent: string | null } | null;
-    };
-    return (
-      e.getAttribute('aria-label') ??
-      e.closest('label')?.textContent ??
-      e.parentElement?.textContent ??
-      e.textContent ??
-      ''
-    );
-  });
+/**
+ * A choice's accessible name as the user sees it: its aria-label, else the visible text of its
+ * label, of its parent or of itself, so text in neighbouring elements never runs into the name.
+ */
+export const choiceName = (ch: Locator) =>
+  ch.evaluate(
+    inPage((el, _arg: unknown, read) => {
+      const e = el as ReadElement;
+      const aria = e.getAttribute('aria-label');
+      if (aria !== null) return aria.replace(/\s+/g, ' ').trim();
+      const label = e.closest('label');
+      if (label) return read.text(label);
+      return read.text(e.parentElement ?? e);
+    }),
+  );
 
 /** The dialog's controls for a failure message; an unreadable snapshot reads as no controls. */
 const dialogControls = async (d: Locator) => controlsFromAriaSnapshot(await d.ariaSnapshot().catch(() => ''));
@@ -994,7 +1000,7 @@ async function chooseDialog(
     if (at === undefined) {
       c.fail(
         'R9.54',
-        `the 「排除」 dialog of #${f.n} shows no editable field for an own-words reply after choosing ${own === undefined ? 'nothing' : `"${briefRecord(shown[own]?.name ?? '', 60)}"`}; controls: ${(await dialogControls(d)).join(', ') || 'none'}; dialog: ${quote(await d.innerText().catch(() => text))}`,
+        `the 「排除」 dialog of #${f.n} shows no editable field for an own-words reply after choosing ${own === undefined ? 'nothing' : `"${briefRecord(shown[own]?.name ?? '', 60)}"`}; controls: ${(await dialogControls(d)).join(', ') || 'none'}; dialog: ${quote(await visibleText(d).catch(() => text))}`,
       );
       await closeDialog(page);
       return;
@@ -1045,7 +1051,7 @@ async function chooseDialog(
     !got.labels.includes('pending'),
     `#${f.n} still has pending 120 s after submitting the decision at ${iso(submitAt)}`,
   );
-  const final = await d.innerText().catch(() => '');
+  const final = await visibleText(d).catch(() => '');
   c.check(
     'R9.54',
     !/not confirmed|unconfirmed/i.test(final),
@@ -1055,9 +1061,7 @@ async function chooseDialog(
   const after = await until(
     async () => {
       await refresh.maybe();
-      return issueElement(page, f.title)
-        .innerText()
-        .catch(() => '');
+      return visibleText(issueElement(page, f.title)).catch(() => '');
     },
     (t) => !/\bpending\b/i.test(t),
     90_000,
@@ -1082,7 +1086,7 @@ async function replyHeading(d: Locator): Promise<string | undefined> {
   const read = async () => {
     const h = d.getByRole('heading').first();
     const t = (await h.count())
-      ? await h.innerText({ timeout: STATE_READ_MS })
+      ? await visibleText(h)
       : await d.getAttribute('aria-label', { timeout: STATE_READ_MS });
     return t?.replace(/\s+/g, ' ').trim() || undefined;
   };
@@ -1128,14 +1132,15 @@ async function replyControl(page: Page, d: Locator, c: Checks, where: string): P
   }
   if (step?.kind === 'submit') return named(step.name);
 
-  const text = await boundedRead(d.innerText({ timeout: STATE_READ_MS }), '');
+  const text = await boundedRead(visibleText(d), '');
+  const texts = await boundedRead(visibleTexts(d.locator('*')), []);
   const heading = await replyHeading(d);
   const buttons = await replyButtons(d);
   c.fail(
     'R9.54',
     replyConfirmMissing({
       where,
-      steps: stepsLine(text),
+      steps: stepsLine(texts),
       heading,
       buttons,
       preview: preview && { name: preview.name, elapsedMs: Date.now() - preview.at },
@@ -1160,6 +1165,9 @@ const CONTROLS_SHOWN = 40;
 /** Bound on each read of the page state for a failure, so a vanished page yields nothing instead of hanging. */
 const STATE_READ_MS = 2_000;
 
+/** A page function giving the text an element handle shows, read as `visibleText` reads a locator. */
+const readText = inPage((el, _arg: unknown, read) => read.text(el as ReadElement));
+
 /**
  * The last visible dialog and its text, or undefined when none is visible or it cannot be read.
  * `d` finds it by role; `el` pins its element, so a stacked dialog beneath it is not taken for
@@ -1170,7 +1178,7 @@ async function visibleDialog(page: Page): Promise<{ d: Locator; el: ElementHandl
   if (!(await d.isVisible().catch(() => false))) return undefined;
   const el = await d.elementHandle({ timeout: STATE_READ_MS }).catch(() => null);
   if (!el) return undefined;
-  const text = await el.innerText().catch(() => undefined);
+  const text = await el.evaluate(readText).catch(() => undefined);
   return text === undefined ? undefined : { d, el, text };
 }
 
