@@ -689,6 +689,29 @@ test('a scenario that logged nothing before its time limit says so with its star
   equal(quoted?.[1]?.length, 300, r.scenarios[1]?.reason);
 });
 
+test('the time-limit reason quotes the line where the scenario stopped, not lines it logs while it unwinds', async () => {
+  const unwinding: Scenario = {
+    id: 'unwinding',
+    rules: ['R1.1'],
+    platforms: ['linux'],
+    limitMs: 100,
+    run: (ctx) =>
+      new Promise((_resolve, reject) => {
+        ctx.log('stopped here');
+        ctx.signal.addEventListener('abort', () => {
+          ctx.log('read failed while unwinding');
+          reject(ctx.signal.reason as Error);
+        });
+      }),
+  };
+  const { r, limits } = await runLimited([unwinding]);
+  const reason = r.scenarios[0]?.reason ?? '';
+  equal(/was: "stopped here"/.test(reason), true, reason);
+  equal(reason.includes('unwinding'), false, reason);
+  // It settled within the settle time, so the caller need not be told to exit early.
+  equal(limits, 0);
+});
+
 test('a scenario cut off at its own time limit does not abort its concurrent neighbour', async () => {
   let neighbourAborted: boolean | undefined;
   const stalled: Scenario = {
