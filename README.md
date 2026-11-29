@@ -214,8 +214,16 @@ writes no file.
   crashed, a job that never reached it). It exits `1` only for the leg's own
   failures or a failed filing.
 - `select --delivered <owner/repo>#<n> --since-last-retest` plans every Issue delivered
-  since the newest completed retest run of `e2e.yml` that was not cancelled. When retest
-  runs after it were interrupted by a new delivery (cancelled, or not yet completed), it
+  since the baseline: the newest completed retest run of `e2e.yml` that was not cancelled
+  and tested its selection. A run tested its selection when it left exactly one valid
+  `plan` artifact and either that plan selects nothing to run or every leg platform it
+  selects something on left a valid `result-<os>`; failed scenarios do not matter. A
+  completed run that did not (for example one whose `select` job failed before writing a
+  plan, or one with a leg that left no result) is passed over with a `retest run <url>`
+  `not the baseline` row giving the reason, and the search goes on to older runs; so is a
+  run it cannot judge (artifacts it cannot list, expired, unreadable or invalid), which
+  reruns more, never less. Reads stop at the baseline. When retest runs after the baseline
+  were interrupted by a new delivery (cancelled, or not yet completed) or passed over, it
   reads each one's `plan` and `result-<os>` artifacts, oldest first (Proposal R8.28):
   - the new round runs what they left unfinished (`interrupted.notRun`, `waiting`
     scenarios, and a leg's whole selection when that leg left no result and every leg job
