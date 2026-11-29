@@ -12,7 +12,8 @@ import type { ProvisioningStep, RunContext, RunTarget } from '../src/types.ts';
 import { collaboratorScenarios, retiring } from '../scenarios/collaborator/index.ts';
 import { until } from '../scenarios/collaborator/observe.ts';
 import { mainDigest } from '../scenarios/lib/image.ts';
-import { classify, publicRegistration, retire } from '../scenarios/collaborator/phases.ts';
+import { classify, ownerChanges, publicRegistration, retire } from '../scenarios/collaborator/phases.ts';
+import { runnerEvents } from '../scenarios/lib/runners.ts';
 import {
   checkStatus,
   classifyJob,
@@ -876,15 +877,26 @@ test("a collision that cost the Owner's claude-1 is restored through the Owner's
   );
   equal(readFileSync(join(host.browserEnv().XDG_DATA_HOME, 'nibfin', 'runners', 'claude-1', '.env'), 'utf8'), 'RUNNER_NAME=claude-1\nNIBFIN_PROVIDER=scripted\n');
   const s = out.scenarios[0];
-  // The restore succeeded, so it only adds a note to the scenario's own reason.
+  // The restore succeeded, so it is no retirement problem; the step check fails the scenario.
   equal(/not retired/.test(s?.reason ?? ''), false, s?.reason);
+  equal(s?.status, 'failed');
   match(
     s?.reason ?? '',
-    /; setup: restored the Owner's Runner slots after the collaborator scenarios: claude-1 was missing: the collaborator's runner add \(public registration\) collided with the Owner registration host-1-claude-1 \(id 1, labels nibfin\): new registration id 3 \(labels nibfin-42\), Owner id 1 no longer listed \(listed before the restore: none\)$/,
+    /run state: the Owner's Runners changed during the collaborator scenarios \(Proposal R8\.19\): claude-1 after the public runner add in collaborator-register: replaced by another id with its name; was host-1-claude-1 \(id 1, online, labels nibfin\); now host-1-claude-1 \(id 3, online, labels nibfin-42\); the change appeared since the previous check; next step: fix the named step's cause/,
   );
+  // The restore's note cites the same slot and step and says it was restored.
+  match(
+    s?.reason ?? '',
+    /; setup: restored the Owner's Runner slots after the collaborator scenarios: claude-1 was missing: the collaborator's runner add \(public registration\) collided with the Owner registration host-1-claude-1 \(id 1, labels nibfin\): new registration id 3 \(labels nibfin-42\), Owner id 1 no longer listed \(first changed after the public runner add in collaborator-register\); restored \(listed before the restore: none\)$/,
+  );
+  // A loss, then the restore, are recorded for the later scenarios' Runner precondition.
+  const kinds = runnerEvents(host.github).map((e) => e.kind);
+  deepEqual(kinds, ['lost', 'lost', 'restored']);
+  match(runnerEvents(host.github)[1]?.text ?? '', /^claude-1 after the retire in collaborator-register: missing; was host-1-claude-1 \(id 1/);
+  match(runnerEvents(host.github)[2]?.text ?? '', /^the Owner's slots were restored after collaborator-register: missing: claude-1;/);
 });
 
-test('a passing last collaborator scenario keeps its status after a successful restore and gains the note', async () => {
+test('a passing last collaborator scenario fails on the changed Owner slot and still gains the restore note', async () => {
   const { host } = retireHost({ add: 'b-labelled' });
   const wrapped = retiring({
     id: 'collaborator-register',
@@ -901,8 +913,10 @@ test('a passing last collaborator scenario keeps its status after a successful r
     upcoming: () => [],
   } as unknown as RunContext;
   const out = await wrapped.run(ctx);
-  equal(out.status, 'passed');
-  match(out.reason, /^registered; setup: restored the Owner's Runner slots after the collaborator scenarios: claude-1 was missing: the collaborator's runner add \(public registration\) collided with/);
+  // The scenario's own checks passed, but a collaborator step changed claude-1 (Proposal R8.19).
+  equal(out.status, 'failed');
+  match(out.reason, /^run state: the Owner's Runners changed during the collaborator scenarios \(Proposal R8\.19\): claude-1 after the public runner add in collaborator-register: replaced/);
+  match(out.reason, /; setup: restored the Owner's Runner slots after the collaborator scenarios: claude-1 was missing: the collaborator's runner add \(public registration\) collided with/);
 });
 
 test('a missing Owner slot with no recorded collision or take-over is restored and named as of unknown cause', async () => {
@@ -922,4 +936,68 @@ test("a restore that cannot reach exactly the Owner's slots fails the last colla
     out.scenarios[0]?.reason ?? '',
     /setup: the collaborator's Runner was not retired after the collaborator scenarios: run state: restoring the Owner's Runner slots claude-1…claude-1 \(missing: claude-1; offline: none; listed: none\): o\/exec: expected exactly 1 runner registrations ending in -claude-1; saw host-1-claude-2 \(online\)/,
   );
+});
+
+test('ownerChanges names a missing, replaced, taken-over, offline and renamed Owner slot, and nothing for a healthy set', () => {
+  const one = r(1, 'host-1-claude-1', 'nibfin');
+  const two = r(2, 'host-1-claude-2', 'nibfin');
+  const owner = [one, two];
+  const label = 'nibfin-42';
+  const kinds = (now: ReturnType<typeof r>[]) => ownerChanges(owner, now, label, 2).map((c) => `${c.slot} ${c.kind}`);
+  deepEqual(kinds([one, two, r(5, 'peer-claude-1', label)]), []);
+  deepEqual(kinds([two]), ['claude-1 missing']);
+  const replacement = r(3, 'host-1-claude-1', label);
+  deepEqual(kinds([replacement, two]), ['claude-1 replaced']);
+  deepEqual(ownerChanges(owner, [replacement, two], label, 2)[0]?.now, [replacement]);
+  deepEqual(kinds([{ ...one, labels: [{ name: label }] }, two]), ['claude-1 taken over']);
+  deepEqual(kinds([one, { ...two, status: 'offline' }]), ['claude-2 offline']);
+  deepEqual(kinds([one, { ...two, name: 'host-9-claude-2' }]), ['claude-2 renamed']);
+  // A slot the Owner had no registration for before the first collaborator runner add.
+  deepEqual(ownerChanges([one], [one], label, 2).map((c) => `${c.slot} ${c.kind}`), ['claude-2 absent-before']);
+});
+
+test('a take-over of the Owner registration is named at the public runner add with the registration before and now', async () => {
+  const { host } = retireHost({ add: 'c+a' });
+  const out = await runCollaborator(['R5.57'], host);
+  const reason = out.scenarios[0]?.reason ?? '';
+  equal(out.scenarios[0]?.status, 'failed');
+  match(
+    reason,
+    /run state: the Owner's Runners changed during the collaborator scenarios \(Proposal R8\.19\): claude-1 after the public runner add in collaborator-register: taken over \(carries the collaborator's label nibfin-42\); was host-1-claude-1 \(id 1, online, labels nibfin\); now host-1-claude-1 \(id 1, online, labels nibfin-42\)/,
+  );
+  // The restore's note for that slot cites the same step.
+  match(reason, /claude-1 was offline .* \(first changed after the public runner add in collaborator-register\); restored/);
+});
+
+test("an Owner id that the collaborator's runner remove made disappear points at the CLI (Proposal R5.63)", async () => {
+  const { host } = retireHost({ loseOwner: true });
+  const out = await runCollaborator(['R5.63'], host, ['collaborator-remove']);
+  const s = out.scenarios.find((x) => x.id === 'collaborator-remove');
+  equal(s?.status, 'failed');
+  match(
+    s?.reason ?? '',
+    /claude-1 after the public runner remove in collaborator-remove: missing; was host-1-claude-1 \(id 1, online, labels nibfin\); now none; only the collaborator's gh nibfin runner remove ran between these two reads, and the harness deletes no Owner registration; this points to the CLI deleting a GitHub registration \(Proposal R5\.63\), a gh-nibfin defect reported here, not worked around/,
+  );
+  // Named once, at the step where it happened, not again at retire.
+  equal((s?.reason ?? '').match(/claude-1 after the/g)?.length, 1, s?.reason);
+});
+
+test('a failed restore after the collaborator scenarios is recorded for the later scenarios', async () => {
+  const { host } = retireHost({ add: 'b-labelled', ownerAdd: 'wrong' });
+  await runCollaborator(['R5.57'], host);
+  const events = runnerEvents(host.github);
+  equal(events.at(-1)?.kind, 'restore-failed');
+  match(
+    events.at(-1)?.text ?? '',
+    /^restoring the Owner's slots after collaborator-register failed: run state: restoring the Owner's Runner slots claude-1…claude-1/,
+  );
+});
+
+test('a healthy collaborator run records no Owner change and only the restore that found nothing missing', async () => {
+  const { host } = retireHost();
+  const out = await runCollaborator(['R5.57'], host);
+  equal(/Owner's Runners changed/.test(out.scenarios[0]?.reason ?? ''), false, out.scenarios[0]?.reason);
+  deepEqual(runnerEvents(host.github), [
+    { kind: 'restored', text: "the Owner's slots were restored after collaborator-register (nothing was missing)" },
+  ]);
 });

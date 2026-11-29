@@ -6,7 +6,7 @@ import { message as redacted } from '../lib/check.ts';
 import { mainDigest } from '../lib/image.ts';
 import { runnerCount } from '../lib/github.ts';
 import { providerOf, restoreOwnerSlots } from '../lib/runner-env.ts';
-import { runnerHostOf, runnerSlot } from '../lib/runners.ts';
+import { gapText, recordRunnerEvent, runnerHostOf, runnerSlot, slotsOf } from '../lib/runners.ts';
 import type { SlotGaps } from '../lib/runners.ts';
 import { createProber } from './hook.ts';
 import type { ProbeResult } from './hook.ts';
@@ -165,15 +165,137 @@ interface Memo {
    * first collaborator `runner add`; clean-up never deletes one of these ids.
    */
   owner?: Registration[];
+  /** The collaborator scenario running now (see `enterScenario`), for the texts of `checkOwner`. */
+  scenario?: string;
+  /** Every change to an Owner slot found so far in the run, once per slot and kind. */
+  changes: OwnerChange[];
+  /** How many of `changes` `takeOwnerChanges` has handed out. */
+  reported: number;
+}
+
+/** One recorded change of an Owner slot: where it was first found, and the text naming it. */
+export interface OwnerChange {
+  slot: string;
+  kind: SlotChangeKind;
+  step: OwnerStep;
+  scenario: string;
+  text: string;
 }
 
 // Keyed by the run's GitHub client: each scenario gets its own context, the client is the run's.
 const memos = new WeakMap<object, Memo>();
 const memo = (ctx: RunContext) => {
   let m = memos.get(ctx.github);
-  if (!m) memos.set(ctx.github, (m = {}));
+  if (!m) memos.set(ctx.github, (m = { changes: [], reported: 0 }));
   return m;
 };
+
+/** The collaborator steps after which the Owner's Runner set is checked. */
+export type OwnerStep =
+  | 'public runner add'
+  | 'public runner remove'
+  | 'private runner add'
+  | 'private runner remove'
+  | 'retire';
+
+export type SlotChangeKind = 'absent-before' | 'missing' | 'replaced' | 'renamed' | 'offline' | 'taken over';
+
+/** One way an Owner slot differs from the Owner's registrations before the first collaborator `runner add`. */
+export interface SlotChange {
+  slot: string;
+  kind: SlotChangeKind;
+  /** The Owner's registration of the slot before; none for `absent-before`. */
+  was?: Registration;
+  /** What is listed now for it: the same id, or the registrations with its name (`replaced`), or of its slot (`absent-before`). */
+  now: Registration[];
+}
+
+/**
+ * How each Owner slot claude-1 … claude-<count> differs between `owner` (the Owner's
+ * registrations before the run's first collaborator `runner add`) and `now`: `missing` when
+ * neither its id nor its name is listed, `replaced` when another id has its name, and for the
+ * same id `renamed`, `offline` or `taken over` (now carrying the collaborator's `label`). A
+ * slot the Owner had no registration for is `absent-before`. A slot can change in several
+ * ways; a healthy set gives none.
+ */
+export function ownerChanges(owner: Registration[], now: Registration[], label: string, count: number): SlotChange[] {
+  const out: SlotChange[] = [];
+  for (const slot of slotsOf(count)) {
+    const was = owner.find((x) => runnerSlot(x.name) === slot);
+    if (!was) {
+      out.push({ slot, kind: 'absent-before', now: now.filter((x) => runnerSlot(x.name) === slot) });
+      continue;
+    }
+    const same = now.find((x) => x.id === was.id);
+    if (!same) {
+      const named = now.filter((x) => x.name === was.name);
+      out.push({ slot, kind: named.length ? 'replaced' : 'missing', was, now: named });
+      continue;
+    }
+    if (same.name !== was.name) out.push({ slot, kind: 'renamed', was, now: [same] });
+    if (same.status !== 'online') out.push({ slot, kind: 'offline', was, now: [same] });
+    if (hasLabel(same, label)) out.push({ slot, kind: 'taken over', was, now: [same] });
+  }
+  return out;
+}
+
+const described = (r: Registration) => `${r.name} (id ${r.id}, ${r.status}, labels ${labelList(r)})`;
+
+/** Marks the collaborator scenario that runs now, so a change `checkOwner` finds names it. */
+export function enterScenario(ctx: RunContext, id: string): void {
+  memo(ctx).scenario = id;
+}
+
+/**
+ * Compares the execution sandbox's registrations `now`, read after a collaborator step, with
+ * the Owner's registrations recorded before the first collaborator `runner add`, and records
+ * each change of an Owner slot not recorded before (once per slot and kind) for the running
+ * scenario and as a run-wide `lost` Runner event, so a later scenario's Runner precondition
+ * can name it. For a remove step, `before` is the list read right before the command: an
+ * Owner id listed there and gone after it can only have been deleted by the collaborator's
+ * `gh nibfin runner remove`. Does nothing before the first collaborator `runner add`.
+ */
+function checkOwner(ctx: RunContext, step: OwnerStep, now: Registration[], before?: Registration[]): void {
+  const m = memo(ctx);
+  if (!m.owner) return;
+  const label = `nibfin-${ctx.peer().id}`;
+  const scenario = m.scenario ?? 'a collaborator scenario';
+  for (const c of ownerChanges(m.owner, now, label, runnerCount(ctx.facts))) {
+    if (m.changes.some((x) => x.slot === c.slot && x.kind === c.kind)) continue;
+    const listed = c.now.map(described).join(', ') || 'none';
+    const head = `${c.slot} after the ${step} in ${scenario}`;
+    let text: string;
+    if (!c.was) {
+      text = `${head}: had no Owner registration before the collaborator's first runner add; now ${listed}`;
+    } else {
+      const what = {
+        missing: 'missing',
+        replaced: 'replaced by another id with its name',
+        renamed: 'renamed',
+        offline: 'not online',
+        'taken over': `taken over (carries the collaborator's label ${label})`,
+        'absent-before': '',
+      }[c.kind];
+      const gone = c.kind === 'missing' || c.kind === 'replaced';
+      const where =
+        step.endsWith('runner remove') && gone && before?.some((x) => x.id === c.was?.id)
+          ? `only the collaborator's gh nibfin runner remove ran between these two reads, and the harness deletes no Owner registration; this points to the CLI deleting a GitHub registration (Proposal R5.63), a gh-nibfin defect reported here, not worked around`
+          : 'the change appeared since the previous check';
+      text = `${head}: ${what}; was ${described(c.was)}; now ${listed}; ${where}`;
+    }
+    m.changes.push({ slot: c.slot, kind: c.kind, step, scenario, text });
+    recordRunnerEvent(ctx.github, { kind: 'lost', text });
+  }
+}
+
+/** The Owner slot changes found since the last call, for the running collaborator scenario's outcome. */
+export function takeOwnerChanges(ctx: RunContext): string[] {
+  const m = memos.get(ctx.github);
+  if (!m) return [];
+  const out = m.changes.slice(m.reported).map((x) => x.text);
+  m.reported = m.changes.length;
+  return out;
+}
 
 export async function localState(ctx: RunContext): Promise<LocalState> {
   const peer = ctx.peer();
@@ -186,7 +308,7 @@ export async function localState(ctx: RunContext): Promise<LocalState> {
 }
 
 /** `runner add claude --count 1` from the collaborator's clone, with what it left on GitHub. */
-export async function register(ctx: RunContext, clock: Clock = realClock): Promise<Registered> {
+export async function register(ctx: RunContext, step: OwnerStep, clock: Clock = realClock): Promise<Registered> {
   const peer = ctx.peer();
   const gh = ctx.github;
   const repo = ctx.sandbox.execution;
@@ -265,6 +387,7 @@ export async function register(ctx: RunContext, clock: Clock = realClock): Promi
     }
   }
   const { collided, takenOver } = classify(before, after, label);
+  checkOwner(ctx, step, after);
   if (added.length) await peerOnScripted(ctx, added, clock);
   const [owner, name] = repo.split('/') as [string, string];
   return {
@@ -346,7 +469,7 @@ async function peerOnScripted(ctx: RunContext, added: Registration[], clock: Clo
 }
 
 /** The public registration, once per run. */
-export const publicRegistration = (ctx: RunContext) => (memo(ctx).registration ??= register(ctx));
+export const publicRegistration = (ctx: RunContext) => (memo(ctx).registration ??= register(ctx, 'public runner add'));
 
 /** A registration's labels as a comma list, for reasons. */
 export const labelList = (r: Registration) => r.labels.map((l) => l.name).join(',') || 'none';
@@ -394,6 +517,7 @@ export function publicRemoval(ctx: RunContext): Promise<Removed> {
     const before = await snapshot();
     const command = await peer.ghNibfin(['runner', 'remove', 'claude', '--yes']);
     const after = await snapshot();
+    checkOwner(ctx, 'public runner remove', after.runners, before.runners);
     const local = await localState(ctx);
     // Setup only: the Owner deletes the stale registrations in Settings (out of scope),
     // so a later `runner add` does not meet a registration of the same name.
@@ -460,7 +584,7 @@ export function privatePhase(ctx: RunContext, fetchFn: typeof fetch = fetch): Pr
     const repo = ctx.sandbox.execution;
     const peer = ctx.peer();
     return ctx.withExecutionVisibility('private', async () => {
-      const reg = await register(ctx);
+      const reg = await register(ctx, 'private runner add');
       const prober = createProber(ctx);
       try {
         const { data } = await gh.rest<{ visibility?: string }>('GET', `/repos/${repo}`);
@@ -469,8 +593,11 @@ export function privatePhase(ctx: RunContext, fetchFn: typeof fetch = fetch): Pr
         const probe = await prober.probe('main');
         const compared =
           probe.classified.kind === 'refused' ? await compare(ctx, prober.read, mainSha, reg, fetchFn) : undefined;
+        // Read right before the command, so an Owner id gone after it points at runner remove.
+        const beforeRemove = await registrations(gh, repo);
         const remove = await peer.ghNibfin(['runner', 'remove', 'claude', '--yes']);
         const afterRemove = { runners: await registrations(gh, repo), keys: await deployKeys(gh, repo) };
+        checkOwner(ctx, 'private runner remove', afterRemove.runners, beforeRemove);
         const local = await localState(ctx);
         const cleanup = await deleteStale(ctx, afterRemove.runners);
         return {
@@ -524,12 +651,21 @@ export function ownerSlotCause(slot: string, made: Made[], owner: Registration[]
   return `cause unknown: no collision or take-over of an Owner registration ending in -${slot} was recorded; Owner registrations before the first collaborator runner add: ${owner?.map((x) => x.name).join(', ') || 'none'}`;
 }
 
-/** One note per Owner slot the restore found missing or offline, with its cause; one for extra registrations only. */
-function restoreNotes(gaps: SlotGaps, made: Made[], owner: Registration[] | undefined): string[] {
+/**
+ * One note per Owner slot the restore found missing or offline, with its cause; one for extra
+ * registrations only. A slot a collaborator step already changed (`changes`) cites that first
+ * step and says the slot was restored, so the note does not read as a new finding.
+ */
+function restoreNotes(gaps: SlotGaps, made: Made[], owner: Registration[] | undefined, changes: OwnerChange[]): string[] {
+  const first = (slot: string) => {
+    const c = changes.find((x) => x.slot === slot);
+    return c ? ` (first changed after the ${c.step} in ${c.scenario}); restored` : '';
+  };
   const notes = [
-    ...gaps.missing.map((slot) => `${slot} was missing: ${ownerSlotCause(slot, made, owner)}`),
+    ...gaps.missing.map((slot) => `${slot} was missing: ${ownerSlotCause(slot, made, owner)}${first(slot)}`),
     ...gaps.offline.map(
-      (o) => `${o.slot} was offline (registration ${o.name} is ${o.status}): ${ownerSlotCause(o.slot, made, owner)}`,
+      (o) =>
+        `${o.slot} was offline (registration ${o.name} is ${o.status}): ${ownerSlotCause(o.slot, made, owner)}${first(o.slot)}`,
     ),
   ];
   if (!notes.length) notes.push(`registrations outside the Owner's slots were listed: ${gaps.extra.join(', ')}`);
@@ -540,11 +676,14 @@ function restoreNotes(gaps: SlotGaps, made: Made[], owner: Registration[] | unde
  * Setup only, after the last collaborator scenario of a run whatever the selection: once the
  * phases that started have settled, removes the collaborator's local Runners (`no_runners`
  * counts as done) and deletes its registrations as the Owner would, so the later Dashboard
- * scenarios count only the Owner's Runners. Then, through the Owner's own CLI, it restores the
- * Owner's slots claude-1 … claude-<count> when one is missing or offline (`restoreOwnerSlots`),
- * even after a clean-up problem, so the later scenarios start with exactly those Runners.
- * Nothing to do when no phase started. Returns the problems left (a failed restore is one)
- * and a note naming each restored slot's cause.
+ * scenarios count only the Owner's Runners. It then checks the Owner's slots once more on a
+ * fresh read (`checkOwner`, so a change by this clean-up is named at `retire`). Then, through
+ * the Owner's own CLI, it restores the Owner's slots claude-1 … claude-<count> when one is
+ * missing or offline (`restoreOwnerSlots`), even after a clean-up problem, so the later
+ * scenarios start with exactly those Runners, and records whether the restore succeeded for
+ * their Runner precondition (`withRunnerHistory`). Nothing to do when no phase started.
+ * Returns the problems left (a failed restore is one) and a note naming each restored slot's
+ * cause.
  */
 export async function retire(ctx: RunContext): Promise<{ problems: string[]; notes: string[] }> {
   const m = memos.get(ctx.github);
@@ -557,11 +696,21 @@ export async function retire(ctx: RunContext): Promise<{ problems: string[]; not
   if (r.code !== 0 && !/no_runners/.test(r.stdout + r.stderr))
     problems.push(`runner remove claude --yes exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(-500)}`);
   problems.push(...(await deleteStale(ctx, await registrations(ctx.github, ctx.sandbox.execution))));
+  checkOwner(ctx, 'retire', await registrations(ctx.github, ctx.sandbox.execution));
+  const scenario = m.scenario ?? 'the collaborator scenarios';
   try {
     const gaps = await restoreOwnerSlots(runnerHostOf(ctx), ctx.ghNibfin, runnerCount(ctx.facts));
-    if (gaps) notes.push(...restoreNotes(gaps, await made(m), m.owner));
+    recordRunnerEvent(ctx.github, {
+      kind: 'restored',
+      text: `the Owner's slots were restored after ${scenario}${gaps ? `: ${gapText(gaps)}` : ' (nothing was missing)'}`,
+    });
+    if (gaps) notes.push(...restoreNotes(gaps, await made(m), m.owner, m.changes));
   } catch (error) {
     problems.push(message(error));
+    recordRunnerEvent(ctx.github, {
+      kind: 'restore-failed',
+      text: `restoring the Owner's slots after ${scenario} failed: ${message(error)}`,
+    });
   }
   return { problems, notes };
 }
