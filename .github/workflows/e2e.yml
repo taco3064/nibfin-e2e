@@ -33,16 +33,18 @@ on:
   repository_dispatch:
     types: [issue-delivered, proposal-updated]
 
-# Retests coalesce: while one retest runs, only the newest waiting retest is kept (a newer one
-# replaces it), and it retests everything delivered since the last retest started
-# (--since-last-retest). A manual run or a Proposal update gets a group of its own, so it is
-# never replaced. Only one run at a time may use the sandboxes (Proposal R8.19): the run job
-# holds the shared e2e-sandboxes group, and runs wait in line for it.
+# A delivery interrupts the running retest (Proposal R8.28): a new issue-delivered run cancels
+# the running or waiting retest. The interrupted leg still writes and files the failures it
+# recorded (always() steps and the report job), and the new run retests everything delivered
+# since the last retest that was not cancelled (--since-last-retest). A manual run or a
+# Proposal update gets a group of its own, so it is never cancelled and cancels nothing. Only
+# one run at a time may use the sandboxes (Proposal R8.19): the run job holds the shared
+# e2e-sandboxes group, and runs wait in line for it.
 concurrency:
   group: >-
     ${{ github.event.action == 'issue-delivered'
     && 'e2e-retest' || format('e2e-{0}', github.run_id) }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event.action == 'issue-delivered' }}
 
 permissions:
   contents: read
