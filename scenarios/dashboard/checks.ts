@@ -240,19 +240,94 @@ function describeRunnerRead(read: RunnerRead, n: number): string {
 }
 
 /**
+ * The label entries that name the execution repository and those that name Issue `n`, picked by
+ * value: the harness does not rely on the product's label keys. One value such as `<repo>#<n>`
+ * names both; `#7650` never names Issue 765.
+ */
+function labelsNaming(labels: Record<string, string>, repo: string, n: number) {
+  const entries = Object.entries(labels);
+  const issue = new RegExp(`(^|[^0-9])#?${n}$`);
+  const both = `${repo}#${n}`;
+  const byRepo = entries.filter(([, v]) => v === repo || v.endsWith(repo) || v === both || v.endsWith(`/${both}`));
+  const byIssue = entries.filter(([, v]) => issue.test(v));
+  return { entries, byRepo, byIssue };
+}
+
+/**
  * The container labels that name the execution repository or Issue `n`, picked by value (the
  * harness does not rely on the product's label keys), or what the start event lacked.
  */
 function describeStartLabels(labels: Record<string, string>, repo: string, n: number): string {
-  const entries = Object.entries(labels);
+  const { entries, byRepo, byIssue } = labelsNaming(labels, repo, n);
   if (!entries.length) return 'the start event carried no labels';
-  const issue = new RegExp(`(^|[^0-9])#?${n}$`);
-  const byRepo = entries.filter(([, v]) => v === repo || v.endsWith(repo));
-  const byIssue = entries.filter(([, v]) => issue.test(v));
-  const named = [...byRepo, ...byIssue].map(([k, v]) => `${k}=${v}`);
+  // A `<repo>#<n>` value names both and is listed once.
+  const named = [...new Set([...byRepo, ...byIssue].map(([k, v]) => `${k}=${v}`))];
   const missing = [!byRepo.length && repo, !byIssue.length && `#${n}`].filter(Boolean);
   const keys = missing.length ? `; no label names ${missing.join(' / ')} (label keys: ${entries.map(([k]) => k).join(', ')})` : '';
   return `labels ${named.length ? named.join(', ') : 'none naming them'}${keys}`;
+}
+
+/**
+ * Whether a container start is the Job container of Issue `n` in `repo` (Proposal R9.23): its
+ * labels name the repository and the Issue by value; one value may name both.
+ */
+export function isJobStartOf(start: ContainerStart, repo: string, n: number): boolean {
+  const { byRepo, byIssue } = labelsNaming(start.labels, repo, n);
+  return byRepo.length > 0 && byIssue.length > 0;
+}
+
+/** A selection of Issue `n`'s Job container starts out of the Nibfin-image starts in a window. */
+export interface JobStartSelection {
+  /** The first of `mine`, when there is one. */
+  start?: ContainerStart;
+  /** The starts whose labels name the repository and Issue `n`, in time order. */
+  mine: ContainerStart[];
+  /** The other Nibfin-image starts in the window, in time order. */
+  leftOut: ContainerStart[];
+}
+
+/** Splits the starts at or after `since` into Issue `n`'s Job container starts and the rest. */
+export function selectJobStart(starts: ContainerStart[], repo: string, n: number, since: number): JobStartSelection {
+  const inWindow = starts.filter((s) => s.at >= since).sort((a, b) => a.at - b.at);
+  const mine = inWindow.filter((s) => isJobStartOf(s, repo, n));
+  const leftOut = inWindow.filter((s) => !mine.includes(s));
+  return mine.length ? { start: mine[0], mine, leftOut } : { mine, leftOut };
+}
+
+/** The most label entries one listed start shows in a failure. */
+export const START_LABELS_MAX = 12;
+
+/** One container start as a failure lists it: its name, time and labels. */
+export function describeStart(s: ContainerStart): string {
+  const entries = Object.entries(s.labels);
+  const shown = entries.slice(0, START_LABELS_MAX).map(([k, v]) => `${k}=${v}`);
+  const more = entries.length > START_LABELS_MAX ? ` … and ${entries.length - START_LABELS_MAX} more` : '';
+  const labels = entries.length ? `labels ${shown.join(', ')}${more}` : 'the start event carried no labels';
+  return `${s.name || '(unnamed)'} at ${new Date(s.at).toISOString()}, ${labels}`;
+}
+
+/** The Nibfin-image starts a check left out, numbered, each with its name, time and labels; `none` when there were none. */
+export function describeLeftOut(leftOut: ContainerStart[]): string {
+  return leftOut.length ? leftOut.map((s, i) => `[${i + 1}] ${describeStart(s)}`).join(' ') : 'none';
+}
+
+/**
+ * The observed text when Issue `issue`'s Job container start never appeared in the wait (Proposal
+ * R9.23, R1.14): each Nibfin-image start that was left out with its name, time and labels, and E's run.
+ */
+export function jobStartMissing(o: {
+  issue: number;
+  execution: string;
+  leftOut: ContainerStart[];
+  waitedMs: number;
+  run: ERun;
+  deadlineAt: number;
+}): string {
+  return [
+    `no Job container start with labels naming ${o.execution} and #${o.issue} was seen in ${seconds(o.waitedMs)}`,
+    `Nibfin-image starts left out: ${describeLeftOut(o.leftOut)}`,
+    `E's run: ${describeERun(o.run, o.deadlineAt)}`,
+  ].join('; ');
 }
 
 /**
