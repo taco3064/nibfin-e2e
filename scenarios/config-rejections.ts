@@ -1,3 +1,4 @@
+import { throwIfAborted } from '../src/abort.ts';
 import type { KitFor } from './lib/kit.ts';
 import type { RuleId, Scenario } from '../src/types.ts';
 import { Checks } from './lib/checks.ts';
@@ -113,6 +114,8 @@ async function runCase(
 ): Promise<void> {
   let n: number | undefined;
   try {
+    // After an abort no further Issue is opened, so no Nibfin Job is started for nothing.
+    throwIfAborted(kit.signal);
     const job = await runFirstJob(kit, repo, {
       title: `e2e config rejection: ${k.name}`,
       file: 'config-rejections',
@@ -158,8 +161,9 @@ async function runCase(
  * Runs every case with at most `limit` in flight. The sandbox is quiesced once; then, in
  * CASES order, each case's files are written to main and its Issue opened. The next case is
  * written only after the previous case's Job container started (by then its checkout has
- * fixed the commit it reads) or after that case ended before starting. Returns each case's
- * holds, by case index.
+ * fixed the commit it reads) or after that case ended before starting. Once `kit.signal`
+ * aborts, the cases not yet written fail with the abort reason. Returns each case's holds, by
+ * case index.
  */
 async function runCases(kit: Kit, repo: string, limit: number): Promise<Hold[][]> {
   const holds: Hold[][] = CASES.map(() => []);
@@ -182,6 +186,8 @@ async function runCases(kit: Kit, repo: string, limit: number): Promise<Hold[][]
     while (inFlight.size >= limit) await Promise.race(inFlight);
     let commit: string;
     try {
+      // After an abort the remaining cases fail with its reason and main is not written again.
+      throwIfAborted(kit.signal);
       commit = i === 0 ? first.commit : (await writeFixtureContent(kit, repo, k.files)).commit;
     } catch (error) {
       failed(i, error);
