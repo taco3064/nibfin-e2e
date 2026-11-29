@@ -3,13 +3,14 @@ import { MINUTE_MS } from '../../src/host/github.ts';
 import { readHostState, readTask } from '../../src/host/hoststate.ts';
 import type { HostRun } from '../../src/host/hoststate.ts';
 import { describeLimit, readCoreLimit, waitForCoreLimit } from '../../src/host/ratelimit.ts';
-import type { CoreLimit } from '../../src/host/ratelimit.ts';
+import type { CoreLimit, CoreLimitWaited } from '../../src/host/ratelimit.ts';
 import type { Outcome, Scenario } from '../../src/types.ts';
 import { Check, message, precondition, redact, tail } from '../lib/check.ts';
 import { parseRemaining } from '../lib/gh.ts';
 import { nibfinFacts, openPulls, registrations } from '../lib/github.ts';
 import type { StartTaskRecord, TaskSeen } from '../lib/github.ts';
-import { finishHold, removeHold, startHold } from '../lib/hold.ts';
+import { finishHold, readHoldJob, removeHold, startHold } from '../lib/hold.ts';
+import type { Hold, HoldJob } from '../lib/hold.ts';
 import { startsMachine } from '../lib/start-task.ts';
 import { sleep } from '../lib/wait.ts';
 import { hostRun, newTasks, wslconfigChanges } from './runner-add-setup.ts';
@@ -124,7 +125,8 @@ export type RemoveResult =
   | { failed: RemoveFailure };
 
 export interface RemoveDeps {
-  ghNibfin(args: string[]): Promise<ExecResult>;
+  /** `limitWaited`: the caller already waited for the core limit, so the command does not wait again. */
+  ghNibfin(args: string[], opts?: { limitWaited?: boolean }): Promise<ExecResult>;
   readLimit(): Promise<CoreLimit>;
   /** Waits for the core reset when little is left; reports how long it waited. */
   waitForLimit(): Promise<{ waitedMs: number }>;
@@ -148,10 +150,16 @@ async function classify(deps: RemoveDeps, result: ExecResult, tries: number): Pr
  * Runs one `runner remove` and classifies it. With `rerun`, a rate-limited try is run once
  * more after waiting: for the core reset when little is left, otherwise one minute, since
  * the limit hit was then a secondary one. Only a command that is safe to repeat after a
- * partial removal may set `rerun`.
+ * partial removal may set `rerun`. `limitWaited` applies to the first try only: the caller
+ * waited for the limit right before it; a rerun waits through `waitForLimit` and runs normally.
  */
-export async function removeStep(deps: RemoveDeps, args: string[], rerun: boolean): Promise<RemoveResult> {
-  const first = await classify(deps, await deps.ghNibfin(args), 1);
+export async function removeStep(
+  deps: RemoveDeps,
+  args: string[],
+  rerun: boolean,
+  opts: { limitWaited?: boolean } = {},
+): Promise<RemoveResult> {
+  const first = await classify(deps, await deps.ghNibfin(args, opts.limitWaited ? { limitWaited: true } : undefined), 1);
   if (!rerun || !('rateLimited' in first)) return first;
   deps.log(`gh nibfin ${args.join(' ')} failed under a GitHub rate limit; waiting for the limit, then running it once more`);
   if ((await deps.waitForLimit()).waitedMs === 0) await deps.sleep(MINUTE_MS);
@@ -174,6 +182,52 @@ export function notReachedEntry(command: string, r: Exclude<RemoveResult, { ok: 
       ? `failed under a GitHub rate limit${tries}, exiting ${f.result.code}: ${tail(f.result, 400)}`
       : `failed${tries} while the limit had room, exiting ${f.result.code} (the R5.31 failure)`;
   return `${command} ${why}; limit read after it: ${limitText(f)}; so these checks were not reached: ${left.join(', ')}`;
+}
+
+/** One read of the hold's job, or that read's error. */
+export type HoldRead = HoldJob | { error: string };
+
+const describeHoldRead = (r: HoldRead) =>
+  'error' in r
+    ? `could not be read (${r.error})`
+    : `${r.status} (started_at ${r.startedAt ?? 'none'}, completed_at ${r.completedAt ?? 'none'})`;
+
+/** The core-limit wait made before the hold started, as a reason names it. */
+function describeHoldWait(w: CoreLimitWaited): string {
+  if (!w.read) return `before the hold the core REST limit could not be read (${w.readError ?? 'no read'}), so it did not wait`;
+  if (w.waitedMs > 0)
+    return `before the hold it waited ${Math.ceil(w.waitedMs / 1000)} s for the core REST limit (read: ${describeLimit(w.read)})`;
+  return `before the hold it did not wait for the core REST limit (read: ${describeLimit(w.read)})`;
+}
+
+/**
+ * Whether the hold's Job was busy for the whole first `runner remove`: its reads right
+ * before and right after the command both show `in_progress`, so the two reads bracket the
+ * remove without comparing GitHub's clock with the host's. Otherwise the idle-first checks
+ * (`left`) mean nothing, since an idle Runner could be any of them, and the one entry names
+ * the hold run and its Runner, the job at each read, when the remove ran, the limit wait
+ * before the hold, and that the remove itself did not wait. It carries no rule id, so
+ * `removeOutcome` reports it as a precondition not reached.
+ */
+export function holdAcrossRemove(o: {
+  hold: Hold;
+  before: HoldRead;
+  after: HoldRead;
+  removeStartedAt: string;
+  removeEndedAt: string;
+  limit: CoreLimitWaited;
+  command: string;
+  left: string[];
+}): { across: true } | { entry: string } {
+  const busy = (r: HoldRead) => !('error' in r) && r.status === 'in_progress';
+  if (busy(o.before) && busy(o.after)) return { across: true };
+  return {
+    entry:
+      `the hold Job of run ${o.hold.runId} on ${o.hold.runnerName} was not seen busy for the whole ${o.command}: ` +
+      `right before it the job was ${describeHoldRead(o.before)}, right after it ${describeHoldRead(o.after)}; ` +
+      `the remove ran from ${o.removeStartedAt} to ${o.removeEndedAt}; ${describeHoldWait(o.limit)}; ` +
+      `the remove itself did not wait for the limit; so these checks were not reached: ${o.left.join(', ')}`,
+  };
 }
 
 /**
@@ -230,15 +284,22 @@ export const runnerRemove: Scenario = {
     const notReached: string[] = [];
     let retriedNote = '';
     const deps: RemoveDeps = {
-      ghNibfin: (args) => ctx.ghNibfin(args),
+      ghNibfin: (args, opts) => ctx.ghNibfin(args, opts),
       readLimit: () => readCoreLimit(gh),
       waitForLimit: () => waitForCoreLimit(gh, { log: ctx.log, what: 'running gh nibfin runner remove again' }),
       sleep,
       log: ctx.log,
     };
-    // Waited for here, before the 120 s hold Job starts, so the wait inside the first
-    // remove normally finds room and cannot outlast the busy Job (R5.32 idle-first).
-    await waitForCoreLimit(gh, { log: ctx.log, what: 'the busy hold Job and gh nibfin runner remove' });
+    // The only limit wait for the first remove happens here, before the 120 s hold Job
+    // starts: a wait between the Job's start and the remove could outlast the Job and leave
+    // every Runner idle (R5.32 idle-first). 1000 calls, twice the per-command default, leave
+    // room for the hold's install, dispatch and job polls (up to about 60 in 5 min) plus the
+    // remove, which then runs without waiting again.
+    const holdWait = await waitForCoreLimit(gh, {
+      log: ctx.log,
+      what: 'the busy hold Job and gh nibfin runner remove',
+      minRemaining: 1000,
+    });
 
     try {
       const hold = await startHold(gh, execution, 120);
@@ -246,24 +307,54 @@ export const runnerRemove: Scenario = {
       // Not rerun: after a partial removal, the same --count could take the busy Runner.
       const idle = String(facts.runnerCount - 1);
       const oneCmd = `runner remove claude --count ${idle} --yes`;
-      const one = await removeStep(deps, ['runner', 'remove', 'claude', '--count', idle, '--yes'], false);
+      const readJob = async (): Promise<HoldRead> => {
+        try {
+          return await readHoldJob(gh, execution, hold);
+        } catch (error) {
+          return { error: message(error) };
+        }
+      };
+      const jobBefore = await readJob();
+      const removeStartedAt = new Date().toISOString();
+      const one = await removeStep(deps, ['runner', 'remove', 'claude', '--count', idle, '--yes'], false, {
+        limitWaited: true,
+      });
+      const removeEndedAt = new Date().toISOString();
+      const jobAfter = await readJob();
+      const idleFirst = 'only the busy Runner registered, idle ones first (R5.32)';
+      const busyConclusion = "the busy Job's success conclusion after the remove-all (R5.32)";
+      const holdState = holdAcrossRemove({
+        hold,
+        before: jobBefore,
+        after: jobAfter,
+        removeStartedAt,
+        removeEndedAt,
+        limit: holdWait,
+        command: oneCmd,
+        // A failed remove already names its idle-first check in its own entry.
+        left: 'ok' in one ? [idleFirst, busyConclusion] : [busyConclusion],
+      });
+      const across = 'across' in holdState;
       if ('ok' in one) {
         remaining(c, one.ok.stdout, 1, `runner remove --count ${idle}`);
-        const left = await registrations(gh, execution);
-        c.that(
-          left.length === 1 && left[0]?.name === hold.runnerName,
-          'R5.32',
-          `after removing ${idle} of ${facts.runnerCount} Runners, ${execution} lists [${left.map((r) => r.name).join(', ')}]; expected only the busy ${hold.runnerName} (idle Runners go first)`,
-        );
+        if (across) {
+          const left = await registrations(gh, execution);
+          c.that(
+            left.length === 1 && left[0]?.name === hold.runnerName,
+            'R5.32',
+            `after removing ${idle} of ${facts.runnerCount} Runners, ${execution} lists [${left.map((r) => r.name).join(', ')}]; expected only the busy ${hold.runnerName} (idle Runners go first)`,
+          );
+        }
       } else {
         if ('failed' in one) c.fail('R5.31', `${oneCmd} exited ${one.failed.result.code}: ${tail(one.failed.result)}`);
         notReached.push(
           notReachedEntry(oneCmd, one, [
             'its read-back of remaining: 1 (R5.32)',
-            'only the busy Runner registered, idle ones first (R5.32)',
+            idleFirst,
           ]),
         );
       }
+      if ('entry' in holdState) notReached.push(holdState.entry);
 
       // Removes every Runner, so it and its checks do not depend on the first removal.
       // Safe to run again after a partial removal, so a rate-limited try is rerun once.
@@ -274,7 +365,8 @@ export const runnerRemove: Scenario = {
         // Nothing below runs: with local Runners left, init could even open a PR on the peer sandbox.
         notReached.push(
           notReachedEntry(allCmd, all, [
-            "its read-back of remaining: 0 and the busy Job's conclusion (R5.32)",
+            // The busy Job's conclusion is already named above when the hold was not busy throughout.
+            across ? "its read-back of remaining: 0 and the busy Job's conclusion (R5.32)" : 'its read-back of remaining: 0 (R5.32)',
             'no Runner registered (R5.31)',
             'the login volume deleted (R6.23)',
             ...(windows ? ['the start task removed and .wslconfig kept (R5.16)'] : []),
@@ -285,12 +377,15 @@ export const runnerRemove: Scenario = {
       }
       if (all.retried) retriedNote = `; ${allCmd} passed on its rerun after one rate-limited try`;
       remaining(c, all.ok.stdout, 0, 'runner remove --delete-login');
+      // Always waited for, so the hold ends before its workflow is removed; judged only when
+      // the Job was busy for the whole first remove.
       const conclusion = await finishHold(gh, execution, hold);
-      c.that(
-        conclusion === 'success',
-        'R5.32',
-        `the Job on the busy Runner ended ${conclusion}; removal must wait for it`,
-      );
+      if (across)
+        c.that(
+          conclusion === 'success',
+          'R5.32',
+          `the Job on the busy Runner ended ${conclusion}; removal must wait for it`,
+        );
       const none = await registrations(gh, execution);
       c.that(
         none.length === 0,
