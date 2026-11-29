@@ -49,7 +49,7 @@ test('config-rejections: a comment listing only the valid role names does not na
       : { labels: ['pending'], comments: [`.nibfin.json ${ALL_NAMES}`] },
   );
   const out = await configRejections(() => sim.kit).run(ctxFor());
-  match(out.reason, /R7\.5: wrong role name: the comment names .* \(observed: missing shap\)/);
+  match(out.reason, /R7\.5: wrong role name: the comment names .* \(observed: missing shap; read 1 comment: .*; read 300 s after the stage Job was seen completed \(waited up to 300 s\)\)/);
 });
 
 test('config-rejections: a case whose comment misses an item, or where an agent ran, fails naming the case', async () => {
@@ -65,8 +65,8 @@ test('config-rejections: a case whose comment misses an item, or where an agent 
   });
   const out = await configRejections(() => sim.kit).run(ctxFor());
   equal(out.status, 'failed');
-  match(out.reason, /R7\.5: wrong role name: the comment names .* \(observed: missing accept, deliver, scope, shape\)/);
-  match(out.reason, /R7\.4: removed allowedDomains: the Issue gets pending \(observed: scope, shaped\)/);
+  match(out.reason, /R7\.5: wrong role name: the comment names .* \(observed: missing accept, deliver, scope, shape; read 1 comment: /);
+  match(out.reason, /R7\.4: removed allowedDomains: the Issue gets pending \(observed: labels: scope, shaped; read 0 s after the stage Job was seen completed \(waited up to 300 s\)\)/);
   match(out.reason, /R7\.4: removed allowedDomains: no agent ran \(observed: an agent ran: the Issue got shaped\)/);
   match(
     out.reason,
@@ -108,7 +108,7 @@ test('config-rejections: an R7.7 case whose comment names .nibfin.json but not i
   equal(out.status, 'failed');
   match(
     out.reason,
-    /R7\.7: path outside the workspace: the comment names \.\.\/outside\.md \(observed: missing \.\.\/outside\.md\)/,
+    /R7\.7: path outside the workspace: the comment names \.\.\/outside\.md \(observed: missing \.\.\/outside\.md; read 1 comment: /,
   );
   equal(/R7\.7: (symlink escape|missing file)/.test(out.reason), false);
 });
@@ -127,10 +127,10 @@ test('config-rejections: a non-R7.7 case whose comment lacks .nibfin.json still 
   });
   const out = await configRejections(() => sim.kit).run(ctxFor());
   equal(out.status, 'failed');
-  match(out.reason, /R7\.2: JSON syntax error: the comment names \.nibfin\.json \(observed: missing \.nibfin\.json\)/);
+  match(out.reason, /R7\.2: JSON syntax error: the comment names \.nibfin\.json \(observed: missing \.nibfin\.json; read 1 comment: /);
   match(
     out.reason,
-    /R7\.4: removed allowedDomains: the comment names \.nibfin\.json, allowedDomains \(observed: missing \.nibfin\.json\)/,
+    /R7\.4: removed allowedDomains: the comment names \.nibfin\.json, allowedDomains \(observed: missing \.nibfin\.json; read 1 comment: /,
   );
 });
 

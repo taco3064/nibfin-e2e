@@ -1,10 +1,10 @@
 import { deepEqual, equal, match, ok } from 'node:assert/strict';
 import { test } from 'node:test';
-import { CASES, MAX_ATTEMPTS, configRejections } from '../../scenarios/config-rejections.ts';
+import { CASES, MAX_ATTEMPTS, REJECTION_WAIT, configRejections } from '../../scenarios/config-rejections.ts';
 import { DEADLINE } from '../../scenarios/lib/waits.ts';
 import { EXEC } from './kit.ts';
-import { ctxFor, simulate, until } from './sim.ts';
-import type { JobPlan } from './sim.ts';
+import { ctxFor, iso, simulate, until } from './sim.ts';
+import type { JobPlan, ListedRun } from './sim.ts';
 
 const ALL_NAMES = [...new Set(['.nibfin.json', ...CASES.flatMap((k) => k.names)])].join(', ');
 const REJECTED: JobPlan = { labels: ['pending'], comments: [`CONFIG_INVALID: .nibfin.json ${ALL_NAMES}`], log: '' };
@@ -102,9 +102,10 @@ test('config-rejections: one case failing among concurrent cases fails only that
   );
   const out = await configRejections(() => sim.kit).run(ctxFor());
   equal(out.status, 'failed');
+  // The comment never names the path, so the check waited the full bound and names its last read.
   equal(
     out.reason,
-    'R7.7: missing file: the comment names .nibfin/skills/missing.md (observed: missing .nibfin/skills/missing.md)',
+    'R7.7: missing file: the comment names .nibfin/skills/missing.md (observed: missing .nibfin/skills/missing.md; read 1 comment: #1 no marker "CONFIG_INVALID: .nibfin.json has a bad path"; read 300 s after the stage Job was seen completed (waited up to 300 s))',
   );
   ok(Math.max(...sim.openAtStart) > 1, 'the cases did not overlap');
   deepEqual(
@@ -417,10 +418,11 @@ test('config-rejections: with retries, no more attempts than Runners are in flig
 
 test("config-rejections: an unattributed case gets no further attempt that could not end before the scenario's work limit", async () => {
   const { sim, attempts } = byAttempt((name) => (name === 'missing file' ? { ...REJECTED, gone: true, unlisted: true } : undefined));
-  // Room for one more Job and one log wait, but not also a run lookup: an attempt's bound is the Job plus two waits.
+  // After the first attempt's run lookup (DEADLINE.jobLog) there is room for one more Job, a run lookup and a log
+  // wait, but not also the rejection wait: an attempt's bound is the Job plus three waits.
   const out = await configRejections(() => sim.kit).run({
     ...ctxFor(),
-    workEndsAt: DEADLINE.jobLog + DEADLINE.rejected + DEADLINE.jobLog + 60_000,
+    workEndsAt: DEADLINE.jobLog + DEADLINE.rejected + 2 * DEADLINE.jobLog + 60_000,
   });
   equal(out.status, 'failed');
   equal(attempts.filter((x) => x.name === 'missing file').length, 1);
@@ -451,4 +453,113 @@ test('config-rejections: after an abort no further case is written or opened, an
     sim.repo(EXEC).issues.map((i) => i.state),
     ['closed', 'closed'],
   );
+});
+
+/** The one stage run of `issue` a test adds besides its Job's own run: created when the Issue was opened, so it is the oldest. */
+const extraRun = (sim: Sim, id: number, issue: number, jobs?: ListedRun['jobs']): ListedRun => ({
+  id,
+  display_title: `Nibfin · ${EXEC}#${issue} · scope`,
+  created_at: iso(sim.kit.now()),
+  head_sha: 'x',
+  ...(jobs ? { jobs } : {}),
+});
+
+test("config-rejections: a gone container whose Issue's first stage run never lists a local Job is judged from its second stage run on the first attempt", async () => {
+  const target = 'removed allowedDomains';
+  const { sim, attempts } = byAttempt((name, _a, sim) => {
+    if (name !== target) return undefined;
+    // An older stage run of the same Issue whose Jobs never hold a Job on a local Runner.
+    sim.extraRuns.push(extraRun(sim, 50, attempts.at(-1)?.issue as number));
+    return { ...REJECTED, gone: true };
+  });
+  const out = await configRejections(() => sim.kit).run(ctxFor());
+  equal(out.status, 'passed', out.reason);
+  deepEqual(listed(out.reason), SEQUENTIAL);
+  equal(attempts.filter((x) => x.name === target).length, 1);
+});
+
+test('config-rejections: a gone container whose run lists its local Job late is judged on its first attempt', async () => {
+  const target = 'removed writerBackend';
+  const { sim, attempts } = byAttempt((name) => (name === target ? { ...REJECTED, gone: true, jobsListedAfterMs: 60_000 } : undefined));
+  const out = await configRejections(() => sim.kit).run(ctxFor());
+  equal(out.status, 'passed', out.reason);
+  equal(attempts.filter((x) => x.name === target).length, 1);
+});
+
+test("config-rejections: a container reporting a run titled for another Issue is not used, and the case is judged from its own Issue's runs", async () => {
+  const target = 'symlink escape';
+  const { sim, attempts } = byAttempt((name, _a, sim) => {
+    if (name !== target) return undefined;
+    sim.extraRuns.push(extraRun(sim, 8001, 1));
+    return { ...REJECTED, reportsRunId: '8001' };
+  });
+  const out = await configRejections(() => sim.kit).run(ctxFor());
+  equal(out.status, 'passed', out.reason);
+  deepEqual(listed(out.reason), SEQUENTIAL);
+  equal(attempts.filter((x) => x.name === target).length, 1);
+});
+
+test('config-rejections: when no stage run of its Issue has a local Job, the run-state detail names each run seen and its Jobs', async () => {
+  const target = 'missing file';
+  const { sim, attempts } = byAttempt((name, attempt, sim) => {
+    if (name !== target) return undefined;
+    sim.extraRuns.push(extraRun(sim, 50 + attempt, attempts.at(-1)?.issue as number));
+    return { ...REJECTED, gone: true, runner: 'GitHub Actions 9' };
+  });
+  const out = await configRejections(() => sim.kit).run(ctxFor());
+  equal(out.status, 'failed');
+  const fs = failures(out.reason);
+  equal(fs.length, 1, out.reason);
+  const f = fs[0] ?? '';
+  ok(f.startsWith('R7.7: missing file: the case ran (observed: run state: '), f);
+  const mine = attempts.filter((x) => x.name === target);
+  equal(mine.length, MAX_ATTEMPTS);
+  // Runs are listed newest first: the Job's own run, whose stage Job ran on a GitHub-hosted runner, then the older one.
+  mine.forEach((x, a) =>
+    match(
+      f,
+      new RegExp(
+        `waiting for a stage run of o/exec#${x.issue} in o/exec; runs seen: (run \\d+ "[^"]*", )*` +
+          `run \\d+ "Nibfin · o/exec#${x.issue} · scope": route on GitHub Actions 1, stage on GitHub Actions 9, ` +
+          `(run \\d+ "[^"]*", )*run ${51 + a} "Nibfin · o/exec#${x.issue} · scope": route on GitHub Actions 1`,
+      ),
+    ),
+  );
+});
+
+test('config-rejections: pending and the comment arriving late, within the bound, pass, and the wait ends as soon as both show', async () => {
+  const target = 'wrong role name';
+  const { sim } = byAttempt((name) => (name === target ? { ...REJECTED, resultsAfterMs: 60_000 } : undefined), 1);
+  const began = sim.kit.now();
+  const out = await configRejections(() => sim.kit).run(ctxFor());
+  equal(out.status, 'passed', out.reason);
+  deepEqual(listed(out.reason), SEQUENTIAL);
+  // Every other case shows its rejection at once; this one only 60 s later, well within REJECTION_WAIT.
+  const spent = sim.kit.now() - began;
+  ok(spent >= 60_000 && spent < 60_000 + 30_000, `the run took ${spent} ms`);
+  ok(spent < REJECTION_WAIT);
+});
+
+test('config-rejections: pending that never shows fails the R7 pending check, not run state, naming the read time after completion', async () => {
+  const target = 'symlink escape';
+  const { sim } = byAttempt((name) => (name === target ? { ...REJECTED, labels: [], comments: [] } : undefined), 1);
+  const out = await configRejections(() => sim.kit).run(ctxFor());
+  equal(out.status, 'failed');
+  deepEqual(failures(out.reason), [
+    'R7.7: symlink escape: the Issue gets pending (observed: labels: scope; read 300 s after the stage Job was seen completed (waited up to 300 s))',
+    'R7.7: symlink escape: the comment names .nibfin/skills/escape.md (observed: missing .nibfin/skills/escape.md; read 0 comments; read 300 s after the stage Job was seen completed (waited up to 300 s))',
+  ]);
+});
+
+test("config-rejections: a rejection wait cut by the scenario's work limit says so and after how many seconds", async () => {
+  const target = 'JSON syntax error';
+  const { sim } = byAttempt((name) => (name === target ? { ...REJECTED, resultsAfterMs: Infinity } : undefined), 1);
+  // The first case's Job completes at once, so its wait can last only 120 s before the work limit.
+  const out = await configRejections(() => sim.kit).run({ ...ctxFor(), workEndsAt: sim.kit.now() + 120_000 });
+  equal(out.status, 'failed');
+  const cut = "read 120 s after the stage Job was seen completed (wait cut at the scenario's work limit after 120 s of 300 s)";
+  deepEqual(failures(out.reason), [
+    `R7.2: JSON syntax error: the Issue gets pending (observed: labels: scope; ${cut})`,
+    `R7.2: JSON syntax error: the comment names .nibfin.json (observed: missing .nibfin.json; read 0 comments; ${cut})`,
+  ]);
 });
