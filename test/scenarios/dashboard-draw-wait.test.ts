@@ -1,0 +1,209 @@
+// The Dashboard scenarios' waits for the page to draw (Proposal R9.34, R9.53, R1.14): a check
+// continues as soon as the page shows what it needs, text that was already on the page does not
+// end the wait, and a state that never appears ends at the bound with the check failing on the
+// page or dialog text read then, never with a hang or a raw Playwright timeout.
+import { equal, match, ok, throws } from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { join } from 'node:path';
+import { after, before, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright-core';
+import type { BrowserContext, Page } from 'playwright-core';
+import { Checks } from '../../scenarios/lib/analysis.ts';
+import type { ResolutionRecord } from '../../scenarios/lib/resolution.ts';
+import { check } from '../../scenarios/dashboard/checks.ts';
+import { openRepair } from '../../scenarios/dashboard/resolution.ts';
+import type { Fixture } from '../../scenarios/dashboard/resolution.ts';
+import { browserLaunchOptions, registerIssueEngine } from '../../scenarios/dashboard/support.ts';
+import { awaitText, countMatches } from '../../scenarios/dashboard/updates.ts';
+import { childEnv } from '../../src/host/exec.ts';
+
+const ROOT = fileURLToPath(new URL('../../', import.meta.url));
+const FAIL_READ = /not found|failed|error|cannot|could not|unable/i;
+const OUTDATED = /outdated|stale|offline|disconnected|stopped|reconnect|not updating|lost/i;
+
+test('countMatches counts every match across whitespace runs, as bodyText folds them', () => {
+  equal(countMatches('Runner a  stopped\n\nRunner b stopped', OUTDATED), 2);
+  equal(countMatches('data out \n of   date', /out of date/i), 1);
+  equal(countMatches('stale stale', /stale/gi), 2);
+  equal(countMatches('all good', OUTDATED), 0);
+});
+
+let context: BrowserContext | undefined;
+let page: Page | undefined;
+let skipped = '';
+
+/** Launches Chrome as `dashboard-confirm-wait.test.ts` does, with its own short profile directory. */
+async function launch(): Promise<BrowserContext> {
+  await registerIssueEngine();
+  const { profileDir, options } = browserLaunchOptions(join(ROOT, '.e2e-work', 'tb-draw'), childEnv(process.env), {});
+  try {
+    return await chromium.launchPersistentContext(profileDir, { ...options, channel: 'chrome' });
+  } catch (error) {
+    let path: string;
+    try {
+      path = execFileSync('which', ['google-chrome'], { encoding: 'utf8' }).trim();
+    } catch {
+      throw new Error(`cannot launch Google Chrome: ${(error as Error).message.split('\n')[0]}`, { cause: error });
+    }
+    return chromium.launchPersistentContext(profileDir, { ...options, executablePath: path });
+  }
+}
+
+before(async () => {
+  try {
+    context = await launch();
+    page = context.pages()[0] ?? (await context.newPage());
+    page.setDefaultTimeout(5000);
+  } catch (error) {
+    if (process.env.CI) throw error;
+    skipped = `no browser could be launched: ${(error as Error).message.split('\n')[0]}`;
+  }
+});
+
+after(async () => {
+  await context?.close().catch(() => {});
+});
+
+/** A fresh page holding `body`; `script` runs in it once loaded. */
+async function fake(body: string, script = ''): Promise<Page> {
+  if (!page) throw new Error('no page');
+  await page.setContent(`<!doctype html><html><body>${body}<script>${script}</script></body></html>`);
+  return page;
+}
+
+const draw = (ms: number, html: string) =>
+  `setTimeout(() => document.body.insertAdjacentHTML('beforeend', ${JSON.stringify(html)}), ${ms});`;
+
+test('text drawn after a delay ends the wait as soon as it is shown', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const p = await fake('<main><h1>Repo</h1></main>', draw(1000, '<p>Repository not found</p>'));
+  const from = Date.now();
+  const text = await awaitText(p, FAIL_READ, 10_000);
+  const ms = Date.now() - from;
+  ok(ms >= 800 && ms < 5000, `waited ${ms} ms`);
+  match(text, /Repository not found/);
+});
+
+test('text never drawn ends at the bound, and the check fails quoting the page text', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const p = await fake('<main><h1>Repo</h1><p>Loading taco3064/none</p></main>');
+  const from = Date.now();
+  const text = await awaitText(p, FAIL_READ, 500);
+  const ms = Date.now() - from;
+  ok(ms >= 400 && ms < 4000, `waited ${ms} ms`);
+  match(text, /Repo Loading taco3064\/none/);
+  throws(
+    () => check(FAIL_READ.test(text), 'R9.34', 'a failed read of a missing repository marked as a failure', text.slice(0, 300)),
+    /^Error: R9\.34: expected a failed read of a missing repository marked as a failure; observed .*Loading taco3064\/none/,
+  );
+});
+
+test('the wait keeps polling while the page clock is installed', async (t) => {
+  if (skipped) return t.skip(skipped);
+  if (!page) throw new Error('no page');
+  const p = page;
+  await p.clock.install();
+  try {
+    await fake('<main><p>Updated just now</p></main>', draw(60 * 60_000, '<p>Data is stale</p>'));
+    const early = await p.locator('body').innerText();
+    // The page timer fires only when the clock moves, a second after the wait started.
+    const moved = new Promise<void>((resolve, reject) =>
+      setTimeout(() => p.clock.fastForward('02:00:00').then(resolve, reject), 1000),
+    );
+    const from = Date.now();
+    const STALE = /\b(stale|outdated)\b/i;
+    const text = await awaitText(p, STALE, 10_000, countMatches(early, STALE));
+    const ms = Date.now() - from;
+    await moved;
+    ok(ms >= 800 && ms < 6000, `waited ${ms} ms`);
+    match(text, /Data is stale/);
+  } finally {
+    // A fresh page, so later tests run on the real clock.
+    page = await context?.newPage();
+    page?.setDefaultTimeout(5000);
+    await p.close();
+  }
+});
+
+test('a match already on the page does not end the wait; only a new one does', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const row = '<ul><li>Issue #4 Runner stopped yesterday</li></ul>';
+  let p = await fake(row, draw(1000, '<p>Disconnected from the server</p>'));
+  const before = countMatches(await p.locator('body').innerText(), OUTDATED);
+  equal(before, 1);
+  let from = Date.now();
+  let text = await awaitText(p, OUTDATED, 10_000, before);
+  let ms = Date.now() - from;
+  ok(ms >= 800 && ms < 5000, `waited ${ms} ms for the new match`);
+  match(text, /Disconnected/);
+
+  p = await fake(row);
+  from = Date.now();
+  text = await awaitText(p, OUTDATED, 500, before);
+  ms = Date.now() - from;
+  ok(ms >= 400 && ms < 4000, `waited ${ms} ms with no new match`);
+  match(text, /Runner stopped yesterday/);
+});
+
+const fixture: Fixture = { name: 'product-decision', n: 7, title: '[e2e #966] Dashboard fixture R' };
+const record: ResolutionRecord = {
+  id: 4242,
+  url: 'https://github.com/o/r/issues/7#issuecomment-4242',
+  key: 'repair',
+  at: 0,
+  body: 'Class: 產品決策\nCause: the Issue leaves the storage format open',
+  class: 'product-decision',
+  cause: 'the Issue leaves the storage format open',
+  options: [],
+  nextSteps: false,
+};
+
+/** An Issue element whose 「排除」 button opens an empty dialog that draws `inner` after `ms` (never when `ms` is undefined). */
+async function repairPage(ms: number | undefined, inner: string): Promise<Page> {
+  const fill =
+    ms === undefined
+      ? ''
+      : `setTimeout(() => { d.innerHTML = ${JSON.stringify(inner)}; }, ${ms});`;
+  return fake(
+    `<article><h3>${fixture.title}</h3><a href="https://github.com/o/r/issues/7">#7</a>
+      <button>Pause</button><button id="repair">排除</button></article>`,
+    `document.getElementById('repair').addEventListener('click', () => {
+       const d = document.createElement('div');
+       d.setAttribute('role', 'dialog');
+       d.textContent = 'Loading…';
+       document.body.appendChild(d);
+       ${fill}
+     });`,
+  );
+}
+
+const header =
+  '<h2>排除</h2><p>產品決策</p><p>the Issue leaves the storage format open</p>' +
+  '<a href="https://github.com/o/r/actions/runs/99">Run log</a>' +
+  '<a href="https://github.com/o/r/issues/7#issuecomment-4242">Record</a>';
+
+test('the 「排除」 dialog drawn after a delay passes its R9.53 header checks', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const p = await repairPage(1000, header);
+  const c = new Checks();
+  const { text } = await openRepair(p, c, fixture, record, 10_000);
+  const out = c.outcome('shown');
+  equal(out.status, 'passed', out.reason);
+  match(text, /產品決策/);
+});
+
+test('a dialog that never draws its header fails R9.53 at the bound, quoting the dialog text', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const p = await repairPage(undefined, header);
+  const c = new Checks();
+  const from = Date.now();
+  await openRepair(p, c, fixture, record, 500);
+  const ms = Date.now() - from;
+  ok(ms < 6000, `returned after ${ms} ms`);
+  const out = c.outcome('shown');
+  equal(out.status, 'failed');
+  match(out.reason, /R9\.53: the 「排除」 dialog of #7 shows class none, not the record's product-decision; dialog: "Loading…"/);
+  match(out.reason, /R9\.53: the 「排除」 dialog of #7 has no link to a run log/);
+  match(out.reason, /R9\.53: the 「排除」 dialog of #7 has no link to the record comment/);
+});
