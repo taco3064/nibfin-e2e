@@ -37,7 +37,7 @@ export interface FirstJob {
   /**
    * The first Job's run: from the projection when it names a run id whose title names an agent
    * stage of this Issue, otherwise looked up from the Issue's stage runs (findStageRun);
-   * undefined when neither gave one.
+   * undefined when neither gave one. With `onRun` it is the run pinned while the Job ran.
    */
   run?: FirstRun;
   log?: { job: StageJob; text: string; secretFound: boolean };
@@ -45,6 +45,18 @@ export interface FirstJob {
   logError?: string;
   /** Set only with pauseWhenShaped: what the wait saw when the Issue showed `shaped`. */
   shaped?: ShapedSeen;
+  /** Set only with `onRun`: the head commit (`head_sha`) GitHub reported for `run` when it was pinned. */
+  headSha?: string;
+}
+
+/**
+ * The first Job's run as `onRun` reports it, read from GitHub while the Job may still run:
+ * the run and its head commit, or why the run could not be found (`error`).
+ */
+export interface RunPin {
+  run?: FirstRun;
+  headSha?: string;
+  error?: string;
 }
 
 /** How long after the Shape Job container ended `shaped` may still appear: the bound for a Job's results showing on GitHub. */
@@ -66,6 +78,13 @@ const SHAPED_INTERVAL = 10_000;
  * returned as `shaped`, so checks can judge the Issue as published, not as it is later. That
  * wait fails early when the Issue gets `pending`, or when the container
  * ended and no `shaped` followed within SHAPED_GRACE. The two options cannot be combined.
+ *
+ * Without `onRun` the run is looked up after the container ended. With `onRun` it is looked up
+ * (the same way) as soon as the container started and its projection was taken, while the Job
+ * may still run, together with the head commit GitHub reports for it; `onRun` is then called
+ * once with that run and head commit, or with why the run could not be found. That pinned run is
+ * the one whose log is read after the container ended: no second lookup is made, so a run of
+ * this Issue created later never replaces it. The pinned head commit is returned as `headSha`.
  */
 export async function runFirstJob(
   kit: Kit,
@@ -80,6 +99,8 @@ export async function runFirstJob(
     onOpen?: (issue: number) => void;
     /** Called once when the first Job container started (after `pause` was added, with `pause`). */
     onStarted?: () => void;
+    /** Called once, while the container's end is awaited, with the first Job's run pinned from GitHub or why it could not be. */
+    onRun?: (pin: RunPin) => void;
   },
 ): Promise<FirstJob> {
   if (opts.pause && opts.pauseWhenShaped) throw new Error('runFirstJob: pause and pauseWhenShaped cannot be combined');
@@ -104,26 +125,24 @@ export async function runFirstJob(
     // Marked handled at once, so a rejection while the projection is read is not unhandled; Promise.all below still sees it.
     shaped?.catch(() => {});
     const projection = await watch.projection(start.id);
-    const [, seen] = await Promise.all([
+    const { onRun } = opts;
+    // With onRun the run is pinned while the Job may still run; the container's end is awaited alongside.
+    const pinned = onRun
+      ? resolveRun(kit, repo, issue, projection).then((pin) => (onRun(pin), pin))
+      : undefined;
+    // Marked handled at once, as `shaped` is; Promise.all below still sees a rejection.
+    pinned?.catch(() => {});
+    const [, seen, early] = await Promise.all([
       watch.died(1, opts.deadlineMs, `the ${opts.stage} Job container of ${repo}#${issue} to end`),
       shaped,
+      pinned,
     ]);
     const out: FirstJob = { issue, projection };
     if (seen) out.shaped = seen;
-    const runRepo = projection?.runRepo ?? kit.sandbox.execution;
-    // Why the container's run is not used: undefined when it names an agent stage run of this Issue.
-    const notOwn = projection?.runId
-      ? await notOwnRun(kit, runRepo, projection.runId, repo, issue)
-      : 'the container was gone before it could be inspected';
-    if (projection?.runId && notOwn === undefined) out.run = { id: projection.runId, repo: runRepo, from: 'container' };
-    else {
-      // A short Job can end before its container is inspected, and a run id read from a container is used only for its own Issue.
-      try {
-        out.run = { ...(await findStageRun(kit, repo, issue)), from: 'issue runs' };
-      } catch (error) {
-        out.logError = `${notOwn}, and its run could not be found from the Issue's runs: ${message(error)}`;
-      }
-    }
+    const pin = early ?? (await resolveRun(kit, repo, issue, projection));
+    if (pin.run) out.run = pin.run;
+    else out.logError = pin.error;
+    if (early?.headSha) out.headSha = early.headSha;
     if (out.run) {
       try {
         out.log = await jobLog(kit, out.run.repo, out.run.id, `${opts.file}-${issue}`);
@@ -141,29 +160,59 @@ export async function runFirstJob(
 }
 
 /**
- * Why the run a Job container reported is not the run of an agent stage of `issueRepo#issue`,
- * read from the run's title; undefined when it is. A failed read is a reason too.
+ * The first Job's run and its head commit: the run the container's projection names when its
+ * title names an agent stage of this Issue (its head commit from that same run read), otherwise
+ * the one findStageRun finds from the Issue's runs (its head commit from that listing). When
+ * neither gives a run, `error` names why. It only reads and never rejects.
  */
-async function notOwnRun(
+async function resolveRun(kit: Kit, repo: string, issue: number, projection: Projection | undefined): Promise<RunPin> {
+  const runRepo = projection?.runRepo ?? kit.sandbox.execution;
+  const own = projection?.runId
+    ? await ownRun(kit, runRepo, projection.runId, repo, issue)
+    : { notOwn: 'the container was gone before it could be inspected' };
+  if (projection?.runId && own.notOwn === undefined) {
+    const pin: RunPin = { run: { id: projection.runId, repo: runRepo, from: 'container' } };
+    if (own.headSha) pin.headSha = own.headSha;
+    return pin;
+  }
+  // A short Job can end before its container is inspected, and a run id read from a container is used only for its own Issue.
+  try {
+    const found = await findStageRun(kit, repo, issue);
+    const pin: RunPin = { run: { id: found.id, repo: found.repo, from: 'issue runs' } };
+    if (found.headSha) pin.headSha = found.headSha;
+    return pin;
+  } catch (error) {
+    return { error: `${own.notOwn}, and its run could not be found from the Issue's runs: ${message(error)}` };
+  }
+}
+
+/**
+ * Reads the run a Job container reported. `notOwn` says why it is not the run of an agent stage
+ * of `issueRepo#issue`, read from the run's title, and is undefined when it is; a failed read is
+ * a reason too. `headSha` is the run's head commit from the same read.
+ */
+async function ownRun(
   kit: Kit,
   runRepo: string,
   runId: string,
   issueRepo: string,
   issue: number,
-): Promise<string | undefined> {
+): Promise<{ notOwn?: string; headSha?: string }> {
   let title: string;
+  let headSha: string | undefined;
   try {
-    const { data } = await kit.github.rest<{ display_title?: string }>(
+    const { data } = await kit.github.rest<{ display_title?: string; head_sha?: string }>(
       'GET',
       `/repos/${runRepo}/actions/runs/${encodeURIComponent(runId)}`,
     );
     title = String(data.display_title ?? '');
+    headSha = typeof data.head_sha === 'string' && data.head_sha ? data.head_sha : undefined;
   } catch (error) {
-    return `the title of the container's run ${runId} could not be read (${message(error)})`;
+    return { notOwn: `the title of the container's run ${runId} could not be read (${message(error)})` };
   }
   const t = parseStageTitle(title);
-  if (t && t.repo === issueRepo && t.issue === issue && AGENT_STAGES.includes(t.stage)) return undefined;
-  return `the container's run ${runId} is titled ${JSON.stringify(title)}, not an agent stage of ${issueRepo}#${issue}`;
+  if (t && t.repo === issueRepo && t.issue === issue && AGENT_STAGES.includes(t.stage)) return headSha ? { headSha } : {};
+  return { notOwn: `the container's run ${runId} is titled ${JSON.stringify(title)}, not an agent stage of ${issueRepo}#${issue}` };
 }
 
 /** How often findStageRun re-lists the execution repository's runs. */
@@ -181,9 +230,14 @@ const filterTime = (iso: string) => new Date(Date.parse(iso)).toISOString().repl
  * first, it returns the first whose Jobs list exactly one Job on a local Runner. Re-lists every
  * RUN_LOOKUP_INTERVAL up to DEADLINE.jobLog, since a run, or its stage Job, can show late; then
  * throws naming the Issue, every run seen by id and title, and the Jobs last read for each of
- * this Issue's runs. It only reads.
+ * this Issue's runs. It only reads. `headSha` is the run's head commit as that listing names it.
+ * It works while the stage Job still runs, as a running Job already names its Runner.
  */
-export async function findStageRun(kit: Kit, issueRepo: string, issue: number): Promise<{ id: string; repo: string }> {
+export async function findStageRun(
+  kit: Kit,
+  issueRepo: string,
+  issue: number,
+): Promise<{ id: string; repo: string; headSha: string }> {
   const exec = kit.sandbox.execution;
   const { data } = await kit.github.rest<{ created_at?: string }>('GET', `/repos/${issueRepo}/issues/${issue}`);
   if (!data.created_at || Number.isNaN(Date.parse(data.created_at)))
@@ -215,7 +269,7 @@ export async function findStageRun(kit: Kit, issueRepo: string, issue: number): 
             seen: `Jobs could not be read (${message(error)})`,
           }));
           jobsSeen.set(r.id, read.seen);
-          if (read.local.length === 1) return { id: String(r.id), repo: exec };
+          if (read.local.length === 1) return { id: String(r.id), repo: exec, headSha: String(r.head_sha ?? '') };
         }
         return undefined;
       },
