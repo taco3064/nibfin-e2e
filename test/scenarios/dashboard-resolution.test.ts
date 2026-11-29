@@ -711,11 +711,18 @@ test('replyStep previews the reply before sending it, and sends directly when th
   equal(replyStep([]), undefined);
 });
 
-test('stepsLine finds the dialog step list and ignores ordinary text', () => {
-  equal(stepsLine('排除 #802\n  Inputs ›  Preview › Progress › Read-back \nChoose an option'), 'Inputs › Preview › Progress › Read-back');
-  equal(stepsLine('Inputs > Progress > Read-back'), 'Inputs > Progress > Read-back');
-  equal(stepsLine('Option 1 › recommended\nReply in your own words'), undefined);
-  equal(stepsLine(''), undefined);
+test('stepsLine finds the dialog step list among its elements and ignores ordinary text', () => {
+  // The dialog's own text and an enclosing section hold the list too; the innermost element is the list.
+  const dialog = '排除 #802 Inputs › Preview › Progress › Read-back Choose an option';
+  const section = 'Inputs › Preview › Progress › Read-back Choose an option';
+  equal(
+    stepsLine([dialog, '排除 #802', section, '  Inputs ›  Preview › Progress › Read-back ', 'Inputs', 'Choose an option']),
+    'Inputs › Preview › Progress › Read-back',
+  );
+  equal(stepsLine(['Inputs > Progress > Read-back']), 'Inputs > Progress > Read-back');
+  equal(stepsLine(['Option 1 › recommended', 'Reply in your own words']), undefined);
+  equal(stepsLine(['']), undefined);
+  equal(stepsLine([]), undefined);
 });
 
 test('replyConfirmMissing names the dialog state when no confirm step appears after the preview (R9.54, R1.14)', () => {

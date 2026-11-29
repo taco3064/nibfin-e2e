@@ -11,8 +11,8 @@ import { chromium } from 'playwright-core';
 import type { BrowserContext, Page } from 'playwright-core';
 import { Checks } from '../../scenarios/lib/analysis.ts';
 import type { ResolutionRecord } from '../../scenarios/lib/resolution.ts';
-import { check } from '../../scenarios/dashboard/checks.ts';
-import { openRepair } from '../../scenarios/dashboard/resolution.ts';
+import { check, optionOfChoice, ownWordsIndex } from '../../scenarios/dashboard/checks.ts';
+import { choiceName, openRepair } from '../../scenarios/dashboard/resolution.ts';
 import type { Fixture } from '../../scenarios/dashboard/resolution.ts';
 import { bodyText, browserLaunchOptions, registerIssueEngine } from '../../scenarios/dashboard/support.ts';
 import { awaitText, countMatches } from '../../scenarios/dashboard/updates.ts';
@@ -254,4 +254,28 @@ test('a dialog that never draws its header fails R9.53 at the bound, quoting the
   match(out.reason, /R9\.53: the 「排除」 dialog of #7 shows class none, not the record's product-decision; dialog: "Loading…"/);
   match(out.reason, /R9\.53: the 「排除」 dialog of #7 has no link to a run log/);
   match(out.reason, /R9\.53: the 「排除」 dialog of #7 has no link to the record comment/);
+});
+
+test('each 等你選擇 choice is named apart from its neighbours, so R9.54 finds its option and the own-words reply', async (t) => {
+  if (skipped) return t.skip(skipped);
+  // No whitespace between the elements: raw textContent would read "Option 1Keep JSONrecommended" and "Otherreply".
+  const p = await fake(
+    '<div role="dialog">' +
+      '<label><input type="radio" name="o" checked><span>Option 1</span><span>Keep JSON</span><b>recommended</b><i style="display:none">hidden note</i></label>' +
+      '<label><input type="radio" name="o"><span>2</span><span>Use SQLite</span></label>' +
+      '<label><input type="radio" name="o"><span>Other</span><span>reply</span></label>' +
+      '<div><input type="radio" name="o" aria-label="  Write your own   reply "><span>beside</span></div>' +
+      '</div>',
+  );
+  const radios = p.getByRole('radio');
+  const names: string[] = [];
+  for (let i = 0; i < (await radios.count()); i++) names.push(await choiceName(radios.nth(i)));
+  equal(JSON.stringify(names), JSON.stringify(['Option 1 Keep JSON recommended', '2 Use SQLite', 'Other reply', 'Write your own reply']));
+  const options = [
+    { n: 1, text: 'Keep JSON', recommended: true, line: '1. Keep JSON (recommended)' },
+    { n: 2, text: 'Use SQLite', recommended: false, line: '2. Use SQLite' },
+  ];
+  equal(optionOfChoice(names[0] ?? '', options), 1);
+  equal(optionOfChoice(names[1] ?? '', options), 2);
+  equal(ownWordsIndex(names.slice(0, 3).map((name) => ({ name })), { options }), 2);
 });
