@@ -245,3 +245,9 @@ test('rejection wording only in hidden text does not end the rejection wait', as
   equal(await rejectionText(d, 500, 50), 'Checking the code…');
   ok(Date.now() - started >= 450, 'waited to the deadline');
 });
+
+test('without a LOGIN_URL the reason ends with the dialog text read once, nested elements included', async (t) => {
+  const d = await render(t, '<p>Open the <b>Claude</b> settings page</p><div><span>Help</span></div><button>Close</button>');
+  if (!d) return;
+  match(await reason(d), /; dialog text ends: "Open the Claude settings page Help Close"$/);
+});
