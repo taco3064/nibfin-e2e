@@ -4,14 +4,17 @@
 import { deepEqual, doesNotMatch, equal, match } from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  busyRow,
+  busyWithin,
   describeERun,
   judgedRunnerRow,
+  judgeRunnerRows,
   parseJobStarts,
   readRunnerRow,
   RUNNER_ROWS_MAX,
   runnerBusyMissed,
 } from '../../scenarios/dashboard/checks.ts';
-import type { ContainerStart, ERun, RunnerRow } from '../../scenarios/dashboard/checks.ts';
+import type { ContainerStart, ERun, JudgeRead, RunnerRow } from '../../scenarios/dashboard/checks.ts';
 
 const T0 = Date.parse('2026-11-29T10:00:00Z');
 const EXEC = 'taco3064/nibfin-e2e-sandbox';
@@ -243,4 +246,165 @@ test('a manual failure names how and when the view was refreshed; a Live reload 
     reloaded: true,
   });
   match(reloaded, /^the busy row was seen but the Runner view's document was reloaded; Runner view at the check: .*matches/);
+});
+
+// ---- The busy judge on one fresh read per poll (R9.23, R9.5, R1.14) -------------
+
+test('the busy judge takes the last row with #n and busy and judges it by the failure-text rules', () => {
+  deepEqual(busyRow([row('busy #765 Shape 0:01'), row('busy #765 Deliver 0:02', 'Deliver')], 765), {
+    index: 1,
+    matched: false,
+    misses: ['stage not Shape (read: "Deliver")'],
+  });
+  // Without an aria-current step the row's own text stands in for the stage.
+  deepEqual(busyRow([row('claude-1 Busy taco3064/nibfin-e2e-sandbox#765 shape · for <1m')], 765), {
+    index: 0,
+    matched: true,
+    misses: [],
+  });
+  deepEqual(busyRow([row('idle #765')], 765), { index: -1, matched: false, misses: ['no row has both #765 and busy'] });
+});
+
+/** A clock that only moves when the window sleeps or a read takes time. */
+function fakeClock(at: number) {
+  let t = at;
+  return { now: () => t, sleep: async (ms: number) => void (t += ms), advance: (ms: number) => void (t += ms) };
+}
+
+test('a row completed late in the window is judged on that read and passes before the deadline', async () => {
+  const clock = fakeClock(T0 + 2000);
+  const shown = [
+    [row('claude-1 busy #765 Shape')],
+    [row('claude-1 busy #765 Scope 0:03', 'Scope')],
+    [row('claude-1 busy #765 Shape 0:05', 'Shape')],
+  ];
+  let i = 0;
+  const reads: JudgeRead[] = [];
+  const ms = await busyWithin({
+    read: async () => {
+      clock.advance(50);
+      return shown[Math.min(i++, shown.length - 1)] as RunnerRow[];
+    },
+    n: 765,
+    ms: 18_000,
+    everyMs: 1000,
+    reads,
+    now: clock.now,
+    sleep: clock.sleep,
+  });
+  equal(ms, 2150);
+  deepEqual(
+    reads.map((r) => [r.startedAt - T0, r.endedAt - T0, r.matched]),
+    [
+      [2000, 2050, false],
+      [3050, 3100, false],
+      [4100, 4150, true],
+    ],
+  );
+  deepEqual(reads[1]?.misses, ['stage not Shape (read: "Scope")']);
+});
+
+test('the window reads at least once, keeps polling after a thrown read and stops once its time passed', async () => {
+  const clock = fakeClock(T0);
+  const reads: JudgeRead[] = [];
+  let i = 0;
+  const ms = await busyWithin({
+    read: async () => {
+      if (i++ === 0) throw new Error('Execution context was destroyed');
+      return [row('claude-1 idle')];
+    },
+    n: 765,
+    ms: 2500,
+    everyMs: 1000,
+    reads,
+    now: clock.now,
+    sleep: clock.sleep,
+  });
+  equal(ms, undefined);
+  equal(reads.length, 4);
+  equal(reads[0]?.error, 'Execution context was destroyed');
+  equal(reads[0]?.matched, false);
+  equal(reads[1]?.row, undefined);
+  const once = await busyWithin({
+    read: async () => [],
+    n: 765,
+    ms: 0,
+    everyMs: 1000,
+    reads: [],
+    now: clock.now,
+    sleep: clock.sleep,
+  });
+  equal(once, undefined);
+});
+
+test('judgeRunnerRows never throws and records the read start and end', async () => {
+  let t = T0 + 4000;
+  const now = () => (t += 100);
+  deepEqual(await judgeRunnerRows(async () => [row('busy #765 Shape 0:04')], 765, now), {
+    startedAt: T0 + 4100,
+    endedAt: T0 + 4200,
+    row: 'busy #765 Shape 0:04',
+    matched: true,
+    misses: [],
+  });
+  deepEqual(
+    await judgeRunnerRows(
+      async () => {
+        throw new Error('page closed');
+      },
+      765,
+      now,
+    ),
+    { startedAt: T0 + 4300, endedAt: T0 + 4400, matched: false, misses: [], error: 'page closed' },
+  );
+});
+
+test("the failure names each judge read's start and end after the Job start, the row it judged and its verdict", () => {
+  const base = {
+    issue: 765,
+    start,
+    execution: EXEC,
+    firstReadAt: T0 + 2000,
+    lastJudgedAt: T0 + 19_100,
+    deadline: { at: T0 + 20_100, rows: [row('claude-1 busy #765 Shape 0:20')] },
+    run: inProgress,
+    deadlineAt: T0 + 20_000,
+  };
+  const text = runnerBusyMissed({
+    ...base,
+    judgeReads: [
+      { startedAt: T0 + 2000, endedAt: T0 + 17_000, matched: false, misses: ['no row has both #765 and busy'] },
+      { startedAt: T0 + 18_000, endedAt: T0 + 18_100, matched: false, misses: [], error: 'page closed' },
+      { startedAt: T0 + 19_000, endedAt: T0 + 19_100, row: 'claude-1 busy #765 Shape', matched: false, misses: ['no time'] },
+    ],
+  });
+  match(text, /busy-check reads: 3 read\(s\): \[1\] \+2\.0–\+17\.0 s after the Job start \(misses: no row has both #765 and busy\)/);
+  match(text, /\[2\] \+18\.0–\+18\.1 s after the Job start \(failed: page closed\)/);
+  match(text, /\[3\] \+19\.0–\+19\.1 s after the Job start "claude-1 busy #765 Shape" \(misses: no time\)/);
+  // The deadline read and the existing read times stay.
+  match(text, /Runner view at the deadline: 1 element\(s\)/);
+  match(text, /first read \+2 s, last judged read \+19\.1 s, deadline read \+20\.1 s/);
+  // Without judge reads the text is as before.
+  doesNotMatch(runnerBusyMissed(base), /busy-check reads/);
+});
+
+test('the failure bounds the judge reads it lists to the latest ones and counts the earlier ones', () => {
+  const judgeReads: JudgeRead[] = Array.from({ length: RUNNER_ROWS_MAX + 3 }, (_, i) => ({
+    startedAt: T0 + i * 1000,
+    endedAt: T0 + i * 1000 + 10,
+    matched: false,
+    misses: ['no row has both #765 and busy'],
+  }));
+  const text = runnerBusyMissed({
+    issue: 765,
+    start,
+    execution: EXEC,
+    firstReadAt: T0,
+    run: inProgress,
+    deadlineAt: T0 + 20_000,
+    judgeReads,
+  });
+  match(text, new RegExp(`${RUNNER_ROWS_MAX + 3} read\\(s\\): 3 earlier read\\(s\\) not listed … \\[4\\] \\+3\\.0–`));
+  doesNotMatch(text, /\[3\] \+2\.0/);
+  match(text, new RegExp(`\\[${RUNNER_ROWS_MAX + 3}\\] \\+${RUNNER_ROWS_MAX + 2}\\.0–`));
 });
