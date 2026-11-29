@@ -12,7 +12,7 @@ import {
 import type { HostRun } from '../../src/host/hoststate.ts';
 import { Check, precondition, redact, tail } from '../../scenarios/lib/check.ts';
 import { isNibfinRunFor, leafCommands, parseHelp, parseRemaining } from '../../scenarios/lib/gh.ts';
-import { mainDigest, requireCurrentImage } from '../../scenarios/lib/image.ts';
+import { judgeInitImage, mainDigest, readMain, requireCurrentImage } from '../../scenarios/lib/image.ts';
 import { schemaValidator } from '../../scenarios/lib/schema.ts';
 import { waitFor } from '../../scenarios/lib/wait.ts';
 import { deferredRunning } from '../../src/host/exec.ts';
@@ -348,6 +348,49 @@ test('the GHCR :main digest is read anonymously; a moved :main is a precondition
     reason: `precondition not reached: GHCR :main is ${D2}, init resolved ${D1}; a newer main image appeared after init`,
   });
   await rejects(mainDigest(ghcr(null)), /returned 404/);
+});
+
+test('readMain gives the :main digest or the read error and never rejects', async () => {
+  deepEqual(await readMain(ghcr(D1)), { digest: D1 });
+  deepEqual(await readMain(ghcr(null)), { error: 'GHCR HEAD taco3064/nibfin:main returned 404' });
+  deepEqual(await readMain(async () => new Response(null, { status: 503 })), {
+    error: 'GHCR token request returned 503',
+  });
+  deepEqual(
+    await readMain(async () => {
+      throw new Error('getaddrinfo ENOTFOUND ghcr.io');
+    }),
+    { error: 'getaddrinfo ENOTFOUND ghcr.io' },
+  );
+});
+
+test('judgeInitImage: equal readings decide; moved, missing or failed readings are a precondition', () => {
+  const same = (d: string) => ({ before: { digest: d }, after: { digest: d } });
+  deepEqual(judgeInitImage(D1, same(D1)), { holds: true });
+  deepEqual(judgeInitImage(D1, same(D2)), {
+    mismatch: `init pinned ${D1}, but GHCR :main was ${D2} right before and right after init`,
+  });
+  const reason = (around: unknown) => {
+    const j = judgeInitImage(D1, around);
+    if (!('precondition' in j)) throw new Error(`expected a precondition, got ${JSON.stringify(j)}`);
+    equal(j.precondition.status, 'failed');
+    return j.precondition.reason;
+  };
+  match(
+    reason({ before: { digest: D2 }, after: { digest: D1 } }),
+    new RegExp(`^precondition not reached: GHCR :main moved while init ran: ${D2} right before, ${D1} right after; init pinned ${D1};`),
+  );
+  for (const around of [undefined, null, 'x', {}, { after: { digest: D1 } }, { before: { digest: 7 }, after: { digest: D1 } }])
+    match(reason(around), /^precondition not reached: the nibfin provisioning step recorded no GHCR :main reading right before init;/);
+  match(reason({ before: { digest: D1 } }), /no GHCR :main reading right after init;/);
+  match(
+    reason({ before: { error: 'GHCR token request returned 503' }, after: { digest: D1 } }),
+    /^precondition not reached: reading GHCR :main right before init failed: GHCR token request returned 503; init pinned/,
+  );
+  match(
+    reason({ before: { digest: D1 }, after: { error: 'GHCR HEAD taco3064/nibfin:main returned 500' } }),
+    /right after init failed: GHCR HEAD taco3064\/nibfin:main returned 500;/,
+  );
 });
 
 test('the schema validator is strict: an unknown keyword fails to compile, a mismatch names the path', () => {

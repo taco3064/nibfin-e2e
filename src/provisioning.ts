@@ -25,6 +25,8 @@ import { preparePodman, startPodmanMachine } from './host/podman.ts';
 import { mainHead, onlineRunners, readTemplate, resetSandbox } from './host/sandbox.ts';
 import type { HostServices } from './host/services.ts';
 import type { Platform, ProvisioningStep, RunContext, StepOutcome } from './types.ts';
+import { readMain } from '../scenarios/lib/image.ts';
+import type { MainReading } from '../scenarios/lib/image.ts';
 import { createKit } from '../scenarios/lib/kit.ts';
 import { runObservedJob } from '../scenarios/lib/observed.ts';
 import type { StartTaskRecord, TaskSeen } from '../scenarios/lib/github.ts';
@@ -291,7 +293,13 @@ export function createProvisioning(host: HostServices): ProvisioningStep[] {
           await setRunnerProvider(kit, 'scripted', slotsOf(count), count);
           await requireProvider(kit, 'scripted', count);
           facts.provider = 'scripted';
+          // GHCR :main right before and right after init, so image-digest judges the newest
+          // main image as of init (Proposal R8.7) even when :main moves later in the run (R8.1).
+          // A failed read is recorded as its error and never fails this step.
+          const mainAtInit: { before: MainReading; after?: MainReading } = { before: await readMain(host.fetch) };
+          facts.mainAtInit = mainAtInit;
           await nibfin(['init', '--yes']);
+          mainAtInit.after = await readMain(host.fetch);
           await nibfin(['init', '-R', SANDBOX.peer, '--yes']);
           const execution = await readInitPr(host.github, SANDBOX.execution);
           const peer = await readInitPr(host.github, SANDBOX.peer);

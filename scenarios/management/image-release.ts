@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import type { Scenario } from '../../src/types.ts';
 import { Check, tail } from '../lib/check.ts';
 import { nibfinFacts } from '../lib/github.ts';
-import { requireCurrentImage } from '../lib/image.ts';
+import { judgeInitImage } from '../lib/image.ts';
 
 export const imageDigest: Scenario = {
   id: 'image-digest',
@@ -12,9 +12,10 @@ export const imageDigest: Scenario = {
   requires: ['nibfin'],
   async run(ctx) {
     const c = new Check();
-    const { imageDigest: digest } = nibfinFacts(ctx);
-    // No image release record exists yet, so init must use the newest signed main image.
-    const moved = await requireCurrentImage(digest);
+    const { imageDigest: digest, mainAtInit } = nibfinFacts(ctx);
+    // No image release record exists yet, so init must use the newest signed main image as of
+    // init: judged against GHCR :main read around init, never against :main now.
+    const judged = judgeInitImage(digest, mainAtInit);
     const v = await ctx.gh([
       'attestation',
       'verify',
@@ -27,10 +28,12 @@ export const imageDigest: Scenario = {
       'R8.7',
       `gh attestation verify of ghcr.io/taco3064/nibfin@${digest} exited ${v.code}: ${tail(v, 400)}`,
     );
-    // A newer main image after init makes a different digest correct: report the precondition, not a product mismatch.
-    if (moved) return { status: 'failed', reason: [moved.reason, ...c.problems].join('; ') };
+    // :main moved while init ran, or a reading is missing: report the precondition, not a product mismatch.
+    if ('precondition' in judged)
+      return { status: 'failed', reason: [judged.precondition.reason, ...c.problems].join('; ') };
+    if ('mismatch' in judged) c.fail('R8.7', judged.mismatch);
     return c.outcome(
-      `init pinned ${digest}, the current GHCR :main digest, and its attestation verifies against nibfin-core`,
+      `init pinned ${digest}, GHCR :main was ${digest} right before and right after init, and its attestation verifies against nibfin-core`,
     );
   },
 };

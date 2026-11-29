@@ -1,5 +1,5 @@
 import type { Outcome } from '../../src/types.ts';
-import { precondition } from './check.ts';
+import { message, precondition } from './check.ts';
 
 const REPO = 'taco3064/nibfin';
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
@@ -50,6 +50,70 @@ export async function requireCurrentImage(
   const current = await mainDigest(fetchFn);
   if (current === imageDigest) return undefined;
   return precondition(`GHCR :main is ${current}, init resolved ${imageDigest}; a newer main image appeared after init`);
+}
+
+/** One read of GHCR `:main`: its digest, or why the read failed. */
+export type MainReading = { digest: string } | { error: string };
+
+/** GHCR `:main` read with `mainDigest`; a failed read becomes its error and never rejects. */
+export async function readMain(fetchFn: typeof fetch = fetch): Promise<MainReading> {
+  try {
+    return { digest: await mainDigest(fetchFn) };
+  } catch (error) {
+    return { error: message(error) };
+  }
+}
+
+export type InitImage = { holds: true } | { mismatch: string } | { precondition: Outcome };
+
+/** A recorded reading, or undefined when the value is not one. */
+function asReading(r: unknown): MainReading | undefined {
+  if (typeof r !== 'object' || r === null) return undefined;
+  const { digest, error } = r as { digest?: unknown; error?: unknown };
+  if (typeof digest === 'string') return { digest };
+  if (typeof error === 'string') return { error };
+  return undefined;
+}
+
+/**
+ * Judges the digest `init` pinned against GHCR `:main` read right before and right after
+ * init ran: before the first image release, init must pin the newest signed main image as
+ * of that moment (Proposal R8.7), and `:main` moves after each nibfin-core merge that
+ * affects the image (R8.1). `around` comes from untyped facts, so it is checked here.
+ * Equal readings decide the result. Readings that differ (`:main` moved while init ran) or
+ * a missing or failed reading leave nothing to compare with, so they are a "precondition
+ * not reached" rather than a product result.
+ */
+export function judgeInitImage(pinned: string, around: unknown): InitImage {
+  const { before: b, after: a } = (typeof around === 'object' && around !== null ? around : {}) as {
+    before?: unknown;
+    after?: unknown;
+  };
+  const before = asReading(b);
+  const after = asReading(a);
+  if (!before || !after)
+    return {
+      precondition: precondition(
+        `the nibfin provisioning step recorded no GHCR :main reading ${before ? 'right after' : 'right before'} init; init pinned ${pinned}; rerun the gate so provisioning reads GHCR :main around init`,
+      ),
+    };
+  if ('error' in before || 'error' in after) {
+    const [when, error] = 'error' in before ? ['right before', before.error] : ['right after', (after as { error: string }).error];
+    return {
+      precondition: precondition(
+        `reading GHCR :main ${when} init failed: ${error}; init pinned ${pinned}; rerun the gate once GHCR answers`,
+      ),
+    };
+  }
+  if (before.digest !== after.digest)
+    return {
+      precondition: precondition(
+        `GHCR :main moved while init ran: ${before.digest} right before, ${after.digest} right after; init pinned ${pinned}; rerun the gate when nibfin-core is not publishing a main image`,
+      ),
+    };
+  if (pinned !== before.digest)
+    return { mismatch: `init pinned ${pinned}, but GHCR :main was ${before.digest} right before and right after init` };
+  return { holds: true };
 }
 
 export interface CommitImage {
