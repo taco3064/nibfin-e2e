@@ -62,6 +62,10 @@ export class FakeGate implements GitHub {
   crash?: { at: string; after?: number };
   /** Applied to a created Issue: simulates GitHub silently dropping labels or assignees. */
   dropOnCreate?: { labels?: boolean; assignees?: boolean };
+  /** Calls ("METHOD path", without query) that fail with the given status, for unreadable Issues. */
+  deny = new Map<string, number>();
+  /** Repositories the timeline reports as private. */
+  privateRepos = new Set<string>();
   /** Runs after a matching write succeeds, for example to close an Issue meanwhile. */
   afterWrite?: (method: string, path: string) => void;
   clock = Date.parse('2026-11-27T10:00:00Z');
@@ -117,6 +121,42 @@ export class FakeGate implements GitHub {
     };
   }
 
+  /**
+   * Cross-reference events for an Issue: one for every Issue in any fake repository whose body
+   * contains its URL (not followed by a digit), as GitHub records a mention in a body.
+   */
+  private timeline(repo: string, n: number) {
+    if (!this.repo(repo).some((i) => i.number === n)) {
+      throw new GitHubError('GET', `/repos/${repo}/issues/${n}/timeline`, 404, 'Not Found');
+    }
+    const url = `https://github.com/${repo}/issues/${n}`.toLowerCase();
+    const mentions = (body: string) => {
+      const text = body.toLowerCase();
+      for (let at = text.indexOf(url); at >= 0; at = text.indexOf(url, at + 1)) {
+        if (!/\d/.test(text[at + url.length] ?? '')) return true;
+      }
+      return false;
+    };
+    return [...this.issues].flatMap(([name, list]) =>
+      list
+        .filter((i) => mentions(i.body) && !(name === repo && i.number === n))
+        .map((i) => ({
+          event: 'cross-referenced',
+          source: {
+            type: 'issue',
+            issue: {
+              ...this.view(name, i),
+              repository: {
+                full_name: name,
+                private: this.privateRepos.has(name),
+                owner: { login: name.split('/')[0] },
+              },
+            },
+          },
+        })),
+    );
+  }
+
   private route(method: string, full: string, body: Record<string, unknown> | undefined): unknown {
     const url = new URL('https://api.example' + full);
     const path = url.pathname;
@@ -129,6 +169,8 @@ export class FakeGate implements GitHub {
         throw new Error(`simulated crash before ${key}`);
       }
     }
+    const denied = this.deny.get(key);
+    if (denied) throw new GitHubError(method, path, denied, 'Denied by the fake');
     if (key === 'GET /user') return { login: this.login };
     let m = /^\/repos\/([^/]+\/[^/]+\/actions\/workflows\/[^/]+)\/runs$/.exec(path);
     if (m && method === 'GET') {
@@ -170,6 +212,8 @@ export class FakeGate implements GitHub {
           base: { ref: p.base, repo: { default_branch: 'main' } },
         }));
     }
+    m = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/timeline$/.exec(path);
+    if (m && method === 'GET') return this.timeline(m[1] as string, Number(m[2]));
     m = /^\/repos\/([^/]+\/[^/]+)\/issues(?:\/(\d+))?(\/comments)?$/.exec(path);
     if (!m) throw new GitHubError(method, path, 404, 'Not Found');
     const repo = m[1] as string;
