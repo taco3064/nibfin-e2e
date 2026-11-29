@@ -44,7 +44,18 @@ export interface Hold {
 interface Job {
   status: string;
   conclusion: string | null;
+  started_at: string | null;
+  completed_at: string | null;
   runner_name: string | null;
+}
+
+/** The hold's job as one read saw it. */
+export interface HoldJob {
+  status: string;
+  conclusion: string | null;
+  startedAt: string | null;
+  completedAt: string | null;
+  runnerName: string | null;
 }
 
 async function jobs(gh: GitHub, repo: string, runId: number): Promise<Job[]> {
@@ -115,6 +126,19 @@ export async function finishHold(gh: GitHub, repo: string, hold: Hold): Promise<
     },
   );
   return String((job as Job).conclusion);
+}
+
+/** Reads the hold's job once; throws when the run lists no job. */
+export async function readHoldJob(gh: GitHub, repo: string, hold: Hold): Promise<HoldJob> {
+  const [job] = await jobs(gh, repo, hold.runId);
+  if (!job) throw new Error(`hold run ${hold.runId} lists no job`);
+  return {
+    status: job.status,
+    conclusion: job.conclusion,
+    startedAt: job.started_at ?? null,
+    completedAt: job.completed_at ?? null,
+    runnerName: job.runner_name ?? null,
+  };
 }
 
 export async function removeHold(gh: GitHub, repo: string): Promise<void> {
