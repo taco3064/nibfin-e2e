@@ -157,3 +157,26 @@ test('config-rejections: a Job on a commit no case wrote, or whose commit cannot
   );
   equal(out.reason.match(/: (the case ran|the Issue gets pending|the comment names|no agent ran)/g)?.length, 2, out.reason);
 });
+
+test('config-rejections: after an abort no further case is written or opened, and every case fails with the reason', async () => {
+  const sim = simulate(() => ({ ...REJECTED, hold: new Promise<void>(() => {}) }), { runners: 2 });
+  const run = configRejections(() => sim.kit).run(ctxFor());
+  await until(() => of(sim.timeline, 'start').length === 2, 'two started Jobs');
+  const at = sim.timeline.length;
+  sim.abort();
+  const out = await run;
+  equal(out.status, 'failed');
+  deepEqual(
+    sim.timeline.slice(at).filter((e) => e.startsWith('main ') || e.startsWith('open ')),
+    [],
+  );
+  const failures = out.reason.split(/; (?=R7\.)/);
+  equal(failures.length, CASES.length, out.reason);
+  CASES.forEach((k, i) =>
+    match(failures[i] ?? '', new RegExp(`^${k.rule.replace('.', '\\.')}: ${k.name}: the case ran \\(observed: .*harness budget of 190 min ran out`)),
+  );
+  deepEqual(
+    sim.repo(EXEC).issues.map((i) => i.state),
+    ['closed', 'closed'],
+  );
+});
