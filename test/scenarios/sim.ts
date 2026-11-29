@@ -16,6 +16,10 @@ export interface JobPlan {
   memory?: number;
   /** Runs after the container started and before it died (for example an agent pushing to main). */
   during?: () => void;
+  /** The stage Job's `head_sha`; main's head commit when the Issue was opened unless given. */
+  headSha?: string;
+  /** The container dies only once this settles, so a test can hold a Job in flight. */
+  hold?: Promise<void>;
 }
 
 const tick = () => new Promise((r) => setImmediate(r));
@@ -27,12 +31,17 @@ export async function until(cond: () => boolean, what = 'the expected point') {
 /**
  * The fake host and GitHub with a simulated Nibfin: every fixture Issue opened gets one
  * Job container (start, then died) whose run, log, labels and comments `plan` returns.
+ * `timeline` records, in order, `main <commit>` for each update of main, `open <n>`,
+ * `start <n>` and `died <n>` for each fixture Issue, with the number of open Issues at
+ * each start in `openAtStart`.
  */
 export function simulate(
   plan: (repo: string, issue: number) => JobPlan,
   extra: { respond?: (argv: string[], o: ExecOptions) => Partial<ExecResult> | undefined; runners?: number } = {},
 ) {
-  const runs = new Map<string, { repo: string; plan: JobPlan }>();
+  const runs = new Map<string, { repo: string; plan: JobPlan; headSha: string }>();
+  const timeline: string[] = [];
+  const openAtStart: number[] = [];
   let next = 0;
   const h = setup({
     runners: extra.runners,
@@ -74,6 +83,7 @@ export function simulate(
               name: 'stage',
               runner_name: run?.plan.runner ?? 'myhost-1a2b3c4d-claude-1',
               status: 'completed',
+              head_sha: run?.plan.headSha ?? run?.headSha ?? '',
             },
           ],
         }),
@@ -82,27 +92,34 @@ export function simulate(
     m = /\/actions\/jobs\/(\d+)\/logs$/.exec(url.pathname);
     if (m) return new Response(runs.get(m[1] as string)?.plan.log ?? '');
     const res = await original(input, init);
+    const main = /^\/repos\/([^/]+\/[^/]+)\/git\/refs\/heads\/main$/.exec(url.pathname);
+    if (main && init?.method === 'PATCH' && res.ok) timeline.push(`main ${h.repo(main[1] as string).branches.get('main')}`);
     const created = /^\/repos\/([^/]+\/[^/]+)\/issues$/.exec(url.pathname);
     if (created && init?.method === 'POST' && res.status === 201) {
       const repo = created[1] as string;
       const { number } = (await res.clone().json()) as { number: number };
-      started.push(runJob(repo, number));
+      timeline.push(`open ${number}`);
+      started.push(runJob(repo, number, h.repo(repo).branches.get('main') ?? ''));
     }
     return res;
   };
-  async function runJob(repo: string, number: number) {
+  async function runJob(repo: string, number: number, headSha: string) {
     await until(() => h.events.watching(repo, number).length > 0, `a watch on ${repo}#${number}`);
     const p = plan(repo, number);
     const id = String(100 + ++next);
-    runs.set(id, { repo, plan: p });
+    runs.set(id, { repo, plan: p, headSha });
+    openAtStart.push(h.repo(repo).issues.filter((i) => i.state === 'open').length);
+    timeline.push(`start ${number}`);
     h.events.emitFor(repo, number, JSON.stringify({ ID: id, Status: 'start' }));
     await tick();
     p.during?.();
+    await p.hold;
     const issue = h.repo(repo).issues.find((i) => i.number === number);
     if (issue) {
       issue.labels = [...new Set([...(issue.labels ?? []), ...(p.labels ?? [])])];
       issue.comments = [...(issue.comments ?? []), ...(p.comments ?? [])];
     }
+    timeline.push(`died ${number}`);
     h.events.emitFor(repo, number, JSON.stringify({ ID: id, Status: 'died' }));
   }
   // A re-reading wait advances the fake clock without yielding to setImmediate; one tick per
@@ -114,7 +131,7 @@ export function simulate(
   };
   h.kit.github = createGitHub(() => 'tok', fetchFn);
   h.kit.fetch = fetchFn;
-  return { ...h, runs };
+  return { ...h, runs, timeline, openAtStart };
 }
 
 export function ctxFor(facts: Record<string, Record<string, unknown>> = {}): RunContext {
