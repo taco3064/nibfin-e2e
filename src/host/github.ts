@@ -21,6 +21,17 @@ export class GitHubNoResponse extends Error {
   }
 }
 
+/** Per-call options of `GitHub.rest`. */
+export interface RestOptions {
+  /**
+   * The caller knows this call is safe to send again (repeating it has no further effect),
+   * so a client with `retry` resends it after a server error like a `GET` (see
+   * `isRepeatable`). Never set it for a write that moves a ref, dispatches or creates
+   * something new on each send.
+   */
+  repeatable?: boolean;
+}
+
 export interface GitHub {
   /** One REST call. Statuses listed in `allow` are returned instead of thrown. */
   rest<T = unknown>(
@@ -28,6 +39,7 @@ export interface GitHub {
     path: string,
     body?: unknown,
     allow?: number[],
+    options?: RestOptions,
   ): Promise<{ status: number; data: T }>;
   /** Every page of a list endpoint; `key` picks the array out of wrapped responses (`runners`, `secrets`). */
   list<T = unknown>(path: string, key?: string): Promise<T[]>;
@@ -56,11 +68,15 @@ export interface RateLimitWait {
   now?: () => number;
 }
 
-/** Opt-in retry for a `GET` that gets no response; independent of the rate-limit wait. */
+/**
+ * Opt-in retry, independent of the rate-limit wait: a `GET` that gets no response, and a
+ * repeat-safe call (`isRepeatable`) that GitHub answers with a server error (500, 502, 503
+ * or 504), are sent again up to `tries` times in total, with `delayMs` between tries.
+ */
 export interface NoResponseRetry {
-  /** One line per retry with the method, the path and the cause code; never the token or a redirect URL. */
+  /** One line per retry with the method, the path and the cause code or status; never the token or a redirect URL. */
   log: (line: string) => void;
-  /** Total tries for a `GET` that gets no response; default 3. */
+  /** Total tries for a `GET` that gets no response, and for a repeat-safe call that gets a server error; default 3. */
   tries?: number;
   /** Pause between tries; default 3000 ms. */
   delayMs?: number;
@@ -98,6 +114,27 @@ class BodyReadFailed {
   constructor(error: unknown) {
     this.error = error;
   }
+}
+
+/** The server errors a repeat-safe call is sent again after: GitHub's transient 5xx answers. */
+export const RETRYABLE_STATUSES: readonly number[] = [500, 502, 503, 504];
+
+/**
+ * POSTs that create Git objects (trees, blobs, commits). Creating one again leaves at most
+ * one more unreferenced object and moves no ref, so it is safe to send again. Ref writes,
+ * dispatches and every other write are deliberately not listed.
+ */
+const REPEATABLE_POST = /^\/repos\/[^/]+\/[^/]+\/git\/(trees|blobs|commits)$/;
+
+/**
+ * Whether a call may be sent again after a server error: a `GET`, a Git object creation
+ * (`POST` of `git/trees`, `git/blobs` or `git/commits`), or a call its caller marked
+ * `repeatable`. Everything else, GraphQL, `git/refs` writes and dispatches included, is
+ * sent once.
+ */
+export function isRepeatable(method: string, path: string, optedIn = false): boolean {
+  if (optedIn || method === 'GET') return true;
+  return method === 'POST' && REPEATABLE_POST.test(path.split('?')[0] ?? '');
 }
 
 const DEFAULT_NO_RESPONSE_TRIES = 3;
@@ -183,8 +220,14 @@ interface Attempt<R> {
 /**
  * REST and GraphQL on native fetch. The token is read per call (so a missing variable
  * fails the step that needs it) and travels only in the Authorization header.
- * Writes (every non-GET call, GraphQL included) are never repeated: every caller
- * converges idempotently and the next run redoes it. With `wait`, a read that GitHub
+ * Writes (every non-GET call, GraphQL included) are never repeated, except Git object
+ * creations and calls their caller marks `repeatable` (see `isRepeatable`), which with
+ * `retry` are resent after a server error; every other caller converges idempotently and
+ * the next run redoes it. With `retry`, a repeat-safe call that GitHub answers with 500,
+ * 502, 503 or 504 is sent again up to `tries` times in total with `delayMs` between
+ * tries, logging one line per retry; when the tries run out, the last `GitHubError` is
+ * thrown with "(after <n> tries)". A server error listed in the caller's `allow` is
+ * returned, not retried. With `wait`, a read that GitHub
  * rate-limits (403 or 429) waits until the reset or for `retry-after` and is then
  * repeated, up to `maxWaitMs` in total per request; a longer wait is not started and the
  * read fails at once. Without `wait`, every failure is thrown at once.
@@ -314,14 +357,34 @@ export function createGitHub(
     err.message += suffix;
     return err;
   }
-  /** Repeats `send` while it is a rate-limited read that the wait covers; throws its final error. */
-  async function attempt<R>(method: string, path: string, send: () => Promise<Attempt<R>>): Promise<R> {
+  /**
+   * Repeats `send` while it is a rate-limited read that the wait covers, or a repeat-safe
+   * call that got a server error and has tries left; throws its final error.
+   */
+  async function attempt<R>(
+    method: string,
+    path: string,
+    send: () => Promise<Attempt<R>>,
+    repeatable = isRepeatable(method, path),
+  ): Promise<R> {
     let waited = 0;
     let secondaryTries = 0;
+    let serverTries = 0;
     for (;;) {
       const a = await send();
       if (!a.error) return a.result;
       let err = a.error;
+      if (retry && repeatable && RETRYABLE_STATUSES.includes(a.res.status)) {
+        serverTries++;
+        if (serverTries < retryTries) {
+          retry.log(
+            `GitHub ${method} ${path} returned ${a.res.status}; trying again in ${seconds(retryDelayMs)} s (try ${serverTries + 1} of ${retryTries})`,
+          );
+          await retrySleep(retryDelayMs);
+          continue;
+        }
+        if (serverTries > 1) err = append(err, ` (after ${serverTries} tries)`);
+      }
       const delay =
         wait && method === 'GET'
           ? rateLimitDelay(a.res.status, a.res.headers, a.data, now(), secondaryTries)
@@ -340,35 +403,40 @@ export function createGitHub(
       throw waited > 0 ? append(err, ` (after waiting ${seconds(waited)} s for the rate limit)`) : err;
     }
   }
-  async function call(method: string, path: string, body: unknown, allow: number[]) {
-    return callUrl(method, api + path, path, body, allow);
+  async function call(method: string, path: string, body: unknown, allow: number[], optedIn = false) {
+    return callUrl(method, api + path, path, body, allow, optedIn);
   }
-  async function callUrl(method: string, url: string, path: string, body: unknown, allow: number[]) {
-    return attempt(method, path, async () => {
-      const { res, value: text } = await send(
-        method,
-        path,
-        url,
-        () => ({
+  async function callUrl(method: string, url: string, path: string, body: unknown, allow: number[], optedIn = false) {
+    return attempt(
+      method,
+      path,
+      async () => {
+        const { res, value: text } = await send(
           method,
-          headers: headers(body === undefined ? {} : { 'Content-Type': 'application/json' }),
-          body: body === undefined ? undefined : JSON.stringify(body),
-        }),
-        (r) => r.text(),
-      );
-      const data = parseBody(text);
-      let error: GitHubError | undefined;
-      if (!res.ok && !allow.includes(res.status)) {
-        const message = (data as { message?: unknown } | undefined)?.message;
-        error = new GitHubError(method, path, res.status, typeof message === 'string' ? message : text.slice(0, 500));
-      }
-      return { res, data, error, result: { status: res.status, data, link: res.headers.get('link') ?? '' } };
-    });
+          path,
+          url,
+          () => ({
+            method,
+            headers: headers(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+            body: body === undefined ? undefined : JSON.stringify(body),
+          }),
+          (r) => r.text(),
+        );
+        const data = parseBody(text);
+        let error: GitHubError | undefined;
+        if (!res.ok && !allow.includes(res.status)) {
+          const message = (data as { message?: unknown } | undefined)?.message;
+          error = new GitHubError(method, path, res.status, typeof message === 'string' ? message : text.slice(0, 500));
+        }
+        return { res, data, error, result: { status: res.status, data, link: res.headers.get('link') ?? '' } };
+      },
+      isRepeatable(method, path, optedIn),
+    );
   }
 
   const gh: GitHub = {
-    async rest<T>(method: string, path: string, body?: unknown, allow: number[] = []) {
-      const r = await call(method, path, body, allow);
+    async rest<T>(method: string, path: string, body?: unknown, allow: number[] = [], options: RestOptions = {}) {
+      const r = await call(method, path, body, allow, options.repeatable === true);
       return { status: r.status, data: r.data as T };
     },
     async list<T>(path: string, key?: string) {
