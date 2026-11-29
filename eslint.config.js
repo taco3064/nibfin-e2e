@@ -32,4 +32,29 @@ export default tseslint.config(
       '@stylistic/indent-binary-ops': 'off',
     },
   },
+  {
+    // Scenario code reads the text users see only through scenarios/dashboard/visible-text.ts: a raw
+    // read runs a label and its badge together and reads hidden text, so a check fails on a misread.
+    files: ['scenarios/**/*.ts'],
+    ignores: [
+      // The reader itself.
+      'scenarios/dashboard/visible-text.ts',
+      // Not yet moved onto the reader; the change that moves a file removes its line.
+      'scenarios/dashboard/views.ts',
+      'scenarios/dashboard/updates.ts',
+      'scenarios/dashboard/resolution.ts',
+      'scenarios/dashboard/operations.ts',
+      'scenarios/dashboard/login-relay.ts',
+    ],
+    rules: {
+      'no-restricted-properties': [
+        'error',
+        ...['textContent', 'innerText', 'allTextContents', 'allInnerTexts'].map((property) => ({
+          property,
+          message:
+            'Read the text users see through visibleText, visibleTexts or inPage from scenarios/dashboard/visible-text.ts.',
+        })),
+      ],
+    },
+  },
 );
