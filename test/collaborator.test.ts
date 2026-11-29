@@ -199,6 +199,15 @@ test("the peer's image is taken from grep's output whatever its exit code, else 
     peerImages({ code: 1, stdout: '', stderr: '' }, { code: 0, stdout: `pulled ${REF(OTHER)}\n`, stderr: '' }, HOOK),
     { digests: [REF(OTHER)], where: 'runner add output' },
   );
+  // A missing hook directory stays visible when the reference came only from runner add's output.
+  deepEqual(
+    peerImages(
+      { code: 2, stdout: '', stderr: 'grep: hook: No such file or directory' },
+      { code: 0, stdout: '', stderr: `using ${REF(OTHER)}` },
+      HOOK,
+    ),
+    { digests: [REF(OTHER)], where: 'runner add output (grep also reported: grep: hook: No such file or directory)' },
+  );
 });
 
 const REASON = '.github/workflows/nibfin-job.yml differs from the official template runner add installed (line 12)';

@@ -223,7 +223,7 @@ export function peerImages(grep: Output, command: Output, hookDir: string): Peer
   const where = [inHook.length ? hookDir : '', inCommand.length ? 'runner add output' : ''].filter(Boolean).join(', ');
   return {
     digests: [...new Set([...inHook, ...inCommand])],
-    where: grepError && inHook.length ? `${where} (grep also reported: ${stderrTail(grep)})` : where,
+    where: grepError ? `${where} (grep also reported: ${stderrTail(grep)})` : where,
   };
 }
 
