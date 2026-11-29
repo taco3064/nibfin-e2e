@@ -20,6 +20,14 @@ export interface JobPlan {
   headSha?: string;
   /** The container dies only once this settles, so a test can hold a Job in flight. */
   hold?: Promise<void>;
+  /** The built-in `podman container inspect` answers "no such container" for this Job's container, as if it was gone before it could be inspected. */
+  gone?: boolean;
+  /**
+   * The run id this Job's container reports in `NIBFIN_RUN_ID` (its container id unless
+   * given). The run's Jobs list then holds a stage Job on its local Runner for every
+   * container reporting that run id, so several Jobs can share one run.
+   */
+  runId?: string;
 }
 
 const tick = () => new Promise((r) => setImmediate(r));
@@ -39,7 +47,7 @@ export function simulate(
   plan: (repo: string, issue: number) => JobPlan,
   extra: { respond?: (argv: string[], o: ExecOptions) => Partial<ExecResult> | undefined; runners?: number } = {},
 ) {
-  const runs = new Map<string, { repo: string; plan: JobPlan; headSha: string }>();
+  const runs = new Map<string, { repo: string; issue: number; plan: JobPlan; headSha: string }>();
   const timeline: string[] = [];
   const openAtStart: number[] = [];
   let next = 0;
@@ -48,7 +56,7 @@ export function simulate(
     respond: (argv, o) => {
       if (argv[1] === 'container' && argv[2] === 'inspect') {
         const run = runs.get(argv[3] ?? '');
-        if (!run) return { code: 125, stderr: 'no such container' };
+        if (!run || run.plan.gone) return { code: 125, stderr: 'no such container' };
         return {
           stdout: JSON.stringify([
             {
@@ -58,7 +66,7 @@ export function simulate(
                 NanoCpus: run.plan.memory === 0 ? 0 : 2e9,
                 PidsLimit: 2048,
               },
-              Config: { Env: [`NIBFIN_RUN_ID=${argv[3]}`, `NIBFIN_RUN_REPO=o/exec`] },
+              Config: { Env: [`NIBFIN_RUN_ID=${run.plan.runId ?? argv[3]}`, `NIBFIN_RUN_REPO=o/exec`] },
             },
           ]),
         };
@@ -72,7 +80,26 @@ export function simulate(
     const url = new URL(String(input));
     let m = /\/actions\/runs\/(\d+)\/jobs$/.exec(url.pathname);
     if (m) {
-      const run = runs.get(m[1] as string);
+      const id = m[1] as string;
+      // Every container that reports this run id; without a runId override that is only the one container whose id it is.
+      const shared = [...runs].filter(([c, r]) => r.plan.runId === id || (c === id && r.plan.runId === undefined));
+      if ([...runs.values()].some((r) => r.plan.runId === id))
+        return new Response(
+          JSON.stringify({
+            total_count: shared.length + 1,
+            jobs: [
+              { id: 1, name: 'route', runner_name: 'GitHub Actions 1', status: 'completed' },
+              ...shared.map(([c, r]) => ({
+                id: Number(c),
+                name: 'stage',
+                runner_name: r.plan.runner ?? 'myhost-1a2b3c4d-claude-1',
+                status: 'completed',
+                head_sha: r.plan.headSha ?? r.headSha,
+              })),
+            ],
+          }),
+        );
+      const run = runs.get(id);
       return new Response(
         JSON.stringify({
           total_count: 2,
@@ -107,7 +134,7 @@ export function simulate(
     await until(() => h.events.watching(repo, number).length > 0, `a watch on ${repo}#${number}`);
     const p = plan(repo, number);
     const id = String(100 + ++next);
-    runs.set(id, { repo, plan: p, headSha });
+    runs.set(id, { repo, issue: number, plan: p, headSha });
     openAtStart.push(h.repo(repo).issues.filter((i) => i.state === 'open').length);
     timeline.push(`start ${number}`);
     h.events.emitFor(repo, number, JSON.stringify({ ID: id, Status: 'start' }));

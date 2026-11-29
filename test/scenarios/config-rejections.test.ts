@@ -1,6 +1,7 @@
 import { deepEqual, equal, match, ok } from 'node:assert/strict';
 import { test } from 'node:test';
-import { CASES, configRejections } from '../../scenarios/config-rejections.ts';
+import { CASES, MAX_ATTEMPTS, configRejections } from '../../scenarios/config-rejections.ts';
+import { DEADLINE } from '../../scenarios/lib/waits.ts';
 import { EXEC } from './kit.ts';
 import { ctxFor, simulate, until } from './sim.ts';
 import type { JobPlan } from './sim.ts';
@@ -112,50 +113,211 @@ test('config-rejections: one case failing among concurrent cases fails only that
   );
 });
 
-test("config-rejections: a Job that ran on another case's commit fails as the case ran, naming the commit and that case", async () => {
-  const target = CASES.findIndex((k) => k.name === 'symlink escape');
-  const source = CASES.findIndex((k) => k.name === 'wrong role name');
-  let n = 0;
-  const sim = simulate(
-    () => (n++ === target ? { ...REJECTED, headSha: of(sim.timeline, 'main')[source] } : REJECTED),
-    { runners: 2 },
+type Sim = ReturnType<typeof simulate>;
+
+/** The case a fixture Issue was opened for, read from its title. */
+const caseOf = (sim: Sim, issue: number) =>
+  (sim.repo(EXEC).issues.find((i) => i.number === issue)?.title ?? '').replace('e2e config rejection: ', '');
+
+/**
+ * A simulation whose Job for each attempt comes from `pick(case name, attempt number, sim)`
+ * (REJECTED when it returns undefined). `attempts` lists every attempt in the order its Job started.
+ */
+function byAttempt(pick: (name: string, attempt: number, sim: Sim) => JobPlan | undefined, runners?: number) {
+  const attempts: { name: string; attempt: number; issue: number }[] = [];
+  const sim: Sim = simulate(
+    (_repo, issue) => {
+      const name = caseOf(sim, issue);
+      const attempt = attempts.filter((x) => x.name === name).length + 1;
+      attempts.push({ name, attempt, issue });
+      return pick(name, attempt, sim) ?? REJECTED;
+    },
+    { runners },
+  );
+  return { sim, attempts };
+}
+
+/** The entries of a failed outcome's reason, one per failing check. */
+const failures = (reason: string) => reason.split(/; (?=R7\.)/);
+
+/** The commit an attempt was opened on: main's last update before its Issue was opened. */
+const commitOf = (sim: Sim, issue: number) =>
+  of(sim.timeline.slice(0, sim.timeline.indexOf(`open ${issue}`)), 'main').at(-1) ?? '';
+
+const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** A Job in the run `runId` on case 0's commit; the first attempt of `pair[0]` is held until `pair[1]`'s Job started, so that run lists both. */
+const sharedRun = (pair: string[], attempts: { name: string }[], sim: Sim, name: string, attempt: number): JobPlan => {
+  const shared: JobPlan = { ...REJECTED, runId: '9001', headSha: of(sim.timeline, 'main')[0] };
+  return name === pair[0] && attempt === 1
+    ? { ...shared, hold: until(() => attempts.some((x) => x.name === pair[1]), 'the second Job of the shared run') }
+    : shared;
+};
+
+test('config-rejections: two cases whose Jobs share one run on an earlier commit are retried and each judged on its own commit', async () => {
+  const pair = ['wrong role name', 'path outside the workspace'];
+  const { sim, attempts } = byAttempt(
+    (name, attempt, sim) => (attempt === 1 && pair.includes(name) ? sharedRun(pair, attempts, sim, name, attempt) : undefined),
+    3,
+  );
+  const out = await configRejections(() => sim.kit).run(ctxFor());
+  equal(out.status, 'passed', out.reason);
+  deepEqual(listed(out.reason), SEQUENTIAL);
+  for (const name of pair) {
+    equal(out.reason.split(`${name}: the Issue gets pending`).length, 2, `${name} was not judged exactly once`);
+    const mine = attempts.filter((x) => x.name === name);
+    equal(mine.length, 2);
+    // The judged Job is the retry's, and it ran on the commit written for that retry, which holds this case's .nibfin.json.
+    const retry = mine[1]?.issue as number;
+    const run = [...sim.runs.values()].find((r) => r.issue === retry);
+    equal(run?.headSha, commitOf(sim, retry));
+    const config = CASES.find((k) => k.name === name)?.files.find((f) => f.path === '.nibfin.json');
+    const tree = sim.fake.trees.get(sim.repo(EXEC).commits.get(run?.headSha ?? '')?.tree ?? '');
+    equal(tree?.get('.nibfin.json')?.content, config && 'content' in config ? config.content : undefined);
+  }
+  ok(sim.repo(EXEC).issues.every((i) => i.state === 'closed'));
+});
+
+test('config-rejections: two cases whose Jobs share one run on every attempt are reported as run state, never as R7 failures', async () => {
+  const pair = ['wrong role name', 'path outside the workspace'];
+  const { sim, attempts } = byAttempt(
+    (name, attempt, sim) => (pair.includes(name) ? sharedRun(pair, attempts, sim, name, attempt) : undefined),
+    3,
   );
   const out = await configRejections(() => sim.kit).run(ctxFor());
   equal(out.status, 'failed');
-  const writes = of(sim.timeline, 'main');
-  const issue = of(sim.timeline, 'open')[target];
-  match(
-    out.reason,
-    new RegExp(
-      `^R7\\.7: symlink escape: the case ran \\(observed: the Job of o/exec#${issue} ran on commit ${writes[source]} \\(run \\d+\\), which holds the \\.nibfin\\.json of case 'wrong role name', not this case's commit ${writes[target]}\\)$`,
-    ),
+  const fs = failures(out.reason);
+  equal(fs.length, 2, out.reason);
+  for (const [j, name] of pair.entries()) {
+    const k = CASES.find((c) => c.name === name);
+    const f = fs[j] ?? '';
+    ok(f.startsWith(`${k?.rule}: ${name}: the case ran (observed: run state: `), f);
+    const mine = attempts.filter((x) => x.name === name);
+    equal(mine.length, MAX_ATTEMPTS);
+    mine.forEach((x, a) =>
+      match(
+        f,
+        new RegExp(
+          `attempt ${a + 1}: o/exec#${x.issue} \\(run 9001\\): its head commit could not be read \\(expected commit ${esc(commitOf(sim, x.issue))}\\): .*expected one Job on a local Runner`,
+        ),
+      ),
+    );
+    match(f, new RegExp(`no further attempt was made: ${MAX_ATTEMPTS} attempts were made\\)$`));
+  }
+  ok(sim.repo(EXEC).issues.every((i) => i.state === 'closed'));
+});
+
+test("config-rejections: Jobs that ran on another case's commit on every attempt are reported as run state naming the commits", async () => {
+  const targets = ['symlink escape', 'missing file'];
+  const source = CASES.findIndex((k) => k.name === 'wrong role name');
+  const { sim, attempts } = byAttempt((name, _a, sim) =>
+    targets.includes(name) ? { ...REJECTED, headSha: of(sim.timeline, 'main')[source] } : undefined,
   );
-  // The case's own checks are not recorded, so the mismatch is never a pass.
-  equal(out.reason.includes('symlink escape: the Issue gets pending'), false);
-  deepEqual(
-    sim.repo(EXEC).issues.map((i) => i.state),
-    CASES.map(() => 'closed'),
+  const out = await configRejections(() => sim.kit).run(ctxFor());
+  equal(out.status, 'failed');
+  const fs = failures(out.reason);
+  equal(fs.length, 2, out.reason);
+  const src = of(sim.timeline, 'main')[source] as string;
+  for (const [j, name] of targets.entries()) {
+    const f = fs[j] ?? '';
+    ok(f.startsWith(`R7.7: ${name}: the case ran (observed: run state: `), f);
+    const mine = attempts.filter((x) => x.name === name);
+    equal(mine.length, MAX_ATTEMPTS);
+    mine.forEach((x, a) =>
+      match(
+        f,
+        new RegExp(
+          `attempt ${a + 1}: o/exec#${x.issue} \\(run \\d+\\) ran on commit ${esc(src)}, which holds the \\.nibfin\\.json of case 'wrong role name', not this case's commit ${esc(commitOf(sim, x.issue))}`,
+        ),
+      ),
+    );
+  }
+  ok(sim.repo(EXEC).issues.every((i) => i.state === 'closed'));
+});
+
+test('config-rejections: a Job whose container was gone before inspection on its first attempt only is retried and judged', async () => {
+  const { sim, attempts } = byAttempt((name, attempt) =>
+    name === 'removed allowedDomains' && attempt === 1 ? { ...REJECTED, gone: true } : undefined,
+  );
+  const out = await configRejections(() => sim.kit).run(ctxFor());
+  equal(out.status, 'passed', out.reason);
+  deepEqual(listed(out.reason), SEQUENTIAL);
+  equal(attempts.filter((x) => x.name === 'removed allowedDomains').length, 2);
+});
+
+test('config-rejections: a Job whose container is gone before inspection on every attempt is reported as run state naming the cause', async () => {
+  const { sim, attempts } = byAttempt((name) => (name === 'removed allowedDomains' ? { ...REJECTED, gone: true } : undefined));
+  const out = await configRejections(() => sim.kit).run(ctxFor());
+  equal(out.status, 'failed');
+  const fs = failures(out.reason);
+  equal(fs.length, 1, out.reason);
+  const f = fs[0] ?? '';
+  ok(f.startsWith('R7.4: removed allowedDomains: the case ran (observed: run state: '), f);
+  const mine = attempts.filter((x) => x.name === 'removed allowedDomains');
+  equal(mine.length, MAX_ATTEMPTS);
+  mine.forEach((x, a) =>
+    ok(f.includes(`attempt ${a + 1}: o/exec#${x.issue} (run unknown): the container was gone before it could be inspected`), f),
   );
 });
 
-test('config-rejections: a Job on a commit no case wrote, or whose commit cannot be read, fails as the case ran', async () => {
-  const unknown = CASES.findIndex((k) => k.name === 'JSON syntax error');
-  const unread = CASES.findIndex((k) => k.name === 'removed writerBackend');
-  let n = 0;
-  const sim = simulate(() => {
-    const i = n++;
-    if (i === unknown) return { ...REJECTED, headSha: 'f'.repeat(40) };
-    if (i === unread) return { ...REJECTED, runner: 'GitHub Actions 9' };
-    return REJECTED;
+test('config-rejections: a Job on a commit no case wrote, or whose commit cannot be read, is retried, then reported as run state', async () => {
+  const { sim, attempts } = byAttempt((name) => {
+    if (name === 'JSON syntax error') return { ...REJECTED, headSha: 'f'.repeat(40) };
+    if (name === 'removed writerBackend') return { ...REJECTED, runner: 'GitHub Actions 9' };
+    return undefined;
   });
   const out = await configRejections(() => sim.kit).run(ctxFor());
   equal(out.status, 'failed');
-  match(out.reason, /R7\.2: JSON syntax error: the case ran \(observed: the Job of o\/exec#\d+ ran on commit f{40} \(run \d+\), which holds a commit no case wrote, not this case's commit \S+\)/);
+  const fs = failures(out.reason);
+  equal(fs.length, 2, out.reason);
+  equal(attempts.filter((x) => x.name === 'JSON syntax error').length, MAX_ATTEMPTS);
+  equal(attempts.filter((x) => x.name === 'removed writerBackend').length, MAX_ATTEMPTS);
+  match(
+    fs[0] ?? '',
+    /^R7\.2: JSON syntax error: the case ran \(observed: run state: .*attempt 1: o\/exec#\d+ \(run \d+\) ran on commit f{40}, which no case wrote, not this case's commit \S+, .*attempt 3: .*3 attempts were made\)$/,
+  );
+  match(
+    fs[1] ?? '',
+    /^R7\.10: removed writerBackend: the case ran \(observed: run state: .*attempt 1: o\/exec#\d+ \(run \d+\): its head commit could not be read \(expected commit \S+\): .*expected one Job on a local Runner/,
+  );
+});
+
+test('config-rejections: with retries, no more attempts than Runners are in flight and each write follows the previous Job start', async () => {
+  const retried = ['path outside the workspace', 'removed allowedDomains', 'dispatch, provider, credential, workflow and script keys'];
+  const total = CASES.length + retried.length;
+  const { sim, attempts } = byAttempt((name, attempt, sim) => {
+    // Each Job is held until the next attempt's Job started (the last one is not), so attempts overlap.
+    // The plan is asked for before its own start is recorded, so the next start makes the count exceed started + 1.
+    const started = sim.openAtStart.length;
+    const hold = until(() => sim.openAtStart.length > started + 1 || attempts.length >= total, 'the next Job to start');
+    return { ...REJECTED, hold, ...(retried.includes(name) && attempt === 1 ? { gone: true } : {}) };
+  }, 2);
+  const out = await configRejections(() => sim.kit).run(ctxFor());
+  equal(out.status, 'passed', out.reason);
+  equal(attempts.length, total);
+  ok(Math.max(...sim.openAtStart) <= 2, String(sim.openAtStart));
+  ok(Math.max(...sim.openAtStart) > 1, 'the attempts did not overlap');
+  const opens = of(sim.timeline, 'open');
+  for (let j = 1; j < opens.length; j++) {
+    const write = sim.timeline.slice(0, sim.timeline.indexOf(`open ${opens[j]}`)).findLastIndex((e) => e.startsWith('main '));
+    // An attempt whose files main already holds makes no write.
+    if (write > sim.timeline.indexOf(`open ${opens[j - 1]}`))
+      ok(
+        write > sim.timeline.indexOf(`start ${opens[j - 1]}`),
+        `attempt ${j} was written before attempt ${j - 1}'s Job started: ${sim.timeline.join(', ')}`,
+      );
+  }
+});
+
+test("config-rejections: an unattributed case gets no further attempt that could not end before the scenario's work limit", async () => {
+  const { sim, attempts } = byAttempt((name) => (name === 'missing file' ? { ...REJECTED, gone: true } : undefined));
+  const out = await configRejections(() => sim.kit).run({ ...ctxFor(), workEndsAt: DEADLINE.rejected });
+  equal(out.status, 'failed');
+  equal(attempts.filter((x) => x.name === 'missing file').length, 1);
   match(
     out.reason,
-    /R7\.10: removed writerBackend: the case ran \(observed: the Job of o\/exec#\d+ \(run \d+\) could not be attributed to a commit: .*expected one Job on a local Runner/,
+    /^R7\.7: missing file: the case ran \(observed: run state: .*attempt 1: .*the container was gone before it could be inspected.*no further attempt was made: another attempt could not end before the scenario's work limit \(.*\)\)$/,
   );
-  equal(out.reason.match(/: (the case ran|the Issue gets pending|the comment names|no agent ran)/g)?.length, 2, out.reason);
 });
 
 test('config-rejections: after an abort no further case is written or opened, and every case fails with the reason', async () => {
