@@ -1,6 +1,6 @@
 import { deepEqual, equal, match, ok, rejects } from 'node:assert/strict';
 import { test } from 'node:test';
-import { createGitHub, GitHubError, GitHubNoResponse } from '../../src/host/github.ts';
+import { createGitHub, GitHubError, GitHubNoResponse, isRepeatable } from '../../src/host/github.ts';
 
 test('download follows the redirect without the Authorization header and keeps its URL out of errors', async () => {
   const seen: { url: string; auth: string | null; redirect?: string }[] = [];
@@ -358,16 +358,127 @@ test('the API-host download step that gets no response once is sent again', asyn
   equal(calls.length, 2);
 });
 
-test('a 500 or a plain 403 response is not treated as no response', async () => {
+test('a plain 403 response is not treated as no response', async () => {
   const { slept, lines, retry } = retryHarness();
-  for (const status of [500, 403]) {
-    const { calls, fetchFn } = steps(json({ message: 'nope' }, status));
-    const gh = createGitHub(() => 'tok', fetchFn, 'https://api.example', undefined, retry);
-    await rejects(gh.rest('GET', '/x'), (e: unknown) => e instanceof GitHubError && e.status === status);
-    equal(calls.length, 1);
-  }
+  const { calls, fetchFn } = steps(json({ message: 'nope' }, 403));
+  const gh = createGitHub(() => 'tok', fetchFn, 'https://api.example', undefined, retry);
+  await rejects(gh.rest('GET', '/x'), (e: unknown) => e instanceof GitHubError && e.status === 403);
+  equal(calls.length, 1);
   deepEqual(slept, []);
   deepEqual(lines, []);
+});
+
+for (const kind of ['trees', 'commits', 'blobs'] as const) {
+  test(`a POST git/${kind} that gets one 502 is sent again and succeeds`, async () => {
+    const { slept, lines, retry } = retryHarness();
+    const { calls, fetchFn } = steps(json({ message: 'Server Error' }, 502), json({ sha: 'abc' }, 201));
+    const gh = createGitHub(() => 'tok', fetchFn, 'https://api.example', undefined, retry);
+    deepEqual(await gh.rest('POST', `/repos/o/r/git/${kind}`, { tree: [] }), { status: 201, data: { sha: 'abc' } });
+    equal(calls.length, 2);
+    deepEqual(slept, [3000]);
+    deepEqual(lines, [`GitHub POST /repos/o/r/git/${kind} returned 502; trying again in 3 s (try 2 of 3)`]);
+    equal(String(lines[0]).includes('tok'), false);
+  });
+}
+
+test('a GET that gets one 503 is sent again', async () => {
+  const { slept, retry } = retryHarness();
+  const { calls, fetchFn } = steps(json({ message: 'Unavailable' }, 503), json({ ok: 1 }));
+  const gh = createGitHub(() => 'tok', fetchFn, 'https://api.example', undefined, retry);
+  deepEqual(await gh.rest('GET', '/repos/o/r/branches/main'), { status: 200, data: { ok: 1 } });
+  equal(calls.length, 2);
+  deepEqual(slept, [3000]);
+});
+
+test('a ref write, a dispatch or GraphQL that gets a 5xx is not sent again', async () => {
+  const { slept, lines, retry } = retryHarness();
+  for (const [method, p] of [
+    ['POST', '/repos/o/r/git/refs'],
+    ['PATCH', '/repos/o/r/git/refs/heads/main'],
+    ['POST', '/repos/o/r/actions/workflows/w.yml/dispatches'],
+    ['POST', '/repos/o/r/issues'],
+    ['DELETE', '/repos/o/r/git/refs/heads/x'],
+  ] as const) {
+    const { calls, fetchFn } = steps(json({ message: 'Server Error' }, 502));
+    const gh = createGitHub(() => 'tok', fetchFn, 'https://api.example', undefined, retry);
+    await rejects(gh.rest(method, p, {}), (e: unknown) => {
+      ok(e instanceof GitHubError);
+      equal(e.status, 502);
+      equal(e.message, `GitHub ${method} ${p} returned 502: Server Error`);
+      return true;
+    });
+    equal(calls.length, 1, `${method} ${p}`);
+  }
+  const gql = steps(json({ message: 'Server Error' }, 500));
+  const g2 = createGitHub(() => 'tok', gql.fetchFn, 'https://api.example', undefined, retry);
+  await rejects(g2.graphql('{ viewer { login } }', {}), (e: unknown) => e instanceof GitHubError && e.status === 500);
+  equal(gql.calls.length, 1);
+  deepEqual(slept, []);
+  deepEqual(lines, []);
+});
+
+test('a persistent 5xx on a repeat-safe call fails after the bounded tries, naming the call, the status and the tries', async () => {
+  const { slept, lines, retry } = retryHarness();
+  const err5 = () => json({ message: 'Server Error' }, 500);
+  const { calls, fetchFn } = steps(err5(), err5(), err5());
+  const gh = createGitHub(() => 'tok', fetchFn, 'https://api.example', undefined, retry);
+  const err = await gh.rest('POST', '/repos/o/r/git/trees', {}).catch((e: unknown) => e);
+  ok(err instanceof GitHubError);
+  equal(err instanceof GitHubNoResponse, false);
+  equal(err.status, 500);
+  equal(err.message, 'GitHub POST /repos/o/r/git/trees returned 500: Server Error (after 3 tries)');
+  equal(calls.length, 3);
+  deepEqual(slept, [3000, 3000]);
+  equal(lines.length, 2);
+  match(String(lines[1]), /\(try 3 of 3\)$/);
+  equal(err.message.includes('tok'), false);
+});
+
+test('a GET 500 is retried with its own tries and still ends as a GitHubError', async () => {
+  const { retry } = retryHarness();
+  const { calls, fetchFn } = steps(json({ message: 'nope' }, 500), json({ message: 'nope' }, 500), json({ message: 'nope' }, 500));
+  const gh = createGitHub(() => 'tok', fetchFn, 'https://api.example', undefined, { ...retry, tries: 3 });
+  await rejects(gh.rest('GET', '/x'), (e: unknown) => {
+    ok(e instanceof GitHubError);
+    equal(e instanceof GitHubNoResponse, false);
+    equal(e.message, 'GitHub GET /x returned 500: nope (after 3 tries)');
+    return true;
+  });
+  equal(calls.length, 3);
+});
+
+test('an opted-in call gets the 5xx retry; a client without retry tries once', async () => {
+  const { retry } = retryHarness();
+  const opted = steps(json({ message: 'Bad Gateway' }, 502), json({ ok: 1 }, 201));
+  const gh = createGitHub(() => 'tok', opted.fetchFn, 'https://api.example', undefined, retry);
+  deepEqual(await gh.rest('PUT', '/repos/o/r/thing', {}, [], { repeatable: true }), { status: 201, data: { ok: 1 } });
+  equal(opted.calls.length, 2);
+  const plain = steps(json({ message: 'Bad Gateway' }, 502));
+  const g2 = createGitHub(() => 'tok', plain.fetchFn, 'https://api.example');
+  await rejects(g2.rest('POST', '/repos/o/r/git/trees', {}), /^Error: GitHub POST \/repos\/o\/r\/git\/trees returned 502: Bad Gateway$/);
+  equal(plain.calls.length, 1);
+});
+
+test('a 5xx listed in allow is returned, not retried', async () => {
+  const { slept, retry } = retryHarness();
+  const { calls, fetchFn } = steps(json({ message: 'Server Error' }, 502));
+  const gh = createGitHub(() => 'tok', fetchFn, 'https://api.example', undefined, retry);
+  equal((await gh.rest('GET', '/x', undefined, [502])).status, 502);
+  equal(calls.length, 1);
+  deepEqual(slept, []);
+});
+
+test('isRepeatable lists only GET, Git object creations and opted-in calls', () => {
+  equal(isRepeatable('GET', '/anything'), true);
+  equal(isRepeatable('POST', '/repos/o/r/git/trees'), true);
+  equal(isRepeatable('POST', '/repos/o/r/git/blobs'), true);
+  equal(isRepeatable('POST', '/repos/o/r/git/commits'), true);
+  equal(isRepeatable('POST', '/repos/o/r/git/commits?x=1'), true);
+  equal(isRepeatable('POST', '/repos/o/r/git/refs'), false);
+  equal(isRepeatable('PATCH', '/repos/o/r/git/trees'), false);
+  equal(isRepeatable('POST', '/repos/o/r/git/trees/abc'), false);
+  equal(isRepeatable('POST', '/graphql'), false);
+  equal(isRepeatable('POST', '/repos/o/r/dispatches', true), true);
 });
 
 test('a client without the retry option tries once and still names the call and the cause', async () => {
