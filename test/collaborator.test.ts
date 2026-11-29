@@ -9,13 +9,18 @@ import type { PeerHandle } from '../src/host/peer.ts';
 import type { ProvisioningStep, RunContext, RunTarget } from '../src/types.ts';
 import { collaboratorScenarios } from '../scenarios/collaborator/index.ts';
 import { until } from '../scenarios/collaborator/observe.ts';
+import { mainDigest } from '../scenarios/lib/image.ts';
 import { retire } from '../scenarios/collaborator/phases.ts';
 import {
   checkStatus,
   classifyJob,
   parseRegistrationComment,
   parseRequestBody,
+  peerImages,
+  pinnedDigest,
+  refusalProblem,
   replaceDigest,
+  requestIssueCount,
   rogueWorkflow,
   tamperTemplate,
   unsignedDigest,
@@ -143,6 +148,107 @@ test('the digest builder replaces exactly one IMAGE_REF digest and fails on zero
   equal(out, yml.replace(DIGEST, fake));
   throws(() => replaceDigest('env: {}\n', fake), /has 0 IMAGE_REF lines/);
   throws(() => replaceDigest(yml + `  IMAGE_REF: ghcr.io/taco3064/nibfin@${DIGEST}\n`, fake), /has 2 IMAGE_REF lines/);
+});
+
+test('the pinned digest is read from exactly one IMAGE_REF line', () => {
+  const yml = `env:\n  IMAGE_REF: ghcr.io/taco3064/nibfin@${DIGEST}\njobs: {}\n`;
+  equal(pinnedDigest(yml), DIGEST);
+  throws(() => pinnedDigest('env: {}\n'), /has 0 IMAGE_REF lines/);
+  throws(() => pinnedDigest(yml + `  IMAGE_REF: ghcr.io/taco3064/nibfin@${DIGEST}\n`), /has 2 IMAGE_REF lines/);
+});
+
+test('R5.58 names every request Issue found and the runner add window (Proposal R1.14)', () => {
+  const issue = (n: number, at: string, state: string, why: string | null) => ({
+    number: n,
+    created_at: at,
+    state,
+    state_reason: why,
+    user: { login: 'june-shoal' },
+  });
+  const started = Date.parse('2026-11-28T10:00:00Z');
+  const text = requestIssueCount(
+    [issue(11, '2026-11-28T10:00:05Z', 'closed', 'completed'), issue(12, '2026-11-28T10:01:30Z', 'open', null)],
+    'june-shoal',
+    started,
+    started + 180_000,
+  );
+  match(text, /^R5\.58: expected exactly one "Nibfin runner request" Issue by june-shoal, found 2: /);
+  match(text, /#11 \(created 2026-11-28T10:00:05Z, closed\/completed, by june-shoal\)/);
+  match(text, /#12 \(created 2026-11-28T10:01:30Z, open\/null, by june-shoal\)/);
+  match(text, /runner add ran from 2026-11-28T10:00:00\.000Z to 2026-11-28T10:03:00\.000Z$/);
+  match(requestIssueCount([], 'june-shoal', started, started), /found 0: none;/);
+});
+
+const REF = (d: string) => `ghcr.io/taco3064/nibfin@${d}`;
+const OTHER = 'sha256:' + 'e'.repeat(64);
+const none = { code: 0, stdout: '', stderr: '' };
+const HOOK = '/home/p/.local/share/nibfin/hook';
+
+test("the peer's image is taken from grep's output whatever its exit code, else from runner add's output", () => {
+  deepEqual(peerImages({ code: 2, stdout: `${REF(DIGEST)}\n`, stderr: 'grep: x: Permission denied' }, none, HOOK), {
+    digests: [REF(DIGEST)],
+    where: `${HOOK} (grep also reported: grep: x: Permission denied)`,
+  });
+  deepEqual(peerImages({ code: 1, stdout: '', stderr: '' }, none, HOOK), {
+    unobserved: `no image reference in ${HOOK} or the runner add output`,
+  });
+  deepEqual(peerImages({ code: 2, stdout: '', stderr: `grep: ${HOOK}: No such file or directory` }, none, HOOK), {
+    unobserved: `no image reference in ${HOOK} or the runner add output; grep exited 2: grep: ${HOOK}: No such file or directory`,
+  });
+  deepEqual(
+    peerImages({ code: 1, stdout: '', stderr: '' }, { code: 0, stdout: `pulled ${REF(OTHER)}\n`, stderr: '' }, HOOK),
+    { digests: [REF(OTHER)], where: 'runner add output' },
+  );
+});
+
+const REASON = '.github/workflows/nibfin-job.yml differs from the official template runner add installed (line 12)';
+const peerSeen = { digests: [REF(OTHER)], where: HOOK };
+
+test('a refusal while GHCR :main equals main\'s pin is an R6.8 failure naming both digests and the full reason', () => {
+  const text = refusalProblem({
+    reason: REASON,
+    mainSha: SHA,
+    pinned: { digest: DIGEST, source: 'main' },
+    latest: { digest: DIGEST },
+    peer: peerSeen,
+  });
+  match(text, /^R6\.8: the official Job on main was refused: /);
+  equal(text.includes(REASON), true);
+  equal(text.includes(`main ${SHA} pins ${DIGEST} (main's nibfin-job.yml), GHCR :main is ${DIGEST}`), true, text);
+  equal(text.includes(`rendered from ${REF(OTHER)} (${HOOK})`), true, text);
+  match(text, /Next: /);
+});
+
+test('a refusal after GHCR :main moved past main\'s pin is run state naming both digests', () => {
+  const text = refusalProblem({
+    reason: REASON,
+    mainSha: SHA,
+    pinned: { digest: DIGEST, source: 'main' },
+    latest: { digest: OTHER },
+    peer: { unobserved: 'no image reference' },
+  });
+  match(text, /^run state: the official Job on main \(b{40}\) was refused: /);
+  equal(text.includes(REASON), true);
+  equal(text.includes(`GHCR :main is ${OTHER}, main pins ${DIGEST}`), true, text);
+  match(text, /could not be observed: no image reference/);
+  match(text, /Next: /);
+});
+
+test('a refusal whose GHCR :main read failed stays an R6.8 failure naming that cause', async () => {
+  const fail = (async () => new Response('', { status: 500 })) as typeof fetch;
+  let error = '';
+  await mainDigest(fail).catch((e: unknown) => (error = (e as Error).message));
+  equal(error, 'GHCR token request returned 500');
+  const text = refusalProblem({
+    reason: REASON,
+    mainSha: SHA,
+    pinned: { digest: DIGEST, source: 'init', note: 'GET contents returned 404' },
+    latest: { error },
+    peer: peerSeen,
+  });
+  match(text, /^R6\.8: /);
+  equal(text.includes('GHCR :main is could not be read: GHCR token request returned 500'), true, text);
+  equal(text.includes(`${DIGEST} (the init digest; reading main's nibfin-job.yml failed: GET contents returned 404)`), true);
 });
 
 test('the template tamper only appends one comment line; the rogue workflow targets the label and echoes the nonce', () => {

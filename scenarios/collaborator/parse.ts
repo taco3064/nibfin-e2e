@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import { HOOK_ACCEPTED, HOOK_REFUSED } from '../../src/host/config.ts';
+import type { ExecResult } from '../../src/host/exec.ts';
+import { redact } from '../lib/check.ts';
 
 /** The fixed parts of a runner request Issue body (Proposal R5.58, R5.61). */
 export interface RequestBody {
@@ -102,15 +104,26 @@ export function tamperTemplate(text: string, nonce: string): string {
 export const unsignedDigest = (nonce: string) =>
   `sha256:${createHash('sha256').update(`nibfin-e2e ${nonce}`).digest('hex')}`;
 
-/** `nibfin-job.yml` with only the digest on its single `IMAGE_REF:` line replaced. */
-export function replaceDigest(text: string, digest: string): string {
-  const lines = text.split('\n');
+/** The index of the single `IMAGE_REF:` line with a digest in `nibfin-job.yml`; throws on zero or several. */
+function imageRefLine(lines: string[]): number {
   const at = lines.flatMap((l, i) => (/^\s*IMAGE_REF:.*@sha256:[0-9a-f]{64}\s*$/.test(l) ? [i] : []));
   if (at.length !== 1)
     throw new Error(`nibfin-job.yml has ${at.length} IMAGE_REF lines with a digest, expected exactly one`);
-  const i = at[0] as number;
+  return at[0] as number;
+}
+
+/** `nibfin-job.yml` with only the digest on its single `IMAGE_REF:` line replaced. */
+export function replaceDigest(text: string, digest: string): string {
+  const lines = text.split('\n');
+  const i = imageRefLine(lines);
   lines[i] = (lines[i] as string).replace(/sha256:[0-9a-f]{64}/, digest);
   return lines.join('\n');
+}
+
+/** The digest pinned on the single `IMAGE_REF:` line of `nibfin-job.yml`. */
+export function pinnedDigest(text: string): string {
+  const lines = text.split('\n');
+  return (/sha256:[0-9a-f]{64}/.exec(lines[imageRefLine(lines)] as string) as RegExpExecArray)[0];
 }
 
 /** A workflow outside the official template that targets the collaborator's Runners. */
@@ -157,4 +170,96 @@ export function checkStatus(doc: unknown, peerRunnerCount: number, ownerRunnerNa
       problems.push(`${at} is the Owner's registration ${r.name}`);
   });
   return problems;
+}
+
+/** The fields of a request Issue an R5.58 count message names. */
+interface ListedIssue {
+  number: number;
+  created_at: string;
+  state: string;
+  state_reason: string | null;
+  user: { login: string };
+}
+
+/**
+ * R5.58's message when `runner add` did not leave exactly one request Issue: every Issue
+ * found, with its creation time, state and author, and the command's start and exit, so a
+ * reader can see each was opened while the command ran (a duplicate request, not a miscount).
+ */
+export function requestIssueCount(issues: ListedIssue[], login: string, startedAt: number, exitedAt: number): string {
+  const listed =
+    issues
+      .map(
+        (i) => `#${i.number} (created ${i.created_at}, ${i.state}/${String(i.state_reason)}, by ${i.user.login})`,
+      )
+      .join(', ') || 'none';
+  return `R5.58: expected exactly one "Nibfin runner request" Issue by ${login}, found ${issues.length}: ${listed}; runner add ran from ${new Date(startedAt).toISOString()} to ${new Date(exitedAt).toISOString()}`;
+}
+
+/** An official Nibfin image reference; the same text works as a grep -E pattern and a RegExp. */
+export const IMAGE_REFERENCE = 'ghcr\\.io/taco3064/nibfin@sha256:[0-9a-f]{64}';
+
+/** The image references seen on the collaborator's host, or why none was. */
+export type PeerImages = { digests: string[]; where: string } | { unobserved: string };
+
+type Output = Pick<ExecResult, 'code' | 'stdout' | 'stderr'>;
+const stderrTail = (r: Output) => redact(r.stderr.trim().slice(-300));
+
+/**
+ * The images the collaborator's `runner add` rendered its hook template from, taken from a
+ * `grep -rhoE` over the hook directory and from the command's own output. grep prints
+ * matches it found even when it also hit an unreadable file (exit 2), so only its output
+ * decides whether something was seen; its error is added beside it.
+ */
+export function peerImages(grep: Output, command: Output, hookDir: string): PeerImages {
+  const find = (text: string) => text.match(new RegExp(IMAGE_REFERENCE, 'g')) ?? [];
+  const inHook = find(grep.stdout);
+  const inCommand = [...find(command.stdout), ...find(command.stderr)];
+  const grepError = grep.code !== 0 && grep.code !== 1 ? `grep exited ${grep.code}: ${stderrTail(grep)}` : '';
+  if (!inHook.length && !inCommand.length)
+    return {
+      unobserved: `no image reference in ${hookDir} or the runner add output${grepError ? `; ${grepError}` : ''}`,
+    };
+  const where = [inHook.length ? hookDir : '', inCommand.length ? 'runner add output' : ''].filter(Boolean).join(', ');
+  return {
+    digests: [...new Set([...inHook, ...inCommand])],
+    where: grepError && inHook.length ? `${where} (grep also reported: ${stderrTail(grep)})` : where,
+  };
+}
+
+/** What a refusal of the official Job on main is judged against. */
+export interface Compared {
+  /** The digest on main's `nibfin-job.yml`, or the init digest when that read failed (`note` says why). */
+  pinned: { digest: string; source: 'main' | 'init'; note?: string } | { error: string };
+  /** GHCR `:main`, read when the refusal is judged. */
+  latest: { digest: string } | { error: string };
+  peer: PeerImages;
+}
+
+/**
+ * The problem for a hook refusal of the official Job on main (Proposal R6.8). It keeps the
+ * hook's reason in full and names what was compared. R6.7's comparison ignores only the
+ * digest, so when GHCR `:main` has moved past main's pin the collaborator's template can be
+ * newer than main's files: that is run state. Anything else stays an R6.8 failure.
+ */
+export function refusalProblem(input: { reason: string; mainSha: string } & Compared): string {
+  const { reason, mainSha, pinned, latest, peer } = input;
+  const pin =
+    'error' in pinned
+      ? `no digest could be read (${pinned.error})`
+      : pinned.source === 'main'
+        ? `${pinned.digest} (main's nibfin-job.yml)`
+        : `${pinned.digest} (the init digest; reading main's nibfin-job.yml failed: ${pinned.note ?? 'unknown'})`;
+  const peerPart =
+    'digests' in peer
+      ? `the collaborator's runner add rendered from ${peer.digests.join(', ')} (${peer.where})`
+      : `the image the collaborator's runner add rendered from could not be observed: ${peer.unobserved}`;
+  if ('digest' in pinned && 'digest' in latest && pinned.digest !== latest.digest)
+    return redact(
+      `run state: the official Job on main (${mainSha}) was refused: ${reason}; GHCR :main is ${latest.digest}, main pins ${pin}, so the collaborator's runner add may have installed a newer template than main's files (Proposal R6.7 ignores only the digest); ${peerPart}. Next: rerun so main's files and the collaborator's runner add come from the same GHCR :main image.`,
+    );
+  const now = 'digest' in latest ? latest.digest : `could not be read: ${latest.error}`;
+  return redact(
+    `R6.8: the official Job on main was refused: ${reason}; compared: main ${mainSha} pins ${pin}, GHCR :main is ${now}; ${peerPart}. Next: the hook's installed template and main's nibfin-job.yml differ beyond the image digest; report it against gh-nibfin with these values.`,
+  );
 }

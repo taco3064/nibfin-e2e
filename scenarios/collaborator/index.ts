@@ -5,7 +5,7 @@ import { createProber } from './hook.ts';
 import type { ProbeCase, ProbeResult } from './hook.ts';
 import { hasLabel, message, registrations } from './observe.ts';
 import type { Registration } from './observe.ts';
-import { checkStatus, keyBody, parseRequestBody } from './parse.ts';
+import { checkStatus, keyBody, parseRequestBody, refusalProblem, requestIssueCount } from './parse.ts';
 import { privatePhase, publicRegistration, publicRemoval, retire } from './phases.ts';
 import type { LocalState, Registered } from './phases.ts';
 
@@ -70,7 +70,7 @@ function registeredInTime(reg: Registered, login: string, problems: string[]): v
 /** R5.58: exactly one fixed-format request Issue by the collaborator. */
 function requestIssue(reg: Registered, login: string, keyId: number, problems: string[]): void {
   if (reg.issues.length !== 1) {
-    problems.push(`R5.58: expected exactly one "Nibfin runner request" Issue by ${login}, found ${reg.issues.length}`);
+    problems.push(requestIssueCount(reg.issues, login, reg.startedAt, reg.exitedAt));
     return;
   }
   const issue = reg.issues[0] as Registered['issues'][number];
@@ -329,10 +329,13 @@ export const collaboratorPrivate: Scenario = {
     if (p.visibility !== 'private')
       problems.push(`R6.8: the execution sandbox read back ${p.visibility} during the probe`);
     const k = p.probe.classified;
-    if (k.kind !== 'accepted')
+    if (k.kind === 'refused')
       problems.push(
-        `R6.8: the official Job on main was ${k.kind === 'refused' ? `refused: ${k.reason}` : `not classified: ${k.why}`}`,
+        p.compared
+          ? refusalProblem({ reason: k.reason, mainSha: p.mainSha, ...p.compared })
+          : `R6.8: the official Job on main was refused: ${k.reason}; compared values were not read`,
       );
+    else if (k.kind !== 'accepted') problems.push(`R6.8: the official Job on main was not classified: ${k.why}`);
     else if (k.sha !== p.mainSha || k.repo !== ctx.sandbox.execution)
       problems.push(`R6.8: accepted ${k.repo}@${k.sha}, expected ${ctx.sandbox.execution}@${p.mainSha}`);
 
