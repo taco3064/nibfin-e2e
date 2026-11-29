@@ -1,7 +1,7 @@
 // The Dashboard scenarios' run-strip wait (Proposal R9.19, R9.2): an Issue element whose run
 // strip is still loading is judged once it has loaded, and a missing run control says whether
 // the strip was still loading or finished loading without one.
-import { equal, match, ok } from 'node:assert/strict';
+import { deepEqual, equal, match, ok } from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import type { BrowserContext, Locator, Page } from 'playwright-core';
 import { browserLaunchOptions, issueElement, registerIssueEngine } from '../../scenarios/dashboard/support.ts';
-import { issueFeatures, runStrip, runsMissing } from '../../scenarios/dashboard/views.ts';
+import { issueFeatures, runConclusion, runRowParts, runStrip, runsMissing, textPieces } from '../../scenarios/dashboard/views.ts';
 import type { Issue } from '../../scenarios/dashboard/github.ts';
 import { childEnv } from '../../src/host/exec.ts';
 
@@ -160,9 +160,50 @@ test('a strip that swaps from loading to its controls between the reads of one p
     getByRole: () => controls,
     locator: () => ({ count: async () => (swapped ? 0 : 1) }),
     getAttribute: async () => null,
-    innerText: async () => (swapped ? 'Latest run: success' : 'Reading runs…'),
+    first: () => ({ evaluate: async () => (swapped ? 'Latest run: success' : 'Reading runs…') }),
   } as unknown as Locator;
   const s = await runStrip(fake, WAIT);
   equal(s.state, 'shown');
   ok(s.waitedMs < WAIT.timeoutMs, `waited ${s.waitedMs} ms`);
+});
+
+/** A run row whose conclusion badge sits right before the start time and repository, as the Dashboard draws it. */
+const runRow = (badge: string, n: number) =>
+  `<li><span style="position:absolute;clip:rect(0 0 0 0)">Conclusion:</span><span>${badge}</span>` +
+  `<time>28 Nov 2026, 10:00</time><span>o/r</span><a href="https://github.com/o/r/actions/runs/${n}">Open run</a></li>`;
+
+test('each run row reads its conclusion as a word of its own, next to the start time (R9.1)', async (t) => {
+  const badges = ['success', 'failure', 'cancelled', 'skipped', 'in progress', 'Queued'];
+  const p = await render(t, `<ul>${badges.map(runRow).join('')}<li><span>Done</span><time>28 Nov 2026, 10:00</time>` +
+    `<a href="https://github.com/o/r/actions/runs/9">Open run</a></li></ul>`);
+  if (!p) return;
+  const rows = await runRowParts(p.locator('a[href*="/actions/runs/"]'));
+  equal(rows[0]?.[0], 'Conclusion: success 28 Nov 2026, 10:00 o/r Open run');
+  deepEqual(rows.map(runConclusion), [
+    'success',
+    'failure',
+    'cancelled',
+    'skipped',
+    'in progress',
+    'in progress',
+    'unknown:Done 28 Nov 2026, 10:00 Open run https://github.com/o/r/actions/runs/9',
+  ]);
+});
+
+test('a run row leaves out hidden text (R9.1)', async (t) => {
+  const p = await render(t, `<ul><li><span hidden>failure</span><span>success</span>` +
+    `<a href="https://github.com/o/r/actions/runs/1">Open run</a></li></ul>`);
+  if (!p) return;
+  deepEqual((await runRowParts(p.locator('a'))).map(runConclusion), ['success']);
+});
+
+test('text pieces split a heading from its list and keep one paragraph whole (R9.2, R9.7)', async (t) => {
+  const p = await render(t, `<div id="b"><p>Waiting on</p><ul><li>#1 A</li></ul></div>` +
+    `<div id="f"><p>Waiting on <a>#1 A</a> <a>#9 P</a></p><p hidden>Waiting on #3 C</p>` +
+    `<p style="visibility:hidden">Waiting on #4 D</p></div>`);
+  if (!p) return;
+  deepEqual(await textPieces(p.locator('#b')), ['Waiting on', '#1 A']);
+  // The paragraph is one piece; its links, which hold text of their own, follow as pieces of their
+  // own, while the hidden paragraphs give none.
+  deepEqual(await textPieces(p.locator('#f')), ['Waiting on #1 A #9 P', '#1 A', '#9 P']);
 });
