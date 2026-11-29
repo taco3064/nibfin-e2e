@@ -377,8 +377,6 @@ test('numbered sub-lines, Option N references, repeated numbers and a later numb
     '1. Keep the old rule, said again',
     'Option 2 is cheaper to ship.',
     '',
-    'How to decide:',
-    '',
     'Think it over before you reply.',
     '',
     '3. Reply on the Issue',
