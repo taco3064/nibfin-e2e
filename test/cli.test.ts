@@ -117,15 +117,20 @@ test('execution exits 1 when a teardown fails, even if every scenario passed', a
   deepEqual(r.json.teardown, [{ id: 'host', status: 'failed', reason: 'Issues left' }]);
 });
 
-async function planCli(argv: string[], plan: unknown, runner?: string) {
+async function planCli(
+  argv: string[],
+  plan: unknown,
+  runner?: string,
+  over: { entries?: MapEntry[]; scenarios?: Scenario[]; nodePlatform?: string } = {},
+) {
   let stdout = '';
   let stderr = '';
   const code = await main(argv, {
-    loadMap: () => ({ entries: map, errors: [] }),
-    scenarios,
+    loadMap: () => ({ entries: over.entries ?? map, errors: [] }),
+    scenarios: over.scenarios ?? scenarios,
     steps: [],
     host: fakeHostContext,
-    nodePlatform: 'linux',
+    nodePlatform: over.nodePlatform ?? 'linux',
     stdout: (t) => (stdout += t),
     stderr: (t) => (stderr += t),
     runner,
@@ -185,6 +190,31 @@ test('--plan is exclusive with other selections and is validated', async () => {
     [['--plan', 'plan.json', ...commit], { selection: { all: true } }, /waiting must be/],
     [
       ['--plan', 'plan.json', ...commit],
+      { selection: { all: true, scenarios: { windows: [], linux: [] } }, waiting: [] },
+      /selection\.scenarios must be/,
+    ],
+    [
+      ['--plan', 'plan.json', ...commit],
+      { selection: { all: false, rules: [], scenarios: { linux: ['a'] } }, waiting: [] },
+      /selection\.scenarios must be/,
+    ],
+    [
+      ['--plan', 'plan.json', ...commit],
+      { selection: { all: false, rules: [], scenarios: { windows: [], linux: ['a'], macos: [] } }, waiting: [] },
+      /selection\.scenarios must be/,
+    ],
+    [
+      ['--plan', 'plan.json', ...commit],
+      { selection: { all: false, rules: [], scenarios: { windows: 'b', linux: [] } }, waiting: [] },
+      /selection\.scenarios must be/,
+    ],
+    [
+      ['--plan', 'plan.json', ...commit],
+      { selection: { all: false, rules: [], scenarios: [] }, waiting: [] },
+      /selection\.scenarios must be/,
+    ],
+    [
+      ['--plan', 'plan.json', ...commit],
       { selection: { all: false, rules: ['R9.9'] }, waiting: [] },
       /not in the coverage map/,
     ],
@@ -194,6 +224,52 @@ test('--plan is exclusive with other selections and is validated', async () => {
     equal(r.code, 2, JSON.stringify(plan));
     match(r.json.error.messages.join('\n'), expected);
   }
+});
+
+test('a --plan scenario restriction runs only the listed scenarios on this platform, with coverage from the whole selection', async () => {
+  const entries: MapEntry[] = [
+    { id: 'R3.1', platforms: ['linux'], scenarios: ['a', 'c'] },
+    { id: 'R3.2', platforms: ['linux', 'windows'], scenarios: ['a', 'b'] },
+    { id: 'R5.13', platforms: ['windows'], scenarios: ['b'] },
+  ];
+  const three = [
+    scenario('a', ['R3.1', 'R3.2'], ['linux'], passed),
+    scenarioB,
+    scenario('c', ['R3.1'], ['linux'], passed),
+  ];
+  const plan = {
+    selection: { all: false, rules: ['R3.1', 'R3.2'], scenarios: { windows: ['b'], linux: ['c'] } },
+    waiting: [],
+  };
+  const r = await planCli(['--plan', 'plan.json', ...commit], plan, undefined, { entries, scenarios: three });
+  equal(r.code, 0);
+  deepEqual(
+    r.json.scenarios.map((s: { id: string }) => s.id),
+    ['c'],
+  );
+  deepEqual(r.json.rulesWithoutScenarioOnPlatform, []);
+  deepEqual([r.json.coverage.covered, r.json.coverage.total], [2, 2]);
+  deepEqual(r.json.meta.selection, { all: false, rules: ['R3.1', 'R3.2'], sections: [] });
+
+  const none = await planCli(
+    ['--plan', 'plan.json', ...commit],
+    { ...plan, selection: { ...plan.selection, scenarios: { windows: ['b'], linux: [] } } },
+    undefined,
+    { entries, scenarios: three },
+  );
+  equal(none.code, 0);
+  deepEqual(none.json.scenarios, []);
+
+  const unrestricted = await planCli(
+    ['--plan', 'plan.json', ...commit],
+    { selection: { all: false, rules: ['R3.1', 'R3.2'] }, waiting: [] },
+    undefined,
+    { entries, scenarios: three },
+  );
+  deepEqual(
+    unrestricted.json.scenarios.map((s: { id: string }) => s.id),
+    ['a', 'c'],
+  );
 });
 
 async function budgetCli(argv: string[], startedAt: number) {

@@ -103,6 +103,12 @@ export interface RunInput {
   cleanupTimeoutMs?: number;
   /** Selected rules that are waiting; a scenario whose selected rules are all waiting is not run. */
   waiting?: WaitingRule[];
+  /**
+   * The plan's scenario restriction for this platform: when present, only the selected scenarios
+   * listed here run (and count as not run when interrupted). Coverage and the rules without a
+   * scenario on this platform still come from the whole selection, so a left-out scenario is no gap.
+   */
+  only?: string[];
   runner?: string | null;
   /**
    * The harness budget in ms from `budgetStart`. Its end is the final limit, where
@@ -384,7 +390,9 @@ export async function run(input: RunInput): Promise<RunResult> {
   let started = 0;
   const ctx = contextWith(cleanups, () => started, 'work');
 
-  const onThisPlatform: Scenario[] = selected.scenarios.filter((s) => s.platforms.includes(target.platform));
+  const selectedOnPlatform: Scenario[] = selected.scenarios.filter((s) => s.platforms.includes(target.platform));
+  const only = input.only === undefined ? undefined : new Set(input.only);
+  const onThisPlatform = only ? selectedOnPlatform.filter((s) => only.has(s.id)) : selectedOnPlatform;
   const selectedRules = new Set(selected.entries.filter((e) => !isExcluded(e)).map((e) => e.id));
   const waitingRules = new Map((input.waiting ?? []).map((w) => [w.id, w.issues]));
   const waitingScenarios = new Map<string, Outcome>();
@@ -410,7 +418,7 @@ export async function run(input: RunInput): Promise<RunResult> {
   /** Set once when `input.interrupt` aborts; from then on no checkpoint is reported and no teardown starts. */
   let stopped: string | undefined;
 
-  const onPlatform = new Set(onThisPlatform.flatMap((s) => s.rules));
+  const onPlatform = new Set(selectedOnPlatform.flatMap((s) => s.rules));
   const notInMode = new Set(selected.notInMode.map((r) => r.id));
   const rulesWithoutScenarioOnPlatform = selected.entries
     .filter((e) => !isExcluded(e) && !onPlatform.has(e.id) && !notInMode.has(e.id))

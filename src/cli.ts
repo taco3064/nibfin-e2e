@@ -4,6 +4,8 @@ import { computeCoverage, crossCheck, loadMap, validateRegistry } from './covera
 import { host, provisioning, scenarios } from './registry.ts';
 import { detectPlatform, run } from './run.ts';
 import type { RunResult, WaitingRule } from './run.ts';
+import { LEG_PLATFORMS, parsePlan } from './plan-file.ts';
+import type { LegPlatform, PlanFile } from './plan-file.ts';
 import { select } from './select.ts';
 import type { Selection } from './select.ts';
 import type { HostContext, MapEntry, ProvisioningStep, Scenario } from './types.ts';
@@ -136,10 +138,11 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
   let selection: Selection = hasSelection ? { all: false, rules, sections } : { all: true };
   let waiting: WaitingRule[] = [];
   let realAi = values['real-ai'] === true;
+  let restriction: PlanFile['scenarios'];
   if (planPath !== undefined) {
     const plan = readPlan(planPath, deps.readFile ?? ((path) => readFileSync(path, 'utf8')));
     if ('error' in plan) return fail('usage', [plan.error]);
-    ({ selection, waiting, realAi } = plan);
+    ({ selection, waiting, realAi, scenarios: restriction } = plan);
   }
   const { selected, errors } = select(map.entries, deps.scenarios, selection, { realAi });
   if (errors.length) return fail('usage', errors);
@@ -201,6 +204,12 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     interrupt.abort(new Error(`interrupted by ${signal}`));
   });
 
+  // A platform the restriction does not name (no retest leg runs there) runs nothing.
+  const only = !restriction
+    ? undefined
+    : (LEG_PLATFORMS as readonly string[]).includes(platform ?? '')
+        ? restriction[platform as LegPlatform]
+        : [];
   const startedAt = deps.startedAt ?? Date.now();
   let limitHit = false;
   const result = await run({
@@ -212,6 +221,7 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     log: (m) => deps.stderr(m + '\n'),
     now: deps.now,
     waiting,
+    ...(only ? { only } : {}),
     runner: deps.runner ?? null,
     budgetMs: budgetMinutes * 60_000,
     teardownReserveMs: deps.budget?.teardownReserveMs ?? TEARDOWN_RESERVE_MINUTES * 60_000,
@@ -235,40 +245,19 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
   return code;
 }
 
-function isStringArray(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every((v) => typeof v === 'string');
-}
-
 /**
- * Reads the selection, the mode and the waiting rules from the gate's plan; the selection is
- * still validated by `select()`. A plan without `realAi` (written before the field existed)
- * reads as without real AI; real AI with a rule selection is invalid (Proposal R8.27).
+ * Reads the gate's plan from `path` (see `parsePlan` for what it takes and how it validates);
+ * every error names the file.
  */
-export function readPlan(
-  path: string,
-  readFile: (path: string) => string,
-): { selection: Selection; waiting: WaitingRule[]; realAi: boolean } | { error: string } {
+export function readPlan(path: string, readFile: (path: string) => string): PlanFile | { error: string } {
   let raw: unknown;
   try {
     raw = JSON.parse(readFile(path));
   } catch (error) {
     return { error: `--plan ${path}: cannot read: ${(error as Error).message}` };
   }
-  const plan = raw as { selection?: { all?: unknown; rules?: unknown }; waiting?: unknown; realAi?: unknown } | null;
-  const sel = plan?.selection;
-  let selection: Selection;
-  if (sel?.all === true) selection = { all: true };
-  else if (sel?.all === false && isStringArray(sel.rules)) selection = { all: false, rules: sel.rules, sections: [] };
-  else return { error: `--plan ${path}: selection must be {"all":true} or {"all":false,"rules":[…]}` };
-  const w = plan?.waiting;
-  if (!Array.isArray(w) || !w.every((x) => typeof x?.id === 'string' && isStringArray(x?.issues))) {
-    return { error: `--plan ${path}: waiting must be a list of {"id","issues":[…]}` };
-  }
-  const real = plan?.realAi;
-  if (real !== undefined && typeof real !== 'boolean') return { error: `--plan ${path}: realAi must be true or false` };
-  if (real === true && !selection.all)
-    return { error: `--plan ${path}: realAi is only for an --all selection; retests and rule or section runs never use real AI` };
-  return { selection, waiting: w.map((x: WaitingRule) => ({ id: x.id, issues: x.issues })), realAi: real === true };
+  const plan = parsePlan(raw);
+  return 'error' in plan ? { error: `--plan ${path}: ${plan.error}` } : plan;
 }
 
 if (import.meta.main) {
