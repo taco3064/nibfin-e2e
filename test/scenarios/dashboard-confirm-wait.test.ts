@@ -222,22 +222,32 @@ test('the upgrade preview wait fails R9.21 when the dialog closed', async (t) =>
 
 /**
  * A dialog whose Preview shows a Confirm button; Confirm shows "Applying…" and, after
- * `delayMs` (never when null), replaces it with `end`.
+ * `delayMs` (never when null), replaces it with `end`. With `redraw`, Confirm replaces the
+ * whole dialog element with a new one, as a page that re-draws its dialog would.
  */
-async function dialogWithProgress(end: string, delayMs: number | null) {
+async function dialogWithProgress(end: string, delayMs: number | null, redraw = false) {
   const p = thePage();
   await p.setContent(`<div role="dialog" id="op" aria-labelledby="h"><h2 id="h">Runner add</h2>
 <div id="body"><button id="preview">Preview</button></div></div>
 <script>
+// A block, so its declarations do not clash with those of an earlier setContent in the same window.
+{
 const body = document.getElementById('body');
 document.getElementById('preview').onclick = () => {
   body.innerHTML = '<ul><li data-item="a">update a</li></ul><button id="confirm">Confirm</button>';
   document.getElementById('confirm').onclick = () => {
-    body.innerHTML = '<p>Applying…</p>';
+    let b = body;
+    if (${JSON.stringify(redraw)}) {
+      document.getElementById('op').remove();
+      document.body.insertAdjacentHTML('beforeend', '<div role="dialog" aria-label="Runner add"><div id="body2"></div></div>');
+      b = document.getElementById('body2');
+    }
+    b.innerHTML = '<p>Applying…</p>';
     const delay = ${JSON.stringify(delayMs)};
-    if (delay !== null) setTimeout(() => { body.innerHTML = ${JSON.stringify(end)}; }, delay);
+    if (delay !== null) setTimeout(() => { b.innerHTML = ${JSON.stringify(end)}; }, delay);
   };
 };
+}
 </script>`);
   return p.getByRole('dialog').or(p.getByRole('alertdialog')).last();
 }
@@ -247,6 +257,20 @@ test('confirmedRun passes when the read-back draws after a delay', async (t) => 
   const d = await dialogWithProgress('<p>Read back: confirmed</p><button>Close</button>', 700);
   const text = await confirmedRun(thePage(), d, 'R9.21', 'runner add', { confirmMs: 2000, progressMs: 5000 });
   match(text, /Read back: confirmed/);
+});
+
+test('confirmedRun follows a dialog the page re-draws as a new element while applying', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const d = await dialogWithProgress('<p>Read back: confirmed</p>', 700, true);
+  const text = await confirmedRun(thePage(), d, 'R9.21', 'runner add', { confirmMs: 2000, progressMs: 5000 });
+  match(text, /Read back: confirmed/);
+});
+
+test('confirmedRun reads a read-back drawn as adjacent elements with no space between them', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const d = await dialogWithProgress('<div>claude-1</div><div>Read back</div><div>confirmed</div>', 300);
+  const text = await confirmedRun(thePage(), d, 'R9.21', 'runner add', { confirmMs: 2000, progressMs: 5000 });
+  match(text, /Read back/);
 });
 
 test('confirmedRun fails within its bound naming the dialog text when the read-back never comes', async (t) => {
