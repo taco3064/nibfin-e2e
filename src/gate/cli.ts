@@ -147,9 +147,22 @@ export async function main(argv: string[], deps: GateDeps): Promise<number> {
     try {
       const client = selectGh();
       if (sinceLast && request.mode === 'delivered') {
-        const history = await retestHistory(client, deps.env.GITHUB_RUN_ID);
+        const registry = { entries: map.entries, scenarios: deps.scenarios, steps: deps.steps };
+        const history = await retestHistory(client, deps.env.GITHUB_RUN_ID, registry);
         const start = history.last;
         const ref = `${request.ref.repo}#${request.ref.number}`;
+        // A completed run that did not test its selection is not the baseline; it is walked like an interrupted run.
+        const passedOver = history.interrupted.flatMap((run) =>
+          run.passedOver === undefined
+            ? []
+            : [
+                {
+                  subject: `retest run ${run.url}`,
+                  decision: 'not the baseline',
+                  reason: `completed without testing its selection: ${run.passedOver}`,
+                },
+              ],
+        );
         const plain: PlanRequest = start
           ? {
               mode: 'delivered-since',
@@ -158,8 +171,9 @@ export async function main(argv: string[], deps: GateDeps): Promise<number> {
                 {
                   subject: 'since',
                   decision: start,
-                  reason: `--since-last-retest for ${ref}: the newest completed, non-cancelled retest run was queued then`,
+                  reason: `--since-last-retest for ${ref}: the newest completed, non-cancelled retest run that tested its selection was queued then`,
                 },
+                ...passedOver,
               ],
             }
           : {
@@ -168,14 +182,14 @@ export async function main(argv: string[], deps: GateDeps): Promise<number> {
                 {
                   subject: 'since',
                   decision: `only ${ref}`,
-                  reason: '--since-last-retest: no completed, non-cancelled retest run was found',
+                  reason: '--since-last-retest: no completed, non-cancelled retest run that tested its selection was found',
                 },
+                ...passedOver,
               ],
             };
         request = plain;
         if (history.interrupted.length) {
           // Interrupted retests: run what they left unfinished plus what was delivered since (Proposal R8.28).
-          const registry = { entries: map.entries, scenarios: deps.scenarios, steps: deps.steps };
           const walk = await walkInterrupted(client, [...history.interrupted].reverse(), start, registry);
           const preface = 'preface' in plain ? (plain.preface ?? []) : [];
           if ('fallback' in walk) {
@@ -204,6 +218,7 @@ export async function main(argv: string[], deps: GateDeps): Promise<number> {
                   decision: walk.since,
                   reason: `--since-last-retest for ${ref}: interrupted retest run ${newest} was queued then; what the interrupted runs left unfinished is added`,
                 },
+                ...passedOver,
                 ...walk.decisions,
               ],
             };

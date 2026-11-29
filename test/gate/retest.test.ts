@@ -3,11 +3,12 @@ import { test } from 'node:test';
 import { main } from '../../src/gate/cli.ts';
 import { makePlan } from '../../src/gate/plan.ts';
 import type { Plan, PlanRequest } from '../../src/gate/plan.ts';
-import { lastRetestStart } from '../../src/gate/retest.ts';
+import { lastRetestStart, retestHistory } from '../../src/gate/retest.ts';
 import type { Env } from '../../src/host/exec.ts';
 import { map, scenarios } from '../fixtures.ts';
 import { FakeGate } from './fake.ts';
-import type { FakeIssue, FakeWorkflowRun } from './fake.ts';
+import type { FakeArtifact, FakeIssue, FakeWorkflowRun } from './fake.ts';
+import { zipOf } from './zipfile.ts';
 
 const CORE = 'taco3064/nibfin-core';
 const GH = 'taco3064/gh-nibfin';
@@ -107,6 +108,30 @@ test('--delivered keeps its plan and lists its one Issue in sources', async () =
   deepEqual(p.gaps, [{ id: 'R5.14', missing: ['macos'] }]);
 });
 
+const registry = { entries: map, scenarios, steps: [] };
+
+let nextArtifact = 0;
+const artifact = (name: string, file: string, data: string, over: Partial<FakeArtifact> = {}): FakeArtifact => ({
+  id: ++nextArtifact,
+  name,
+  bytes: zipOf([{ name: file, data }]),
+  ...over,
+});
+/** A retest's `plan` artifact; with no rules it selects nothing to run. */
+const planArtifact = (rules: string[] = []) =>
+  artifact('plan', 'plan.json', JSON.stringify({ mode: 'delivered-since', selection: { all: false, rules }, waiting: [], realAi: false }));
+const resultArtifact = (platform: 'linux' | 'windows', id: string, status: 'passed' | 'failed') =>
+  artifact(
+    `result-${platform === 'windows' ? 'windows-2025' : 'ubuntu-24.04'}`,
+    'result.json',
+    JSON.stringify({
+      meta: { platform, runner: platform[0] },
+      provisioning: [],
+      scenarios: [{ id, status, reason: status, rules: scenarios.find((x) => x.id === id)?.rules ?? [] }],
+      teardown: [],
+    }),
+  );
+
 const run = (id: number, over: Partial<FakeWorkflowRun> = {}): FakeWorkflowRun => ({
   id,
   event: 'repository_dispatch',
@@ -129,15 +154,62 @@ test('lastRetestStart skips cancelled, Proposal-update, unfinished and own runs,
     ...filler,
     run(5, { conclusion: 'failure', created_at: '2026-11-26T08:00:00Z', run_started_at: '2026-11-26T09:30:00Z' }),
   ]);
-  equal(await lastRetestStart(gh, '3'), '2026-11-26T08:00:00.000Z');
-  equal(await lastRetestStart(gh), '2026-11-27T10:00:00.000Z');
+  gh.artifacts.set('3', [planArtifact()]);
+  gh.artifacts.set('5', [planArtifact()]);
+  equal(await lastRetestStart(gh, '3', registry), '2026-11-26T08:00:00.000Z');
+  equal(await lastRetestStart(gh, undefined, registry), '2026-11-27T10:00:00.000Z');
   equal(
     gh.reads.filter((r) => r.includes('/actions/workflows/e2e.yml/runs?event=repository_dispatch&per_page=100'))
       .length,
     3,
   );
   gh.workflowRuns.set(`${E2E}/e2e.yml`, [run(6, { conclusion: 'cancelled' }), run(7, { display_title: 'e2e · Proposal updated' })]);
-  equal(await lastRetestStart(gh), null);
+  equal(await lastRetestStart(gh, undefined, registry), null);
+});
+
+test('a completed retest run is the baseline only when it tested its selection; the others are passed over with the reason', async () => {
+  const gh = new FakeGate();
+  const at = (h: number) => ({ created_at: `2026-11-28T0${h}:00:00Z`, run_started_at: `2026-11-28T0${h}:00:00Z` });
+  gh.workflowRuns.set(`${E2E}/e2e.yml`, [
+    run(9, { conclusion: 'failure', ...at(9) }), // its select job failed: no artifacts
+    run(8, { conclusion: 'cancelled', ...at(8) }),
+    run(7, { conclusion: 'failure', ...at(7) }), // a plan, but its windows leg left no result
+    run(6, { conclusion: 'failure', ...at(6) }), // an expired result
+    run(5, { conclusion: 'failure', ...at(5) }), // results without a plan
+    run(4, { conclusion: 'failure', ...at(4) }), // tested both legs and found a failure
+    run(3, { conclusion: 'success', ...at(3) }),
+  ]);
+  gh.artifacts.set('7', [planArtifact(['R3.2']), resultArtifact('linux', 'a', 'passed')]);
+  gh.artifacts.set('6', [planArtifact(['R3.1']), { ...resultArtifact('linux', 'a', 'passed'), expired: true }]);
+  gh.artifacts.set('5', [resultArtifact('linux', 'a', 'passed')]);
+  gh.artifacts.set('4', [planArtifact(['R3.2']), resultArtifact('linux', 'a', 'failed'), resultArtifact('windows', 'b', 'passed')]);
+  const history = await retestHistory(gh, undefined, registry);
+  equal(history.last, '2026-11-28T04:00:00.000Z');
+  deepEqual(
+    history.interrupted.map((r) => [r.id, r.passedOver]),
+    [
+      [9, 'it left no plan artifact'],
+      [8, undefined],
+      [7, 'its windows leg left no result'],
+      [6, 'cannot tell whether it tested its selection: artifact result-ubuntu-24.04 has expired'],
+      [5, 'it left no plan artifact'],
+    ],
+  );
+  // Reads stop at the baseline: run 3 is never judged, and a completed run's jobs are never listed.
+  equal(gh.reads.some((r) => r.includes('/runs/3/')), false);
+  equal(gh.reads.some((r) => r.includes('/jobs')), false);
+  equal(gh.reads.some((r) => r.includes('/runs/8/')), false);
+
+  // A plan that selects nothing to run needs no result; a plan that selects only linux needs no windows result.
+  gh.artifacts.set('9', [planArtifact()]);
+  equal(await lastRetestStart(gh, undefined, registry), '2026-11-28T09:00:00.000Z');
+  gh.artifacts.set('9', [planArtifact(['R3.1']), resultArtifact('linux', 'a', 'failed')]);
+  equal(await lastRetestStart(gh, undefined, registry), '2026-11-28T09:00:00.000Z');
+  // An artifact list it cannot read is not a baseline either.
+  gh.deny.set('GET /repos/taco3064/nibfin-e2e/actions/runs/9/artifacts', 502);
+  const denied = await retestHistory(gh, undefined, registry);
+  equal(denied.last, '2026-11-28T04:00:00.000Z');
+  match(denied.interrupted[0]?.passedOver ?? '', /^cannot tell whether it tested its selection: cannot list its artifacts: .*502/);
 });
 
 const env: Env = {
@@ -177,20 +249,21 @@ test('select --delivered --since-last-retest plans from the last retest, or fall
   equal(fallback.code, 0);
   equal(fallback.json.mode, 'delivered');
   deepEqual(fallback.json.selection, { all: false, rules: ['R3.1'] });
-  match(fallback.json.summary, /\| since \| only taco3064\/nibfin-core#1 \| --since-last-retest: no completed, non-cancelled retest run was found \|/);
+  match(fallback.json.summary, /\| since \| only taco3064\/nibfin-core#1 \| --since-last-retest: no completed, non-cancelled retest run that tested its selection was found \|/);
   deepEqual(fallback.clients, [true]);
 
   gh.workflowRuns.set(`${E2E}/e2e.yml`, [
     run(42, { created_at: '2026-11-28T02:00:00Z', run_started_at: '2026-11-28T02:00:00Z' }),
     run(41, { created_at: '2026-11-28T00:30:00Z', run_started_at: '2026-11-28T00:30:00Z' }),
   ]);
+  gh.artifacts.set('41', [planArtifact()]);
   const merged = await gate(['select', '--delivered', `${CORE}#1`, '--since-last-retest'], gh);
   equal(merged.code, 0);
   equal(merged.json.mode, 'delivered-since');
   equal(merged.json.since, '2026-11-28T00:30:00.000Z');
   match(
     merged.json.summary,
-    /\| since \| 2026-11-28T00:30:00\.000Z \| --since-last-retest for taco3064\/nibfin-core#1: the newest completed, non-cancelled retest run was queued then \|/,
+    /\| since \| 2026-11-28T00:30:00\.000Z \| --since-last-retest for taco3064\/nibfin-core#1: the newest completed, non-cancelled retest run that tested its selection was queued then \|/,
   );
   deepEqual(merged.json.selection, { all: false, rules: ['R3.1', 'R3.2'] });
   deepEqual(
@@ -232,6 +305,7 @@ test('after a cancelled retest, --since-last-retest plans from the round before 
     run(50, { conclusion: 'cancelled', created_at: '2026-11-28T02:00:00Z', run_started_at: '2026-11-28T02:00:00Z' }),
     run(49, { conclusion: 'failure', created_at: '2026-11-28T01:00:00Z', run_started_at: '2026-11-28T01:00:00Z' }),
   ]);
+  gh.artifacts.set('49', [planArtifact()]);
   const r = await gate(['select', '--delivered', `${CORE}#3`, '--since-last-retest'], gh);
   equal(r.code, 0);
   equal(r.json.mode, 'delivered-since');

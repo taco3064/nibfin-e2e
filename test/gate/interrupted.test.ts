@@ -149,13 +149,17 @@ async function select(gh: FakeGate, ref: string): Promise<PlanJson> {
   return JSON.parse(stdout) as PlanJson;
 }
 
-/** History: own run 42 (newest), then `interrupted` (newest first), then completed run 40 queued at 01:00. */
+/**
+ * History: own run 42 (newest), then `interrupted` (newest first), then completed run 40 queued at
+ * 01:00, which tested its selection: its plan selected nothing to run.
+ */
 function history(gh: FakeGate, interrupted: FakeWorkflowRun[]) {
   gh.workflowRuns.set(`${E2E}/e2e.yml`, [
     run(42, '2026-11-28T03:00:00Z', { status: 'in_progress', conclusion: null }),
     ...interrupted,
     run(40, '2026-11-28T01:00:00Z', { conclusion: 'failure' }),
   ]);
+  gh.artifacts.set('40', [planArtifact([])]);
 }
 
 const row = (p: PlanJson, subject: string) => p.decisions.filter((d) => d.subject === subject);
@@ -389,4 +393,102 @@ test('an unusable interrupted run gives exactly the plan without it, plus a fall
     );
     match(p.summary, /\| interrupted retest \| fallback \| https:\/\/github\.com\/taco3064\/nibfin-e2e\/actions\/runs\/41: /, name);
   }
+});
+
+const notBaseline = (p: PlanJson) => p.decisions.filter((d) => d.decision === 'not the baseline');
+
+test('a completed run whose select failed is not the baseline: its delivery and the older interrupted runs are carried', async () => {
+  const gh = new FakeGate();
+  delivered(gh, '2026-11-28T01:30:00Z', 'R1.1, R1.2'); // run 39's scope
+  delivered(gh, '2026-11-28T02:10:00Z', 'R1.6'); // run 41's own delivery
+  const later = delivered(gh, '2026-11-28T02:30:00Z', 'R1.3');
+  // Run 41 completed with a failure and left no artifacts; run 39 before it was cancelled part-way.
+  history(gh, [run(41, '2026-11-28T02:15:00Z', { conclusion: 'failure' }), run(39, '2026-11-28T02:00:00Z')]);
+  gh.artifacts.set('39', [planArtifact(['R1.1', 'R1.2']), resultArtifact('linux', 'u1', [['sa', 'passed']], ['sb'])]);
+
+  const p = await select(gh, `${CORE}#${later.number}`);
+  equal(p.since, '2026-11-28T02:00:00.000Z');
+  deepEqual(
+    p.sources.map((s) => s.issue),
+    [`${CORE}#${later.number - 1}`, `${CORE}#${later.number}`],
+  );
+  deepEqual(p.selection, { all: false, rules: ['R1.6', 'R1.3', 'R1.2'], scenarios: { windows: ['sd'], linux: ['sb', 'sc'] } });
+  deepEqual(p.resumed?.runs, [url(39)]);
+  deepEqual(notBaseline(p), [
+    { subject: `retest run ${url(41)}`, decision: 'not the baseline', reason: 'completed without testing its selection: it left no plan artifact' },
+  ]);
+  deepEqual(
+    [url(39), url(41)].map((u) => row(p, `interrupted retest ${u}`).map((d) => d.decision)),
+    [['used'], ['skipped']],
+  );
+  match(p.summary, /\| retest run https:\/\/github\.com\/taco3064\/nibfin-e2e\/actions\/runs\/41 \| not the baseline \| completed without testing its selection: it left no plan artifact \|/);
+});
+
+test('a completed run with a plan but no result for a selected leg owes that leg; one that tested and failed is the baseline', async () => {
+  const gh = new FakeGate();
+  delivered(gh, '2026-11-28T01:30:00Z', 'R1.2, R1.6');
+  const later = delivered(gh, '2026-11-28T02:30:00Z', 'R1.3');
+  history(gh, [run(41, '2026-11-28T02:00:00Z', { conclusion: 'failure' })]);
+  gh.artifacts.set('41', [planArtifact(['R1.2', 'R1.6']), resultArtifact('linux', 'u1', [['sb', 'failed']])]);
+  gh.jobs.set('41', [job('ubuntu-24.04', 'completed', 'u1'), job('windows-2025', 'completed', null)]);
+
+  const p = await select(gh, `${CORE}#${later.number}`);
+  equal(p.since, '2026-11-28T02:00:00.000Z');
+  deepEqual(p.selection, { all: false, rules: ['R1.3', 'R1.6'], scenarios: { windows: ['sd'], linux: ['sc'] } });
+  deepEqual(p.resumed?.leftOut, [{ scenario: 'sb', platform: 'linux', finishedBy: url(41) }]);
+  deepEqual(
+    notBaseline(p).map((d) => d.reason),
+    ['completed without testing its selection: its windows leg left no result'],
+  );
+
+  // With the windows result too, run 41 tested its selection (and found a failure): it is the baseline.
+  gh.artifacts.get('41')?.push(resultArtifact('windows', 'w1', [['sd', 'passed']]));
+  gh.reads.length = 0;
+  const q = await select(gh, `${CORE}#${later.number}`);
+  equal(q.since, '2026-11-28T02:00:00.000Z');
+  equal(q.resumed, undefined);
+  deepEqual(q.selection, { all: false, rules: ['R1.3'] });
+  deepEqual(notBaseline(q), []);
+  match(row(q, 'since')[0]?.reason ?? '', /the newest completed, non-cancelled retest run that tested its selection was queued then/);
+  equal(gh.reads.some((r) => r.includes('/runs/40/') || r.includes('/jobs')), false);
+});
+
+test('a completed run it cannot judge is passed over and the plan falls back from the older baseline', async () => {
+  const gh = new FakeGate();
+  delivered(gh, '2026-11-28T01:30:00Z', 'R1.1, R1.2');
+  const later = delivered(gh, '2026-11-28T02:30:00Z', 'R1.3');
+  history(gh, [run(41, '2026-11-28T02:00:00Z', { conclusion: 'failure' })]);
+  gh.artifacts.set('41', [planArtifact(['R1.1', 'R1.2']), { ...resultArtifact('linux', 'u1', [['sa', 'passed']]), expired: true }]);
+
+  const p = await select(gh, `${CORE}#${later.number}`);
+  equal(p.since, '2026-11-28T01:00:00.000Z');
+  equal(p.resumed, undefined);
+  deepEqual(p.selection, { all: false, rules: ['R1.1', 'R1.2', 'R1.3'] });
+  deepEqual(
+    p.decisions.filter((d) => d.decision === 'not the baseline' || d.decision === 'fallback'),
+    [
+      {
+        subject: `retest run ${url(41)}`,
+        decision: 'not the baseline',
+        reason: 'completed without testing its selection: cannot tell whether it tested its selection: artifact result-ubuntu-24.04 has expired',
+      },
+      {
+        subject: 'interrupted retest',
+        decision: 'fallback',
+        reason: `${url(41)}: artifact result-ubuntu-24.04 has expired; planned as if no retest had been interrupted`,
+      },
+    ],
+  );
+});
+
+test('with no completed run that tested its selection, only the delivered Issue runs, and the passed-over run is named', async () => {
+  const gh = new FakeGate();
+  delivered(gh, '2026-11-28T01:30:00Z', 'R1.1');
+  const later = delivered(gh, '2026-11-28T02:30:00Z', 'R1.3');
+  gh.workflowRuns.set(`${E2E}/e2e.yml`, [run(41, '2026-11-28T02:00:00Z', { conclusion: 'failure' })]);
+  const p = await select(gh, `${CORE}#${later.number}`);
+  equal(p.mode, 'delivered');
+  deepEqual(p.selection, { all: false, rules: ['R1.3'] });
+  match(row(p, 'since')[0]?.reason ?? '', /no completed, non-cancelled retest run that tested its selection was found/);
+  deepEqual(notBaseline(p).map((d) => d.subject), [`retest run ${url(41)}`]);
 });
