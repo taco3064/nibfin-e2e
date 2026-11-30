@@ -178,3 +178,13 @@ test('the geometry detail says when a node box is missing or no segment was read
   equal(edgeEndsDetail([BOX_B, undefined], []), 'node boxes 0,0 100×40 and no node box; no segments read');
   match(edgeEndsDetail([undefined, BOX_A], [seg(100, 20, 200, 20)]), /^node boxes no node box and 200,0 100×40; 1 segment read; .*path \(100,20\)→\(200,20\)$/);
 });
+
+test('the geometry detail says how each node box was chosen, or why one is missing, when given', () => {
+  const how = '<article>, grown from its <h3> mark by title, 2 marks of which 0 mentions, in the graph; stopped below <div> holding #1043 (not a blocker)';
+  equal(
+    edgeEndsDetail([{ ...BOX_B, how }, undefined], [], EDGE_END_TOLERANCE_PX, [undefined, `only mentioned inside #${B.number}'s card`]),
+    `node boxes 0,0 100×40 (${how}) and no node box (only mentioned inside #${B.number}'s card); no segments read`,
+  );
+  // Without a reason, a missing box reads as before.
+  equal(edgeEndsDetail([{ ...BOX_B, how }, undefined], [], EDGE_END_TOLERANCE_PX, [undefined, undefined]), `node boxes 0,0 100×40 (${how}) and no node box; no segments read`);
+});

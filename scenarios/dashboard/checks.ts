@@ -2847,24 +2847,37 @@ export function segmentJoins(
 export const EDGE_ENDS_MAX = 10;
 
 const px = (v: number) => String(Math.round(v));
-const boxText = (b: GraphBox | undefined) =>
-  b ? `${px(b.x)},${px(b.y)} ${px(b.width)}×${px(b.height)}` : 'no node box';
 const pointText = (p: GraphPoint) => `(${px(p.x)},${px(p.y)})`;
+
+/** A node box with a short account of how the graph read chose it, for a failure (Proposal R1.14). */
+export interface NodeBox extends GraphBox {
+  how: string;
+}
+
+/** One pair box as a failure writes it: its geometry and how it was chosen, or why it is missing. */
+function boxText(b: GraphBox | NodeBox | undefined, missing: string | undefined): string {
+  if (!b) return missing ? `no node box (${missing})` : 'no node box';
+  const geometry = `${px(b.x)},${px(b.y)} ${px(b.width)}×${px(b.height)}`;
+  return 'how' in b && b.how ? `${geometry} (${b.how})` : geometry;
+}
 
 /**
  * The geometry half of an R9.3 failure (Proposal R1.14): the two node boxes of the pair, in the
- * pair's order and rounded to whole pixels as `x,y w×h` (or "no node box" when that node was not
- * found), how many segments were read, and up to `EDGE_ENDS_MAX` segments whose ends touch
- * neither pair box or only one of them, as `<tag> (x1,y1)→(x2,y2)`, then how many more there were.
- * A segment that touches both pair boxes but does not count (it also reaches another node, or one
- * box at both ends) is not listed, since its ends do reach the two nodes.
+ * pair's order and rounded to whole pixels as `x,y w×h`, each followed in parentheses by how it
+ * was chosen when the box carries that (`NodeBox.how`); a node that was not found is "no node box",
+ * followed by its reason from `missing` when one is given. Then how many segments were read, and up
+ * to `EDGE_ENDS_MAX` segments whose ends touch neither pair box or only one of them, as
+ * `<tag> (x1,y1)→(x2,y2)`, then how many more there were. A segment that touches both pair boxes
+ * but does not count (it also reaches another node, or one box at both ends) is not listed, since
+ * its ends do reach the two nodes.
  */
 export function edgeEndsDetail(
-  pairBoxes: [GraphBox | undefined, GraphBox | undefined],
+  pairBoxes: [GraphBox | NodeBox | undefined, GraphBox | NodeBox | undefined],
   segments: GraphSegment[],
   tol = EDGE_END_TOLERANCE_PX,
+  missingWhy: [string | undefined, string | undefined] = [undefined, undefined],
 ): string {
-  const boxes = `node boxes ${boxText(pairBoxes[0])} and ${boxText(pairBoxes[1])}`;
+  const boxes = `node boxes ${boxText(pairBoxes[0], missingWhy[0])} and ${boxText(pairBoxes[1], missingWhy[1])}`;
   if (!segments.length) return `${boxes}; no segments read`;
   const reaches = (s: GraphSegment, b: GraphBox | undefined) => !!b && (endTouches(s.from, b, tol) || endTouches(s.to, b, tol));
   const missing = segments.filter((s) => !(reaches(s, pairBoxes[0]) && reaches(s, pairBoxes[1])));

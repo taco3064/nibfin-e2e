@@ -10,10 +10,12 @@ import {
   needsExpected,
   dateTexts,
   digestHex12,
+  EDGE_END_TOLERANCE_PX,
   edgeEndsDetail,
   edgeLikeDetail,
   edgeNamesPair,
   fail,
+  FIXTURES,
   hasCount,
   expectedLights,
   LIGHT_LOADING,
@@ -30,7 +32,7 @@ import {
   statusImage,
   stripPart,
 } from './checks.ts';
-import type { GraphBox, GraphIssue, GraphSegment, LightKey, StripRead } from './checks.ts';
+import type { GraphIssue, GraphSegment, LightKey, NodeBox, StripRead } from './checks.ts';
 import { blockedBy, ensureFixtures, me, openIssues, readIssue, sleep, until } from './github.ts';
 import type { Fixtures, Issue } from './github.ts';
 import {
@@ -704,22 +706,31 @@ const EDGE_PAIRS = [
   ['F', 'A'],
 ] as const;
 
+/** A fixture as the graph read knows it: its number, title, blockers' numbers and whether it is closed. */
+export interface GraphFixture extends GraphIssue {
+  /** The numbers of the Issues it is blocked by, as the fixtures set them up. */
+  blockedBy: number[];
+  closed?: boolean;
+}
+
 /** What the graph read is given: the fixtures and the two nodes whose common ancestor is the graph. */
-interface GraphArg {
-  fixtures: GraphIssue[];
+export interface GraphArg {
+  fixtures: GraphFixture[];
   ends: [number, number];
   /** When set, the read only answers whether a fresh read's signature differs from it. */
   sig?: string;
 }
 
 /** One read of the graph's edges. */
-interface GraphRead {
+export interface GraphRead {
   /** The accessible names of the elements that may name one edge (see `graphRead`). */
   candidates: string[];
   /** The names of the graph's edge-like elements, for a failure; `<tag>` for an unnamed one. */
   edgeLike: string[];
-  /** Each found fixture's node box in viewport pixels, by fixture number (see `graphRead`). */
-  boxes: [number, GraphBox][];
+  /** Each found fixture's node box in viewport pixels and how it was chosen, by fixture number (see `graphRead`). */
+  boxes: [number, NodeBox][];
+  /** Why each fixture without a node box has none, by fixture number (see `graphRead`). */
+  missing: [number, string][];
   /** The ends of each drawn `path`, `line` and `polyline` in the graph root, in viewport pixels. */
   segments: GraphSegment[];
   /** The lists above joined, so a later read can tell whether any changed. */
@@ -767,15 +778,26 @@ interface GraphElement extends ReadElement {
  * count as an edge even when their label holds both Issues; edge paths, their `<g>` wrappers and an
  * edge label drawn as text holding both numbers stay.
  *
- * Edge-like elements are looked for inside the graph root, the nearest common ancestor of the two
- * `ends` nodes (else the first `svg`): each `path`, `line` and `polyline` counted on its own and
- * named by its nearest named self or ancestor below the root that holds no node (else its tag), and
- * each element with role `img`, `graphics-symbol` or `graphics-object`.
+ * Node boxes (Proposal R9.3 with R9.2: a dependent's card names its unclosed blockers, so a
+ * blocker named inside it is a mention, never the blocker's own card):
+ * - A fixture's marks are its outermost nodes: nodes of that fixture whose parent is not one.
+ * - Each mark grows up through its ancestors and stops below the first ancestor that holds a
+ *   mark of a fixture that is neither its own nor one of its blockers, or two marks of one of its
+ *   blockers (the mention inside its card and that blocker's own card or another mention). So a
+ *   card that names its blockers still grows to the whole card, and a layer or graph container
+ *   holding unrelated cards is never reached. The rule depends on no order.
+ * - A grown element inside, or equal to, the grown element of another fixture's mark is a
+ *   mention: it never becomes a box nor decides the root.
+ * - A fixture's box is its non-mention grown element inside the graph root, else its largest
+ *   (ties to document order); its `getBoundingClientRect()` is the box, in viewport pixels, and
+ *   `how` says how it was chosen. A closed fixture is a collapsed marker (R9.3) and gets no box;
+ *   its marks still stop growth. A fixture without a box gets its reason in `missing`.
  *
- * Node boxes: for each fixture, the first element in document order that is a node of that
- * fixture and whose parent is not, preferring one inside the graph root. That is the largest
- * element showing only that fixture, so the card rather than its text; its
- * `getBoundingClientRect()` is the box, in viewport pixels.
+ * The graph root is the nearest common ancestor of the two `ends` fixtures' largest non-mention
+ * grown elements (ties to document order), else the first `svg`. Edge-like elements are looked
+ * for inside it: each `path`, `line` and `polyline` counted on its own and named by its nearest
+ * named self or ancestor below the root that holds no node (else its tag), and each element with
+ * role `img`, `graphics-symbol` or `graphics-object`.
  *
  * Segments: each `path`, `line` and `polyline` in the root, reduced to its two drawn ends: a
  * line's `x1`/`y1` and `x2`/`y2`, a path's or polyline's points at length 0 and at its total
@@ -783,7 +805,7 @@ interface GraphElement extends ReadElement {
  * use, rounded to 0.1 px. An element whose matrix, length or points cannot be read, or are not
  * finite numbers, is skipped, so one odd element never turns the whole read into an error.
  */
-const graphRead = inPage((arg: GraphArg, _unused: unknown, read): GraphRead | boolean => {
+export const graphRead = inPage((arg: GraphArg, _unused: unknown, read): GraphRead | boolean => {
   const doc = (globalThis as unknown as { document: { body: GraphElement; getElementById(id: string): GraphElement | null } })
     .document;
   const norm = (s: string | null | undefined) => (s ?? '').replace(/\s+/g, ' ').trim();
@@ -843,9 +865,63 @@ const graphRead = inPage((arg: GraphArg, _unused: unknown, read): GraphRead | bo
     .map(nameOf)
     .filter(Boolean);
 
-  // The graph root: the nearest common ancestor of the two end nodes, else the first svg.
-  const firstNode = (n: number) => [...nodeOf].find(([, k]) => k === n)?.[0];
-  const [a, b] = arg.ends.map(firstNode);
+  const r1 = (v: number) => Math.round(v * 10) / 10;
+  const tagOf = (el: GraphElement) => `<${el.nodeName.toLowerCase()}>`;
+  const area = (el: GraphElement) => {
+    const r = el.getBoundingClientRect();
+    return r.width * r.height;
+  };
+  /** Whether `el` is `outer` or lies inside it. */
+  const within = (el: GraphElement, outer: GraphElement) => {
+    for (let x: GraphElement | null = el; x; x = x.parentElement) if (x === outer) return true;
+    return false;
+  };
+  /** The largest of `els`, which are in document order, so a tie goes to the first. */
+  const largest = (els: GraphElement[]) =>
+    els.reduce<GraphElement | undefined>((best, el) => (!best || area(el) > area(best) ? el : best), undefined);
+  const fixtureOf = new Map(arg.fixtures.map((fx) => [fx.number, fx]));
+
+  // Marks: each fixture's outermost nodes, in document order; and how many marks of each fixture
+  // every element holding a mark holds.
+  const outerMarks = [...nodeOf].filter(([el, n]) => !el.parentElement || nodeOf.get(el.parentElement) !== n);
+  const held = new Map<GraphElement, Map<number, number>>();
+  for (const [el, n] of outerMarks)
+    for (let x: GraphElement | null = el; x; x = x.parentElement) {
+      const counts = held.get(x) ?? new Map<number, number>();
+      counts.set(n, (counts.get(n) ?? 0) + 1);
+      held.set(x, counts);
+    }
+
+  // Growth: each mark rises through its ancestors and stops below the first that holds a mark of a
+  // fixture that is neither its own nor one of its blockers, or two marks of one of its blockers.
+  const grown = outerMarks.map(([mark, n]) => {
+    const blockers = new Set(fixtureOf.get(n)?.blockedBy ?? []);
+    let el = mark;
+    let stop = 'reached the top of the page';
+    for (let up = mark.parentElement; up; up = up.parentElement) {
+      let why = '';
+      for (const [k, count] of held.get(up) ?? []) {
+        if (k === n) continue;
+        if (!blockers.has(k)) why = `holding #${k} (not a blocker)`;
+        else if (count >= 2) why = `holding a second mark of blocker #${k}`;
+        if (why) break;
+      }
+      if (why) {
+        stop = `stopped below ${tagOf(up)} ${why}`;
+        break;
+      }
+      el = up;
+    }
+    return { mark, n, el, stop };
+  });
+  // A grown element inside, or equal to, another fixture's grown element is a mention there.
+  const hostsOf = (g: (typeof grown)[number]) => grown.filter((h) => h.n !== g.n && within(g.el, h.el));
+  const mention = new Set(grown.filter((g) => hostsOf(g).length));
+  const ownEls = (n: number) => [...new Set(grown.filter((g) => g.n === n && !mention.has(g)).map((g) => g.el))];
+
+  // The graph root: the nearest common ancestor of the two end fixtures' largest own elements,
+  // else the first svg.
+  const [a, b] = arg.ends.map((n) => largest(ownEls(n)));
   let root: GraphElement | null = null;
   if (a && b) {
     const up = new Set<GraphElement>();
@@ -853,21 +929,39 @@ const graphRead = inPage((arg: GraphArg, _unused: unknown, read): GraphRead | bo
     for (let x: GraphElement | null = b; x && !root; x = x.parentElement) if (up.has(x)) root = x;
   }
   root ??= doc.body.querySelectorAll('svg')[0] ?? null;
-  const r1 = (v: number) => Math.round(v * 10) / 10;
+  const inRoot = (el: GraphElement) => !!root && el !== root && within(el, root);
 
-  // Node boxes: per fixture, the outermost element showing only it, inside the root first.
-  const inRoot = (el: GraphElement) => {
-    for (let x = el.parentElement; x; x = x.parentElement) if (x === root) return true;
-    return false;
-  };
-  const outer = [...nodeOf].filter(([el, n]) => !el.parentElement || nodeOf.get(el.parentElement) !== n);
-  const boxes: [number, GraphBox][] = [];
+  // Node boxes: per open fixture, its own grown element inside the root, else its largest, with
+  // how it was chosen; a fixture without one gets the reason.
+  const boxes: [number, NodeBox][] = [];
+  const missing: [number, string][] = [];
   for (const fx of arg.fixtures) {
-    const own = outer.filter(([, n]) => n === fx.number).map(([el]) => el);
-    const el = own.find(inRoot) ?? own[0];
-    if (!el) continue;
+    const all = grown.filter((g) => g.n === fx.number);
+    const own = ownEls(fx.number);
+    const el = largest(own.filter(inRoot)) ?? largest(own);
+    if (fx.closed) {
+      missing.push([fx.number, 'closed: collapsed marker, no box']);
+      continue;
+    }
+    if (!all.length) {
+      missing.push([fx.number, 'no mark shown']);
+      continue;
+    }
+    if (!el) {
+      const hosts = new Set(all.flatMap((g) => hostsOf(g).filter((h) => !mention.has(h)).map((h) => h.n)));
+      const names = [...hosts].map((n) => `#${n}'s card`).join(' and ');
+      missing.push([fx.number, `only mentioned${names ? ` inside ${names}` : ''}`]);
+      continue;
+    }
+    const from = all.find((g) => g.el === el && !mention.has(g)) ?? (all[0] as (typeof grown)[number]);
+    const title = fx.title ? new RegExp(`${escape(fx.title)}(?!\\w)`, 'i').test(read.text(from.mark)) : false;
+    const mentions = all.filter((g) => mention.has(g)).length;
+    const how =
+      `${tagOf(el)}, grown from its ${tagOf(from.mark)} mark by ${title ? 'title' : 'number'}, ` +
+      `${all.length} ${all.length === 1 ? 'mark' : 'marks'} of which ${mentions} ${mentions === 1 ? 'mention' : 'mentions'}, ` +
+      `${inRoot(el) ? 'in the graph' : 'outside the graph root'}; ${from.stop}`;
     const r = el.getBoundingClientRect();
-    boxes.push([fx.number, { x: r1(r.x), y: r1(r.y), width: r1(r.width), height: r1(r.height) }]);
+    boxes.push([fx.number, { x: r1(r.x), y: r1(r.y), width: r1(r.width), height: r1(r.height), how }]);
   }
 
   const segments: GraphSegment[] = [];
@@ -912,8 +1006,8 @@ const graphRead = inPage((arg: GraphArg, _unused: unknown, read): GraphRead | bo
     for (const el of Array.from(root.querySelectorAll('[role="img"], [role="graphics-symbol"], [role="graphics-object"]')))
       if (!namers.has(el)) edgeLike.push(nameOf(el) || `<${el.nodeName.toLowerCase()}>`);
   }
-  const sig = JSON.stringify([candidates, edgeLike, boxes, segments]);
-  return arg.sig === undefined ? { candidates, edgeLike, boxes, segments, sig } : sig !== arg.sig;
+  const sig = JSON.stringify([candidates, edgeLike, boxes, missing, segments]);
+  return arg.sig === undefined ? { candidates, edgeLike, boxes, missing, segments, sig } : sig !== arg.sig;
 }) as (arg: GraphArg) => GraphRead | boolean;
 
 /**
@@ -921,7 +1015,7 @@ const graphRead = inPage((arg: GraphArg, _unused: unknown, read): GraphRead | bo
  * (Proposal R9.3, which fixes no name or markup): a drawn segment joins their node boxes (see
  * `segmentJoins`), or an accessible name names exactly the pair (see `edgeNamesPair`).
  */
-function edgeFound(read: GraphRead, pair: [GraphIssue, GraphIssue], fixtures: GraphIssue[]): boolean {
+export function edgeFound(read: GraphRead, pair: [GraphIssue, GraphIssue], fixtures: GraphIssue[]): boolean {
   if (read.candidates.some((c) => edgeNamesPair(c, pair, fixtures))) return true;
   const boxes = new Map(read.boxes);
   const ends: [number, number] = [pair[0].number, pair[1].number];
@@ -945,7 +1039,7 @@ async function graphEdges(page: Page, arg: GraphArg, pairs: [GraphIssue, GraphIs
       got = (await page.evaluate(graphRead, arg)) as GraphRead;
     } catch (e) {
       const error = e instanceof Error ? e.message : String(e);
-      return { candidates: [], edgeLike: [], boxes: [], segments: [], sig: '', error };
+      return { candidates: [], edgeLike: [], boxes: [], missing: [], segments: [], sig: '', error };
     }
     const found = pairs.every((pair) => edgeFound(got, pair, arg.fixtures));
     if (found || Date.now() >= deadline) return got;
@@ -1050,15 +1144,26 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
     await reaches(node, 'attached', DRAW_WAIT_MS);
     check(await node.count(), 'R9.3', `fixture ${k} as a full node`, 'missing');
   }
-  const fixtures: GraphIssue[] = Object.values(f).map((i) => ({ number: i.number, title: i.title }));
+  // Each fixture with its blockers' numbers and whether it is closed, as FIXTURES sets them up, so
+  // the graph read can tell a dependent's card, which names its blockers, from a container.
+  const fixtures: GraphFixture[] = FIXTURES.map((spec) => ({
+    number: f[spec.key as keyof Fixtures].number,
+    title: f[spec.key as keyof Fixtures].title,
+    blockedBy: spec.blockedBy.map((k) => f[k as keyof Fixtures].number),
+    closed: !!spec.closed,
+  }));
   const pairs = EDGE_PAIRS.map(([from, to]): [GraphIssue, GraphIssue] => [f[from], f[to]]);
   const graph = await graphEdges(page, { fixtures, ends: [f.A.number, f.B.number] }, pairs);
-  // R1.14: a missing edge names both node boxes, the segments read and the ends that missed,
-  // then the edge-like names; a failed read names only its error.
+  // R1.14: a missing edge names both node boxes with how each was chosen (or why it is missing),
+  // the segments read and the ends that missed, then the edge-like names; a failed read names
+  // only its error.
   const graphBoxes = new Map(graph.boxes);
+  const graphMissing = new Map(graph.missing);
   for (const [from, to] of EDGE_PAIRS) {
     const pair: [GraphIssue, GraphIssue] = [f[from], f[to]];
-    const boxes: [GraphBox | undefined, GraphBox | undefined] = [graphBoxes.get(f[from].number), graphBoxes.get(f[to].number)];
+    const ends = [f[from].number, f[to].number] as const;
+    const boxes: [NodeBox | undefined, NodeBox | undefined] = [graphBoxes.get(ends[0]), graphBoxes.get(ends[1])];
+    const why: [string | undefined, string | undefined] = [graphMissing.get(ends[0]), graphMissing.get(ends[1])];
     check(
       edgeFound(graph, pair, fixtures),
       'R9.3',
@@ -1066,7 +1171,7 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
       () =>
         graph.error !== undefined
           ? edgeLikeDetail([], graph.error)
-          : `${edgeEndsDetail(boxes, graph.segments)}; ${edgeLikeDetail(graph.edgeLike)}`,
+          : `${edgeEndsDetail(boxes, graph.segments, EDGE_END_TOLERANCE_PX, why)}; ${edgeLikeDetail(graph.edgeLike)}`,
     );
   }
   const bNode = page
