@@ -1,6 +1,15 @@
 import { deepEqual, equal, match } from 'node:assert/strict';
 import { test } from 'node:test';
-import { flagDiff, normalDefault } from '../../scenarios/management/dashboard.ts';
+import {
+  describeError,
+  errorKeysOn,
+  flagDiff,
+  keyComparison,
+  normalDefault,
+  sidesToRetry,
+  statusErrorKeys,
+  statusKeyVerdict,
+} from '../../scenarios/management/dashboard.ts';
 import { releaseSteps } from '../../scenarios/management/image-release.ts';
 import { checkInitFiles, ownerUse, type ImageTags } from '../../scenarios/management/init-files.ts';
 import {
@@ -280,6 +289,122 @@ test('Dashboard flags compare by name and by the default cobra prints', () => {
     [normalDefault(false), normalDefault(0), normalDefault(''), normalDefault('x'), normalDefault(['a'])],
     ['', '', '', 'x', '[a]'],
   );
+});
+
+// A schema shaped like gh-nibfin's status.schema.json: two views, optional *Error keys pointing at op.Error.
+const STATUS_SCHEMA = {
+  oneOf: [{ $ref: '#/$defs/status.PersonView' }, { $ref: '#/$defs/status.RepoView' }],
+  $defs: {
+    'op.Error': {
+      type: 'object',
+      properties: { code: { type: 'string' }, message: { type: 'string' } },
+      required: ['code', 'message'],
+    },
+    'status.PersonView': {
+      type: 'object',
+      properties: {
+        host: { type: 'string' },
+        user: { type: 'string' },
+        userError: { $ref: '#/$defs/op.Error' },
+        repos: { type: 'array' },
+        issuesError: { $ref: '#/$defs/op.Error' },
+        lastError: { type: 'string' },
+      },
+      required: ['host', 'repos', 'lastError'],
+    },
+    'status.RepoView': {
+      type: 'object',
+      properties: { repo: { type: 'string' }, permissionError: { $ref: '#/$defs/op.Error' } },
+      required: ['repo'],
+    },
+  },
+};
+const ERROR_KEYS = ['issuesError', 'permissionError', 'userError'];
+const searchFailed = { code: 'github.search_failed', message: 'HTTP 502 from search/issues' };
+
+test('status error keys come from the schema: optional *Error properties of the root and its branches', () => {
+  deepEqual(statusErrorKeys(STATUS_SCHEMA), ERROR_KEYS);
+  deepEqual(
+    statusErrorKeys({ type: 'object', properties: { aError: {}, bError: {}, c: {} }, required: ['bError'] }),
+    ['aError'],
+  );
+  deepEqual(statusErrorKeys(null), []);
+  deepEqual(errorKeysOn({ host: 'h', issuesError: searchFailed }, ERROR_KEYS), ['issuesError']);
+  deepEqual(keyComparison(['host', 'issuesError'], ['host'], ERROR_KEYS), { equal: true });
+});
+
+test('R5.20 status keys: equal keys pass with no notes and no retry', () => {
+  const r = { host: 'h', user: 'u', repos: [], lastError: '' };
+  deepEqual(sidesToRetry(r, { ...r }, ERROR_KEYS), []);
+  deepEqual(statusKeyVerdict({ first: { cli: r, dashboard: { ...r } }, retry: {}, errorKeys: ERROR_KEYS }), {
+    runState: [],
+    notes: [],
+  });
+});
+
+test('R5.20 status keys: a one-sided error key the retry clears is compared on the retry and named', () => {
+  const r = { host: 'h', user: 'u', repos: [], lastError: '' };
+  const dash = { ...r, issuesError: searchFailed };
+  deepEqual(sidesToRetry(r, dash, ERROR_KEYS), ['Dashboard']);
+  const v = statusKeyVerdict({ first: { cli: r, dashboard: dash }, retry: { dashboard: { ...r } }, errorKeys: ERROR_KEYS });
+  deepEqual(v.runState, []);
+  equal(v.problem, undefined);
+  deepEqual(v.notes, [
+    'Dashboard first read carried issuesError github.search_failed: HTTP 502 from search/issues; one more read did not',
+  ]);
+});
+
+test('R5.20 status keys: a one-sided error key that persists is run state naming side, key, code and message', () => {
+  const r = { host: 'h', user: 'u', repos: [], lastError: '' };
+  const cli = { host: 'h', repos: [], lastError: '', userError: { code: 'github.user_read', message: 'HTTP 401' } };
+  deepEqual(sidesToRetry(cli, r, ERROR_KEYS), ['status --json']);
+  const v = statusKeyVerdict({ first: { cli, dashboard: r }, retry: { cli: { ...cli } }, errorKeys: ERROR_KEYS });
+  deepEqual(v.runState, ['status --json carries userError github.user_read: HTTP 401 after one more read']);
+  // Neither userError nor the user key missing beside it is an R5.20 verdict.
+  equal(v.problem, undefined);
+});
+
+test('R5.20 status keys: the same error key on both sides is not retried and is named on each side', () => {
+  const r = { host: 'h', repos: [], lastError: '', issuesError: searchFailed };
+  const d = { ...r, issuesError: { code: 'github.search_failed', message: 'HTTP 503' } };
+  deepEqual(sidesToRetry(r, d, ERROR_KEYS), []);
+  const v = statusKeyVerdict({ first: { cli: r, dashboard: d }, retry: {}, errorKeys: ERROR_KEYS });
+  deepEqual(v.runState, []);
+  equal(v.problem, undefined);
+  deepEqual(v.notes, [
+    'both sides carry issuesError: status --json issuesError github.search_failed: HTTP 502 from search/issues; Dashboard issuesError github.search_failed: HTTP 503',
+  ]);
+});
+
+test('R5.20 status keys: an extra non-error key still fails R5.20 with both key lists', () => {
+  const r = { host: 'h', repos: [], lastError: '' };
+  const v = statusKeyVerdict({ first: { cli: r, dashboard: { ...r, extra: 1 } }, retry: {}, errorKeys: ERROR_KEYS });
+  deepEqual(v.runState, []);
+  equal(
+    v.problem,
+    'the Dashboard status result has keys [extra, host, lastError, repos], status --json [host, lastError, repos]',
+  );
+  // A persisting one-sided error does not hide an extra non-error key on the same side.
+  const e = statusKeyVerdict({
+    first: { cli: r, dashboard: { ...r, extra: 1, issuesError: searchFailed } },
+    retry: { dashboard: { ...r, extra: 1, issuesError: searchFailed } },
+    errorKeys: ERROR_KEYS,
+  });
+  equal(e.runState.length, 1);
+  match(e.problem ?? '', /Dashboard status result has keys \[extra, host, lastError, repos\]/);
+});
+
+test('R5.20 status keys: an error without code or message is named as unreadable', () => {
+  equal(describeError('issuesError', {}), 'issuesError (code and message unreadable: {})');
+  equal(describeError('issuesError', { code: 'x' }), 'issuesError (code and message unreadable: {"code":"x"})');
+  match(describeError('issuesError', 'z'.repeat(500)), /^issuesError \(code and message unreadable: "z{199}…\)$/);
+  equal(describeError('issuesError', undefined), 'issuesError (code and message unreadable: undefined)');
+  const v = statusKeyVerdict({
+    first: { cli: { host: 'h', issuesError: null }, dashboard: { host: 'h' } },
+    retry: { cli: { host: 'h', issuesError: null } },
+    errorKeys: ERROR_KEYS,
+  });
+  deepEqual(v.runState, ['status --json carries issuesError (code and message unreadable: null) after one more read']);
 });
 
 test('release publishing in CI is found; release downloads are not', () => {
