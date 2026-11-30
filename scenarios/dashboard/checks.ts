@@ -3024,3 +3024,141 @@ export function edgeEndsDetail(
   const more = missing.length - shown.length;
   return `${boxes}; ${read}; ends missing a node box (±${tol} px): ${shown.join(', ')}${more ? ` …(${more} more)` : ''}`;
 }
+
+/**
+ * One element the R9.3 marker read found in, or attached to, a dependent's node box (Proposal R9.3:
+ * closed blockers collapse into a small marker on their dependent that can be expanded).
+ */
+export interface MarkerItem {
+  /** The explicit `role`, else the implicit role of its tag (`button`, `link`, …), else `<tag>`. */
+  role: string;
+  /** Its accessible name: `aria-label`, `aria-labelledby`, `title` or an SVG `<title>`; for a control, its content when it has none. */
+  name: string;
+  /** The text it draws: a control's whole drawn text, another element's own drawn text nodes. */
+  text: string;
+  /** Whether it is a control: a `button` or `summary`, an element with `aria-expanded` or `aria-haspopup`, or `[role=button|switch|tab|menuitem]`, and never a link or inside one. */
+  control: boolean;
+  /** Whether it is an `a[href]` or lies inside one; such an item is never clicked. */
+  link?: boolean;
+  /** Whether it lies inside the node's element or is drawn attached to its box. */
+  place: 'inside' | 'attached';
+  /** The item's centre in viewport pixels, where it is hovered when it has no safe point. */
+  centre: [number, number];
+  /** A viewport point that hits the item (or a descendant) and no link, so a click there acts on the item alone; absent when there is none. */
+  at?: [number, number];
+  /** Why it counts as attached, for a failure. */
+  why?: string;
+}
+
+/** One place the closed blocker's number or title appears on the page, and how it is shown. */
+export interface CSighting {
+  /** How it is shown: `drawn text <tag> w×h`, `hidden text <tag> w×h`, `tooltip`, or `accessible name of <tag>`. */
+  how: string;
+  /** Where: `inside B's node`, `attached to B`, `in #N's node` or `elsewhere`. */
+  where: string;
+}
+
+/** One read of a dependent's node for its collapsed closed-blocker marker (see `markerRead` in views.ts). */
+export interface MarkerRead {
+  /** The dependent's node box from the graph read, with how it was chosen. */
+  box?: NodeBox;
+  /** Why the dependent has no node element: the graph read's reason, or that its box matched no element. */
+  boxMissing?: string;
+  /** The items inside the node, then those attached to it, in document order. */
+  items: MarkerItem[];
+  /** The node's drawn text. */
+  text: string;
+  /** Where the closed blocker appears on the page. */
+  c: CSighting[];
+  /** The read joined, so a later read can tell whether any of it changed. */
+  sig: string;
+  /** Set when the page could not be read at all: the read's own error. */
+  error?: string;
+}
+
+/**
+ * Wording that marks closed or hidden blockers in a marker's accessible name or drawn text, such as
+ * "1 closed", "closed blocker", "hidden", "collapsed", "+1" or "2 more" (Proposal R9.3 fixes no
+ * wording, so no one exact string is required).
+ */
+export const MARKER_NAME = /closed|hidden|collapsed|blocker|\+\s*\d+|\d+\s*more/i;
+
+/** What expanding a chosen marker does: click a control at its safe point, or hover anything else. */
+export interface ChosenMarker {
+  item: MarkerItem;
+  act: 'click' | 'hover';
+}
+
+/**
+ * Chooses the collapsed closed-blocker marker among a dependent's items: the first whose name or
+ * drawn text matches `MARKER_NAME`, looking at controls inside the node, then controls attached to
+ * it, then other elements inside, then other elements attached. A control with a safe point is
+ * clicked; anything else (a non-control, a control whose every point lands in a link, or a link)
+ * is only hovered, so expanding a marker never follows a link off the Dashboard.
+ */
+export function chooseClosedMarker(items: MarkerItem[]): ChosenMarker | undefined {
+  const marks = (i: MarkerItem) => MARKER_NAME.test(i.name) || MARKER_NAME.test(i.text);
+  const control = (i: MarkerItem) => i.control && !i.link;
+  const order: ((i: MarkerItem) => boolean)[] = [
+    (i) => control(i) && i.place === 'inside',
+    (i) => control(i) && i.place === 'attached',
+    (i) => !control(i) && i.place === 'inside',
+    (i) => !control(i) && i.place === 'attached',
+  ];
+  for (const step of order) {
+    const item = items.find((i) => step(i) && marks(i));
+    if (item) return { item, act: control(item) && item.at ? 'click' : 'hover' };
+  }
+  return undefined;
+}
+
+/** A fixture as a marker failure names it: its key, number and repository (`owner/name`). */
+export interface MarkerEnd {
+  key: string;
+  number: number;
+  repo: string;
+}
+
+/** How many items and C sightings an R9.3 marker failure lists before it counts the rest. */
+export const MARKER_ITEMS_MAX = 20;
+/** How much of the dependent's drawn text an R9.3 marker failure quotes. */
+export const MARKER_TEXT_MAX = 300;
+
+/** A marker item as a failure names it: `role "name"`, its drawn text when that differs, and why it is attached. */
+export function markerItemText(i: MarkerItem): string {
+  const name = i.name || i.text;
+  const text = i.text && i.text !== name ? ` showing ${quote(i.text, 60)}` : '';
+  return `${i.role} ${quote(name, 60)}${text}${i.why ? ` (${i.why})` : ''}`;
+}
+
+const capped = (parts: string[], max = MARKER_ITEMS_MAX) => {
+  const more = parts.length - max;
+  return parts.slice(0, max).join(', ') + (more > 0 ? ` …(${more} more)` : '');
+};
+
+/**
+ * What the repo view's R9.3 marker check expects and reports when no collapsed closed-blocker
+ * marker is found on the dependent `b` for its closed blocker `c` (Proposal R1.14: a failure names
+ * its own cause). A failed read reports only its error. A dependent without a node reports why.
+ * Otherwise the failure names the node's box and how it was chosen, the controls inside it and
+ * the items attached to it, its drawn text, and every place C's number or title appears and how,
+ * or that it appears nowhere, so a wrong node, a marker drawn another way and a missing marker can
+ * be told apart.
+ */
+export function closedMarkerFailure(read: MarkerRead, b: MarkerEnd, c: MarkerEnd, viewed: string): { expected: string; detail: string } {
+  const ref = (e: MarkerEnd) => (sameRepo(e.repo, viewed) ? `#${e.number}` : `${e.repo}#${e.number}`);
+  const expected = `a collapsed closed-blocker marker on ${b.key} (${ref(b)}) that lists ${c.key} (${ref(c)})`;
+  if (read.error !== undefined) return { expected, detail: edgeLikeDetail([], read.error) };
+  if (!read.box) return { expected, detail: `${b.key}: no node (${read.boxMissing ?? 'no reason read'})` };
+  const inside = read.items.filter((i) => i.place === 'inside' && i.control);
+  const attached = read.items.filter((i) => i.place === 'attached');
+  const seen = read.c.map((s) => `${s.how} ${s.where}`);
+  const detail = [
+    `${b.key}'s node ${boxText(read.box, undefined)}`,
+    `controls inside: ${inside.length ? capped(inside.map(markerItemText)) : 'none'}`,
+    `attached: ${attached.length ? capped(attached.map(markerItemText)) : 'none'}`,
+    `text: ${read.text ? quote(read.text, MARKER_TEXT_MAX) : 'none'}`,
+    `${c.key} (${ref(c)}): ${seen.length ? capped(seen) : 'nowhere on the page'}`,
+  ].join('; ');
+  return { expected, detail };
+}

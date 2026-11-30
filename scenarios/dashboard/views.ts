@@ -6,6 +6,9 @@ import { readStatusSchema, schemaHasField, statusSchemaPath } from '../lib/schem
 import {
   check,
   checkRunStats,
+  chooseClosedMarker,
+  closedMarkerFailure,
+  markerItemText,
   countNear,
   needsExpected,
   dateTexts,
@@ -32,7 +35,18 @@ import {
   statusImage,
   stripPart,
 } from './checks.ts';
-import type { GraphIssue, GraphSegment, LightKey, NodeBox, StripRead } from './checks.ts';
+import type {
+  ChosenMarker,
+  CSighting,
+  GraphBox,
+  GraphIssue,
+  GraphSegment,
+  LightKey,
+  MarkerItem,
+  MarkerRead,
+  NodeBox,
+  StripRead,
+} from './checks.ts';
 import { blockedBy, ensureFixtures, me, openIssues, readIssue, sleep, until } from './github.ts';
 import type { Fixtures, Issue } from './github.ts';
 import {
@@ -1258,6 +1272,376 @@ async function graphEdges(page: Page, arg: GraphArg, pairs: [GraphIssue, GraphIs
   }
 }
 
+/**
+ * What the R9.3 marker read is given: the fixtures and the viewed repository (as the graph read
+ * knows them), the node boxes the graph read chose, the dependent `b` whose marker is looked for
+ * and its closed blocker `c`.
+ */
+export interface MarkerArg {
+  fixtures: GraphFixture[];
+  repo: string;
+  /** The graph read's node boxes, by fixture number (`GraphRead.boxes`). */
+  boxes: [number, GraphBox][];
+  b: number;
+  c: number;
+  /** How far outside `b`'s box an attached item may start: `EDGE_END_TOLERANCE_PX`, as edges reach a box. */
+  tol: number;
+  /** When set, the read only answers whether a fresh read's signature differs from it. */
+  sig?: string;
+}
+
+/** The part of a DOM element the marker read uses beyond the graph read's. */
+interface MarkerElement extends GraphElement {
+  parentElement: MarkerElement | null;
+  children: ArrayLike<MarkerElement>;
+  querySelectorAll(s: string): ArrayLike<MarkerElement>;
+  closest(s: string): MarkerElement | null;
+  hasAttribute(n: string): boolean;
+}
+
+/**
+ * Reads, in the page, the dependent `b`'s node for its collapsed closed-blocker marker (Proposal
+ * R9.3: a closed blocker collapses into a small marker on its dependent). With `sig` set it
+ * returns only whether that read differs from `sig`, so one function serves both the read and
+ * the wait for the page to change. It only reads the page.
+ *
+ * Node elements: a fixture's node element is the outermost element whose `getBoundingClientRect()`,
+ * rounded to 0.1 px as the graph read rounds it, equals the fixture's box within 0.5 px and whose
+ * text shows that fixture (its number or title, by the graph read's identity rules). When `b`'s box
+ * matches no element (the graph redrew since the graph read), `boxMissing` says so.
+ *
+ * Items are drawn elements (shown and at least `MIN_DRAWN_PX` on both sides) that are controls, or
+ * have an accessible name (`aria-label`, `aria-labelledby`, `title` or an SVG `<title>`) or own
+ * drawn text. A control is a `button` or `summary`, an element with `aria-expanded` or
+ * `aria-haspopup`, or `[role=button|switch|tab|menuitem]`, and never a link or inside one.
+ * - Inside items are descendants of `b`'s node element.
+ * - Attached items lie outside it and meet every rule below, so a graph container, a legend, a
+ *   toolbar or an edge is never taken for a marker on `b`:
+ *   (a) its rect meets `b`'s box widened by `EDGE_END_TOLERANCE_PX`;
+ *   (b) it does not contain `b`'s node element (the graph root, the edge layer, the `svg`, panels);
+ *   (c) it neither contains nor lies inside another fixture's node element;
+ *   (d) it is no wider and no taller than `b`'s box (the marker is small);
+ *   (e) its centre is nearer `b`'s box than any other fixture's box;
+ *   (f) it is not edge geometry (`path`, `line`, `polyline`, `polygon`, `marker`) nor an element
+ *       that draws only such geometry, and its name and text name no fixture other than `b` and
+ *       `c`, so an edge or an edge group named for its ends is not taken.
+ * Each item's safe point `at` is the first of its centre and the points at 25% and 75% of its
+ * width and height whose `document.elementFromPoint` hit is the item or inside it and is not, nor
+ * lies inside, an `a[href]`; without one an item is never clicked.
+ *
+ * C sightings: each element whose own text shows `c` (by the graph read's identity rules), as
+ * drawn text or hidden text with its tag and size, or as a tooltip (inside `[role=tooltip]`); and
+ * each element whose `aria-label`, `title`, `aria-labelledby` or `aria-describedby` text, or SVG
+ * `<title>`/`<desc>`, shows `c`, as an accessible name. Each is placed inside `b`'s node, in
+ * another fixture's node, attached to `b` (touching its widened box) or elsewhere.
+ */
+export const markerRead = inPage((arg: MarkerArg, _unused: unknown, read): MarkerRead | boolean => {
+  const win = globalThis as unknown as {
+    document: {
+      body: MarkerElement;
+      getElementById(id: string): MarkerElement | null;
+      elementFromPoint(x: number, y: number): MarkerElement | null;
+    };
+  };
+  const doc = win.document;
+  const TOL = arg.tol;
+  const MIN_DRAWN_PX = 4; // As the graph read's drawn elements.
+  const norm = (s: string | null | undefined) => (s ?? '').replace(/\s+/g, ' ').trim();
+  const r1 = (v: number) => Math.round(v * 10) / 10;
+  const tagOf = (el: MarkerElement) => `<${el.nodeName.toLowerCase()}>`;
+  const allText = (el: MarkerElement): string => {
+    const parts: string[] = [];
+    const walk = (n: MarkerElement) => {
+      for (const c of Array.from(n.childNodes)) {
+        if (c.nodeType === 3) parts.push(c.data ?? '');
+        else if (c.nodeType === 1) {
+          parts.push(' ');
+          walk(c as MarkerElement);
+        }
+      }
+    };
+    walk(el);
+    return norm(parts.join(''));
+  };
+  const refs = (el: MarkerElement, attr: string) =>
+    norm(el.getAttribute(attr))
+      .split(' ')
+      .filter(Boolean)
+      .map((id) => doc.getElementById(id))
+      .map((r) => (r ? allText(r) : ''))
+      .join(' ');
+  const svgTitle = (el: MarkerElement) =>
+    Array.from(el.children)
+      .filter((c) => c.nodeName.toLowerCase() === 'title')
+      .map(allText)
+      .join(' ');
+  const nameOf = (el: MarkerElement) =>
+    norm([el.getAttribute('aria-label'), refs(el, 'aria-labelledby'), el.getAttribute('title'), svgTitle(el)].join(' '));
+
+  // Fixture identity, as the graph read decides it.
+  const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const unqualified = '(?<![\\w./-])';
+  const viewed = arg.repo.toLowerCase();
+  const markOf = (fx: GraphFixture) => {
+    const repo = (fx.repo ?? arg.repo).toLowerCase();
+    const ways = [`${unqualified}${escape(repo)}#${fx.number}(?!\\d)`];
+    if (repo === viewed) ways.push(`${unqualified}#${fx.number}(?!\\d)`);
+    if (fx.title) ways.push(`${escape(fx.title)}(?!\\w)`);
+    return new RegExp(ways.join('|'), 'i');
+  };
+  const marks = new Map(arg.fixtures.map((fx) => [fx.number, markOf(fx)]));
+  const shows = (n: number, text: string) => !!marks.get(n)?.test(text);
+
+  const drawn = (el: MarkerElement) => {
+    if (!read.shown(el)) return false;
+    const r = el.getBoundingClientRect();
+    return r.width >= MIN_DRAWN_PX && r.height >= MIN_DRAWN_PX;
+  };
+  const SKIP = /^(script|style|noscript|template|title|desc|head|meta|link)$/i;
+  const drawnText = (el: MarkerElement): string => {
+    const parts: string[] = [];
+    const walk = (e: MarkerElement) => {
+      const own = drawn(e);
+      if (!own && e.getClientRects().length) return;
+      for (const c of Array.from(e.childNodes)) {
+        if (c.nodeType === 3) {
+          if (own) parts.push(c.data ?? '');
+        } else if (c.nodeType === 1 && !SKIP.test(c.nodeName)) {
+          parts.push(' ');
+          walk(c as MarkerElement);
+          parts.push(' ');
+        }
+      }
+    };
+    walk(el);
+    return norm(parts.join(''));
+  };
+  const ownText = (el: MarkerElement) =>
+    norm(
+      Array.from(el.childNodes)
+        .filter((c) => c.nodeType === 3)
+        .map((c) => c.data ?? '')
+        .join(''),
+    );
+  const within = (el: MarkerElement, outer: MarkerElement) => {
+    for (let x: MarkerElement | null = el; x; x = x.parentElement) if (x === outer) return true;
+    return false;
+  };
+  type Box = { x: number; y: number; width: number; height: number };
+  const rectOf = (el: MarkerElement): Box => {
+    const r = el.getBoundingClientRect();
+    return { x: r.x, y: r.y, width: r.width, height: r.height };
+  };
+  const meets = (r: Box, b: Box, tol: number) =>
+    r.x <= b.x + b.width + tol && r.x + r.width >= b.x - tol && r.y <= b.y + b.height + tol && r.y + r.height >= b.y - tol;
+  const distance = (x: number, y: number, b: Box) =>
+    Math.hypot(Math.max(b.x - x, 0, x - (b.x + b.width)), Math.max(b.y - y, 0, y - (b.y + b.height)));
+
+  const all = Array.from(doc.body.querySelectorAll('*')).filter((el) => !el.closest('script, style, noscript, template, title, desc'));
+  // Each boxed fixture's node element: the outermost element with its box's rect that shows it.
+  const sameRect = (el: MarkerElement, b: Box) => {
+    const r = rectOf(el);
+    return [
+      [r.x, b.x],
+      [r.y, b.y],
+      [r.width, b.width],
+      [r.height, b.height],
+    ].every(([v, w]) => Math.abs(r1(v as number) - (w as number)) <= 0.5);
+  };
+  const boxes = new Map(arg.boxes);
+  const nodeEl = new Map<number, MarkerElement>();
+  for (const [n, b] of boxes) {
+    const el = all.find((e) => sameRect(e, b) && shows(n, read.text(e)));
+    if (el) nodeEl.set(n, el);
+  }
+  const bBox = boxes.get(arg.b);
+  const bEl = nodeEl.get(arg.b);
+  const others = [...nodeEl].filter(([n]) => n !== arg.b);
+  const whereOf = (el: MarkerElement) => {
+    if (bEl && within(el, bEl)) return "inside B's node";
+    const host = others.find(([, o]) => within(el, o));
+    if (host) return `in #${host[0]}'s node`;
+    if (bBox && (!bEl || !within(bEl, el)) && meets(rectOf(el), bBox, TOL)) return 'attached to B';
+    return 'elsewhere';
+  };
+
+  // C sightings.
+  const c: CSighting[] = [];
+  const sized = (el: MarkerElement) => {
+    const r = el.getBoundingClientRect();
+    return `${tagOf(el)} ${r1(r.width)}×${r1(r.height)}`;
+  };
+  for (const el of Array.from(doc.body.querySelectorAll('*'))) {
+    const tag = el.nodeName.toLowerCase();
+    if (/^(script|style|noscript|template)$/.test(tag)) continue;
+    if ((tag === 'title' || tag === 'desc') && el.parentElement) {
+      if (shows(arg.c, allText(el)))
+        c.push({ how: `accessible name of ${tagOf(el.parentElement)}`, where: whereOf(el.parentElement) });
+      continue;
+    }
+    if (el.closest('title, desc')) continue;
+    const attrs = norm(
+      [el.getAttribute('aria-label'), el.getAttribute('title'), refs(el, 'aria-labelledby'), refs(el, 'aria-describedby')].join(' '),
+    );
+    if (shows(arg.c, attrs)) c.push({ how: `accessible name of ${tagOf(el)}`, where: whereOf(el) });
+    if (!shows(arg.c, ownText(el))) continue;
+    const how = el.closest('[role="tooltip"]') ? 'tooltip' : drawn(el) && read.text(el) ? `drawn text ${sized(el)}` : `hidden text ${sized(el)}`;
+    c.push({ how, where: whereOf(el) });
+  }
+
+  const items: MarkerItem[] = [];
+  let boxMissing: string | undefined;
+  if (!bBox) boxMissing = 'no node box from the graph read';
+  else if (!bEl)
+    boxMissing = `no element has the graph read's box ${r1(bBox.x)},${r1(bBox.y)} ${r1(bBox.width)}×${r1(bBox.height)} and shows #${arg.b} (the graph redrew)`;
+  if (bBox && bEl) {
+    const IMPLICIT: Record<string, string> = { button: 'button', summary: 'button', a: 'link', li: 'listitem', ul: 'list', ol: 'list' };
+    const roleOf = (el: MarkerElement) => {
+      const tag = el.nodeName.toLowerCase();
+      const explicit = norm(el.getAttribute('role')).split(' ')[0];
+      if (explicit) return explicit;
+      if (tag === 'a') return el.hasAttribute('href') ? 'link' : '<a>';
+      if (/^h[1-6]$/.test(tag)) return 'heading';
+      return IMPLICIT[tag] ?? `<${tag}>`;
+    };
+    const link = (el: MarkerElement) => !!el.closest('a[href]');
+    const isControl = (el: MarkerElement) =>
+      !link(el) &&
+      (/^(button|summary)$/i.test(el.nodeName) ||
+        el.hasAttribute('aria-expanded') ||
+        el.hasAttribute('aria-haspopup') ||
+        /^(button|switch|tab|menuitem)$/.test(norm(el.getAttribute('role')).split(' ')[0] ?? ''));
+    const safePoint = (el: MarkerElement): [number, number] | undefined => {
+      const r = rectOf(el);
+      const points: [number, number][] = [
+        [0.5, 0.5],
+        [0.25, 0.25],
+        [0.75, 0.25],
+        [0.25, 0.75],
+        [0.75, 0.75],
+      ];
+      for (const [fx, fy] of points) {
+        const x = r1(r.x + r.width * fx);
+        const y = r1(r.y + r.height * fy);
+        const hit = doc.elementFromPoint(x, y);
+        if (hit && within(hit, el) && !hit.closest('a[href]')) return [x, y];
+      }
+      return undefined;
+    };
+    const itemOf = (el: MarkerElement, place: 'inside' | 'attached', why?: string): MarkerItem | undefined => {
+      if (!drawn(el)) return undefined;
+      const control = isControl(el);
+      const name = nameOf(el) || (control ? read.text(el) : '');
+      const text = control ? drawnText(el) : ownText(el);
+      if (!control && !name && !text) return undefined;
+      const r = rectOf(el);
+      const centre: [number, number] = [r1(r.x + r.width / 2), r1(r.y + r.height / 2)];
+      const item: MarkerItem = { role: roleOf(el), name, text, control, place, centre };
+      if (link(el)) item.link = true;
+      const at = safePoint(el);
+      if (at) item.at = at;
+      if (why) item.why = why;
+      return item;
+    };
+    for (const el of Array.from(bEl.querySelectorAll('*'))) {
+      if (el.closest('script, style, noscript, template, title, desc')) continue;
+      const item = itemOf(el, 'inside');
+      if (item) items.push(item);
+    }
+    const GEOMETRY = /^(path|line|polyline|polygon|marker)$/i;
+    const geometryOnly = (el: MarkerElement) => {
+      const parts = Array.from(el.querySelectorAll('*')).filter((d) => !/^(g|title|desc|defs)$/i.test(d.nodeName));
+      return parts.length > 0 && parts.every((d) => GEOMETRY.test(d.nodeName));
+    };
+    const otherFixtures = arg.fixtures.filter((fx) => fx.number !== arg.b && fx.number !== arg.c);
+    for (const el of all) {
+      if (within(el, bEl) || within(bEl, el)) continue; // inside, or (b) an ancestor of B's node
+      const r = rectOf(el);
+      if (!meets(r, bBox, TOL)) continue; // (a)
+      if (others.some(([, o]) => within(el, o) || within(o, el))) continue; // (c)
+      if (r.width > bBox.width || r.height > bBox.height) continue; // (d)
+      const cx = r.x + r.width / 2;
+      const cy = r.y + r.height / 2;
+      const toB = distance(cx, cy, bBox);
+      if ([...boxes].some(([n, o]) => n !== arg.b && distance(cx, cy, o) <= toB)) continue; // (e)
+      if (GEOMETRY.test(el.nodeName) || geometryOnly(el)) continue; // (f) edge geometry
+      const said = `${nameOf(el)} ${read.text(el)}`;
+      if (otherFixtures.some((fx) => shows(fx.number, said))) continue; // (f) names another node
+      const item = itemOf(el, 'attached', `${tagOf(el)} ${r1(r.width)}×${r1(r.height)} touching B's box`);
+      if (item) items.push(item);
+    }
+  }
+  const text = bEl ? drawnText(bEl) : '';
+  const sig = JSON.stringify([boxMissing ?? '', items, text, c]);
+  if (arg.sig !== undefined) return sig !== arg.sig;
+  const out: MarkerRead = { items, text, c, sig };
+  if (boxMissing) out.boxMissing = boxMissing;
+  return out;
+}) as (arg: MarkerArg) => MarkerRead | boolean;
+
+/** The marker loop's answer: the last marker read and the marker chosen in it, if any. */
+export interface ClosedMarker {
+  read: MarkerRead;
+  chosen?: ChosenMarker;
+}
+
+/**
+ * Looks for the dependent `b`'s collapsed closed-blocker marker for `c` (see `markerRead` and
+ * `chooseClosedMarker`) until one is chosen or `DRAW_WAIT_MS` has passed. The first pass uses the
+ * graph read the edge checks already have; later passes read the graph again, so a redraw that
+ * moved `b`'s box is followed. Between reads it waits with bounded `page.waitForFunction` calls
+ * that end when the marker read changes. It never throws: when the page cannot be read, it returns
+ * that error at once, so a failure names it rather than a missing marker. The returned read carries
+ * `b`'s box from the graph read, with how it was chosen, or why there is none.
+ */
+async function closedMarker(page: Page, arg: GraphArg, graph: GraphRead, b: number, c: number): Promise<ClosedMarker> {
+  const deadline = Date.now() + DRAW_WAIT_MS;
+  const unread = (error: string): ClosedMarker => ({ read: { items: [], text: '', c: [], sig: '', error } });
+  let g = graph;
+  for (let pass = 0; ; pass++) {
+    try {
+      if (pass) g = (await page.evaluate(graphRead, arg)) as GraphRead;
+    } catch (e) {
+      return unread(e instanceof Error ? e.message : String(e));
+    }
+    if (g.error !== undefined) return unread(g.error);
+    const boxes = g.boxes.map(([n, { x, y, width, height }]): [number, GraphBox] => [n, { x, y, width, height }]);
+    const markerArg: MarkerArg = { fixtures: arg.fixtures, repo: arg.repo, boxes, b, c, tol: EDGE_END_TOLERANCE_PX };
+    let read: MarkerRead;
+    try {
+      read = (await page.evaluate(markerRead, markerArg)) as MarkerRead;
+    } catch (e) {
+      return unread(e instanceof Error ? e.message : String(e));
+    }
+    const box = new Map(g.boxes).get(b);
+    if (box && !read.boxMissing) read.box = box;
+    else if (!box) read.boxMissing = new Map(g.missing).get(b) ?? 'no node box from the graph read';
+    const chosen = chooseClosedMarker(read.items);
+    if (chosen || Date.now() >= deadline) return chosen ? { read, chosen } : { read };
+    await page
+      .waitForFunction(markerRead, { ...markerArg, sig: read.sig }, { timeout: Math.max(1, deadline - Date.now()), polling: 250 })
+      .catch(() => false);
+  }
+}
+
+/**
+ * Expands a chosen R9.3 marker: a control is clicked at its safe point, which hits no link; anything
+ * else is hovered (at its safe point, else its centre), which cannot navigate. If the page's URL
+ * still changes, it fails under R9.3 naming the marker and the new URL, so the checks after it
+ * never run on a page that is not the Dashboard (Proposal R1.14).
+ */
+async function expandMarker(page: Page, chosen: ChosenMarker): Promise<void> {
+  const { item, act } = chosen;
+  const before = page.url();
+  const [x, y] = item.at ?? item.centre;
+  if (act === 'click') await page.mouse.click(x, y);
+  else await page.mouse.move(x, y);
+  const after = page.url();
+  check(after === before, 'R9.3', 'expanding the collapsed closed-blocker marker on B to stay on the Dashboard', () =>
+    `the marker ${markerItemText(item)} left the Dashboard for ${after}`,
+  );
+}
+
 async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[]) {
   const exec = ctx.sandbox.execution;
   await gotoView(page, 'repo');
@@ -1365,7 +1749,8 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
     closed: !!spec.closed,
   }));
   const pairs = EDGE_PAIRS.map(([from, to]): [GraphIssue, GraphIssue] => [f[from], f[to]]);
-  const graph = await graphEdges(page, { fixtures, repo: exec, ends: [f.A.number, f.B.number] }, pairs);
+  const graphArg: GraphArg = { fixtures, repo: exec, ends: [f.A.number, f.B.number] };
+  const graph = await graphEdges(page, graphArg, pairs);
   // R1.14: an edge not found names its own cause (see `graphEdgeFailure`): a missing node with
   // what was found instead, else the edge read in full; a failed read names only its error.
   for (const [from, to] of EDGE_PAIRS) {
@@ -1374,20 +1759,21 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
     const failure = graphEdgeFailure(graph, { key: from, ...f[from] }, { key: to, ...f[to] }, exec);
     fail('R9.3', failure.expected, failure.detail);
   }
-  const bNode = page
-    .locator('[role="group"], [role="treeitem"], [role="button"], article, li, g')
-    .filter({ hasText: new RegExp(`#${f.B.number}\\b`) })
-    .last();
   check(
     !(await page.getByText(f.C.title).filter({ visible: true }).count()),
     'R9.3',
     'the closed blocker C collapsed, not a full node',
     'shown as a node',
   );
-  const marker = bNode.getByRole('button', { name: /closed|\+\s*1|1 more|blocker/i }).first();
-  await reaches(marker, 'attached', DRAW_WAIT_MS);
-  check(await marker.count(), 'R9.3', 'a collapsed closed-blocker marker on B', 'none');
-  await marker.click();
+  // R9.3: closed C collapses into a small marker on its dependent B, found from B's node box as the
+  // graph read chose it, by role and name or drawn text (see `markerRead`, `chooseClosedMarker`).
+  // R1.14: no marker names B's box, what B's node holds and where C appears (`closedMarkerFailure`).
+  const found = await closedMarker(page, graphArg, graph, f.B.number, f.C.number);
+  if (!found.chosen) {
+    const failure = closedMarkerFailure(found.read, { key: 'B', ...f.B }, { key: 'C', ...f.C }, exec);
+    fail('R9.3', failure.expected, failure.detail);
+  }
+  await expandMarker(page, found.chosen);
   await reaches(page.getByText(new RegExp(`#${f.C.number}\\b`)).first(), 'visible', REDRAW_WAIT_MS);
   check(hasNumber(await bodyText(page), f.C), 'R9.3', `the expanded marker to list C (${num(f.C)})`, 'not listed');
   await page.keyboard.press('Escape');
