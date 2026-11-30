@@ -1841,7 +1841,7 @@ export function localeProblems(a: string[], b: string[], names: [string, string]
     if (skew > READ_SKEW_SECONDS)
       out.push(`text ${i} "${x}" vs "${y}" differs in clock value by ${skew} s, beyond ${READ_SKEW_SECONDS} s`);
   }
-  for (const t of [...a, ...b]) if (/[^ -ɏ\s·–—→]/.test(t)) out.push(`"${t}" is not in an English format`);
+  for (const t of [...a, ...b]) if (/[^\u0020-\u024f\s·–—→]/.test(t)) out.push(`"${t}" is not in an English format`);
   return out;
 }
 
