@@ -4,7 +4,13 @@ import { flagDiff, normalDefault } from '../../scenarios/management/dashboard.ts
 import { releaseSteps } from '../../scenarios/management/image-release.ts';
 import { checkInitFiles, ownerUse, type ImageTags } from '../../scenarios/management/init-files.ts';
 import { namesRebaseOnly } from '../../scenarios/management/init-settings.ts';
-import { newEnabledUnits, wslconfigChanges } from '../../scenarios/management/runner-add-setup.ts';
+import {
+  newEnabledUnits,
+  onlineEvidence,
+  onlineResult,
+  waitRegistrationsOnline,
+  wslconfigChanges,
+} from '../../scenarios/management/runner-add-setup.ts';
 import {
   newCronEntries,
   newTimerUnits,
@@ -15,6 +21,10 @@ import {
 import { changedKeys, withoutProvider } from '../../scenarios/management/upgrade.ts';
 import { poolLines } from '../../scenarios/management/wording.ts';
 import { Check } from '../../scenarios/lib/check.ts';
+import { registrations } from '../../scenarios/lib/github.ts';
+import type { ProviderRestart } from '../../scenarios/lib/runners.ts';
+import { DEADLINE } from '../../scenarios/lib/waits.ts';
+import { EXEC, setup } from './kit.ts';
 
 const D = 'sha256:' + 'a'.repeat(64);
 const wf = (name: string, extra = '') =>
@@ -408,4 +418,126 @@ test('init settings: output naming no merge-method change fails the rebase-only 
   );
   equal(namesRebaseOnly(''), false);
   equal(namesRebaseOnly('delete branch on merge: off'), false);
+});
+
+/** A kit over two Runners whose clock starts at `start` and whose `nibfin`/`observed-job` facts carry the given restarts. */
+function onlineHost(o: { start: string; nibfin?: ProviderRestart; observed?: ProviderRestart; windows?: boolean }) {
+  const h = setup({
+    runners: 2,
+    respond: (argv) =>
+      o.windows && argv.join(' ') === 'podman machine inspect'
+        ? { stdout: JSON.stringify([{ Name: 'podman-machine-default', State: 'running' }]) }
+        : undefined,
+  });
+  let clock = Date.parse(o.start);
+  h.kit.now = () => clock;
+  h.kit.sleep = async (ms) => {
+    clock += ms;
+  };
+  if (o.windows) h.kit.platform = 'windows';
+  const facts = h.kit.facts;
+  h.kit.facts = (id) =>
+    id === 'nibfin'
+      ? { ...facts(id), ...(o.nibfin ? { providerRestart: o.nibfin } : {}) }
+      : id === 'observed-job' && o.observed
+        ? { repo: EXEC, provider: 'claude', providerRestart: o.observed }
+        : facts(id);
+  const r = (n: number) => h.repo(EXEC).runners[n - 1] as { name: string; status: string };
+  return { h, r };
+}
+
+const restartAt = (restartedAt: string, settledAt: string): ProviderRestart => ({
+  provider: 'scripted',
+  slots: ['claude-1', 'claude-2'],
+  restartedAt,
+  settledAt,
+});
+
+/** The R5.26 online check as runner-add-setup runs it, over the kit's registrations. */
+async function r526(h: ReturnType<typeof setup>) {
+  const first = await registrations(h.kit.github, EXEC);
+  const wait = await waitRegistrationsOnline(
+    h.kit,
+    EXEC,
+    first.map((r) => r.name),
+    first,
+    DEADLINE.runnerOnline,
+  );
+  return onlineResult(wait, (slots) => onlineEvidence(h.kit, slots));
+}
+
+test('R5.26 online: a registration that comes online within the bound passes, with its offline reads noted', async () => {
+  const { h, r } = onlineHost({ start: '2026-11-30T03:04:57Z' });
+  r(1).status = 'offline';
+  let sleeps = 0;
+  const sleep = h.kit.sleep;
+  h.kit.sleep = async (ms) => {
+    if (++sleeps === 2) r(1).status = 'online';
+    await sleep(ms);
+  };
+  const out = await r526(h);
+  deepEqual(out, {
+    problems: [],
+    note: 'offline reads before online: myhost-1a2b3c4d-claude-1 03:04:57Z offline, 03:05:07Z offline',
+  });
+  // Every registration online at once: no re-read and no note.
+  const ok = onlineHost({ start: '2026-11-30T03:04:57Z' });
+  deepEqual(await r526(ok.h), { problems: [] });
+});
+
+test('R5.26 online: a registration still offline at the bound names the host, its unit, its history and the nibfin step restart', async () => {
+  const { h, r } = onlineHost({
+    start: '2026-11-30T03:04:57Z',
+    nibfin: restartAt('2026-11-30T03:00:16.000Z', '2026-11-30T03:03:55.000Z'),
+  });
+  r(1).status = 'offline';
+  let sleeps = 0;
+  const sleep = h.kit.sleep;
+  h.kit.sleep = async (ms) => {
+    if (++sleeps === 1) r(2).status = 'offline';
+    await sleep(ms);
+  };
+  const { problems, note } = await r526(h);
+  equal(note, undefined);
+  equal(problems.length, 2);
+  const [one, two] = problems;
+  equal(
+    one,
+    [
+      'registration myhost-1a2b3c4d-claude-1 is offline after 300 s, expected online',
+      `status history 03:04:57Z offline, ${Array.from({ length: 30 }, (_, i) => `${new Date(Date.parse('2026-11-30T03:05:07Z') + i * 10_000).toISOString().slice(11, 19)}Z offline`).join(', ')}`,
+      'last read online not since the check started at 2026-11-30T03:04:57.000Z',
+      'Runners run on this Linux host (no VM)',
+      'unit nibfin-runner-claude-1.service active/running, NRestarts=0, active since Mon 2026-11-30 03:00:20 UTC',
+      'the nibfin step last restarted claude-1, claude-2 (to scripted) at 2026-11-30T03:00:16.000Z and they settled at 2026-11-30T03:03:55.000Z, 62 s before the first offline read',
+    ].join('; '),
+  );
+  match(
+    two ?? '',
+    /^registration myhost-1a2b3c4d-claude-2 is offline after 300 s, expected online; status history 03:04:57Z online, 03:05:07Z offline, .*; last read online 2026-11-30T03:04:57\.000Z; Runners run on this Linux host \(no VM\); unit nibfin-runner-claude-2\.service active\/running, .*, 72 s before the first offline read$/,
+  );
+  // Only the offline Runners' units are read, after the wait.
+  const shows = h.calls.filter((c) => c.argv[2] === 'show').map((c) => c.argv.at(-1));
+  deepEqual(shows, ['nibfin-runner-claude-1.service', 'nibfin-runner-claude-2.service']);
+});
+
+test("R5.26 online: the failure names observed-job's later restart, or that none was recorded, and the VM on Windows", async () => {
+  const both = onlineHost({
+    start: '2026-11-30T03:04:57Z',
+    nibfin: restartAt('2026-11-30T02:40:00.000Z', '2026-11-30T02:40:20.000Z'),
+    observed: restartAt('2026-11-30T03:00:16.000Z', '2026-11-30T03:03:55.000Z'),
+    windows: true,
+  });
+  both.r(1).status = 'offline';
+  const [p] = (await r526(both.h)).problems;
+  match(
+    p ?? '',
+    /; podman machine podman-machine-default is running; unit nibfin-runner-claude-1\.service active\/running, NRestarts=0, active since Mon 2026-11-30 03:00:20 UTC; the observed-job step last restarted claude-1, claude-2 \(to scripted\) at 2026-11-30T03:00:16\.000Z and they settled at 2026-11-30T03:03:55\.000Z, 62 s before the first offline read$/,
+  );
+  equal(/nibfin step/.test(p ?? ''), false);
+
+  const none = onlineHost({ start: '2026-11-30T03:04:57Z' });
+  none.r(2).status = 'offline';
+  const [q] = (await r526(none.h)).problems;
+  match(q ?? '', /^registration myhost-1a2b3c4d-claude-2 is offline after 300 s, .*; no harness provider restart was recorded before this check$/);
 });
