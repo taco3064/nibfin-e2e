@@ -632,3 +632,35 @@ test('requiredChecks lists each required context once with its ruleset; describe
   );
   equal(describeRulesets([], []), 'no ruleset covers main');
 });
+
+test('createTree sends sha null for a deletion entry only; files and symlinks keep their content', async () => {
+  const bodies: unknown[] = [];
+  const fetchFn: typeof fetch = async (_input, init) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return new Response(JSON.stringify({ sha: 'tree1' }), { status: 201, headers: { 'Content-Type': 'application/json' } });
+  };
+  const gh = createGitHub(() => 'tok', fetchFn, 'https://api.example');
+  equal(
+    await createTree(
+      gh,
+      'o/exec',
+      [
+        { path: 'a', mode: '100644', content: 'A' },
+        { path: 'l', mode: '120000', content: 'a' },
+        { path: '.github/workflows/ci.yml', delete: true },
+      ],
+      'base',
+    ),
+    'tree1',
+  );
+  deepEqual(bodies, [
+    {
+      base_tree: 'base',
+      tree: [
+        { path: 'a', mode: '100644', type: 'blob', content: 'A' },
+        { path: 'l', mode: '120000', type: 'blob', content: 'a' },
+        { path: '.github/workflows/ci.yml', mode: '100644', type: 'blob', sha: null },
+      ],
+    },
+  ]);
+});
