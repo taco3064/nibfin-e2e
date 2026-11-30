@@ -7,6 +7,7 @@ import {
   prepareFixture,
   quiesceContainers,
   quiesceTimeout,
+  writeFixtureContent,
 } from '../../scenarios/lib/fixture.ts';
 import { project } from '../../scenarios/lib/containers.ts';
 import type { Projection } from '../../scenarios/lib/containers.ts';
@@ -23,6 +24,7 @@ import {
 import type { RunnerEvent } from '../../scenarios/lib/runners.ts';
 import { DEADLINE } from '../../scenarios/lib/waits.ts';
 import { createGitHub } from '../../src/host/github.ts';
+import type { FakeRuleset } from '../host/fakes.ts';
 import { EXEC, PEER, BASE_TREE, mainFiles, runner, setup } from './kit.ts';
 
 test('runnerSlot reads the slot from the registration suffix only', () => {
@@ -669,4 +671,174 @@ test('describeRemaining marks every field it cannot read as unread', () => {
     quiesceTimeout('o/r', 900_000, [], [], [], 0),
     'timed out after 900 s waiting for the earlier Job containers of o/r to end (0 container(s)): ; cancel requested for runs none; force-cancel for none',
   );
+});
+
+/** A ruleset like the one `gh nibfin init` gives the default branch (Proposal R5.76). */
+function initRuleset(id = 40): FakeRuleset {
+  return {
+    id,
+    name: 'nibfin-default-branch',
+    enforcement: 'active',
+    target: 'branch',
+    conditions: { ref_name: { include: ['~DEFAULT_BRANCH'], exclude: [] } },
+    bypass_actors: [],
+    rules: [
+      {
+        type: 'pull_request',
+        parameters: {
+          required_approving_review_count: 0,
+          dismiss_stale_reviews_on_push: true,
+          required_review_thread_resolution: true,
+        },
+      },
+      { type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'test' }] } },
+      { type: 'non_fast_forward' },
+      { type: 'deletion' },
+    ],
+  };
+}
+
+const A: FixtureState = { files: [{ path: 'a.txt', content: 'a\n' }] };
+
+test('without a ruleset covering main the content write touches no ruleset, in the same order as before', async () => {
+  const h = setup();
+  await prepareFixture(h.kit, EXEC, A);
+  const w = h.fake.writes.filter((x) => !x.includes('/actions/'));
+  deepEqual(w, [`POST /repos/${EXEC}/git/trees`, `POST /repos/${EXEC}/git/commits`, `PATCH /repos/${EXEC}/git/refs/heads/main`]);
+  const before = h.fake.writes.length;
+  await writeFixtureContent(h.kit, EXEC, []);
+  equal(h.fake.writes.slice(before).some((x) => x.includes('/rulesets')), false);
+  equal(h.repo(EXEC).branches.get('main') !== 'c0', true);
+});
+
+test("init's ruleset covering main is disabled only around the ref update, then restored and read back unchanged", async () => {
+  for (const write of ['prepareFixture', 'writeFixtureContent'] as const) {
+    const h = setup();
+    const original = initRuleset();
+    h.repo(EXEC).rulesets = [structuredClone(original)];
+    const { tree } =
+      write === 'prepareFixture' ? await prepareFixture(h.kit, EXEC, A) : await writeFixtureContent(h.kit, EXEC, A.files);
+    const w = h.fake.writes.filter((x) => x.includes('/git/') || x.includes('/rulesets'));
+    deepEqual(
+      w,
+      [
+        `POST /repos/${EXEC}/git/trees`,
+        `POST /repos/${EXEC}/git/commits`,
+        `PUT /repos/${EXEC}/rulesets/40`,
+        `PATCH /repos/${EXEC}/git/refs/heads/main`,
+        `PUT /repos/${EXEC}/rulesets/40`,
+      ],
+      write,
+    );
+    deepEqual(h.repo(EXEC).rulesets, [original], write);
+    equal(h.repo(EXEC).commits.get(h.repo(EXEC).branches.get('main') as string)?.tree, tree, write);
+  }
+});
+
+test('a refused ref update under a covering ruleset still restores it and names the ruleset and its rule types', async () => {
+  const h = setup();
+  const original = initRuleset();
+  h.repo(EXEC).rulesets = [structuredClone(original)];
+  h.fake.failures.set(`PATCH /repos/${EXEC}/git/refs/heads/main`, 422);
+  const err = await prepareFixture(h.kit, EXEC, A).catch((e: Error) => e.message);
+  match(String(err), /^o\/exec: fast-forwarding main to the fixture commit c\d+ was refused: GitHub PATCH \/repos\/o\/exec\/git\/refs\/heads\/main returned 422: refused by fake; /);
+  match(
+    String(err),
+    /ruleset "nibfin-default-branch" \(id 40, enforcement active\): pull_request, required_status_checks, non_fast_forward, deletion; the harness had disabled them for this write/,
+  );
+  deepEqual(h.repo(EXEC).rulesets, [original]);
+  equal(h.fake.writes.filter((x) => x === `PUT /repos/${EXEC}/rulesets/40`).length, 2);
+});
+
+test('a refused ref update without a covering ruleset names that none covers main', async () => {
+  const h = setup();
+  h.fake.failures.set(`PATCH /repos/${EXEC}/git/refs/heads/main`, 422);
+  await rejects(prepareFixture(h.kit, EXEC, A), /was refused: .*returned 422: refused by fake; no ruleset covers main$/);
+});
+
+test('a restore that reads back different fails naming the ruleset and the field, and includes a write failure', async () => {
+  const h = setup();
+  h.repo(EXEC).rulesets = [initRuleset()];
+  // The restore PUT is answered but does not stick: the ruleset stays disabled.
+  const fetchFn = h.fake.fetch;
+  let puts = 0;
+  h.fake.fetch = async (input, init) => {
+    if (init?.method === 'PUT' && new URL(String(input)).pathname === `/repos/${EXEC}/rulesets/40` && ++puts === 2)
+      return new Response('{}', { status: 200 });
+    return fetchFn(input, init);
+  };
+  const kit = { ...h.kit, github: createGitHub(() => 'tok', h.fake.fetch) };
+  const err = await prepareFixture(kit, EXEC, A).catch((e: Error) => e.message);
+  match(
+    String(err),
+    /^o\/exec: after fast-forwarding main to the fixture commit c\d+, ruleset "nibfin-default-branch" \(id 40\) reads back enforcement "disabled" after the restore, expected "active"; it may be left disabled$/,
+  );
+
+  const g = setup();
+  g.repo(EXEC).rulesets = [initRuleset()];
+  g.fake.failures.set(`PATCH /repos/${EXEC}/git/refs/heads/main`, 422);
+  const original = g.fake.fetch;
+  let n = 0;
+  const failing: typeof fetch = async (input, init) => {
+    if (init?.method === 'PUT' && new URL(String(input)).pathname === `/repos/${EXEC}/rulesets/40` && ++n === 2)
+      return new Response(JSON.stringify({ message: 'Validation Failed' }), { status: 422 });
+    return original(input, init);
+  };
+  const err2 = await prepareFixture({ ...g.kit, github: createGitHub(() => 'tok', failing) }, EXEC, A).catch(
+    (e: Error) => e.message,
+  );
+  match(String(err2), /restoring ruleset "nibfin-default-branch" \(id 40\) to enforcement active failed: .*422: Validation Failed; it may be left disabled; the write itself also failed: .*was refused: .*refused by fake/);
+});
+
+test('an e2e- fixture ruleset is still created after the content write while init\'s ruleset is restored', async () => {
+  const h = setup();
+  const original = initRuleset();
+  h.repo(EXEC).rulesets = [structuredClone(original)];
+  await prepareFixture(h.kit, EXEC, { ...A, ruleset: approvalRuleset() });
+  const w = h.fake.writes;
+  const restore = w.lastIndexOf(`PUT /repos/${EXEC}/rulesets/40`);
+  const create = w.indexOf(`POST /repos/${EXEC}/rulesets`);
+  ok(restore > w.indexOf(`PATCH /repos/${EXEC}/git/refs/heads/main`) && create > restore, w.join('\n'));
+  deepEqual(
+    (h.repo(EXEC).rulesets as FakeRuleset[]).map((r) => [r.name, r.enforcement]),
+    [
+      ['nibfin-default-branch', 'active'],
+      ['e2e-approval', 'active'],
+    ],
+  );
+  deepEqual((h.repo(EXEC).rulesets as FakeRuleset[])[0], original);
+  // The next fixture removes the e2e- ruleset and again writes past init's own.
+  await prepareFixture(h.kit, EXEC, { files: [] });
+  deepEqual(h.repo(EXEC).rulesets, [original]);
+});
+
+test('a disabled or evaluate ruleset does not cover main; an organization ruleset is named and nothing is written', async () => {
+  const h = setup();
+  h.repo(EXEC).rulesets = [{ ...initRuleset(), enforcement: 'evaluate' }];
+  await prepareFixture(h.kit, EXEC, A);
+  equal(h.fake.writes.some((x) => x.includes('/rulesets/')), false);
+
+  const g = setup();
+  const original = g.fake.fetch;
+  const org: typeof fetch = async (input, init) =>
+    new URL(String(input)).pathname === `/repos/${EXEC}/rules/branches/main`
+      ? new Response(
+          JSON.stringify([
+            { type: 'pull_request', ruleset_id: 9, ruleset_source_type: 'Organization', ruleset_source: 'o' },
+          ]),
+        )
+      : original(input, init);
+  await rejects(
+    prepareFixture({ ...g.kit, github: createGitHub(() => 'tok', org) }, EXEC, A),
+    /main is covered by rules the harness cannot change: pull_request of ruleset 9 from Organization o; fast-forwarding main to the fixture commit c\d+ was not attempted/,
+  );
+  equal(g.fake.writes.some((x) => x.includes('/rulesets/') || x.includes('/refs/')), false);
+});
+
+test('on the peer whose plan has no rulesets the content write is direct', async () => {
+  const h = setup({ peerRulesets: 'upgrade' });
+  await prepareFixture(h.kit, PEER, A);
+  ok(h.fake.reads.includes(`/repos/${PEER}/rules/branches/main`));
+  equal(h.fake.writes.some((x) => x.includes('/rulesets')), false);
+  ok(h.fake.writes.includes(`PATCH /repos/${PEER}/git/refs/heads/main`));
 });
