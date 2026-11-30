@@ -434,6 +434,11 @@ function scenarioOrder(
       ordering,
       moved: ordering.placements.filter((p) => p.from !== p.to).length,
       scored: toRun.some((s) => (scores?.get(s.id) ?? 0) > 0),
+      // Whether the scores alone, without the order declarations, would move a scenario.
+      wouldMove: orderScenarios(
+        toRun.map((s) => ({ ...s, order: undefined })),
+        scores,
+      ).placements.some((p) => p.from !== p.to),
       line: toRun.length ? orderLine(ordering, history) : 'scenario order: no scenario runs on this leg',
     };
   });
@@ -473,6 +478,7 @@ function scenarioOrder(
   else if (fellBack) why = `the order declarations could not be satisfied (${fellBack})`;
   else if (!legs.some((l) => l.scored))
     why = `no scenario run in this plan failed in the last ${HISTORY_WINDOW_DAYS} days (${window})`;
-  else why = `the order declarations keep every scenario in place (${window})`;
+  else if (legs.some((l) => l.wouldMove)) why = `the order declarations keep every scenario in place (${window})`;
+  else why = `the scenarios that failed recently already run first in registry order (${window})`;
   return { decision: { subject, decision: 'registry order', reason: `${why}${listed}` }, block };
 }
