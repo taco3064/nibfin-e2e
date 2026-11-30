@@ -9,7 +9,8 @@
 import type { Locator, Page } from 'playwright-core';
 import { throwIfAborted } from '../../src/abort.ts';
 import type { RunContext } from '../../src/types.ts';
-import { deleteFile, putFile, whoami } from '../lib/github.ts';
+import { writeMainFiles } from '../lib/fixture.ts';
+import { whoami } from '../lib/github.ts';
 import {
   briefRecord,
   classIn,
@@ -1205,6 +1206,21 @@ export function invalidConfigBody(repo: string): string {
   );
 }
 
+/**
+ * Removes the invalid .nibfin.json from the sandbox's main past init's default-branch ruleset
+ * (Proposal R5.76), which refuses a Contents API write. It writes nothing when the file is
+ * already absent, and a failure says whether main was written. The caller has paused every
+ * fixture that could run a stage able to merge.
+ */
+async function removeInvalidConfig(k: Kit, exec: string): Promise<void> {
+  await writeMainFiles(
+    k.gh,
+    exec,
+    [{ path: '.nibfin.json', delete: true }],
+    `nibfin-e2e ${SCENARIO}: remove the invalid .nibfin.json`,
+  );
+}
+
 async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
   // Which limit ctx.workEndsAt is, read as the run begins: the harness budget or the scenario's own time limit.
   const by: CutBy = ctx.workEndsAt === undefined ? 'budget' : cutBy(ctx.workEndsAt, Date.now(), RESOLUTION_LIMIT_MS);
@@ -1308,8 +1324,15 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
     const startC = waitBudget(15 * MIN, ctx.workEndsAt, Date.now(), by);
     if (startC.ms <= 0) c.fail('R9.52', notReached('invalid-config', undefined, startC.leftMs, by));
     else {
-      await putFile(k.gh, exec, '.nibfin.json', '{"tools": 1}\n', `nibfin-e2e ${SCENARIO}: add an invalid .nibfin.json`);
+      // Set before the write: an add whose response is lost, or that fails part way, is still removed,
+      // and removing a file main does not have writes nothing.
       filePut = true;
+      await writeMainFiles(
+        k.gh,
+        exec,
+        [{ path: '.nibfin.json', content: '{"tools": 1}\n' }],
+        `nibfin-e2e ${SCENARIO}: add an invalid .nibfin.json`,
+      );
       throwIfAborted(ctx.signal);
       const issueC = await k.file(exec, {
         scenario: SCENARIO,
@@ -1398,7 +1421,7 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
     }
     if (filePut) {
       throwIfAborted(ctx.signal);
-      await deleteFile(k.gh, exec, '.nibfin.json', `nibfin-e2e ${SCENARIO}: remove the invalid .nibfin.json`);
+      await removeInvalidConfig(k, exec);
       filePut = false;
     }
 
@@ -1453,7 +1476,7 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
     await k.pauseOpen(exec, [decision?.n, words?.n, config?.n]);
     if (filePut) {
       try {
-        await deleteFile(k.gh, exec, '.nibfin.json', `nibfin-e2e ${SCENARIO}: remove the invalid .nibfin.json`);
+        await removeInvalidConfig(k, exec);
       } catch (error) {
         ctx.log(`${SCENARIO}: could not remove the invalid .nibfin.json: ${message(error)}`);
       }
