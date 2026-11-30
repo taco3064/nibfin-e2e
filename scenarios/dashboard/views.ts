@@ -10,6 +10,8 @@ import {
   needsExpected,
   dateTexts,
   digestHex12,
+  edgeLikeDetail,
+  edgeNamesPair,
   fail,
   hasCount,
   expectedLights,
@@ -26,7 +28,7 @@ import {
   statusImage,
   stripPart,
 } from './checks.ts';
-import type { LightKey, StripRead } from './checks.ts';
+import type { GraphIssue, LightKey, StripRead } from './checks.ts';
 import { blockedBy, ensureFixtures, me, openIssues, readIssue, sleep, until } from './github.ts';
 import type { Fixtures, Issue } from './github.ts';
 import {
@@ -693,6 +695,169 @@ async function lightLoaded(light: Locator, deadline: number): Promise<void> {
   }
 }
 
+/** The Blocked by edges the repo view's graph must draw (dependent, blocker), as the fixtures set them up. */
+const EDGE_PAIRS = [
+  ['B', 'A'],
+  ['B', 'P'],
+  ['F', 'A'],
+] as const;
+
+/** What the graph read is given: the fixtures and the two nodes whose common ancestor is the graph. */
+interface GraphArg {
+  fixtures: GraphIssue[];
+  ends: [number, number];
+  /** When set, the read only answers whether a fresh read's signature differs from it. */
+  sig?: string;
+}
+
+/** One read of the graph's edges. */
+interface GraphRead {
+  /** The accessible names of the elements that may name one edge (see `graphRead`). */
+  candidates: string[];
+  /** The names of the graph's edge-like elements, for a failure; `<tag>` for an unnamed one. */
+  edgeLike: string[];
+  /** The two lists joined, so a later read can tell whether either changed. */
+  sig: string;
+}
+
+/** The part of a DOM element the graph read uses beyond the reader's; the project has no DOM typings. */
+interface GraphElement extends ReadElement {
+  id: string;
+  children: ArrayLike<GraphElement>;
+  parentElement: GraphElement | null;
+  querySelectorAll(s: string): ArrayLike<GraphElement>;
+}
+
+/**
+ * Reads, in the page, the elements that may name one graph edge and the graph's edge-like
+ * elements. With `sig` set it returns only whether that read differs from `sig`, so one function
+ * serves both the read and the wait for the page to change.
+ *
+ * A candidate is any element named through `aria-label`, `aria-labelledby` or `aria-describedby`,
+ * or by a direct SVG `<title>` or `<desc>` child, wrappers such as `<g>` included; its name joins
+ * all of those sources. Referenced elements and `<title>`/`<desc>` are read through all their text
+ * nodes whatever their visibility, as the accessible-name computation reads directly referenced
+ * elements even when hidden.
+ *
+ * Container rule: an element that names one edge must not hold a node. A node is an element whose
+ * own rendered text shows exactly one fixture's `#number` or title. A candidate that is a node, or
+ * contains one outside `<title>`/`<desc>`, is dropped, so the graph container and node cards never
+ * count as an edge even when their label holds both Issues; edge paths, their `<g>` wrappers and an
+ * edge label drawn as text holding both numbers stay.
+ *
+ * Edge-like elements are looked for inside the graph root, the nearest common ancestor of the two
+ * `ends` nodes (else the first `svg`): each `path`, `line` and `polyline`, represented by its nearest
+ * named self or ancestor, and each element with role `img`, `graphics-symbol` or `graphics-object`.
+ */
+const graphRead = inPage((arg: GraphArg, _unused: unknown, read): GraphRead | boolean => {
+  const doc = (globalThis as unknown as { document: { body: GraphElement; getElementById(id: string): GraphElement | null } })
+    .document;
+  const norm = (s: string | null | undefined) => (s ?? '').replace(/\s+/g, ' ').trim();
+  const allText = (el: GraphElement): string => {
+    const parts: string[] = [];
+    const walk = (n: GraphElement) => {
+      for (const c of Array.from(n.childNodes)) {
+        if (c.nodeType === 3) parts.push(c.data ?? '');
+        else if (c.nodeType === 1) {
+          parts.push(' ');
+          walk(c as GraphElement);
+        }
+      }
+    };
+    walk(el);
+    return norm(parts.join(''));
+  };
+  const refs = (el: GraphElement, attr: string) =>
+    norm(el.getAttribute(attr))
+      .split(' ')
+      .filter(Boolean)
+      .map((id) => doc.getElementById(id))
+      .map((r) => (r ? allText(r) : ''));
+  const nameOf = (el: GraphElement): string => {
+    const parts = [norm(el.getAttribute('aria-label')), ...refs(el, 'aria-labelledby'), ...refs(el, 'aria-describedby')];
+    for (const c of Array.from(el.children)) {
+      const tag = c.nodeName.toLowerCase();
+      if (tag === 'title' || tag === 'desc') parts.push(allText(c));
+    }
+    return norm(parts.join(' '));
+  };
+  const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const marks = arg.fixtures.map((fx) => ({
+    number: fx.number,
+    re: new RegExp(`#${fx.number}(?!\\d)${fx.title ? `|${escape(fx.title)}(?!\\w)` : ''}`, 'i'),
+  }));
+  const shownIn = (text: string) => marks.filter((m) => m.re.test(text)).map((m) => m.number);
+
+  // Nodes, and every element holding one (the node itself and its ancestors).
+  const nodeOf = new Map<GraphElement, number>();
+  const holdsNode = new Set<GraphElement>();
+  for (const el of Array.from(doc.body.querySelectorAll('*'))) {
+    if (el.closest('title, desc')) continue;
+    const shown = shownIn(read.text(el));
+    if (shown.length !== 1) continue;
+    nodeOf.set(el, shown[0] as number);
+    for (let a: GraphElement | null = el; a && !holdsNode.has(a); a = a.parentElement) holdsNode.add(a);
+  }
+
+  const named = new Set<GraphElement>(
+    Array.from(doc.body.querySelectorAll('[aria-label], [aria-labelledby], [aria-describedby]')),
+  );
+  for (const t of Array.from(doc.body.querySelectorAll('title, desc')))
+    if (t.parentElement && t.closest('svg')) named.add(t.parentElement);
+  const candidates = [...named]
+    .filter((el) => !holdsNode.has(el))
+    .map(nameOf)
+    .filter(Boolean);
+
+  // The graph root: the nearest common ancestor of the two end nodes, else the first svg.
+  const firstNode = (n: number) => [...nodeOf].find(([, k]) => k === n)?.[0];
+  const [a, b] = arg.ends.map(firstNode);
+  let root: GraphElement | null = null;
+  if (a && b) {
+    const up = new Set<GraphElement>();
+    for (let x: GraphElement | null = a; x; x = x.parentElement) up.add(x);
+    for (let x: GraphElement | null = b; x && !root; x = x.parentElement) if (up.has(x)) root = x;
+  }
+  root ??= doc.body.querySelectorAll('svg')[0] ?? null;
+  const edgeLike: string[] = [];
+  if (root) {
+    const seen = new Set<GraphElement>();
+    const add = (el: GraphElement, own: GraphElement) => {
+      if (seen.has(el)) return;
+      seen.add(el);
+      edgeLike.push(nameOf(el) || `<${own.nodeName.toLowerCase()}>`);
+    };
+    for (const p of Array.from(root.querySelectorAll('path, line, polyline'))) {
+      let at: GraphElement | null = p;
+      while (at && at !== root.parentElement && !nameOf(at)) at = at.parentElement;
+      add(at && at !== root.parentElement ? at : p, p);
+    }
+    for (const el of Array.from(root.querySelectorAll('[role="img"], [role="graphics-symbol"], [role="graphics-object"]')))
+      add(el, el);
+  }
+  const sig = JSON.stringify([candidates, edgeLike]);
+  return arg.sig === undefined ? { candidates, edgeLike, sig } : sig !== arg.sig;
+}) as (arg: GraphArg) => GraphRead | boolean;
+
+/**
+ * Reads the graph's edges until every pair in `pairs` has a candidate naming it (see
+ * `edgeNamesPair`) or `DRAW_WAIT_MS` has passed, waiting between reads with bounded
+ * `page.waitForFunction` calls that end when the read changes. It never throws: the last read is
+ * returned for the caller to judge, and it is what a failure reports.
+ */
+async function graphEdges(page: Page, arg: GraphArg, pairs: [GraphIssue, GraphIssue][]): Promise<GraphRead> {
+  const deadline = Date.now() + DRAW_WAIT_MS;
+  const empty: GraphRead = { candidates: [], edgeLike: [], sig: '' };
+  for (;;) {
+    const got = ((await page.evaluate(graphRead, arg).catch(() => null)) as GraphRead | null) ?? empty;
+    const found = pairs.every((pair) => got.candidates.some((c) => edgeNamesPair(c, pair, arg.fixtures)));
+    if (found || Date.now() >= deadline) return got;
+    await page
+      .waitForFunction(graphRead, { ...arg, sig: got.sig }, { timeout: Math.max(1, deadline - Date.now()), polling: 250 })
+      .catch(() => false);
+  }
+}
+
 async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[]) {
   const exec = ctx.sandbox.execution;
   await gotoView(page, 'repo');
@@ -788,22 +953,16 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
     await reaches(node, 'attached', DRAW_WAIT_MS);
     check(await node.count(), 'R9.3', `fixture ${k} as a full node`, 'missing');
   }
-  for (const [from, to] of [
-    ['B', 'A'],
-    ['B', 'P'],
-    ['F', 'A'],
-  ] as const) {
-    const edge = page.locator('[aria-label]').filter({ hasNot: page.locator('[aria-label]') });
-    const labels = await edge.evaluateAll((els) => els.map((e) => e.getAttribute('aria-label') ?? ''));
-    const re = new RegExp(
-      `#?${f[from].number}\\b.*(?:→|->|to|blocked by|depends on|waits on).*#?${f[to].number}\\b`,
-      'i',
-    );
+  const fixtures: GraphIssue[] = Object.values(f).map((i) => ({ number: i.number, title: i.title }));
+  const pairs = EDGE_PAIRS.map(([from, to]): [GraphIssue, GraphIssue] => [f[from], f[to]]);
+  const graph = await graphEdges(page, { fixtures, ends: [f.A.number, f.B.number] }, pairs);
+  for (const [from, to] of EDGE_PAIRS) {
+    const pair: [GraphIssue, GraphIssue] = [f[from], f[to]];
     check(
-      labels.some((l) => re.test(l)),
+      graph.candidates.some((c) => edgeNamesPair(c, pair, fixtures)),
       'R9.3',
-      `an edge from ${from} (${num(f[from])}) to its blocker ${to} (${num(f[to])})`,
-      'no such edge label',
+      `an edge from ${from} (${num(f[from])}) to its blocker ${to} (${num(f[to])}) that can be told apart`,
+      () => edgeLikeDetail(graph.edgeLike),
     );
   }
   const bNode = page
