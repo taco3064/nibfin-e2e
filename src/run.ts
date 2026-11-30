@@ -310,7 +310,7 @@ function blocker(required: string[], results: Map<string, StepResult>): (Outcome
 }
 
 /** The scores of a failure history that was read; none for a failed read or no history. */
-function historyScores(history: PlanHistory | undefined): Map<string, number> | undefined {
+export function historyScores(history: PlanHistory | undefined): Map<string, number> | undefined {
   if (!history || 'reason' in history) return undefined;
   return new Map(Object.entries(history.scenarios).map(([id, h]) => [id, h.score]));
 }
@@ -357,6 +357,42 @@ function waitingFor(s: Scenario, selectedRules: Set<string>, waiting: Map<string
   if (mine.length === 0 || !mine.every((r) => waiting.has(r))) return undefined;
   const parts = mine.map((r) => `rule ${r} is waiting on ${(waiting.get(r) ?? []).join(', ')}`);
   return { status: 'waiting', reason: `not run: ${parts.join('; ')}` };
+}
+
+/** A leg's scenarios before ordering, as `run` builds them. */
+export interface LegScenarios {
+  /** The selected scenarios on the platform, in registry order. */
+  selectedOnPlatform: Scenario[];
+  /** Those the plan's restriction (`only`) keeps, in registry order. */
+  onThisPlatform: Scenario[];
+  /** Per scenario id, the waiting outcome of a scenario whose selected rules are all waiting. */
+  waitingScenarios: Map<string, Outcome>;
+  /** The scenarios the leg runs, in registry order. */
+  toRun: Scenario[];
+}
+
+/**
+ * The scenarios one leg on `platform` runs, in registry order: the selected ones on the platform,
+ * then those `only` lists (when given), then without the waiting ones. The gate's plan summary
+ * calls it with the plan's own values, so the order it shows is the one the leg uses.
+ */
+export function legScenarios(
+  selected: Selected,
+  platform: Platform,
+  options: { only?: readonly string[]; waiting?: readonly WaitingRule[] } = {},
+): LegScenarios {
+  const selectedOnPlatform = selected.scenarios.filter((s) => s.platforms.includes(platform));
+  const only = options.only === undefined ? undefined : new Set(options.only);
+  const onThisPlatform = only ? selectedOnPlatform.filter((s) => only.has(s.id)) : selectedOnPlatform;
+  const selectedRules = new Set(selected.entries.filter((e) => !isExcluded(e)).map((e) => e.id));
+  const waitingRules = new Map((options.waiting ?? []).map((w) => [w.id, w.issues]));
+  const waitingScenarios = new Map<string, Outcome>();
+  for (const s of onThisPlatform) {
+    const w = waitingFor(s, selectedRules, waitingRules);
+    if (w) waitingScenarios.set(s.id, w);
+  }
+  const toRun = onThisPlatform.filter((s) => !waitingScenarios.has(s.id));
+  return { selectedOnPlatform, onThisPlatform, waitingScenarios, toRun };
 }
 
 export async function run(input: RunInput): Promise<RunResult> {
@@ -466,17 +502,10 @@ export async function run(input: RunInput): Promise<RunResult> {
   let started = 0;
   const ctx = contextWith(cleanups, () => started, 'work');
 
-  const selectedOnPlatform: Scenario[] = selected.scenarios.filter((s) => s.platforms.includes(target.platform));
-  const only = input.only === undefined ? undefined : new Set(input.only);
-  const onThisPlatform = only ? selectedOnPlatform.filter((s) => only.has(s.id)) : selectedOnPlatform;
-  const selectedRules = new Set(selected.entries.filter((e) => !isExcluded(e)).map((e) => e.id));
-  const waitingRules = new Map((input.waiting ?? []).map((w) => [w.id, w.issues]));
-  const waitingScenarios = new Map<string, Outcome>();
-  for (const s of onThisPlatform) {
-    const w = waitingFor(s, selectedRules, waitingRules);
-    if (w) waitingScenarios.set(s.id, w);
-  }
-  const toRun = onThisPlatform.filter((s) => !waitingScenarios.has(s.id));
+  const { selectedOnPlatform, onThisPlatform, waitingScenarios, toRun } = legScenarios(selected, target.platform, {
+    only: input.only,
+    waiting: input.waiting,
+  });
   const ordering = orderScenarios(toRun, historyScores(input.history));
   groups = ordering.groups;
   const orderLog = orderLine(ordering, input.history);

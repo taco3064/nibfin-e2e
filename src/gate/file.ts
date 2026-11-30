@@ -1,4 +1,4 @@
-import { E2E_REPO, legMarker, REQUEST_LABEL, runMarker } from '../host/config.ts';
+import { E2E_REPO, legMarker, REQUEST_LABEL, RUN_MARKER_LINE, runMarker } from '../host/config.ts';
 import type { GitHub } from '../host/github.ts';
 
 export const MAX_REASON = 4000;
@@ -251,9 +251,9 @@ async function alreadyFiled(ctx: FilingContext, subject: Subject, number: number
 }
 
 /** The title prefix of the requests a covering Issue may stand in for (Proposal R8.20). */
-const SCENARIO_FAILED = 'Scenario failed: ';
+export const SCENARIO_FAILED = 'Scenario failed: ';
 /** The labels that make an open Issue on an Origin chain a covering Issue. */
-const COVER_LABELS = ['scope', REQUEST_LABEL];
+export const COVER_LABELS: readonly string[] = ['scope', REQUEST_LABEL];
 /** How many `Origin:` links a covering lookup follows from an earlier request. */
 export const MAX_ORIGIN_HOPS = 4;
 /** How many timelines one covering lookup reads at most. */
@@ -261,7 +261,37 @@ export const MAX_TIMELINE_READS = 40;
 
 const OWNER = (E2E_REPO.split('/')[0] as string).toLowerCase();
 const FULL_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-const ORIGIN_LINE = /^Origin: (https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/issues\/\d+)$/;
+/** One `Origin:` line of an Issue body, trimmed; the group is the Issue it names. */
+export const ORIGIN_LINE = /^Origin: (https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/issues\/\d+)$/;
+
+/**
+ * The first paragraph of a covering comment: which earlier request the Origin chain leads from and
+ * which title the comment stands in for (Proposal R8.20). The failure history reads it back.
+ */
+export function coverIntro(rootUrl: string, chain: readonly string[], title: string): string {
+  return (
+    `The earlier request ${rootUrl} leads here through Origin lines (${chain.join(' → ')}); ` +
+    `the gate comments here instead of filing \`${title}\` again (Proposal R8.20).\n\n`
+  );
+}
+
+/** `coverIntro`'s first line; the group is the title, which holds no backtick or line break. */
+const COVER_INTRO_LINE = new RegExp(
+  String.raw`^The earlier request \S+ leads here through Origin lines \([^\r\n]*\); ` +
+    String.raw`the gate comments here instead of filing \x60(${SCENARIO_FAILED}[^\x60\r\n]+)\x60 ` +
+    String.raw`again \(Proposal R8\.20\)\.(?:\r?\n|$)`,
+);
+
+/**
+ * The `Scenario failed: <id>` title a covering comment stands in for, or undefined. Only a body
+ * that starts with a run-marker line followed directly by `coverIntro` matches, so leg text further
+ * down, which may quote untrusted output, is never read as an intro.
+ */
+export function coveredTitle(body: string): string | undefined {
+  const marker = RUN_MARKER_LINE.exec(body);
+  if (!marker) return undefined;
+  return COVER_INTRO_LINE.exec(body.slice(marker[0].length))?.[1];
+}
 
 const issueUrl = (repo: string, number: number) => `https://github.com/${repo}/issues/${number}`.toLowerCase();
 const issueRef = (repo: string, number: number) => `${repo}#${number}`;
@@ -475,9 +505,7 @@ async function coverLegs(
   }
 
   const cover = covers[0] as Cover;
-  const intro =
-    `The earlier request ${cover.root.html_url} leads here through Origin lines (${cover.chain.join(' → ')}); ` +
-    `the gate comments here instead of filing \`${subject.title}\` again (Proposal R8.20).\n\n`;
+  const intro = coverIntro(cover.root.html_url, cover.chain, subject.title);
   try {
     await ctx.gh.rest('POST', `/repos/${cover.repo}/issues/${cover.issue.number}/comments`, {
       body: withMarker(ctx, intro + legs.render(stillMissing), stillMissing),
