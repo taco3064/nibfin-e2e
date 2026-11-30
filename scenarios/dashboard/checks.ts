@@ -2358,6 +2358,141 @@ export function shownState(text: string): ResolutionState | undefined {
   return named.length === 1 ? named[0] : undefined;
 }
 
+/** One read of an Issue's element: whether it was drawn and readable, its text and the texts of its links. */
+export interface ElementRead {
+  /** False when the element is not drawn or could not be read. */
+  present: boolean;
+  text: string;
+  /** The visible texts of the `a` elements inside the element. */
+  linkTexts: string[];
+}
+
+/** What an element shows of its resolution: the R9.52 state and the separate R9.2 `pending` marker. */
+export interface ShownResolution {
+  /** The single state named, or undefined when none or several are. */
+  state: ResolutionState | undefined;
+  /** Whether any state term is shown, so several terms are not read as none. */
+  anyState: boolean;
+  /** Whether the word `pending` is shown outside the element's links. */
+  pendingMarker: boolean;
+  /** The text judged: the element's text without its link texts, whitespace collapsed. */
+  judged: string;
+}
+
+const PENDING_WORD = /\bpending\b/i;
+
+/**
+ * The resolution state and `pending` marker an element shows. Each link text is removed from
+ * the element's text once before judging, so a link's wording (such as "pending comment of
+ * #7", a link to the record) never reads as a state or as the marker.
+ */
+export function shownResolution(r: ElementRead): ShownResolution {
+  let judged = r.text;
+  for (const l of r.linkTexts) if (l.trim()) judged = judged.replace(l, ' ');
+  judged = judged.replace(/\s+/g, ' ').trim();
+  return {
+    state: shownState(judged),
+    anyState: Object.values(STATE_TERMS).some((t) => t.test(judged)),
+    pendingMarker: PENDING_WORD.test(judged),
+    judged,
+  };
+}
+
+/**
+ * Whether an element shows its `pending` removed (R9.54): it is drawn and shows neither a
+ * state of R9.52 nor the `pending` marker of R9.2. A missing or empty element never does.
+ */
+export function resolutionCleared(r: ElementRead): boolean {
+  if (!r.present || !r.text.trim()) return false;
+  const s = shownResolution(r);
+  return !s.anyState && !s.pendingMarker;
+}
+
+const STATE_LABEL: Record<ResolutionState, string> = { auto: '自動排除中', choose: '等你選擇', handle: '需要你處理' };
+
+/** What a read shows of the resolution, for messages: the state, the marker, or that the element is missing. */
+export function resolutionShown(r: ElementRead): string {
+  if (!r.present) return 'no element drawn';
+  if (!r.text.trim()) return 'an empty element';
+  const s = shownResolution(r);
+  const parts: string[] = [];
+  if (s.state) parts.push(`state ${STATE_LABEL[s.state]}`);
+  else if (s.anyState) parts.push('several state terms');
+  if (s.pendingMarker) parts.push('the pending marker');
+  return parts.length ? parts.join(' and ') : 'no state and no pending marker';
+}
+
+/** A read with what it shows and a quote of the text judged. */
+const readText = (r: ElementRead) =>
+  `${resolutionShown(r)}${r.present ? `: ${quote(shownResolution(r).judged, 200)}` : ''}`;
+
+/** The labels read from GitHub after the window, with the run state when `pending` is still there; or why they could not be read. */
+export type GithubRead = { labels: string[]; runs?: string } | { unreadable: string };
+/** The element read on a fresh page of the same Dashboard server, with its time; or why it could not be read. */
+export type ServerRead = (ElementRead & { at: number }) | { unreadable: string };
+/** One more read of the original page after the window, with its update marker and time. */
+export interface LateRead {
+  marker: string;
+  read: ElementRead;
+  at: number;
+}
+
+const isoAt = (t: number) => new Date(t).toISOString();
+
+/**
+ * Where a `pending` removal the page did not show within its window was lost (R1.14): one
+ * verdict line, then the reads it rests on. GitHub is judged first, then the server's data,
+ * and only when both have the change is the original page named. When the original page's
+ * extra read shows the change, `late` is added; the window has still failed.
+ */
+export function postDecisionVerdict(x: { github: GithubRead; server: ServerRead; late: LateRead }): string {
+  const { github, server, late } = x;
+  let verdict: string;
+  if ('unreadable' in github) verdict = `unreadable: GitHub read failed: ${github.unreadable}`;
+  else if (github.labels.includes('pending')) verdict = 'GitHub still had pending';
+  else if ('unreadable' in server) verdict = `unreadable: ${server.unreadable}`;
+  else if (!resolutionCleared(server)) verdict = 'server data still shows pending';
+  else verdict = 'server data cleared it but the original page did not redraw';
+  const reads = [
+    'unreadable' in github
+      ? `GitHub labels unreadable: ${github.unreadable}`
+      : `GitHub labels after the window: ${github.labels.length ? github.labels.join(', ') : 'none'}${github.runs === undefined ? '' : `; runs: ${github.runs}`}`,
+    'unreadable' in server
+      ? `server data unreadable: ${server.unreadable}`
+      : `server data (a fresh page on the same Dashboard at ${isoAt(server.at)}): ${readText(server)}`,
+    `original page (${late.marker}) at ${isoAt(late.at)}: ${readText(late.read)}`,
+  ];
+  if (resolutionCleared(late.read))
+    reads.push(`late: the original page showed the change only at ${isoAt(late.at)}, after the 90 s window`);
+  return [`verdict: ${verdict}`, ...reads].join('; ');
+}
+
+/** How opening a collapsed Issue row went: not tried (none was collapsed), opened, or the click failed. */
+export type RowOpening = 'not tried' | 'opened' | 'click failed';
+
+/**
+ * The R9.53 message for a 「排除」 control that is missing from an Issue's element: whether the
+ * element was drawn and was a collapsed row, how opening it went, the buttons shown afterwards
+ * and the resolution state the element shows.
+ */
+export function repairControlMissing(x: {
+  where: string;
+  drawn: boolean;
+  collapsed: boolean;
+  opened: RowOpening;
+  buttons: string[] | undefined;
+  state: string;
+}): string {
+  const el = !x.drawn ? 'the element was not drawn' : x.collapsed ? 'the element was a collapsed row' : 'the element was not a collapsed row';
+  return [
+    `expected a 「排除」 button in ${x.where}; observed none`,
+    el,
+    `opening it: ${x.opened}`,
+    shownButtons(x.buttons),
+    `state shown: ${x.state}`,
+  ].join('; ');
+}
+
 export interface LabelEvent {
   event: string;
   created_at: string;
