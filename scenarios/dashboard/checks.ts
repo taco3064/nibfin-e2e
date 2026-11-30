@@ -2393,3 +2393,54 @@ export function repoImageProblems(o: { shown: string; status: StatusImage; provi
     problems.push(`status --json reports ${status} for the execution sandbox, provisioning recorded ${provisioned}`);
   return problems;
 }
+
+/** An Issue as the R9.3 graph check knows it: its number and its title. */
+export interface GraphIssue {
+  number: number;
+  title: string;
+}
+
+/**
+ * Whether the accessible name `name` names exactly the edge between the two Issues of `pair`
+ * (Proposal R9.3 asks that each edge can be told apart and fixes no wording, order or direction).
+ * Each fixture's full title is looked for first, case-insensitively and not followed by a word
+ * character (so "fixture A" is not found in "fixture AB"), longest title first; a found title is
+ * replaced by a space so the numbers inside it ("#298" in "[e2e #298] …") are not counted again.
+ * In what is left, each `#<digits>` and each bare whole number is an Issue reference: a fixture's
+ * number names that fixture, any other number names an unknown Issue. The name matches only when
+ * it names both Issues of the pair, in either order, and nothing else; connector words are ignored.
+ */
+export function edgeNamesPair(name: string, pair: [GraphIssue, GraphIssue], fixtures: GraphIssue[]): boolean {
+  const named = new Set<number>();
+  let rest = name;
+  for (const fx of [...fixtures].sort((a, b) => b.title.length - a.title.length)) {
+    if (!fx.title) continue;
+    const re = new RegExp(`${fx.title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?!\\w)`, 'gi');
+    const next = rest.replace(re, ' ');
+    if (next !== rest) named.add(fx.number);
+    rest = next;
+  }
+  for (const m of rest.matchAll(/#(\d+)(?!\d)|\b(\d+)\b/g)) {
+    const n = Number(m[1] ?? m[2]);
+    if (!fixtures.some((fx) => fx.number === n)) return false;
+    named.add(n);
+  }
+  const [x, y] = pair;
+  return x.number !== y.number && named.size === 2 && named.has(x.number) && named.has(y.number);
+}
+
+/** How many edge-like element names an R9.3 failure lists before it counts the rest. */
+export const EDGE_NAMES_MAX = 20;
+
+/**
+ * What an R9.3 failure says it saw in the graph: how many edge-like elements there were and up to
+ * `EDGE_NAMES_MAX` of their accessible names, each quoted and cut to 60 characters, or that there
+ * were none.
+ */
+export function edgeLikeDetail(names: string[]): string {
+  if (!names.length) return 'no edge-like elements in the graph';
+  const shown = names.slice(0, EDGE_NAMES_MAX).map((n) => quote(n, 60));
+  const more = names.length - shown.length;
+  const noun = names.length === 1 ? 'element' : 'elements';
+  return `${names.length} edge-like ${noun}; names: ${shown.join(', ')}${more ? ` …(${more} more)` : ''}`;
+}
