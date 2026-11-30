@@ -434,7 +434,8 @@ test('--result writes each checkpoint and the final result by a rename onto the 
   const r = await signalCli(['--rule', 'R3.1', ...commit, '--result', 'out/result.json']);
   equal(r.code, 0);
   equal(r.stdout, '');
-  equal(r.stderr, 'writing the result to out/result.json\nscenario a\n');
+  // The start line, then the verdict line scenario a logs when it ends.
+  match(r.stderr, /^writing the result to out\/result\.json\nscenario a\nscenario a: passed \(\d+s\)\n$/);
   // A checkpoint before the first step and one after scenario a, then the final result; each a write, then a rename.
   equal(r.ops.length, 6);
   for (let i = 0; i < r.ops.length; i += 2) {

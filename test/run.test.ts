@@ -1,6 +1,14 @@
-import { deepEqual, equal, ok } from 'node:assert/strict';
+import { deepEqual, equal, match, ok } from 'node:assert/strict';
 import { test } from 'node:test';
-import { CHECKPOINT_REASON, DEFAULT_SCENARIO_LIMIT_MS, detectPlatform, run, scenarioGroups } from '../src/run.ts';
+import {
+  CHECKPOINT_REASON,
+  DEFAULT_SCENARIO_LIMIT_MS,
+  detectPlatform,
+  run,
+  scenarioGroups,
+  short,
+  verdictLine,
+} from '../src/run.ts';
 import { select } from '../src/select.ts';
 import type { MapEntry, Outcome, ProvisioningStep, RunContext, RunTarget, Scenario } from '../src/types.ts';
 import { fakeHostContext as host, passed, scenario, step } from './fixtures.ts';
@@ -983,4 +991,192 @@ test('an interrupt that came before the run starts nothing and lists everything 
   deepEqual([r.provisioning, r.scenarios, r.teardown], [[], [], []]);
   await new Promise((resolve) => setTimeout(resolve, 10));
   deepEqual(calls, []);
+});
+
+// ---- the verdict line each recorded item logs when it ends ----
+
+/** Runs everything and returns the result with every log line. */
+async function runLogged(list: Scenario[], steps: ProvisioningStep[] = []) {
+  const { selected } = select(entriesFor(list), list, { all: true });
+  const logs: string[] = [];
+  const r = await run({
+    selection: { all: true },
+    selected,
+    steps,
+    target,
+    host,
+    log: (m) => logs.push(m),
+    now: () => new Date(0),
+  });
+  return { r, logs };
+}
+
+const DURATION = '\\(\\d+(?:h\\d{2})?(?:m\\d{2})?s\\)';
+
+/** The one log line that matches `pattern`, failing when there is none or more than one. */
+function only(logs: string[], pattern: RegExp): string {
+  const hits = logs.filter((l) => pattern.test(l));
+  equal(hits.length, 1, `lines matching ${pattern}: ${JSON.stringify(logs)}`);
+  return hits[0] as string;
+}
+
+test('short writes whole seconds, minutes and hours and never goes below zero', () => {
+  deepEqual(
+    [0, -5, 400, 12_000, 252_000, 3_600_000, 3_723_000].map(short),
+    ['0s', '0s', '0s', '12s', '4m12s', '1h00m00s', '1h02m03s'],
+  );
+});
+
+test('provisioning steps log passed, failed and not reached verdicts; an unneeded step logs none', async () => {
+  const steps = [
+    step('good', passed),
+    step('bad', { status: 'failed', reason: 'no runner' }),
+    step('behind', passed, undefined, { requires: ['bad'] }),
+    step('unused', passed),
+  ];
+  const { logs } = await runLogged([scenario('a', ['R1.1'], ['linux'], passed, ['good', 'behind'])], steps);
+  match(only(logs, /^provisioning good:/), new RegExp(`^provisioning good: passed ${DURATION}$`));
+  match(only(logs, /^provisioning bad:/), new RegExp(`^provisioning bad: failed ${DURATION}: no runner$`));
+  equal(only(logs, /^provisioning behind:/), 'provisioning behind: not reached: provisioning step bad failed: no runner');
+  equal(
+    logs.some((l) => l.startsWith('provisioning unused')),
+    false,
+  );
+  // A blocked scenario is not reached either.
+  equal(
+    only(logs, /^scenario a:/),
+    'scenario a: not reached: provisioning step behind failed: provisioning step bad failed: no runner',
+  );
+});
+
+test('scenarios of a concurrent group each log their verdict, in any order; waiting scenarios known up front log none', async () => {
+  const c = (id: string, outcome: Outcome | Error): Scenario => ({
+    ...scenario(id, ['R1.1'], ['linux'], outcome),
+    concurrent: true,
+  });
+  const list = [c('ok', passed), c('bad', { status: 'failed', reason: 'R9.3: no edge' }), c('slow', new Error('thrown'))];
+  const { r, logs } = await runLogged(list);
+  match(only(logs, /^scenario ok:/), new RegExp(`^scenario ok: passed ${DURATION}$`));
+  match(only(logs, /^scenario bad:/), new RegExp(`^scenario bad: failed ${DURATION}: R9\\.3: no edge$`));
+  match(only(logs, /^scenario slow:/), new RegExp(`^scenario slow: failed ${DURATION}: thrown$`));
+  equal(r.scenarios.length, 3);
+
+  const { selected } = select(entriesFor([c('w', passed)]), [c('w', passed)], { all: true });
+  const waitLogs: string[] = [];
+  await run({
+    selection: { all: true },
+    selected,
+    steps: [],
+    target,
+    host,
+    log: (m) => waitLogs.push(m),
+    now: () => new Date(0),
+    waiting: [{ id: 'R1.1', issues: ['u'] }],
+  });
+  equal(
+    waitLogs.some((l) => l.startsWith('scenario w')),
+    false,
+  );
+});
+
+test('a scenario not run because the budget ran out logs not reached with the budget reason and no duration', async () => {
+  const logs: string[] = [];
+  const stuck: Scenario = { id: 'stuck', rules: ['R1.1'], platforms: ['linux'], run: never };
+  await runBudget([stuck, scenario('later', ['R1.2'], ['linux'], passed)], [], logs);
+  match(only(logs, /^scenario stuck:/), new RegExp(`^scenario stuck: failed ${DURATION}: harness budget of 0\\.01 min ran out during this scenario$`));
+  equal(only(logs, /^scenario later:/), 'scenario later: not reached: not run: harness budget of 0.01 min ran out');
+});
+
+test('teardowns log their verdict, also the ones cut or not run at the final limit', async () => {
+  const { logs } = await runLogged(
+    [scenario('a', ['R1.1'], ['linux'], passed, ['one', 'two'])],
+    [
+      step('one', passed, undefined, { teardown: async () => passed }),
+      step('two', passed, undefined, { teardown: async () => ({ status: 'failed', reason: 'left a runner' }) }),
+    ],
+  );
+  match(only(logs, /^teardown one:/), new RegExp(`^teardown one: passed ${DURATION}$`));
+  match(only(logs, /^teardown two:/), new RegExp(`^teardown two: failed ${DURATION}: left a runner$`));
+
+  const limited: string[] = [];
+  await runBudget(
+    [scenario('a', ['R1.1'], ['linux'], passed, ['first', 'second'])],
+    [
+      step('first', passed, undefined, { teardown: async () => passed }),
+      step('second', passed, undefined, { teardown: never }),
+    ],
+    limited,
+  );
+  match(
+    only(limited, /^teardown second:/),
+    new RegExp(`^teardown second: failed ${DURATION}: did not finish before the harness's final limit of 0\\.03 min$`),
+  );
+  equal(
+    only(limited, /^teardown first:/),
+    "teardown first: not reached: not run: the harness's final limit of 0.03 min ran out",
+  );
+});
+
+test('a verdict quotes only the first line of its reason, masked, then cut at 200 characters', async () => {
+  const token = 'ghp_' + 'A'.repeat(36);
+  const long = 'x'.repeat(250);
+  const { r, logs } = await runLogged([
+    scenario('multi', ['R1.1'], ['linux'], { status: 'failed', reason: 'first line\nsecond line\r\nthird' }),
+    scenario('long', ['R1.2'], ['linux'], { status: 'failed', reason: long }),
+    scenario('secret', ['R1.3'], ['linux'], {
+      status: 'failed',
+      reason: `token ${token} at https://x.test/run#proof=abc123 then ${'y'.repeat(190)}`,
+    }),
+  ]);
+  match(only(logs, /^scenario multi:/), new RegExp(`^scenario multi: failed ${DURATION}: first line$`));
+  const cut = only(logs, /^scenario long:/);
+  ok(cut.endsWith(`: ${'x'.repeat(200)}…`), cut);
+  const masked = only(logs, /^scenario secret:/);
+  equal(masked.includes(token), false);
+  equal(masked.includes('abc123'), false);
+  ok(masked.includes('token <token> at https://x.test/run#proof=<hidden> then '), masked);
+  // Masked before the cut: the 200 characters come from the masked text.
+  ok(masked.endsWith('…'), masked);
+  // The result keeps the reasons exactly as before; the verdict line is only in the log.
+  deepEqual(
+    r.scenarios.map((s) => s.reason),
+    ['first line\nsecond line\r\nthird', long, `token ${token} at https://x.test/run#proof=abc123 then ${'y'.repeat(190)}`],
+  );
+});
+
+test('verdictLine has no reason for passed, no duration when not reached, and no empty reason', () => {
+  equal(verdictLine('scenario', 'a', { status: 'failed', reason: '' }), 'scenario a: not reached');
+  equal(verdictLine('scenario', 'a', passed), 'scenario a: not reached');
+  match(verdictLine('scenario', 'a', { status: 'waiting', reason: 'spec ahead' }, Date.now()), /^scenario a: waiting \(0s\): spec ahead$/);
+  match(verdictLine('teardown', 't', passed, Date.now() - 252_000), /^teardown t: passed \(4m1[23]s\)$/);
+});
+
+test('work that finishes or is skipped after an interruption logs no verdict', async () => {
+  const interrupt = new AbortController();
+  const list = [scenario('a', ['R1.1'], ['linux'], passed, ['host']), scenario('b', ['R1.2'], ['linux'], passed)];
+  const steps: ProvisioningStep[] = [
+    {
+      id: 'host',
+      run: async () => {
+        interrupt.abort(new Error('interrupted by SIGTERM'));
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return passed;
+      },
+    },
+  ];
+  const { selected } = select(entriesFor(list), list, { all: true });
+  const logs: string[] = [];
+  await run({
+    selection: { all: true },
+    selected,
+    steps,
+    target,
+    host,
+    log: (m) => logs.push(m),
+    now: () => new Date(0),
+    interrupt: interrupt.signal,
+  });
+  // Let the cut-off body unwind: the step finishes and the scenarios become not run.
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  deepEqual(logs, ['provisioning host', 'run interrupted: interrupted by SIGTERM']);
 });
