@@ -5,6 +5,7 @@ import { PENDING_MARKER } from '../lib/marks.ts';
 import { causeCodes } from '../lib/joblog.ts';
 import { briefRecord, labelAddedAt, RESOLUTION_CLASSES, resolutionRecord } from '../lib/resolution.ts';
 import type { ResolutionRecord } from '../lib/resolution.ts';
+import { runnerSlot } from '../lib/runners.ts';
 
 /** The Nibfin image Job containers run (Proposal R5.7); only image and event data are used, never product label keys. */
 export const NIBFIN_IMAGE = 'ghcr.io/taco3064/nibfin';
@@ -290,24 +291,45 @@ export interface RunnerRead {
 /** The most rows a Runner read lists in a failure. */
 export const RUNNER_ROWS_MAX = 12;
 
+/** One Runner read as the busy check lists it: each row with what the harness took from it and which part missed. */
 function describeRunnerRead(read: RunnerRead, n: number): string {
+  const judged = read.rows ? judgedRunnerRow(read.rows, n) : -1;
+  return describeRows(read, {
+    judgedText: read.rows && judged >= 0 ? (read.rows[judged] as RunnerRow).text : undefined,
+    noRow: judged < 0 ? `no row has both #${n} and busy` : '',
+    reading: (row) => {
+      const r = readRunnerRow(row, n);
+      const took = `state ${r.state ?? 'none'}, Issue ${r.refs.join(' ') || 'none'}, stage ${r.stage ? `"${r.stage}"` : 'none'}, time ${r.time ?? 'none'}`;
+      const verdict = r.misses.length ? `misses: ${r.misses.join(', ')}` : 'matches';
+      return { stated: r.state !== undefined, note: `${took}; ${verdict}` };
+    },
+  });
+}
+
+/**
+ * One read of the Runner view as a failure lists it: why it could not be read, or that it had no
+ * row (with the view's text excerpt), or each distinct row text once, rows with a state word
+ * first, at most `RUNNER_ROWS_MAX` with the count of the rest. Each row carries the note
+ * `reading` gives it; the row whose text is `judgedText` is marked, and `noRow`, when not empty,
+ * is added to say the check judged no row.
+ */
+function describeRows(
+  read: RunnerRead,
+  o: { judgedText: string | undefined; noRow: string; reading: (row: RunnerRow) => { stated: boolean; note: string } },
+): string {
   if (read.rows === undefined) return `could not be read (${read.error ?? 'unknown error'})`;
   if (!read.rows.length)
     return `no Runner row (0 elements matched ${RUNNER_ROW}); view text: ${read.excerpt === undefined ? '(none)' : `"${read.excerpt}"`}`;
-  const judged = judgedRunnerRow(read.rows, n);
-  const judgedText = judged < 0 ? undefined : (read.rows[judged] as RunnerRow).text;
   // Nested elements repeat their parent's text: each text is listed once.
   const unique = read.rows.filter((r, i, all) => all.findIndex((x) => x.text === r.text) === i);
-  const readings = unique.map((row) => ({ row, r: readRunnerRow(row, n) }));
-  const ordered = [...readings.filter((x) => x.r.state), ...readings.filter((x) => !x.r.state)];
+  const readings = unique.map((row) => ({ row, r: o.reading(row) }));
+  const ordered = [...readings.filter((x) => x.r.stated), ...readings.filter((x) => !x.r.stated)];
   const items = ordered.slice(0, RUNNER_ROWS_MAX).map(({ row, r }, i) => {
     const text = row.text.length > 300 ? `${row.text.slice(0, 300)}…` : row.text;
-    const took = `state ${r.state ?? 'none'}, Issue ${r.refs.join(' ') || 'none'}, stage ${r.stage ? `"${r.stage}"` : 'none'}, time ${r.time ?? 'none'}`;
-    const verdict = r.misses.length ? `misses: ${r.misses.join(', ')}` : 'matches';
-    return `[${i + 1}]${row.text === judgedText ? ' (the row the check judged)' : ''} "${text}" (${took}; ${verdict})`;
+    return `[${i + 1}]${row.text === o.judgedText ? ' (the row the check judged)' : ''} "${text}" (${r.note})`;
   });
   const more = ordered.length > RUNNER_ROWS_MAX ? ` … and ${ordered.length - RUNNER_ROWS_MAX} more` : '';
-  const none = judged < 0 ? `; no row has both #${n} and busy` : '';
+  const none = o.noRow ? `; ${o.noRow}` : '';
   return `${read.rows.length} element(s), ${unique.length} distinct row(s): ${items.join(' ')}${more}${none}`;
 }
 
@@ -441,7 +463,7 @@ export function runnerBusyMissed(o: {
   if (o.deadline) reads.push(`deadline read ${since(o.deadline.at)}`);
   if (o.last) reads.push(`check read ${since(o.last.at)}`);
   parts.push(`Runner view reads after the Job start: ${reads.join(', ')}`);
-  if (o.judgeReads) parts.push(`busy-check reads: ${describeJudgeReads(o.judgeReads, o.start.at)}`);
+  if (o.judgeReads) parts.push(`busy-check reads: ${describeJudgeReads(o.judgeReads, o.start.at, 'the Job start')}`);
   parts.push(`E's run: ${describeERun(o.run, o.deadlineAt)}`);
   return parts.join('; ');
 }
@@ -503,17 +525,17 @@ export function runnerIssueMissing(o: {
 }
 
 /**
- * Each busy-check read as `+a–+b s after the Job start` with the row it judged and its verdict.
- * At most `RUNNER_ROWS_MAX` are listed: the latest ones, which are nearest the deadline, with the
- * count of earlier reads left out.
+ * Each judge read as `+a–+b s after <startLabel>`, timed from `startAt`, with the row it judged
+ * and its verdict. At most `RUNNER_ROWS_MAX` are listed: the latest ones, which are nearest the
+ * deadline, with the count of earlier reads left out.
  */
-function describeJudgeReads(reads: JudgeRead[], startAt: number): string {
+function describeJudgeReads(reads: JudgeRead[], startAt: number, startLabel: string): string {
   if (!reads.length) return 'none';
   const at = (t: number) => `${t - startAt >= 0 ? '+' : '-'}${(Math.abs(t - startAt) / 1000).toFixed(1)}`;
   const shown = reads.slice(-RUNNER_ROWS_MAX);
   const skipped = reads.length - shown.length;
   const items = shown.map((r, i) => {
-    const when = `${at(r.startedAt)}–${at(r.endedAt)} s after the Job start`;
+    const when = `${at(r.startedAt)}–${at(r.endedAt)} s after ${startLabel}`;
     let verdict: string;
     if (r.error !== undefined) verdict = `failed: ${r.error}`;
     else if (r.matched) verdict = 'matched';
@@ -523,6 +545,246 @@ function describeJudgeReads(reads: JudgeRead[], startAt: number): string {
   });
   const earlier = skipped ? `${skipped} earlier read(s) not listed … ` : '';
   return `${reads.length} read(s): ${earlier}${items.join(' ')}`;
+}
+
+// ---- The Runner back to idle after the Job ended (R9.23, R9.5) ----------------
+
+/**
+ * The Runner that ran fixture E, as the back-to-idle check looks for it: GitHub's full
+ * `runner_name`, and the `claude-<n>` slot that name ends with, which the Dashboard may show in
+ * its place.
+ */
+export interface IdleRunner {
+  full: string;
+  slot?: string;
+}
+
+/** The Runner a GitHub `runner_name` names, with its slot when the name ends with one. */
+export function idleRunnerOf(full: string): IdleRunner {
+  const slot = runnerSlot(full);
+  return slot ? { full, slot } : { full };
+}
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * How `text` names the Runner: `'full'` when it holds the full name, `'slot'` when it holds the
+ * slot as a token of its own (not preceded by a word character, `-` or `.`, not followed by a
+ * word character or `-`, so `claude-3` never names `claude-30`), otherwise undefined.
+ */
+export function namesRunner(text: string, runner: IdleRunner): 'full' | 'slot' | undefined {
+  if (runner.full && text.includes(runner.full)) return 'full';
+  if (runner.slot && new RegExp(`(?<![\\w.-])${escapeRe(runner.slot)}(?![\\w-])`).test(text)) return 'slot';
+  return undefined;
+}
+
+/** The distinct state words (idle, busy, offline) a text holds, lowercased, in order of first appearance. */
+export function stateWords(text: string): string[] {
+  return [...new Set((text.match(new RegExp(STATE_WORD.source, 'gi')) ?? []).map((w) => w.toLowerCase()))];
+}
+
+/** The back-to-idle verdict on one read: the row judged (-1 when none), how it named the Runner, and what missed. */
+export interface IdleVerdict {
+  index: number;
+  matched: boolean;
+  misses: string[];
+  by: 'full' | 'slot' | undefined;
+}
+
+/**
+ * The back-to-idle check on one read of the Runner rows. The candidates are the rows that name
+ * the Runner and hold exactly one distinct state word: a wider element spanning Runners in
+ * different states, or a timeline or legend with no state word or all of them, is never judged.
+ * Rows naming the full name are preferred; only when none does are the rows naming the slot
+ * used. The judged row is the last candidate in document order, like `judgedRunnerRow`; it
+ * passes when it reads idle and holds no `#n`.
+ */
+export function idleRow(rows: RunnerRow[], runner: IdleRunner, n: number): IdleVerdict {
+  const named = rows.map((r, i) => ({ i, by: namesRunner(r.text, runner), states: stateWords(r.text) }));
+  const candidates = named.filter((x) => x.by !== undefined && x.states.length === 1);
+  const full = candidates.filter((x) => x.by === 'full');
+  const pick = (full.length ? full : candidates).at(-1);
+  if (!pick) {
+    const slot = runner.slot ? ` (or slot ${runner.slot})` : '';
+    return {
+      index: -1,
+      matched: false,
+      misses: [`no row names Runner ${runner.full}${slot} with one state word`],
+      by: undefined,
+    };
+  }
+  const misses: string[] = [];
+  const state = pick.states[0] as string;
+  if (state !== 'idle') misses.push(`state ${state}, not idle`);
+  if (issueRef(n).test((rows[pick.i] as RunnerRow).text)) misses.push(`holds #${n}`);
+  return { index: pick.i, matched: misses.length === 0, misses, by: pick.by };
+}
+
+/** One back-to-idle read: a `JudgeRead`, with how the judged row named the Runner. */
+export interface IdleRead extends JudgeRead {
+  by?: 'full' | 'slot';
+}
+
+/** Reads the Runner rows once with `read` and judges them with `idleRow`, recording the read's start and end. Never throws. */
+export async function judgeIdleRows(
+  read: () => Promise<RunnerRow[]>,
+  runner: IdleRunner,
+  n: number,
+  now: () => number,
+): Promise<IdleRead> {
+  const startedAt = now();
+  try {
+    const rows = await read();
+    const v = idleRow(rows, runner, n);
+    return {
+      startedAt,
+      endedAt: now(),
+      ...(v.index < 0 ? {} : { row: (rows[v.index] as RunnerRow).text }),
+      ...(v.by ? { by: v.by } : {}),
+      matched: v.matched,
+      misses: v.misses,
+    };
+  } catch (e) {
+    return { startedAt, endedAt: now(), matched: false, misses: [], error: (e as Error).message };
+  }
+}
+
+/** Where the back-to-idle window starts: E's Job end, the cancel request, or a manual refresh. */
+export interface IdleStart {
+  at: number;
+  from: 'job end' | 'cancel' | 'refresh';
+}
+
+/** The window start: E's Job end when it is known, else the cancel request. */
+export function idleStart(jobEndAt: number | undefined, cancelAt: number): IdleStart {
+  return jobEndAt === undefined ? { at: cancelAt, from: 'cancel' } : { at: jobEndAt, from: 'job end' };
+}
+
+/** When the run `runId`'s self-hosted job completed, in ms since the epoch; undefined when not recorded or unreadable. */
+export function jobEndOf(run: ERun, runId: number): number | undefined {
+  const at = Date.parse(run.runs.find((r) => r.id === runId)?.job?.completed_at ?? '');
+  return Number.isFinite(at) ? at : undefined;
+}
+
+/** How a back-to-idle wait ended: `ms` from the start used to the matching read (undefined when none matched). */
+export interface IdleWait {
+  ms?: number;
+  start: IdleStart;
+  deadlineAt: number;
+  waitedMs: number;
+}
+
+/**
+ * Judges the Runner rows for the Runner back to idle at least once and then every `everyMs`,
+ * recording every read in `reads`. The window is `windowMs` from `cancelAt` (labelled `from`,
+ * the cancel by default). The first time it passes unmatched, `jobEnd` is asked once: when E's
+ * Job end is known, the window is timed from it instead and the wait goes on while that is still
+ * ahead. A Job end is never later than the moment it is read, so the whole wait is bounded by
+ * `cancelAt + 2 × windowMs` plus one read. Without `jobEnd` the window stays fixed. The clock and
+ * sleep are injected so the window can be tested without real waiting.
+ */
+export async function idleWithin(o: {
+  read: () => Promise<RunnerRow[]>;
+  runner: IdleRunner;
+  n: number;
+  cancelAt: number;
+  from?: IdleStart['from'];
+  windowMs: number;
+  everyMs: number;
+  reads: IdleRead[];
+  jobEnd?: () => Promise<number | undefined>;
+  now: () => number;
+  sleep: (ms: number) => Promise<unknown>;
+}): Promise<IdleWait> {
+  let start: IdleStart = { at: o.cancelAt, from: o.from ?? 'cancel' };
+  let asked = o.jobEnd === undefined;
+  const ended = (ms?: number): IdleWait => ({
+    ...(ms === undefined ? {} : { ms }),
+    start,
+    deadlineAt: start.at + o.windowMs,
+    waitedMs: o.now() - start.at,
+  });
+  for (;;) {
+    const r = await judgeIdleRows(o.read, o.runner, o.n, o.now);
+    o.reads.push(r);
+    if (r.matched) return ended(r.endedAt - start.at);
+    if (o.now() > start.at + o.windowMs) {
+      if (asked) return ended();
+      asked = true;
+      const end = await (o.jobEnd as () => Promise<number | undefined>)();
+      if (end === undefined) return ended();
+      start = idleStart(end, o.cancelAt);
+      if (o.now() > start.at + o.windowMs) return ended();
+    }
+    await o.sleep(o.everyMs);
+  }
+}
+
+/** One Runner read as the back-to-idle check lists it: each row's state words, Issue refs and how it names the Runner. */
+function describeIdleRows(read: RunnerRead, runner: IdleRunner, n: number): string {
+  const v = read.rows ? idleRow(read.rows, runner, n) : undefined;
+  return describeRows(read, {
+    judgedText: read.rows && v && v.index >= 0 ? (read.rows[v.index] as RunnerRow).text : undefined,
+    noRow: v && v.index < 0 ? (v.misses[0] as string) : '',
+    reading: (row) => {
+      const states = stateWords(row.text);
+      const refs = [...new Set(row.text.match(/#\d+\b/g) ?? [])];
+      return {
+        stated: states.length > 0,
+        note: `state ${states.join('/') || 'none'}, Issue ${refs.join(' ') || 'none'}, names the Runner: ${namesRunner(row.text, runner) ?? 'no'}`,
+      };
+    },
+  });
+}
+
+/**
+ * The observed text of a failed back-to-idle check (Live R9.23 or manual R9.5, R1.14): the
+ * Runner's full name and slot and the form a read matched, the busy row the busy check matched
+ * (evidence of the form the Dashboard uses), the window with its length and start (E's Job end,
+ * the cancel or the refresh) and how long the check waited, each judge read with its start, end,
+ * judged row and verdict, the rows of the last read with the judged one marked, E's Job end and
+ * run, and for a manual view how and when it was refreshed. Rows and reads are capped at
+ * `RUNNER_ROWS_MAX`.
+ */
+export function runnerIdleMissed(o: {
+  issue: number;
+  runner: IdleRunner;
+  busyRow: string | undefined;
+  wait: IdleWait;
+  windowMs: number;
+  cancelAt: number;
+  reads: IdleRead[];
+  last: RunnerRead;
+  runId: number;
+  run: ERun;
+  runReadAt: number;
+  refresh?: { method: ManualRefresh['method']; at: number; start: IdleStart };
+  reloaded?: boolean;
+}): string {
+  const iso = (t: number) => new Date(t).toISOString();
+  const parts: string[] = [
+    o.reloaded ? `the idle row was seen but the Runner view's document was reloaded` : 'not seen idle',
+  ];
+  const by = o.reads.findLast((r) => r.by)?.by;
+  parts.push(
+    `Runner ${o.runner.full} (slot ${o.runner.slot ?? 'none'}); ${by ? `the last judged row named it by its ${by === 'full' ? 'full name' : 'slot'}` : 'no read found a row naming it with one state word'}`,
+  );
+  parts.push(`the busy check's row: ${o.busyRow === undefined ? 'none recorded' : `"${o.busyRow}"`}`);
+  if (o.refresh)
+    parts.push(
+      `refreshed by ${o.refresh.method} at ${iso(o.refresh.at)}, ${seconds(o.refresh.at - o.refresh.start.at)} after the ${o.refresh.start.from} at ${iso(o.refresh.start.at)}`,
+    );
+  parts.push(
+    `window ${seconds(o.windowMs)} from the ${o.wait.start.from} at ${iso(o.wait.start.at)}; cancel requested at ${iso(o.cancelAt)}; waited ${seconds(o.wait.waitedMs)} from the ${o.wait.start.from}`,
+  );
+  parts.push(`idle-check reads: ${describeJudgeReads(o.reads, o.wait.start.at, `the ${o.wait.start.from}`)}`);
+  parts.push(`Runner view at the check: ${describeIdleRows(o.last, o.runner, o.issue)}`);
+  const end = jobEndOf(o.run, o.runId);
+  parts.push(
+    `E's Job end (run ${o.runId}): ${end === undefined ? `not recorded by ${iso(o.runReadAt)}` : `job completed_at ${iso(end)}`}`,
+  );
+  parts.push(`E's run: ${describeERun(o.run, o.wait.deadlineAt)}`);
+  return parts.join('; ');
 }
 
 // ---- Quiet sandboxes -----------------------------------------------------------
