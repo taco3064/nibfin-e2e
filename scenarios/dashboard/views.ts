@@ -748,8 +748,9 @@ interface GraphElement extends ReadElement {
  * edge label drawn as text holding both numbers stay.
  *
  * Edge-like elements are looked for inside the graph root, the nearest common ancestor of the two
- * `ends` nodes (else the first `svg`): each `path`, `line` and `polyline`, represented by its nearest
- * named self or ancestor, and each element with role `img`, `graphics-symbol` or `graphics-object`.
+ * `ends` nodes (else the first `svg`): each `path`, `line` and `polyline` counted on its own and
+ * named by its nearest named self or ancestor below the root that holds no node (else its tag), and
+ * each element with role `img`, `graphics-symbol` or `graphics-object`.
  */
 const graphRead = inPage((arg: GraphArg, _unused: unknown, read): GraphRead | boolean => {
   const doc = (globalThis as unknown as { document: { body: GraphElement; getElementById(id: string): GraphElement | null } })
@@ -823,19 +824,23 @@ const graphRead = inPage((arg: GraphArg, _unused: unknown, read): GraphRead | bo
   root ??= doc.body.querySelectorAll('svg')[0] ?? null;
   const edgeLike: string[] = [];
   if (root) {
-    const seen = new Set<GraphElement>();
-    const add = (el: GraphElement, own: GraphElement) => {
-      if (seen.has(el)) return;
-      seen.add(el);
-      edgeLike.push(nameOf(el) || `<${own.nodeName.toLowerCase()}>`);
-    };
+    // Each path, line and polyline is one entry. Its name comes from the nearest named self or
+    // ancestor below the root that holds no node, so a named graph wrapper or node card never
+    // stands in for (and merges) the edges inside it; without one, the entry is its own tag.
+    const namers = new Set<GraphElement>();
     for (const p of Array.from(root.querySelectorAll('path, line, polyline'))) {
-      let at: GraphElement | null = p;
-      while (at && at !== root.parentElement && !nameOf(at)) at = at.parentElement;
-      add(at && at !== root.parentElement ? at : p, p);
+      let namer: GraphElement | null = null;
+      for (let at: GraphElement | null = p; at && at !== root && !holdsNode.has(at); at = at.parentElement)
+        if (nameOf(at)) {
+          namer = at;
+          break;
+        }
+      if (namer) namers.add(namer);
+      edgeLike.push(namer ? nameOf(namer) : `<${p.nodeName.toLowerCase()}>`);
     }
+    // A role element already counted as a path's name is not counted again.
     for (const el of Array.from(root.querySelectorAll('[role="img"], [role="graphics-symbol"], [role="graphics-object"]')))
-      add(el, el);
+      if (!namers.has(el)) edgeLike.push(nameOf(el) || `<${el.nodeName.toLowerCase()}>`);
   }
   const sig = JSON.stringify([candidates, edgeLike]);
   return arg.sig === undefined ? { candidates, edgeLike, sig } : sig !== arg.sig;
