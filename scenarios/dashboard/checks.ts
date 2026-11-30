@@ -890,9 +890,15 @@ function quotedNames(names: string[]): string {
 
 // ---- Pause/resume below triage (Proposal R9.19, R9.20) --------------------------
 
-/** Page wording for a view that is still loading or that reports an error. */
+/**
+ * Page wording for a view that is still loading or that reports an error. "Failed" counts only
+ * as a phrase that reports a failure ("Refresh failed: CODE", "failed to read"), never as a bare
+ * word, because the dependency graph's run legend (Succeeded, Failed, Skipped or cancelled,
+ * Running) shows it as a label. "Reading" counts only as a section's loading label that ends in
+ * an ellipsis, such as "Reading open Issues…".
+ */
 const STATUS_WORDING =
-  /\b(no data yet|loading|refreshing|error|failed|cannot|could not|unable|not found)\b/gi;
+  /\b(?:no data yet|loading|refreshing|error|cannot|could not|unable|not found)\b|\bfailed(?=\s*:|\s+to\b)|\breading\b[^…]{0,60}?(?:…|\.\.\.)/gi;
 const SNIPPET_MAX = 80;
 
 /**
@@ -915,6 +921,55 @@ export function statusSnippets(text: string, max = 3): string[] {
   return out;
 }
 
+/**
+ * The loading or error text a view shows: first the texts of its `role=status` and `role=alert`
+ * elements (`roles`), then the {@link statusSnippets} of its page text, each whitespace collapsed
+ * and trimmed to about 80 characters, without repeats (a snippet inside an earlier text, or
+ * holding one, is left out), at most `max`. Undefined when neither could be read.
+ */
+export function viewStatus(roles: string[] | undefined, text: string | undefined, max = 3): string[] | undefined {
+  if (roles === undefined && text === undefined) return undefined;
+  const out: string[] = [];
+  const clip = (t: string) => {
+    const flat = t.replace(/\s+/g, ' ').trim();
+    return flat.length > SNIPPET_MAX ? `${flat.slice(0, SNIPPET_MAX - 1)}…` : flat;
+  };
+  const key = (t: string) => t.replace(/…$/, '').toLowerCase();
+  for (const t of [...(roles ?? []).map(clip), ...(text === undefined ? [] : statusSnippets(text, max))]) {
+    if (out.length >= max) break;
+    const k = key(t);
+    if (!k || out.some((o) => key(o).includes(k) || k.includes(key(o)))) continue;
+    out.push(t);
+  }
+  return out;
+}
+
+/**
+ * What the repo view showed when the expected Issues were not found (see `readRepoShown`):
+ * how many distinct Issue links of the repository it showed and the short texts of up to three
+ * of them, its visible section headings, the names of the collapsed disclosures it still showed
+ * and the texts of its `role=status` and `role=alert` elements.
+ */
+export interface RepoShown {
+  links: number;
+  linkTexts: string[];
+  headings: string[];
+  collapsed: string[];
+  status: string[];
+}
+
+/** A {@link RepoShown} as a failure states it, with how many Issue groups the read opened. */
+function repoShownState(repo: string, shown: RepoShown | undefined, groupsOpened: number): string {
+  const opened = `opened ${groupsOpened} Issue group(s)`;
+  if (shown === undefined) return `the view's Issue links, sections and disclosures could not be read; ${opened}`;
+  const links = shown.links
+    ? `the view shows ${shown.links} Issue link(s) of ${repo}${shown.linkTexts.length ? ` (${quotedNames(shown.linkTexts)})` : ''}`
+    : `the view shows no Issue links of ${repo}`;
+  const sections = shown.headings.length ? `sections: ${quotedNames(shown.headings)}` : 'no section headings';
+  const collapsed = shown.collapsed.length ? `collapsed: ${quotedNames(shown.collapsed)}` : 'no collapsed disclosures';
+  return `${links}; ${sections}; ${collapsed}; ${opened}`;
+}
+
 /** What the below-triage check expected: the repository and its open Issues' titles. */
 export interface ExpectedIssues {
   repo: string;
@@ -924,13 +979,15 @@ export interface ExpectedIssues {
 /**
  * The R9.20 failure when none of the repository's open Issues was drawn in the repo view:
  * the titles expected, the wait, the repository the view shows as open and its
- * not-using-Nibfin marker, and any loading or error excerpts from the page.
+ * not-using-Nibfin marker, given `seen` what the view showed instead (see {@link RepoShown})
+ * and how many collapsed Issue groups were opened, and any loading or error text.
  */
 export function issuesNotDrawnMessage(
   expected: ExpectedIssues,
   waitMs: number,
   view: RepoViewState,
   status: string[] | undefined,
+  seen?: { shown: RepoShown | undefined; groupsOpened: number },
 ): string {
   const text =
     status === undefined
@@ -938,7 +995,7 @@ export function issuesNotDrawnMessage(
       : status.length
         ? `loading or error text: ${status.map((t) => JSON.stringify(t)).join(', ')}`
         : 'no loading or error text';
-  return `R9.20: expected the repo view of ${expected.repo} to draw its open Issues (${quotedNames(expected.titles)}) with pause or resume controls; observed none drawn within ${waitMs / 1000} s; ${repoViewState(view)}; ${text}`;
+  return `R9.20: expected the repo view of ${expected.repo} to draw its open Issues (${quotedNames(expected.titles)}) with pause or resume controls; observed none drawn within ${waitMs / 1000} s; ${repoViewState(view)}; ${seen ? `${repoShownState(expected.repo, seen.shown, seen.groupsOpened)}; ` : ''}${text}`;
 }
 
 /** One drawn Issue element read for its buttons; `buttons` is undefined when they could not be read. */
@@ -962,11 +1019,18 @@ function buttonStates(buttons: SnapshotButton[] | undefined): string {
 /**
  * The R9.20 failure when Issue elements were drawn but none had a pause or resume control:
  * how many of the expected Issues were drawn, each element read with its title and its
- * buttons (name and disabled or enabled), and how many drawn elements were left unread.
+ * buttons (name and disabled or enabled), how many drawn elements were left unread and, given
+ * `rowsOpened`, how many collapsed Issue rows were opened to show their full items.
  */
-export function noToggleMessage(expected: ExpectedIssues, drawn: number, reads: IssueRead[], unread: number): string {
+export function noToggleMessage(
+  expected: ExpectedIssues,
+  drawn: number,
+  reads: IssueRead[],
+  unread: number,
+  rowsOpened?: number,
+): string {
   const each = reads.map((r) => `${quotedNames([r.title])}: ${buttonStates(r.buttons)}`);
-  return `R9.20: expected the repo view of ${expected.repo} to draw its open Issues with pause or resume controls; observed ${drawn} of ${expected.titles.length} Issues drawn, none with a pause or resume control; ${each.join('; ')}; ${unread} drawn element(s) left unread`;
+  return `R9.20: expected the repo view of ${expected.repo} to draw its open Issues with pause or resume controls; observed ${drawn} of ${expected.titles.length} Issues drawn, none with a pause or resume control; ${each.join('; ')}; ${unread} drawn element(s) left unread${rowsOpened === undefined ? '' : `; opened ${rowsOpened} Issue row(s)`}`;
 }
 
 /** The buttons a scope showed, as a missing-button reason states them. */
