@@ -2510,3 +2510,100 @@ export function edgeLikeDetail(names: string[], error?: string): string {
   const noun = names.length === 1 ? 'element' : 'elements';
   return `${names.length} edge-like ${noun}; names: ${shown.join(', ')}${more ? ` …(${more} more)` : ''}`;
 }
+
+/** A point in viewport CSS pixels, as the R9.3 geometry read measures it. */
+export interface GraphPoint {
+  x: number;
+  y: number;
+}
+
+/** A node's box in viewport CSS pixels: `x`/`y` are its left and top edges. */
+export interface GraphBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** One drawn `path`, `line` or `polyline` of the graph, reduced to its two ends in viewport pixels. */
+export interface GraphSegment {
+  tag: string;
+  from: GraphPoint;
+  to: GraphPoint;
+}
+
+/**
+ * How far, in CSS pixels, a drawn edge's end may lie outside a node's box and still count as
+ * reaching that node. An edge often stops short of the card border to leave room for its
+ * arrowhead marker, or for a small gap the layout keeps between line and card; 12 px covers a
+ * usual arrowhead and gap while staying well below the spacing between two laid-out nodes.
+ */
+export const EDGE_END_TOLERANCE_PX = 12;
+
+/** Whether point `p` lies inside `box` or no more than `tol` pixels from its border. */
+export function endTouches(p: GraphPoint, box: GraphBox, tol = EDGE_END_TOLERANCE_PX): boolean {
+  const dx = Math.max(box.x - p.x, 0, p.x - (box.x + box.width));
+  const dy = Math.max(box.y - p.y, 0, p.y - (box.y + box.height));
+  return Math.hypot(dx, dy) <= tol;
+}
+
+/** The fixture numbers whose node boxes the point touches (see `endTouches`). */
+function touched(p: GraphPoint, boxes: Map<number, GraphBox>, tol: number): Set<number> {
+  return new Set([...boxes].filter(([, box]) => endTouches(p, box, tol)).map(([n]) => n));
+}
+
+/**
+ * Whether a drawn segment joins the node boxes of the two Issues numbered in `pair`, so that the
+ * edge between them can be told apart by its drawing (Proposal R9.3 fixes no name or markup for
+ * an edge, nor a direction). It does only when both boxes are known, one end touches one pair
+ * box and the other end the other one, in either order, no box is touched by both ends (a
+ * segment drawn inside one node, such as a stage track, joins nothing), and the boxes touched by
+ * either end are exactly the pair's (a segment that also reaches a third node is not this edge).
+ */
+export function segmentJoins(
+  seg: GraphSegment,
+  pair: [number, number],
+  boxes: Map<number, GraphBox>,
+  tol = EDGE_END_TOLERANCE_PX,
+): boolean {
+  const [x, y] = pair;
+  if (x === y || !boxes.has(x) || !boxes.has(y)) return false;
+  const from = touched(seg.from, boxes, tol);
+  const to = touched(seg.to, boxes, tol);
+  if ([...from].some((n) => to.has(n))) return false;
+  const all = new Set([...from, ...to]);
+  if (all.size !== 2 || !all.has(x) || !all.has(y)) return false;
+  return (from.has(x) && to.has(y)) || (from.has(y) && to.has(x));
+}
+
+/** How many segments that miss a node box an R9.3 failure lists before it counts the rest. */
+export const EDGE_ENDS_MAX = 10;
+
+const px = (v: number) => String(Math.round(v));
+const boxText = (b: GraphBox | undefined) =>
+  b ? `${px(b.x)},${px(b.y)} ${px(b.width)}×${px(b.height)}` : 'no node box';
+const pointText = (p: GraphPoint) => `(${px(p.x)},${px(p.y)})`;
+
+/**
+ * The geometry half of an R9.3 failure (Proposal R1.14): the two node boxes of the pair, in the
+ * pair's order and rounded to whole pixels as `x,y w×h` (or "no node box" when that node was not
+ * found), how many segments were read, and up to `EDGE_ENDS_MAX` segments whose ends touch
+ * neither pair box or only one of them, as `<tag> (x1,y1)→(x2,y2)`, then how many more there were.
+ * A segment that touches both pair boxes but does not count (it also reaches another node, or one
+ * box at both ends) is not listed, since its ends do reach the two nodes.
+ */
+export function edgeEndsDetail(
+  pairBoxes: [GraphBox | undefined, GraphBox | undefined],
+  segments: GraphSegment[],
+  tol = EDGE_END_TOLERANCE_PX,
+): string {
+  const boxes = `node boxes ${boxText(pairBoxes[0])} and ${boxText(pairBoxes[1])}`;
+  if (!segments.length) return `${boxes}; no segments read`;
+  const reaches = (s: GraphSegment, b: GraphBox | undefined) => !!b && (endTouches(s.from, b, tol) || endTouches(s.to, b, tol));
+  const missing = segments.filter((s) => !(reaches(s, pairBoxes[0]) && reaches(s, pairBoxes[1])));
+  const read = `${segments.length} ${segments.length === 1 ? 'segment' : 'segments'} read`;
+  if (!missing.length) return `${boxes}; ${read}; none misses a node box`;
+  const shown = missing.slice(0, EDGE_ENDS_MAX).map((s) => `${s.tag} ${pointText(s.from)}→${pointText(s.to)}`);
+  const more = missing.length - shown.length;
+  return `${boxes}; ${read}; ends missing a node box (±${tol} px): ${shown.join(', ')}${more ? ` …(${more} more)` : ''}`;
+}

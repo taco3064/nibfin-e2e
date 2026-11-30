@@ -1,10 +1,20 @@
-// The repo view's graph edge check (Proposal R9.3, R1.14): an accessible name counts as one
-// edge when it names exactly the two Issues of the pair, in either order and with any wording,
-// and a failure says how many edge-like elements the graph showed and what they were named.
+// The repo view's graph edge check (Proposal R9.3, R1.14): an edge counts when a drawn segment
+// joins the two Issues' node boxes, in either direction, or when an accessible name names exactly
+// the two Issues of the pair, in either order and with any wording. A failure names the node
+// boxes, the segments read and the ends that missed, and the edge-like elements and their names.
 import { equal, match } from 'node:assert/strict';
 import { test } from 'node:test';
-import { EDGE_NAMES_MAX, edgeLikeDetail, edgeNamesPair, fixtureTitle } from '../../scenarios/dashboard/checks.ts';
-import type { FixtureKey, GraphIssue } from '../../scenarios/dashboard/checks.ts';
+import {
+  EDGE_END_TOLERANCE_PX,
+  EDGE_ENDS_MAX,
+  EDGE_NAMES_MAX,
+  edgeEndsDetail,
+  edgeLikeDetail,
+  edgeNamesPair,
+  fixtureTitle,
+  segmentJoins,
+} from '../../scenarios/dashboard/checks.ts';
+import type { FixtureKey, GraphBox, GraphIssue, GraphSegment } from '../../scenarios/dashboard/checks.ts';
 
 const issue = (key: FixtureKey, number: number): GraphIssue => ({ number, title: fixtureTitle(key) });
 const A = issue('A', 1040);
@@ -76,4 +86,95 @@ test('the failure detail names a failed read instead of claiming an empty graph'
   equal(text, 'the graph could not be read: "Execution context was destroyed"');
   equal(text.includes('no edge-like elements'), false);
   equal(edgeLikeDetail([], 'y'.repeat(500)).includes('y'.repeat(201)), false);
+});
+
+// Node boxes laid out left to right with 100 px between them: B, then A, then P.
+const BOX_B: GraphBox = { x: 0, y: 0, width: 100, height: 40 };
+const BOX_A: GraphBox = { x: 200, y: 0, width: 100, height: 40 };
+const BOX_P: GraphBox = { x: 400, y: 0, width: 100, height: 40 };
+const BOXES = new Map([
+  [B.number, BOX_B],
+  [A.number, BOX_A],
+  [P.number, BOX_P],
+]);
+const seg = (x1: number, y1: number, x2: number, y2: number, tag = 'path'): GraphSegment => ({
+  tag,
+  from: { x: x1, y: y1 },
+  to: { x: x2, y: y2 },
+});
+const joinsBA = (s: GraphSegment, boxes = BOXES) => segmentJoins(s, [B.number, A.number], boxes);
+
+test('a segment from one node box to the other joins the pair, in either direction', () => {
+  equal(joinsBA(seg(100, 20, 200, 20)), true);
+  equal(joinsBA(seg(200, 20, 100, 20)), true);
+  equal(joinsBA(seg(50, 20, 250, 20, 'line')), true);
+});
+
+test('a segment that reaches only one node box does not join the pair', () => {
+  equal(joinsBA(seg(100, 20, 150, 20)), false);
+  equal(joinsBA(seg(150, 100, 250, 20)), false);
+});
+
+test('a segment drawn inside one node box, such as a stage track, joins nothing', () => {
+  equal(joinsBA(seg(10, 30, 90, 30)), false);
+  // B's box is touched by both ends even though one end also lies within reach of A's box.
+  const wide: GraphBox = { x: 0, y: 0, width: 195, height: 40 };
+  equal(joinsBA(seg(5, 20, 190, 20), new Map([...BOXES, [B.number, wide]])), false);
+});
+
+test('an end may stop up to the tolerance short of a node box, but no further', () => {
+  const t = EDGE_END_TOLERANCE_PX;
+  equal(joinsBA(seg(100 + t, 20, 200 - t, 20)), true);
+  equal(joinsBA(seg(100 + t + 1, 20, 200 - t, 20)), false);
+  equal(joinsBA(seg(100 + t, 20, 200 - t - 1, 20)), false);
+  // Off a corner, the distance is measured to the corner, not along one axis.
+  const d = t / Math.SQRT2;
+  equal(joinsBA(seg(100 + d - 0.1, 40 + d - 0.1, 200, 20)), true);
+  equal(joinsBA(seg(100 + d + 0.5, 40 + d + 0.5, 200, 20)), false);
+});
+
+test('a segment whose ends also reach a third node box is not the pair edge', () => {
+  // A's end also lies within reach of a box drawn right against A.
+  const near: GraphBox = { x: 305, y: 0, width: 100, height: 40 };
+  equal(joinsBA(seg(100, 20, 300, 20), new Map([...BOXES, [P.number, near]])), false);
+  // A segment from B through A on to P joins B and P, not B and A.
+  equal(joinsBA(seg(100, 20, 400, 20)), false);
+  equal(segmentJoins(seg(100, 20, 400, 20), [B.number, P.number], BOXES), true);
+});
+
+test('a segment cannot join a pair whose node box is missing', () => {
+  equal(joinsBA(seg(100, 20, 200, 20), new Map([[B.number, BOX_B]])), false);
+  equal(joinsBA(seg(100, 20, 200, 20), new Map()), false);
+});
+
+test('the geometry detail names both node boxes, rounded, and counts the segments read', () => {
+  const box: GraphBox = { x: 10.4, y: 20.6, width: 99.5, height: 40.2 };
+  const text = edgeEndsDetail([box, BOX_A], [seg(100, 20, 200, 20)]);
+  match(text, /^node boxes 10,21 100×40 and 200,0 100×40; 1 segment read; /);
+});
+
+test('the geometry detail lists only the segments that miss a node box, rounded', () => {
+  const text = edgeEndsDetail(
+    [BOX_B, BOX_A],
+    [seg(100, 20, 200, 20), seg(10.4, 30.6, 90.2, 30, 'line'), seg(600, 0, 700, 0, 'polyline')],
+  );
+  equal(
+    text,
+    `node boxes 0,0 100×40 and 200,0 100×40; 3 segments read; ends missing a node box (±${EDGE_END_TOLERANCE_PX} px): ` +
+      'line (10,31)→(90,30), polyline (600,0)→(700,0)',
+  );
+});
+
+test('the geometry detail caps the segments it lists and counts the rest', () => {
+  const many = Array.from({ length: EDGE_ENDS_MAX + 3 }, (_, i) => seg(1000 + i, 0, 1100 + i, 0));
+  const text = edgeEndsDetail([BOX_B, BOX_A], many);
+  match(text, new RegExp(`; ${EDGE_ENDS_MAX + 3} segments read; `));
+  match(text, / …\(3 more\)$/);
+  equal((text.match(/→/g) ?? []).length, EDGE_ENDS_MAX);
+  equal(text.includes(`(${1000 + EDGE_ENDS_MAX},0)`), false);
+});
+
+test('the geometry detail says when a node box is missing or no segment was read', () => {
+  equal(edgeEndsDetail([BOX_B, undefined], []), 'node boxes 0,0 100×40 and no node box; no segments read');
+  match(edgeEndsDetail([undefined, BOX_A], [seg(100, 20, 200, 20)]), /^node boxes no node box and 200,0 100×40; 1 segment read; .*path \(100,20\)→\(200,20\)$/);
 });

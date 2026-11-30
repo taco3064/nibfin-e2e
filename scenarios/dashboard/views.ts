@@ -10,6 +10,7 @@ import {
   needsExpected,
   dateTexts,
   digestHex12,
+  edgeEndsDetail,
   edgeLikeDetail,
   edgeNamesPair,
   fail,
@@ -22,13 +23,14 @@ import {
   quote,
   repoImageProblems,
   sameRepo,
+  segmentJoins,
   settledRunStats,
   shiftedBy,
   stageOf,
   statusImage,
   stripPart,
 } from './checks.ts';
-import type { GraphIssue, LightKey, StripRead } from './checks.ts';
+import type { GraphBox, GraphIssue, GraphSegment, LightKey, StripRead } from './checks.ts';
 import { blockedBy, ensureFixtures, me, openIssues, readIssue, sleep, until } from './github.ts';
 import type { Fixtures, Issue } from './github.ts';
 import {
@@ -716,10 +718,19 @@ interface GraphRead {
   candidates: string[];
   /** The names of the graph's edge-like elements, for a failure; `<tag>` for an unnamed one. */
   edgeLike: string[];
-  /** The two lists joined, so a later read can tell whether either changed. */
+  /** Each found fixture's node box in viewport pixels, by fixture number (see `graphRead`). */
+  boxes: [number, GraphBox][];
+  /** The ends of each drawn `path`, `line` and `polyline` in the graph root, in viewport pixels. */
+  segments: GraphSegment[];
+  /** The lists above joined, so a later read can tell whether any changed. */
   sig: string;
   /** Set when the page could not be read at all: the read's own error, so a failure does not claim an empty graph. */
   error?: string;
+}
+
+/** An SVG length attribute such as a line's `x1`; `baseVal.value` is in user units. */
+interface SvgLength {
+  baseVal: { value: number };
 }
 
 /** The part of a DOM element the graph read uses beyond the reader's; the project has no DOM typings. */
@@ -728,6 +739,15 @@ interface GraphElement extends ReadElement {
   children: ArrayLike<GraphElement>;
   parentElement: GraphElement | null;
   querySelectorAll(s: string): ArrayLike<GraphElement>;
+  getBoundingClientRect(): { x: number; y: number; width: number; height: number };
+  // SVG geometry, present only on SVG graphics and geometry elements.
+  getScreenCTM?(): { a: number; b: number; c: number; d: number; e: number; f: number } | null;
+  getTotalLength?(): number;
+  getPointAtLength?(length: number): { x: number; y: number };
+  x1?: SvgLength;
+  y1?: SvgLength;
+  x2?: SvgLength;
+  y2?: SvgLength;
 }
 
 /**
@@ -751,6 +771,17 @@ interface GraphElement extends ReadElement {
  * `ends` nodes (else the first `svg`): each `path`, `line` and `polyline` counted on its own and
  * named by its nearest named self or ancestor below the root that holds no node (else its tag), and
  * each element with role `img`, `graphics-symbol` or `graphics-object`.
+ *
+ * Node boxes: for each fixture, the first element in document order that is a node of that
+ * fixture and whose parent is not, preferring one inside the graph root. That is the largest
+ * element showing only that fixture, so the card rather than its text; its
+ * `getBoundingClientRect()` is the box, in viewport pixels.
+ *
+ * Segments: each `path`, `line` and `polyline` in the root, reduced to its two drawn ends: a
+ * line's `x1`/`y1` and `x2`/`y2`, a path's or polyline's points at length 0 and at its total
+ * length, each mapped through the element's `getScreenCTM()` into the viewport pixels the boxes
+ * use, rounded to 0.1 px. An element whose matrix, length or points cannot be read, or are not
+ * finite numbers, is skipped, so one odd element never turns the whole read into an error.
  */
 const graphRead = inPage((arg: GraphArg, _unused: unknown, read): GraphRead | boolean => {
   const doc = (globalThis as unknown as { document: { body: GraphElement; getElementById(id: string): GraphElement | null } })
@@ -822,6 +853,24 @@ const graphRead = inPage((arg: GraphArg, _unused: unknown, read): GraphRead | bo
     for (let x: GraphElement | null = b; x && !root; x = x.parentElement) if (up.has(x)) root = x;
   }
   root ??= doc.body.querySelectorAll('svg')[0] ?? null;
+  const r1 = (v: number) => Math.round(v * 10) / 10;
+
+  // Node boxes: per fixture, the outermost element showing only it, inside the root first.
+  const inRoot = (el: GraphElement) => {
+    for (let x = el.parentElement; x; x = x.parentElement) if (x === root) return true;
+    return false;
+  };
+  const outer = [...nodeOf].filter(([el, n]) => !el.parentElement || nodeOf.get(el.parentElement) !== n);
+  const boxes: [number, GraphBox][] = [];
+  for (const fx of arg.fixtures) {
+    const own = outer.filter(([, n]) => n === fx.number).map(([el]) => el);
+    const el = own.find(inRoot) ?? own[0];
+    if (!el) continue;
+    const r = el.getBoundingClientRect();
+    boxes.push([fx.number, { x: r1(r.x), y: r1(r.y), width: r1(r.width), height: r1(r.height) }]);
+  }
+
+  const segments: GraphSegment[] = [];
   const edgeLike: string[] = [];
   if (root) {
     // Each path, line and polyline is one entry. Its name comes from the nearest named self or
@@ -836,19 +885,52 @@ const graphRead = inPage((arg: GraphArg, _unused: unknown, read): GraphRead | bo
           break;
         }
       if (namer) namers.add(namer);
-      edgeLike.push(namer ? nameOf(namer) : `<${p.nodeName.toLowerCase()}>`);
+      const tag = p.nodeName.toLowerCase();
+      edgeLike.push(namer ? nameOf(namer) : `<${tag}>`);
+      // Its drawn ends in viewport pixels; an element whose geometry cannot be read is skipped.
+      try {
+        const m = p.getScreenCTM?.();
+        let ends: { x: number; y: number }[] | undefined;
+        if (tag === 'line' && p.x1 && p.y1 && p.x2 && p.y2)
+          ends = [
+            { x: p.x1.baseVal.value, y: p.y1.baseVal.value },
+            { x: p.x2.baseVal.value, y: p.y2.baseVal.value },
+          ];
+        else if (p.getTotalLength && p.getPointAtLength) {
+          const len = p.getTotalLength();
+          ends = [p.getPointAtLength(0), p.getPointAtLength(len)];
+        }
+        if (m && ends) {
+          const [from, to] = ends.map((q) => ({ x: r1(m.a * q.x + m.c * q.y + m.e), y: r1(m.b * q.x + m.d * q.y + m.f) }));
+          if (from && to && [from.x, from.y, to.x, to.y].every(Number.isFinite)) segments.push({ tag, from, to });
+        }
+      } catch {
+        // Skipped, as the doc comment says: one unreadable element does not fail the read.
+      }
     }
     // A role element already counted as a path's name is not counted again.
     for (const el of Array.from(root.querySelectorAll('[role="img"], [role="graphics-symbol"], [role="graphics-object"]')))
       if (!namers.has(el)) edgeLike.push(nameOf(el) || `<${el.nodeName.toLowerCase()}>`);
   }
-  const sig = JSON.stringify([candidates, edgeLike]);
-  return arg.sig === undefined ? { candidates, edgeLike, sig } : sig !== arg.sig;
+  const sig = JSON.stringify([candidates, edgeLike, boxes, segments]);
+  return arg.sig === undefined ? { candidates, edgeLike, boxes, segments, sig } : sig !== arg.sig;
 }) as (arg: GraphArg) => GraphRead | boolean;
 
 /**
- * Reads the graph's edges until every pair in `pairs` has a candidate naming it (see
- * `edgeNamesPair`) or `DRAW_WAIT_MS` has passed, waiting between reads with bounded
+ * Whether the read shows the edge between the two Issues of `pair` so that it can be told apart
+ * (Proposal R9.3, which fixes no name or markup): a drawn segment joins their node boxes (see
+ * `segmentJoins`), or an accessible name names exactly the pair (see `edgeNamesPair`).
+ */
+function edgeFound(read: GraphRead, pair: [GraphIssue, GraphIssue], fixtures: GraphIssue[]): boolean {
+  if (read.candidates.some((c) => edgeNamesPair(c, pair, fixtures))) return true;
+  const boxes = new Map(read.boxes);
+  const ends: [number, number] = [pair[0].number, pair[1].number];
+  return read.segments.some((s) => segmentJoins(s, ends, boxes));
+}
+
+/**
+ * Reads the graph's edges until every pair in `pairs` is found (see `edgeFound`) or
+ * `DRAW_WAIT_MS` has passed, waiting between reads with bounded
  * `page.waitForFunction` calls that end when the read changes. It never throws: the last read is
  * returned for the caller to judge, and it is what a failure reports. When the page cannot be read
  * at all, it stops and returns the read's own error instead of an empty graph, so a failure names
@@ -862,9 +944,10 @@ async function graphEdges(page: Page, arg: GraphArg, pairs: [GraphIssue, GraphIs
     try {
       got = (await page.evaluate(graphRead, arg)) as GraphRead;
     } catch (e) {
-      return { candidates: [], edgeLike: [], sig: '', error: e instanceof Error ? e.message : String(e) };
+      const error = e instanceof Error ? e.message : String(e);
+      return { candidates: [], edgeLike: [], boxes: [], segments: [], sig: '', error };
     }
-    const found = pairs.every((pair) => got.candidates.some((c) => edgeNamesPair(c, pair, arg.fixtures)));
+    const found = pairs.every((pair) => edgeFound(got, pair, arg.fixtures));
     if (found || Date.now() >= deadline) return got;
     await page
       .waitForFunction(graphRead, { ...arg, sig: got.sig }, { timeout: Math.max(1, deadline - Date.now()), polling: 250 })
@@ -970,13 +1053,20 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
   const fixtures: GraphIssue[] = Object.values(f).map((i) => ({ number: i.number, title: i.title }));
   const pairs = EDGE_PAIRS.map(([from, to]): [GraphIssue, GraphIssue] => [f[from], f[to]]);
   const graph = await graphEdges(page, { fixtures, ends: [f.A.number, f.B.number] }, pairs);
+  // R1.14: a missing edge names both node boxes, the segments read and the ends that missed,
+  // then the edge-like names; a failed read names only its error.
+  const graphBoxes = new Map(graph.boxes);
   for (const [from, to] of EDGE_PAIRS) {
     const pair: [GraphIssue, GraphIssue] = [f[from], f[to]];
+    const boxes: [GraphBox | undefined, GraphBox | undefined] = [graphBoxes.get(f[from].number), graphBoxes.get(f[to].number)];
     check(
-      graph.candidates.some((c) => edgeNamesPair(c, pair, fixtures)),
+      edgeFound(graph, pair, fixtures),
       'R9.3',
       `an edge from ${from} (${num(f[from])}) to its blocker ${to} (${num(f[to])}) that can be told apart`,
-      () => edgeLikeDetail(graph.edgeLike, graph.error),
+      () =>
+        graph.error !== undefined
+          ? edgeLikeDetail([], graph.error)
+          : `${edgeEndsDetail(boxes, graph.segments)}; ${edgeLikeDetail(graph.edgeLike)}`,
     );
   }
   const bNode = page
