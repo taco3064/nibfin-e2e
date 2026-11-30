@@ -1,6 +1,7 @@
-import { deepEqual, equal, match, ok, rejects } from 'node:assert/strict';
+import { deepEqual, doesNotMatch, equal, match, ok, rejects } from 'node:assert/strict';
 import { test } from 'node:test';
 import { createGitHub, GitHubError, GitHubNoResponse, isRepeatable } from '../../src/host/github.ts';
+import type { RateLimitWaited } from '../../src/host/github.ts';
 
 test('download follows the redirect without the Authorization header and keeps its URL out of errors', async () => {
   const seen: { url: string; auth: string | null; redirect?: string }[] = [];
@@ -700,4 +701,43 @@ test('downloadBytes returns the redirected body as bytes, without the Authorizat
   );
   const err = await failing.downloadBytes('/z').catch((e: Error) => e.message);
   equal(err, 'GitHub GET /z returned 403: the redirected download failed');
+});
+
+/** `waitHarness` whose wait also collects what `onWait` receives. */
+function onWaitHarness(maxWaitMs?: number) {
+  const h = waitHarness(maxWaitMs);
+  const waits: RateLimitWaited[] = [];
+  return { ...h, waits, wait: { ...h.wait, onWait: (w: RateLimitWaited) => void waits.push(w) } };
+}
+
+test('onWait gets the method, path, status, length and resume time of each wait it starts', async () => {
+  const h = onWaitHarness();
+  const f = sequence(
+    primary(30),
+    json({ message: 'slow down' }, 429, { 'retry-after': '5' }),
+    json({ message: 'You have exceeded a secondary rate limit.' }, 403),
+    json({ id: 1 }),
+  );
+  const gh = createGitHub(() => 'tok-secret', f.fetchFn, 'https://api.example', h.wait);
+  deepEqual((await gh.rest('GET', '/repos/o/r/issues/1/comments?per_page=100')).data, { id: 1 });
+  const path = '/repos/o/r/issues/1/comments?per_page=100';
+  deepEqual(h.waits, [
+    { method: 'GET', path, status: 403, startedAt: NOW, ms: 31_000, until: NOW + 31_000 },
+    { method: 'GET', path, status: 429, startedAt: NOW, ms: 5_000, until: NOW + 5_000 },
+    { method: 'GET', path, status: 403, startedAt: NOW, ms: 60_000, until: NOW + 60_000 },
+  ]);
+  deepEqual(h.slept, [31_000, 5_000, 60_000]);
+  // The log line is unchanged, and no record holds the token or a header.
+  equal(h.lines[0], `GitHub GET ${path} rate-limited (403); waiting 31 s`);
+  const text = JSON.stringify(h.waits);
+  doesNotMatch(text, /tok-secret|x-ratelimit|retry-after|authorization/i);
+});
+
+test('onWait is not called for a wait beyond the wait limit, nor for a write', async () => {
+  const h = onWaitHarness(10 * 60_000);
+  const gh = createGitHub(() => 'tok', sequence(primary(3600)).fetchFn, 'https://api.example', h.wait);
+  await rejects(gh.rest('GET', '/x'), /beyond the 600 s wait limit$/);
+  const w = createGitHub(() => 'tok', sequence(primary(30)).fetchFn, 'https://api.example', h.wait);
+  await rejects(w.rest('POST', '/x', {}), /returned 403/);
+  deepEqual(h.waits, []);
 });
