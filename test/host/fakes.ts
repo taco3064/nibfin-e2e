@@ -314,10 +314,14 @@ export class FakeGitHub {
         repo.mainFiles.add(file);
         return { status: 201, data: { content: { path: file } } };
       }
-      if (q.get('ref') === 'main')
-        return repo.mainFiles.has(file)
-          ? ok({ content: '', sha: `blob-${file}` })
+      if (q.get('ref') === 'main') {
+        if (repo.mainFiles.has(file)) return ok({ content: '', sha: `blob-${file}` });
+        // Otherwise a file of main's current commit, when the fake knows that commit's tree.
+        const inTree = this.trees.get(repo.commits.get(repo.branches.get('main') ?? '')?.tree ?? '')?.get(file);
+        return inTree
+          ? ok({ content: Buffer.from(inTree.content).toString('base64'), sha: `blob-${file}` })
           : { status: 404, data: { message: 'Not Found' } };
+      }
       const f = repo.pulls
         .flatMap((p) => (p.head.sha === q.get('ref') ? (p.files ?? []) : []))
         .find((ff) => ff.filename === file);
@@ -363,10 +367,13 @@ export class FakeGitHub {
       const base = baseSha === undefined ? new Map() : this.trees.get(baseSha);
       if (!base) return { status: 422, data: { message: 'base_tree is not a tree' } };
       const files = new Map(base);
-      // An entry with `sha: null` deletes its path, as GitHub's trees API does.
-      for (const e of body?.tree as { path: string; mode: string; content?: string; sha?: null }[])
-        if (e.sha === null) files.delete(e.path);
-        else files.set(e.path, { mode: e.mode, content: String(e.content) });
+      for (const e of body?.tree as { path: string; mode: string; content?: string; sha?: null }[]) {
+        // As GitHub documents: `sha: null` deletes the path, and deleting a path the base lacks is an error.
+        if (e.sha === null) {
+          if (e.content !== undefined) return { status: 422, data: { message: 'fake: both sha and content' } };
+          if (!files.delete(e.path)) return { status: 422, data: { message: `fake: ${e.path} is not in the base tree` } };
+        } else files.set(e.path, { mode: e.mode, content: String(e.content) });
+      }
       const sha = fakeTreeSha(files);
       this.trees.set(sha, files);
       return { status: 201, data: { sha } };
