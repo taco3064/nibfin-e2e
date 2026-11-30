@@ -39,7 +39,22 @@ export interface FakeRepo {
   mainFiles: Set<string>;
   /** Workflow runs; `completed` runs answer a cancel with 409. */
   runs: FakeRun[];
+  /** Check runs by commit sha, oldest first; a test may change them between polls. */
+  checkRuns?: Map<string, FakeCheckRun[]>;
+  /** Commit statuses by commit sha, the latest per context. */
+  statuses?: Map<string, { context: string; state: string }[]>;
 }
+
+export interface FakeCheckRun {
+  id: number;
+  name: string;
+  status: string;
+  conclusion: string | null;
+  app_id?: number;
+}
+
+/** Whether the ruleset entry is enforced: `active`, or no `enforcement` (as before enforcement was modelled). */
+export const enforcing = (r: FakeRuleset) => r.enforcement === undefined || r.enforcement === 'active';
 
 export interface FakeRun {
   id: number;
@@ -48,11 +63,14 @@ export interface FakeRun {
   jobs?: { name: string; status: string; runner_name: string | null; html_url: string }[];
 }
 
-/** A ruleset; an entry without `enforcement` behaves as it did before enforcement was modelled. */
+/**
+ * A ruleset; an entry without `enforcement` behaves as it did before enforcement was modelled
+ * (it is enforced). Every entry covers main.
+ */
 export interface FakeRuleset {
   id: number;
   name: string;
-  rules?: { type: string }[];
+  rules?: { type: string; parameters?: Record<string, unknown> }[];
   enforcement?: string;
   target?: string;
   conditions?: unknown;
@@ -122,6 +140,18 @@ export class FakeGitHub {
    */
   refuseRunnerDelete?: (repo: FakeRepo, runner: FakeRepo['runners'][number]) => boolean;
   private n = 0;
+
+  /** The required checks of enforced rulesets that have not passed on `sha`. */
+  private unpassedChecks(repo: FakeRepo, sha: string): string[] {
+    if (!Array.isArray(repo.rulesets)) return [];
+    const contexts = repo.rulesets
+      .filter(enforcing)
+      .flatMap((r) => r.rules ?? [])
+      .filter((rule) => rule.type === 'required_status_checks')
+      .flatMap((rule) => (rule.parameters?.required_status_checks as { context: string }[] | undefined) ?? [])
+      .map((c) => c.context);
+    return contexts.filter((c) => !checkPassed(repo, sha, c));
+  }
 
   fetch: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
@@ -256,6 +286,12 @@ export class FakeGitHub {
       const pr = repo.pulls.find((p) => p.number === Number(x?.[1]));
       if (!pr || body?.merge_method !== 'rebase' || body.sha !== pr.head.sha)
         return { status: 405, data: { message: 'not mergeable' } };
+      const missing = this.unpassedChecks(repo, pr.head.sha);
+      if (missing.length)
+        return {
+          status: 405,
+          data: { message: `Repository rule violations found. Required status check "${missing[0]}" is expected.` },
+        };
       pr.state = 'closed';
       for (const f of pr.files ?? []) repo.mainFiles.add(f.filename);
       const merged = `merge${pr.number}`;
@@ -300,7 +336,7 @@ export class FakeGitHub {
       const target = repo.commits.get(String(body?.sha));
       const pr =
         Array.isArray(repo.rulesets) &&
-        repo.rulesets.find((r) => r.rules?.some((rule) => rule.type === 'pull_request'));
+        repo.rulesets.find((r) => enforcing(r) && r.rules?.some((rule) => rule.type === 'pull_request'));
       if (name === 'main' && repo.protection !== undefined && repo.protection !== 'upgrade')
         return { status: 422, data: { message: 'Protected branch update failed for refs/heads/main.' } };
       if (name === 'main' && pr)
@@ -400,6 +436,36 @@ export class FakeGitHub {
       const run = repo.runs.find((r) => r.id === Number(x?.[1]));
       return run ? ok({ jobs: run.jobs ?? [] }, 'jobs') : { status: 404, data: { message: 'Not Found' } };
     }
+    if (rest === '/rules/branches/main' && method === 'GET') {
+      if (repo.rulesets === 'upgrade')
+        return {
+          status: 403,
+          data: { message: 'Upgrade to GitHub Pro or make this repository public to enable this feature.' },
+        };
+      return ok(
+        repo.rulesets.filter(enforcing).flatMap((r) =>
+          (r.rules ?? []).map((rule) => ({
+            type: rule.type,
+            ruleset_source_type: 'Repository',
+            ruleset_source: m[1],
+            ruleset_id: r.id,
+            ...(rule.parameters ? { parameters: rule.parameters } : {}),
+          })),
+        ),
+      );
+    }
+    if ((x = /^\/commits\/([^/]+)\/check-runs$/.exec(rest)) && method === 'GET') {
+      const name = q.get('check_name');
+      const app = q.get('app_id');
+      const runs = (repo.checkRuns?.get(x[1] as string) ?? []).filter(
+        (c) => (!name || c.name === name) && (!app || c.app_id === Number(app)),
+      );
+      return ok({ check_runs: runs }, 'check_runs');
+    }
+    if ((x = /^\/commits\/([^/]+)\/status$/.exec(rest)) && method === 'GET') {
+      const statuses = repo.statuses?.get(x[1] as string) ?? [];
+      return ok({ statuses });
+    }
     if (rest === '/rulesets') {
       if (repo.rulesets === 'upgrade')
         return {
@@ -432,6 +498,13 @@ export class FakeGitHub {
     }
     return { status: 404, data: { message: `fake: no route ${method} ${rest}` } };
   }
+}
+
+/** Whether a check run or commit status for `context` on `sha` has passed, as GitHub judges a required check. */
+function checkPassed(repo: FakeRepo, sha: string, context: string): boolean {
+  const run = (repo.checkRuns?.get(sha) ?? []).filter((c) => c.name === context).at(-1);
+  if (run?.status === 'completed' && ['success', 'neutral', 'skipped'].includes(run.conclusion ?? '')) return true;
+  return (repo.statuses?.get(sha) ?? []).some((s) => s.context === context && s.state === 'success');
 }
 
 /** The tree sha the fake gives: git's own for regular files only, otherwise a stable stand-in. */

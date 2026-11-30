@@ -77,6 +77,8 @@ export function knownSettings(visibility: Visibility): Record<string, string | b
 export interface Ruleset {
   id: number;
   name: string;
+  /** `active`, `evaluate` or `disabled`, as GitHub lists it. */
+  enforcement?: string;
 }
 
 /** Whether a 403 message from the rules API means the plan has no rulesets (Proposal R3.55). */
@@ -96,6 +98,91 @@ export async function rulesets(gh: GitHub, repo: string): Promise<Ruleset[]> {
     throw new Error(`GitHub GET /repos/${repo}/rulesets returned 403: ${message}`);
   }
   return r.data as Ruleset[];
+}
+
+/** One rule that applies to a branch, as GitHub's "Get rules for a branch" returns it. */
+export interface BranchRule {
+  type: string;
+  ruleset_id: number;
+  /** `Repository` for a repository ruleset; an organization ruleset names another source. */
+  ruleset_source_type?: string;
+  ruleset_source?: string;
+  parameters?: Record<string, unknown>;
+}
+
+/**
+ * Every active rule that applies to the branch. GitHub evaluates the ruleset conditions
+ * (`~DEFAULT_BRANCH`, patterns) itself and leaves out rulesets whose enforcement is
+ * `evaluate` or `disabled`. A private repository on a plan without rulesets has none
+ * (Proposal R3.55); any other 403 throws. It pages by hand, because `gh.list` cannot accept a 403.
+ */
+export async function branchRules(gh: GitHub, repo: string, branch = 'main'): Promise<BranchRule[]> {
+  const base = `/repos/${repo}/rules/branches/${ref(branch)}`;
+  const out: BranchRule[] = [];
+  for (let page = 1; ; page++) {
+    const r = await gh.rest<BranchRule[] | { message?: string }>(
+      'GET',
+      `${base}?per_page=100&page=${page}`,
+      undefined,
+      [403],
+    );
+    if (r.status === 403) {
+      const message = String((r.data as { message?: unknown } | undefined)?.message ?? '');
+      if (planHasNoRulesets(message)) return [];
+      throw new Error(`GitHub GET ${base} returned 403: ${message}`);
+    }
+    if (!Array.isArray(r.data)) throw new Error(`GitHub GET ${base}: expected a list`);
+    out.push(...r.data);
+    if (r.data.length < 100) return out;
+  }
+}
+
+/** A status check a ruleset requires before merging. */
+export interface RequiredCheck {
+  context: string;
+  integration_id?: number;
+  ruleset_id: number;
+}
+
+/** The status checks the `required_status_checks` rules name, each context and integration once. */
+export function requiredChecks(rules: BranchRule[]): RequiredCheck[] {
+  const out: RequiredCheck[] = [];
+  for (const rule of rules) {
+    if (rule.type !== 'required_status_checks') continue;
+    const list = rule.parameters?.required_status_checks;
+    if (!Array.isArray(list)) continue;
+    for (const c of list as ({ context?: unknown; integration_id?: unknown } | null)[]) {
+      if (typeof c?.context !== 'string') continue;
+      const context = c.context;
+      const integration = typeof c.integration_id === 'number' ? c.integration_id : undefined;
+      if (out.some((o) => o.context === context && o.integration_id === integration)) continue;
+      out.push(
+        integration === undefined
+          ? { context, ruleset_id: rule.ruleset_id }
+          : { context, integration_id: integration, ruleset_id: rule.ruleset_id },
+      );
+    }
+  }
+  return out;
+}
+
+/**
+ * Each ruleset the rules name, as `ruleset "<name>" (id <id>, enforcement <e>): <rule types>`,
+ * with the name and enforcement taken from `known` (a listing or the rulesets' details).
+ */
+export function describeRulesets(
+  rules: BranchRule[],
+  known: { id: number; name?: string; enforcement?: string }[],
+): string {
+  const ids = [...new Set(rules.map((r) => r.ruleset_id))];
+  if (!ids.length) return 'no ruleset covers main';
+  return ids
+    .map((id) => {
+      const k = known.find((x) => x.id === id);
+      const types = [...new Set(rules.filter((r) => r.ruleset_id === id).map((r) => r.type))].join(', ');
+      return `ruleset "${k?.name ?? 'name unread'}" (id ${id}, enforcement ${k?.enforcement ?? 'unread'}): ${types}`;
+    })
+    .join('; ');
 }
 
 /**
@@ -224,10 +311,30 @@ export async function createTree(gh: GitHub, repo: string, entries: TreeEntry[],
 }
 
 /**
- * Commits the tree on `parent` and fast-forwards main to it (`force: false`, so a moved main
- * is refused). With a client that has `retry`, the commit POST is sent again after a
- * transient server error, since it moves no ref; the ref PATCH is sent once and never resent.
+ * Creates a commit of the tree on `parent` and returns its sha. It moves no ref, so a client
+ * with `retry` sends it again after a transient server error.
  */
+export async function createCommit(
+  gh: GitHub,
+  repo: string,
+  tree: string,
+  parent: string,
+  message: string,
+): Promise<string> {
+  const { data: commit } = await gh.rest<{ sha: string }>('POST', `/repos/${repo}/git/commits`, {
+    message,
+    tree,
+    parents: [parent],
+  });
+  return commit.sha;
+}
+
+/** Fast-forwards main to the commit (`force: false`, so a moved main is refused); sent once and never resent. */
+export async function fastForwardMain(gh: GitHub, repo: string, sha: string): Promise<void> {
+  await gh.rest('PATCH', `/repos/${repo}/git/refs/heads/main`, { sha, force: false });
+}
+
+/** Commits the tree on `parent` (createCommit) and fast-forwards main to it (fastForwardMain). */
 export async function commitOnMain(
   gh: GitHub,
   repo: string,
@@ -235,14 +342,9 @@ export async function commitOnMain(
   parent: string,
   message: string,
 ): Promise<string> {
-  const r = `/repos/${repo}`;
-  const { data: commit } = await gh.rest<{ sha: string }>('POST', `${r}/git/commits`, {
-    message,
-    tree,
-    parents: [parent],
-  });
-  await gh.rest('PATCH', `${r}/git/refs/heads/main`, { sha: commit.sha, force: false });
-  return commit.sha;
+  const sha = await createCommit(gh, repo, tree, parent, message);
+  await fastForwardMain(gh, repo, sha);
+  return sha;
 }
 
 /** main's head commit and its tree, or undefined when main does not exist. */

@@ -17,17 +17,30 @@ import {
   userRuntimeDir,
 } from './host/hoststate.ts';
 import type { HostRun, HostState, TaskDetail } from './host/hoststate.ts';
+import { GitHubError } from './host/github.ts';
 import type { GitHub } from './host/github.ts';
 import { writeClaudeLogin } from './host/login.ts';
 import { preparePeer, teardownPeer } from './host/peer.ts';
 import type { PeerFacts } from './host/peer.ts';
 import { preparePodman, startPodmanMachine } from './host/podman.ts';
-import { mainHead, onlineRunners, readTemplate, resetSandbox } from './host/sandbox.ts';
+import {
+  branchRules,
+  describeRulesets,
+  mainHead,
+  onlineRunners,
+  readTemplate,
+  requiredChecks,
+  resetSandbox,
+  rulesets,
+} from './host/sandbox.ts';
+import type { RequiredCheck } from './host/sandbox.ts';
 import type { HostServices } from './host/services.ts';
 import type { Platform, ProvisioningStep, RunContext, StepOutcome } from './types.ts';
 import { readMain } from '../scenarios/lib/image.ts';
 import type { MainReading } from '../scenarios/lib/image.ts';
 import { createKit } from '../scenarios/lib/kit.ts';
+import type { Kit } from '../scenarios/lib/kit.ts';
+import { DEADLINE, remoteWait } from '../scenarios/lib/waits.ts';
 import { runObservedJob } from '../scenarios/lib/observed.ts';
 import type { StartTaskRecord, TaskSeen } from '../scenarios/lib/github.ts';
 import { startTask } from '../scenarios/lib/start-task.ts';
@@ -152,10 +165,123 @@ export async function readInitPr(gh: GitHub, repo: string): Promise<InitPr> {
   return { number: pr.number, headSha: pr.head.sha, workflows, digests: [...digests].sort() };
 }
 
-/** Rebase-merges the init PR as the Owner would (Proposal R5.54) and reads back its workflows on main. */
-async function mergeInitPr(gh: GitHub, repo: string, pr: InitPr): Promise<void> {
+/** How often the init merge reads the required checks again while it waits. */
+export const CHECK_POLL_MS = 15_000;
+
+/** One required check as last read on the PR head. */
+export interface CheckState {
+  check: RequiredCheck;
+  state: 'passed' | 'failed' | 'pending';
+  /** `<status>/<conclusion>` of the latest check run, a commit status, or `no check run`. */
+  seen: string;
+}
+
+const PASSING_CONCLUSIONS = ['success', 'neutral', 'skipped'];
+
+interface CheckRun {
+  id: number;
+  status: string;
+  conclusion: string | null;
+}
+
+/** Reads each required check on `sha`: its latest check run (by the integration when given) and its commit status. */
+export async function readChecks(gh: GitHub, repo: string, sha: string, checks: RequiredCheck[]): Promise<CheckState[]> {
+  const r = `/repos/${repo}/commits/${sha}`;
+  const { data: combined } = await gh.rest<{ statuses?: { context: string; state: string }[] }>('GET', `${r}/status`);
+  const out: CheckState[] = [];
+  for (const check of checks) {
+    const app = check.integration_id === undefined ? '' : `&app_id=${check.integration_id}`;
+    const { data } = await gh.rest<{ check_runs?: CheckRun[] }>(
+      'GET',
+      `${r}/check-runs?check_name=${encodeURIComponent(check.context)}&filter=latest&per_page=100${app}`,
+    );
+    const run = (data?.check_runs ?? []).reduce<CheckRun | undefined>((a, b) => (a && a.id > b.id ? a : b), undefined);
+    const status = combined?.statuses?.find((s) => s.context === check.context)?.state;
+    const parts: string[] = [];
+    if (run) parts.push(`${run.status}/${run.conclusion ?? 'none'}`);
+    if (status) parts.push(`commit status ${status}`);
+    const runPassed = run?.status === 'completed' && PASSING_CONCLUSIONS.includes(run.conclusion ?? '');
+    const runFailed = run?.status === 'completed' && !runPassed;
+    const state =
+      runPassed || status === 'success'
+        ? 'passed'
+        : runFailed || status === 'failure' || status === 'error'
+          ? 'failed'
+          : 'pending';
+    out.push({ check, state, seen: parts.length ? parts.join(', ') : 'no check run' });
+  }
+  return out;
+}
+
+const listChecks = (states: CheckState[]) => states.map((s) => `${s.check.context}: ${s.seen}`).join('; ');
+
+/**
+ * Rebase-merges the init PR as the Owner would (Proposal R5.54) and reads back its workflows
+ * on main. When the rules covering main require status checks (init's default-branch ruleset,
+ * Proposal R5.76), it first waits up to DEADLINE.initChecks for every one of them to pass on the
+ * PR head, as Core does (R3.25); a failed check ends the wait at once. With none required (the
+ * private peer, R3.55 and R5.78, or no CI job found, R5.77) it merges at once.
+ */
+export async function mergeInitPr(
+  gh: GitHub,
+  wait: Pick<Kit, 'now' | 'sleep' | 'signal'>,
+  repo: string,
+  pr: InitPr,
+): Promise<void> {
   const r = `/repos/${repo}`;
-  await gh.rest('PUT', `${r}/pulls/${pr.number}/merge`, { merge_method: 'rebase', sha: pr.headSha });
+  const rules = await branchRules(gh, repo);
+  const checks = requiredChecks(rules);
+  const known = rules.length ? await rulesets(gh, repo) : [];
+  const body = { merge_method: 'rebase', sha: pr.headSha };
+  const mergePath = `${r}/pulls/${pr.number}/merge`;
+  const refused = (status: number, message: string) =>
+    new Error(
+      `${repo}: merging init PR #${pr.number} (head ${pr.headSha}, method rebase) was refused: GitHub returned ${status}: ${message}; ${describeRulesets(rules, known)}`,
+    );
+  const merge = async (allow: number[]): Promise<{ status: number; message: string }> => {
+    try {
+      const got = await gh.rest<{ message?: unknown } | undefined>('PUT', mergePath, body, allow);
+      return { status: got.status, message: String(got.data?.message ?? '') };
+    } catch (error) {
+      if (error instanceof GitHubError) throw refused(error.status, error.message);
+      throw error;
+    }
+  };
+
+  if (!checks.length) {
+    await merge([]);
+  } else {
+    const ids = [...new Set(checks.map((c) => c.ruleset_id))];
+    const named = ids
+      .map((id) => `ruleset ${known.find((k) => k.id === id)?.name ?? 'name unread'} (${id})`)
+      .join(', ');
+    let last: CheckState[] = [];
+    let lastRefusal = '';
+    try {
+      await remoteWait(wait, `required checks of ${named}`, DEADLINE.initChecks, CHECK_POLL_MS, async () => {
+        last = await readChecks(gh, repo, pr.headSha, checks);
+        if (last.some((s) => s.state === 'failed'))
+          throw new Error(
+            `${repo}: init PR #${pr.number} was not merged: a required check of ${named} failed: ${listChecks(last)}`,
+          );
+        if (last.some((s) => s.state === 'pending')) return undefined;
+        // GitHub may report the PR mergeable a moment after the checks complete; a 405 changes nothing.
+        const got = await merge([405]);
+        if (got.status === 405) {
+          lastRefusal = got.message;
+          return undefined;
+        }
+        return true;
+      });
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith('timed out after '))
+        throw new Error(
+          `${repo}: init PR #${pr.number} was not merged: ${error.message}: ${listChecks(last)}${lastRefusal ? `; the last merge attempt was refused with 405: ${lastRefusal}; ${describeRulesets(rules, known)}` : ''}`,
+          { cause: error },
+        );
+      throw error;
+    }
+  }
   for (const path of pr.workflows) {
     const got = await gh.rest(
       'GET',
@@ -312,8 +438,8 @@ export function createProvisioning(host: HostServices): ProvisioningStep[] {
             );
           }
           facts.imageDigest = digest;
-          await mergeInitPr(host.github, SANDBOX.execution, execution);
-          await mergeInitPr(host.github, SANDBOX.peer, peer);
+          await mergeInitPr(host.github, kit, SANDBOX.execution, execution);
+          await mergeInitPr(host.github, kit, SANDBOX.peer, peer);
           // Nothing else writes main between the merges and this read: no Issue exists yet.
           // Fixtures start from these trees (scenarios/lib/fixture.ts).
           facts.executionBaseline = await baseline(host.github, SANDBOX.execution);
