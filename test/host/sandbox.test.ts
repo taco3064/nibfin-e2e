@@ -4,8 +4,11 @@ import { test } from 'node:test';
 import { createHostContext } from '../../src/host/context.ts';
 import { GitHubNoResponse, createGitHub } from '../../src/host/github.ts';
 import {
+  branchRules,
   commitOnMain,
   createTree,
+  describeRulesets,
+  requiredChecks,
   planHasNoRulesets,
   readTemplate,
   resetSandbox,
@@ -571,4 +574,61 @@ test("commitOnMain's ref PATCH that gets a 502 is not sent again", async () => {
     /^Error: GitHub PATCH \/repos\/o\/exec\/git\/refs\/heads\/main returned 502: Server Error$/,
   );
   deepEqual(calls, ['POST /repos/o/exec/git/commits', 'PATCH /repos/o/exec/git/refs/heads/main']);
+});
+
+test('branchRules follows the pages until one has fewer than 100 rules', async () => {
+  const fake = new FakeGitHub();
+  const repo = cleanRepo('public', tree);
+  repo.rulesets = [
+    { id: 1, name: 'many', enforcement: 'active', rules: Array.from({ length: 150 }, (_, i) => ({ type: `r${i}` })) },
+    { id: 2, name: 'off', enforcement: 'disabled', rules: [{ type: 'deletion' }] },
+  ];
+  fake.repos.set('o/exec', repo);
+  const rules = await branchRules(createGitHub(() => 'tok', fake.fetch), 'o/exec');
+  equal(rules.length, 150);
+  deepEqual(rules[149], { type: 'r149', ruleset_id: 1, ruleset_source_type: 'Repository', ruleset_source: 'o/exec' });
+  deepEqual(
+    fake.urls.filter((u) => u.includes('/rules/branches/main')).map((u) => new URL(u).search),
+    ['?per_page=100&page=1', '?per_page=100&page=2'],
+  );
+});
+
+test('branchRules returns none on the "Upgrade to GitHub Pro" 403 (R3.55) and throws on any other 403', async () => {
+  const fake = new FakeGitHub();
+  const repo = cleanRepo('private', tree);
+  repo.rulesets = 'upgrade';
+  fake.repos.set('o/peer', repo);
+  deepEqual(await branchRules(createGitHub(() => 'tok', fake.fetch), 'o/peer'), []);
+  const denied = createGitHub(
+    () => 'tok',
+    async () => new Response(JSON.stringify({ message: 'Resource not accessible by personal access token' }), { status: 403 }),
+  );
+  await rejects(
+    branchRules(denied, 'o/peer'),
+    /^Error: GitHub GET \/repos\/o\/peer\/rules\/branches\/main returned 403: Resource not accessible by personal access token$/,
+  );
+  const odd = createGitHub(() => 'tok', async () => new Response('{}'));
+  await rejects(branchRules(odd, 'o/peer'), /rules\/branches\/main: expected a list/);
+});
+
+test('requiredChecks lists each required context once with its ruleset; describeRulesets names each ruleset', () => {
+  const rules = [
+    { type: 'pull_request', ruleset_id: 1 },
+    {
+      type: 'required_status_checks',
+      ruleset_id: 1,
+      parameters: { required_status_checks: [{ context: 'test', integration_id: 15368 }, { context: 'lint' }] },
+    },
+    { type: 'required_status_checks', ruleset_id: 2, parameters: { required_status_checks: [{ context: 'lint' }] } },
+  ];
+  deepEqual(requiredChecks(rules), [
+    { context: 'test', integration_id: 15368, ruleset_id: 1 },
+    { context: 'lint', ruleset_id: 1 },
+  ]);
+  deepEqual(requiredChecks([{ type: 'deletion', ruleset_id: 1 }]), []);
+  equal(
+    describeRulesets(rules, [{ id: 1, name: 'init', enforcement: 'active' }]),
+    'ruleset "init" (id 1, enforcement active): pull_request, required_status_checks; ruleset "name unread" (id 2, enforcement unread): required_status_checks',
+  );
+  equal(describeRulesets([], []), 'no ruleset covers main');
 });

@@ -1,4 +1,4 @@
-import { deepEqual, equal, match, rejects } from 'node:assert/strict';
+import { deepEqual, equal, match, ok, rejects } from 'node:assert/strict';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -14,14 +14,19 @@ import { MAX_REASON } from '../src/gate/file.ts';
 import {
   OUTPUT_BUDGET,
   RUNNER_COUNT,
+  CHECK_POLL_MS,
   claudeRunnersLeft,
   createProvisioning,
+  mergeInitPr,
+  readInitPr,
   outputOf,
   readPeriodicBaseline,
   recordStartTask,
 } from '../src/provisioning.ts';
 import type { Platform, RunContext, StepOutcome } from '../src/types.ts';
 import { FakeGitHub, cleanRepo, fakeExec, fakeStart } from './host/fakes.ts';
+import type { FakeCheckRun, FakeRuleset } from './host/fakes.ts';
+import { DEADLINE } from '../scenarios/lib/waits.ts';
 import { testDataHome, writeSlotEnv } from './scenarios/kit.ts';
 
 const EXEC = 'taco3064/nibfin-e2e-sandbox';
@@ -851,4 +856,147 @@ test('nibfin: a slot that cannot be restarted on the scripted provider fails the
   match(out.reason, /restarting nibfin-runner-claude-2\.service exited 5: Unit not found/);
   equal(out.facts?.provider, undefined);
   equal(h.repo(EXEC).pulls[0]?.state, 'open');
+});
+
+/** A ruleset like init's (Proposal R5.76) requiring the sandbox CI job `test`. */
+const checksRuleset = (): FakeRuleset => ({
+  id: 40,
+  name: 'nibfin-default-branch',
+  enforcement: 'active',
+  rules: [
+    { type: 'pull_request' },
+    { type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'test', integration_id: 15368 }] } },
+  ],
+});
+
+/**
+ * One init PR on the execution sandbox, the client, and a fake clock whose sleep advances
+ * `now` and calls `onSleep` with the number of polls so far, so a test can move the checks.
+ */
+function mergeHarness(onSleep: (polls: number, repo: ReturnType<typeof cleanRepo>) => void = () => {}) {
+  const fake = new FakeGitHub();
+  const repo = cleanRepo('public', tree);
+  fake.repos.set(EXEC, repo);
+  initPr(repo, 5, { 'nibfin-issue.yml': 'on: issues\n' });
+  const gh = createGitHub(() => 'tok', fake.fetch);
+  const clock = { t: 0, polls: 0 };
+  const wait = {
+    now: () => clock.t,
+    sleep: async (ms: number) => {
+      clock.t += ms;
+      onSleep(++clock.polls, repo);
+    },
+    signal: new AbortController().signal,
+  };
+  const run = (status: string, conclusion: string | null, id = 1): FakeCheckRun => ({
+    id,
+    name: 'test',
+    status,
+    conclusion,
+    app_id: 15368,
+  });
+  const merges = () => fake.writes.filter((w) => w === `PUT /repos/${EXEC}/pulls/5/merge`).length;
+  return { fake, repo, gh, clock, wait, run, merges, pr: () => readInitPr(gh, EXEC) };
+}
+
+test('init merge: without required checks the PR merges at once, as before', async () => {
+  const h = mergeHarness();
+  await mergeInitPr(h.gh, h.wait, EXEC, await h.pr());
+  equal(h.merges(), 1);
+  equal(h.clock.polls, 0);
+  equal(h.fake.reads.some((r) => r.includes('/check-runs')), false);
+  equal(h.repo.pulls[0]?.state, 'closed');
+});
+
+test('init merge: the peer, whose plan has no rulesets, merges at once', async () => {
+  const h = mergeHarness();
+  h.repo.rulesets = 'upgrade';
+  await mergeInitPr(h.gh, h.wait, EXEC, await h.pr());
+  equal(h.merges(), 1);
+  equal(h.clock.polls, 0);
+});
+
+test('init merge: a required check that is pending holds the merge until it passes', async () => {
+  const h = mergeHarness((polls, repo) => {
+    if (polls === 1) repo.checkRuns?.set('h5', [{ id: 1, name: 'test', status: 'in_progress', conclusion: null, app_id: 15368 }]);
+    if (polls === 3) repo.checkRuns?.set('h5', [{ id: 1, name: 'test', status: 'completed', conclusion: 'success', app_id: 15368 }]);
+  });
+  h.repo.rulesets = [checksRuleset()];
+  h.repo.checkRuns = new Map();
+  await mergeInitPr(h.gh, h.wait, EXEC, await h.pr());
+  equal(h.merges(), 1);
+  equal(h.clock.polls, 3);
+  equal(h.clock.t, 3 * CHECK_POLL_MS);
+  ok(h.fake.urls.some((u) => u.includes('/commits/h5/check-runs?check_name=test') && u.includes('app_id=15368')));
+  equal(h.repo.pulls[0]?.state, 'closed');
+});
+
+test('init merge: a failed required check ends the wait at once, naming the check, and nothing is merged', async () => {
+  const h = mergeHarness();
+  h.repo.rulesets = [checksRuleset()];
+  h.repo.checkRuns = new Map([['h5', [h.run('completed', 'success', 1), h.run('completed', 'failure', 2)]]]);
+  await rejects(
+    mergeInitPr(h.gh, h.wait, EXEC, await h.pr()),
+    /^Error: taco3064\/nibfin-e2e-sandbox: init PR #5 was not merged: a required check of ruleset nibfin-default-branch \(40\) failed: test: completed\/failure$/,
+  );
+  equal(h.merges(), 0);
+  equal(h.clock.polls, 0);
+});
+
+test('init merge: at the deadline the error names each required check and its state', async () => {
+  const h = mergeHarness();
+  const ruleset = checksRuleset();
+  ruleset.rules?.push({
+    type: 'required_status_checks',
+    parameters: { required_status_checks: [{ context: 'lint' }] },
+  });
+  h.repo.rulesets = [ruleset];
+  h.repo.checkRuns = new Map([['h5', [h.run('queued', null)]]]);
+  await rejects(
+    mergeInitPr(h.gh, h.wait, EXEC, await h.pr()),
+    new RegExp(
+      `^Error: taco3064/nibfin-e2e-sandbox: init PR #5 was not merged: timed out after ${DEADLINE.initChecks / 1000} s waiting for required checks of ruleset nibfin-default-branch \\(40\\): test: queued/none; lint: no check run$`,
+    ),
+  );
+  equal(h.merges(), 0);
+  equal(h.clock.t >= DEADLINE.initChecks, true);
+});
+
+test('init merge: a commit status that passes counts; a 405 after the checks pass is sent again and merges once', async () => {
+  const h = mergeHarness();
+  h.repo.rulesets = [
+    { id: 41, name: 'ci', enforcement: 'active', rules: [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'ci/x' }] } }] },
+  ];
+  h.repo.statuses = new Map([['h5', [{ context: 'ci/x', state: 'success' }]]]);
+  h.fake.failures.set(`PUT /repos/${EXEC}/pulls/5/merge`, 405);
+  const fail = h.fake.failures;
+  const sleep = h.wait.sleep;
+  h.wait.sleep = async (ms) => {
+    await sleep(ms);
+    fail.delete(`PUT /repos/${EXEC}/pulls/5/merge`);
+  };
+  await mergeInitPr(h.gh, h.wait, EXEC, await h.pr());
+  equal(h.merges(), 2);
+  equal(h.repo.pulls[0]?.state, 'closed');
+});
+
+test('init merge: a refused merge names the PR, head, method, GitHub message and the rulesets covering main', async () => {
+  const h = mergeHarness();
+  h.repo.rulesets = [{ id: 42, name: 'other', enforcement: 'active', rules: [{ type: 'deletion' }] }];
+  h.fake.failures.set(`PUT /repos/${EXEC}/pulls/5/merge`, 409);
+  await rejects(
+    mergeInitPr(h.gh, h.wait, EXEC, await h.pr()),
+    /^Error: taco3064\/nibfin-e2e-sandbox: merging init PR #5 \(head h5, method rebase\) was refused: GitHub PUT .*merge returned 409: refused by fake; ruleset "other" \(id 42, enforcement active\): deletion$/,
+  );
+  equal(h.merges(), 1);
+});
+
+test('init merge: an abort during the check wait ends it with the abort reason', async () => {
+  const h = mergeHarness();
+  h.repo.rulesets = [checksRuleset()];
+  const controller = new AbortController();
+  h.wait.signal = controller.signal;
+  h.wait.sleep = async () => controller.abort(new Error('run aborted'));
+  await rejects(mergeInitPr(h.gh, h.wait, EXEC, await h.pr()), /^Error: run aborted$/);
+  equal(h.merges(), 0);
 });

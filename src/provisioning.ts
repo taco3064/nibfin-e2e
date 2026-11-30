@@ -234,17 +234,16 @@ export async function mergeInitPr(
   const known = rules.length ? await rulesets(gh, repo) : [];
   const body = { merge_method: 'rebase', sha: pr.headSha };
   const mergePath = `${r}/pulls/${pr.number}/merge`;
-  const refused = (status: number, message: string) =>
-    new Error(
-      `${repo}: merging init PR #${pr.number} (head ${pr.headSha}, method rebase) was refused: GitHub returned ${status}: ${message}; ${describeRulesets(rules, known)}`,
-    );
   const merge = async (allow: number[]): Promise<{ status: number; message: string }> => {
     try {
       const got = await gh.rest<{ message?: unknown } | undefined>('PUT', mergePath, body, allow);
       return { status: got.status, message: String(got.data?.message ?? '') };
     } catch (error) {
-      if (error instanceof GitHubError) throw refused(error.status, error.message);
-      throw error;
+      if (!(error instanceof GitHubError)) throw error;
+      throw new Error(
+        `${repo}: merging init PR #${pr.number} (head ${pr.headSha}, method rebase) was refused: ${error.message}; ${describeRulesets(rules, known)}`,
+        { cause: error },
+      );
     }
   };
 
