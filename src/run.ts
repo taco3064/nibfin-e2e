@@ -1,5 +1,8 @@
 import { redact } from '../scenarios/lib/check.ts';
 import { computeCoverage } from './coverage.ts';
+import { orderScenarios } from './order.ts';
+import type { ScenarioOrdering } from './order.ts';
+import type { PlanHistory } from './plan-file.ts';
 import type { Coverage } from './coverage.ts';
 import type { Selected, Selection } from './select.ts';
 import { STATUSES, isExcluded } from './types.ts';
@@ -15,6 +18,8 @@ import type {
   ScenarioOutcome,
   StepOutcome,
 } from './types.ts';
+
+export { scenarioGroups } from './order.ts';
 
 /** Why an `--all` run without real AI cannot release: its real-AI smoke rules did not run (Proposal R8.16, R8.27). */
 export function releaseCheckReason(count: number): string {
@@ -110,6 +115,12 @@ export interface RunInput {
    * scenario on this platform still come from the whole selection, so a left-out scenario is no gap.
    */
   only?: string[];
+  /**
+   * The plan's failure history: when it was read, the leg runs its scenarios by its scores (see
+   * `orderScenarios`); absent, or when the read failed, in registry order. Either way the leg logs
+   * the order it used and why (Proposal R1.14).
+   */
+  history?: PlanHistory;
   runner?: string | null;
   /**
    * The harness budget in ms from `budgetStart`. Its end is the final limit, where
@@ -298,15 +309,46 @@ function blocker(required: string[], results: Map<string, StepResult>): (Outcome
   return undefined;
 }
 
-/** Splits scenarios into groups run one after another: each maximal run of consecutive `concurrent` scenarios is one group, every other scenario is a group of its own. */
-export function scenarioGroups(list: Scenario[]): Scenario[][] {
-  const groups: Scenario[][] = [];
-  for (const s of list) {
-    const last = groups[groups.length - 1];
-    if (s.concurrent && last?.[0]?.concurrent) last.push(s);
-    else groups.push([s]);
+/** The scores of a failure history that was read; none for a failed read or no history. */
+function historyScores(history: PlanHistory | undefined): Map<string, number> | undefined {
+  if (!history || 'reason' in history) return undefined;
+  return new Map(Object.entries(history.scenarios).map(([id, h]) => [id, h.score]));
+}
+
+/** The first line of an untrusted text, capped like a verdict line's reason. */
+function capped(text: string): string {
+  const first = String(text).split(/\r?\n/)[0] ?? '';
+  return first.length > REASON_MAX ? `${first.slice(0, REASON_MAX)}…` : first;
+}
+
+/**
+ * The line a leg logs before its first scenario: the order it runs its scenarios in (concurrent
+ * groups joined by `+`), and either which scenarios the failure history moved, with their recent
+ * failures and score, or why registry order is used (Proposal R1.14).
+ */
+export function orderLine(ordering: ScenarioOrdering, history: PlanHistory | undefined): string {
+  const ids = ordering.groups.map((g) => g.map((s) => s.id).join('+')).join(' ');
+  let line: string;
+  if (ordering.fallback !== undefined) line = `scenario order: registry order (${ordering.fallback}): ${ids}`;
+  else if (!history) line = `scenario order: registry order (no failure history in the plan): ${ids}`;
+  else if ('reason' in history)
+    line = `scenario order: registry order (the failure history could not be read: ${capped(history.reason)}): ${ids}`;
+  else {
+    const window = `${history.window.runs} runs since ${capped(history.window.since)}`;
+    const moved = ordering.placements
+      .filter((p) => p.from !== p.to)
+      .map((p) => {
+        const h = history.scenarios[p.id];
+        const why = h && Object.hasOwn(history.scenarios, p.id) ? `${h.failures} recent failures, score ${h.score}` : 'no history';
+        const ahead = p.liftedBy === undefined ? '' : `, ahead of ${p.liftedBy}`;
+        const n = Math.abs(p.from - p.to);
+        return `${p.id} ${n} ${p.to < p.from ? 'earlier' : 'later'} (${why}${ahead})`;
+      });
+    line = moved.length
+      ? `scenario order: by failure history (${window}): ${ids}; moved: ${moved.join(', ')}`
+      : `scenario order: by failure history (${window}), no scenario moved: ${ids}`;
   }
-  return groups;
+  return redact(line);
 }
 
 /** Waiting for a scenario whose selected rules are all waiting; undefined when any selected rule can run. */
@@ -435,7 +477,9 @@ export async function run(input: RunInput): Promise<RunResult> {
     if (w) waitingScenarios.set(s.id, w);
   }
   const toRun = onThisPlatform.filter((s) => !waitingScenarios.has(s.id));
-  groups = scenarioGroups(toRun);
+  const ordering = orderScenarios(toRun, historyScores(input.history));
+  groups = ordering.groups;
+  const orderLog = orderLine(ordering, input.history);
   const byId = new Map(input.steps.map((s) => [s.id, s]));
   const needed = new Set<string>();
   const need = (id: string) => {
@@ -615,6 +659,8 @@ export async function run(input: RunInput): Promise<RunResult> {
       progress();
       return r;
     };
+    // Logged once, after provisioning, so an interruption there keeps its log as it was.
+    if (stopped === undefined && groups.length) input.log(orderLog);
     for (const [i, group] of groups.entries()) {
       started = i + 1;
       // A group of concurrent scenarios starts together.

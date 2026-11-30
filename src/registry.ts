@@ -1,8 +1,9 @@
 import { fileURLToPath } from 'node:url';
-import { createScenarios } from '../scenarios/index.ts';
+import { COLLABORATOR_IDS, MANAGEMENT_IDS, createScenarios } from '../scenarios/index.ts';
 import { createKit } from '../scenarios/lib/kit.ts';
 import { createHostContext } from './host/context.ts';
 import { createServices } from './host/services.ts';
+import { ordered } from './order.ts';
 import { createProvisioning } from './provisioning.ts';
 import type { ProvisioningStep, Scenario } from './types.ts';
 import { dashboardLoginRelay } from '../scenarios/dashboard/login-relay.ts';
@@ -36,7 +37,18 @@ import { livePage } from '../scenarios/site/live-page.ts';
 // reset only when a step first needs them.
 const services = createServices(fileURLToPath(new URL('..', import.meta.url)), (m) => process.stderr.write(m + '\n'));
 
-// Explicit lists, in run order (consecutive `concurrent` scenarios start together, see
+/** The first-block scenarios that read the host as the provisioning runner add left it. */
+const UNCHANGED_SINCE_SETUP = ['runner-add-setup', 'host-requirements', 'runner-location', 'runner-no-periodic'];
+
+/**
+ * The scenarios after scenarios/index.ts run after the management scenarios and, so that none
+ * starts while the collaborator scenarios hold the peer's Runners and the Owner's displaced slots,
+ * after every collaborator scenario.
+ */
+const AFTER_COLLABORATORS = [...MANAGEMENT_IDS, ...COLLABORATOR_IDS];
+const late = (s: Scenario, after: string[] = []) => ordered(s, { after: [...AFTER_COLLABORATORS, ...after] });
+
+// Explicit lists, in registry order (consecutive `concurrent` scenarios start together, see
 // `Scenario.concurrent`). Scenario modules live under `scenarios/`; `scenarios/index.ts`
 // imports and lists the login volume, model, `.nibfin.json`, host memory, image and collaborator
 // ones (Issues #299 and #300), and the others are listed here. The installation and
@@ -50,22 +62,30 @@ const services = createServices(fileURLToPath(new URL('..', import.meta.url)), (
 // read gh-nibfin and the public Live page, are one concurrent group; the scenarios on either side
 // of them are not concurrent. runner-add-login (alone, with no fixture waiting for a Runner)
 // starts a Codex login and abandons it at the guide. runner-remove, which removes every local
-// Runner and the login volume, runs last.
+// Runner and the login volume, runs last. Each dependency is declared in `order` (see
+// `Scenario.order`): a leg ordered by failure history (`orderScenarios`) moves scenarios only as
+// far as those declarations allow, and with no history runs this list as it is.
 export const scenarios: Scenario[] = [
-  runnerAddSetup,
+  ordered(runnerAddSetup, { first: true }),
   // Right after runner-add-setup: only this host's Runners are registered and nothing has changed them yet.
-  hostRequirements((ctx) => createKit(services, ctx)),
+  ordered(
+    hostRequirements((ctx) => createKit(services, ctx)),
+    { first: true, after: ['runner-add-setup'] },
+  ),
   // Also there, before podman-machine-detached restarts the machine: where those Runners run,
   // on the Linux host or inside the podman machine VM (R5.10).
-  runnerLocation((ctx) => createKit(services, ctx)),
+  ordered(
+    runnerLocation((ctx) => createKit(services, ctx)),
+    { first: true, after: ['runner-add-setup'] },
+  ),
   // Reads only: compares the host (and the podman machine VM) with the state before runner add.
-  runnerNoPeriodic,
+  ordered(runnerNoPeriodic, { first: true, after: ['runner-add-setup'] }),
   // Waits idle with no command running, on the Runners from the provisioning runner add (Proposal R5.11):
   // after host-requirements, runner-location and runner-no-periodic, which need nothing changed since runner-add-setup, before
   // podman-machine-detached stops and restarts the machine, and long before runner-remove.
-  runnerAlwaysOn,
+  ordered(runnerAlwaysOn, { first: true, after: UNCHANGED_SINCE_SETUP }),
   // Alone, before the scenarios that file fixture Issues and with no fixture Job running: stops and restarts the Windows podman machine.
-  podmanMachineDetached,
+  ordered(podmanMachineDetached, { first: true, after: [...UNCHANGED_SINCE_SETUP, 'runner-always-on'] }),
   initSettings((ctx) => createKit(services, ctx)),
   initFiles,
   imageDigest,
@@ -76,22 +96,26 @@ export const scenarios: Scenario[] = [
   pauseResume,
   confirmPreview,
   upgrade,
-  imageSwitch((ctx) => createKit(services, ctx)),
+  // Right after upgrade, moving with it (see above).
+  ordered(
+    imageSwitch((ctx) => createKit(services, ctx)),
+    { rightAfter: 'upgrade' },
+  ),
   ...createScenarios(services),
-  livePage,
-  siteDeployOnPush,
-  dashboardServing,
-  dashboardViews,
-  dashboardOperations,
-  dashboardUpdates,
+  late(livePage),
+  late(siteDeployOnPush),
+  late(dashboardServing),
+  late(dashboardViews),
+  late(dashboardOperations),
+  late(dashboardUpdates),
   // After dashboard-views, so its paused fixtures do not change that scenario's counts; with the Runners
   // dashboard-operations restored: the provisioned number online, all on the scripted provider (R8.27).
-  dashboardResolution,
-  dashboardLoginRelay,
-  runnerAddLogin,
+  late(dashboardResolution, ['dashboard-views', 'dashboard-operations']),
+  late(dashboardLoginRelay),
+  late(runnerAddLogin),
   // Alone, with no Job on the Claude login volume: starts a Claude re-login, abandons it at the guide.
-  loginCommand,
-  runnerRemove,
+  late(loginCommand),
+  ordered(runnerRemove, { last: true }),
 ];
 
 /** Provisioning steps, in the order they run. */

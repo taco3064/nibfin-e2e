@@ -139,10 +139,11 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
   let waiting: WaitingRule[] = [];
   let realAi = values['real-ai'] === true;
   let restriction: PlanFile['scenarios'];
+  let history: PlanFile['history'];
   if (planPath !== undefined) {
     const plan = readPlan(planPath, deps.readFile ?? ((path) => readFileSync(path, 'utf8')));
     if ('error' in plan) return fail('usage', [plan.error]);
-    ({ selection, waiting, realAi, scenarios: restriction } = plan);
+    ({ selection, waiting, realAi, scenarios: restriction, history } = plan);
   }
   const { selected, errors } = select(map.entries, deps.scenarios, selection, { realAi });
   if (errors.length) return fail('usage', errors);
@@ -222,6 +223,7 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     now: deps.now,
     waiting,
     ...(only ? { only } : {}),
+    ...(history ? { history } : {}),
     runner: deps.runner ?? null,
     budgetMs: budgetMinutes * 60_000,
     teardownReserveMs: deps.budget?.teardownReserveMs ?? TEARDOWN_RESERVE_MINUTES * 60_000,

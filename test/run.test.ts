@@ -1180,3 +1180,87 @@ test('work that finishes or is skipped after an interruption logs no verdict', a
   await new Promise((resolve) => setTimeout(resolve, 30));
   deepEqual(logs, ['provisioning host', 'run interrupted: interrupted by SIGTERM']);
 });
+
+test('a failure history orders the scenarios, upcoming() follows that order, and results keep registry order', async () => {
+  const seen: string[] = [];
+  const upcoming: Record<string, string[]> = {};
+  const mk = (id: string, rule: string, order?: Scenario['order']): Scenario => ({
+    id,
+    rules: [rule],
+    platforms: ['linux'],
+    ...(order ? { order } : {}),
+    run: async (ctx) => {
+      seen.push(id);
+      upcoming[id] = ctx.upcoming();
+      return passed;
+    },
+  });
+  const list = [mk('a', 'R1.1'), mk('b', 'R1.2'), mk('c', 'R1.3', { after: ['b'] }), mk('d', 'R1.4')];
+  const { selected } = select(entriesFor(list), list, { all: true });
+  const logs: string[] = [];
+  const r = await run({
+    selection: { all: true },
+    selected,
+    steps: [],
+    target,
+    host,
+    log: (m) => logs.push(m),
+    now: () => new Date(0),
+    history: {
+      window: { runs: 8, since: '2026-11-20' },
+      scenarios: { c: { failures: 4, score: 6 }, d: { failures: 1, score: 1 }, gone: { failures: 9, score: 99 } },
+    },
+  });
+  deepEqual(seen, ['b', 'c', 'd', 'a']);
+  deepEqual(upcoming, { b: ['c', 'd', 'a'], c: ['d', 'a'], d: ['a'], a: [] });
+  deepEqual(
+    r.scenarios.map((s) => s.id),
+    ['a', 'b', 'c', 'd'],
+  );
+  equal(logs.filter((l) => l.startsWith('scenario order:')).length, 1);
+  equal(logs[0], [
+    'scenario order: by failure history (8 runs since 2026-11-20): b c d a; moved: ',
+    'b 1 earlier (no history, ahead of c), c 1 earlier (4 recent failures, score 6), ',
+    'd 1 earlier (1 recent failures, score 1), a 3 later (no history)',
+  ].join(''));
+  equal(logs[1], 'scenario b');
+});
+
+test('without a history, or with a failed read, the leg runs registry order and logs why, after provisioning', async () => {
+  const list = [scenario('a', ['R1.1'], ['linux'], passed, ['host']), scenario('b', ['R1.2'], ['linux'], passed)];
+  const { selected } = select(entriesFor(list), list, { all: true });
+  const go = async (history?: Parameters<typeof run>[0]['history']) => {
+    const logs: string[] = [];
+    await run({
+      selection: { all: true },
+      selected,
+      steps: [step('host', passed)],
+      target,
+      host,
+      log: (m) => logs.push(m),
+      now: () => new Date(0),
+      ...(history ? { history } : {}),
+    });
+    return logs;
+  };
+  const none = await go();
+  deepEqual(none.slice(0, 4), [
+    'provisioning host',
+    'provisioning host: passed (0s)',
+    'scenario order: registry order (no failure history in the plan): a b',
+    'scenario a',
+  ]);
+  const failed = await go({ reason: `GitHub said 502\nsecond line ${'x'.repeat(300)}` });
+  equal(failed[2], 'scenario order: registry order (the failure history could not be read: GitHub said 502): a b');
+  const long = await go({ reason: 'y'.repeat(300) });
+  equal(long[2], `scenario order: registry order (the failure history could not be read: ${'y'.repeat(200)}…): a b`);
+  const still = await go({ window: { runs: 3, since: 's' }, scenarios: { a: { failures: 2, score: 2 } } });
+  equal(still[2], 'scenario order: by failure history (3 runs since s), no scenario moved: a b');
+});
+
+test('a leg with no scenario to run logs no order line', async () => {
+  const logs: string[] = [];
+  const { selected } = select([], [], { all: true });
+  await run({ selection: { all: true }, selected, steps: [], target, host, log: (m) => logs.push(m), now: () => new Date(0) });
+  deepEqual(logs, []);
+});

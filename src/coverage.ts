@@ -94,6 +94,66 @@ export function validateRegistry(scenarios: Scenario[], steps: ProvisioningStep[
     for (const r of s.requires ?? [])
       if (!stepIds.has(r)) errors.push(`${at}: requires unknown provisioning step ${r}`);
   }
+  errors.push(...validateOrder(scenarios));
+  return errors;
+}
+
+/**
+ * Checks the scenarios' order declarations (`Scenario.order`): every name is a known scenario,
+ * the declarations form no cycle, and the registry's own list order satisfies each of them, with
+ * every `rightAfter` directly after the scenario it names. The last check makes registry order a
+ * valid run order for every subset of the list, which a leg without scores runs.
+ */
+function validateOrder(scenarios: Scenario[]): string[] {
+  const errors: string[] = [];
+  const index = new Map<string, number>();
+  scenarios.forEach((s, i) => {
+    if (!index.has(s.id)) index.set(s.id, i);
+  });
+  const isFirst = scenarios.map((s) => s.order?.first === true);
+  const isLast = scenarios.map((s) => s.order?.last === true);
+  /** Edges `before -> after` over registry indexes. */
+  const succs = scenarios.map(() => new Set<number>());
+  scenarios.forEach((s, i) => {
+    const at = `scenario ${s.id}`;
+    const named = [...(s.order?.after ?? []), ...(s.order?.rightAfter === undefined ? [] : [s.order.rightAfter])];
+    for (const n of named) {
+      const j = index.get(n);
+      if (j === undefined) errors.push(`${at}: order names unknown scenario ${n}`);
+      else if (j === i) errors.push(`${at}: order names itself`);
+      else {
+        succs[j]?.add(i);
+        if (j > i) errors.push(`${at}: must run after ${n}, but the registry lists it before`);
+      }
+    }
+    const r = s.order?.rightAfter;
+    const j = r === undefined ? undefined : index.get(r);
+    if (j !== undefined && j !== i && j !== i - 1) errors.push(`${at}: must run right after ${r}, but the registry does not list it directly after`);
+    scenarios.forEach((_, k) => {
+      if (k === i) return;
+      if (isFirst[i] && !isFirst[k]) {
+        succs[i]?.add(k);
+        if (k < i) errors.push(`${at}: runs first, but the registry lists ${scenarios[k]?.id} before it`);
+      }
+      if (isLast[i] && !isLast[k]) {
+        succs[k]?.add(i);
+        if (k > i) errors.push(`${at}: runs last, but the registry lists ${scenarios[k]?.id} after it`);
+      }
+    });
+  });
+  const indegree = scenarios.map(() => 0);
+  succs.forEach((set) => set.forEach((k) => indegree[k] = (indegree[k] ?? 0) + 1));
+  const ready = indegree.flatMap((d, i) => (d === 0 ? [i] : []));
+  let seen = 0;
+  while (ready.length) {
+    const i = ready.pop() as number;
+    seen++;
+    for (const k of succs[i] ?? []) if ((indegree[k] = (indegree[k] ?? 0) - 1) === 0) ready.push(k);
+  }
+  if (seen < scenarios.length) {
+    const stuck = scenarios.filter((_, i) => (indegree[i] ?? 0) > 0).map((s) => s.id);
+    errors.push(`scenario order declarations form a cycle among ${stuck.join(', ')}`);
+  }
   return errors;
 }
 
