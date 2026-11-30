@@ -24,7 +24,7 @@ import {
   recordStartTask,
 } from '../src/provisioning.ts';
 import type { Platform, RunContext, StepOutcome } from '../src/types.ts';
-import { FakeGitHub, cleanRepo, fakeExec, fakeStart } from './host/fakes.ts';
+import { FakeGitHub, cleanRepo, fakeExec, fakeStart, withFastClock } from './host/fakes.ts';
 import type { FakeCheckRun, FakeRuleset } from './host/fakes.ts';
 import { DEADLINE } from '../scenarios/lib/waits.ts';
 import { testDataHome, writeSlotEnv } from './scenarios/kit.ts';
@@ -87,7 +87,7 @@ function harness(opts: { exec?: Exec; env?: Record<string, string>; fetch?: type
     upcoming: () => [],
   };
   const runStep = async (id: string): Promise<StepOutcome> => {
-    const out = await (steps.get(id)?.run(ctx) as Promise<StepOutcome>);
+    const out = await withFastClock(() => steps.get(id)?.run(ctx) as Promise<StepOutcome>);
     facts.set(id, out.facts);
     return out;
   };
@@ -653,7 +653,8 @@ test('nibfin: teardown passes without runner remove when status lists no claude 
 
 test('nibfin: the host state before runner add is a fact', async () => {
   const { exec } = fakeExec((argv) => {
-    if (argv[0] === 'systemctl') return { stdout: 'a.service enabled enabled\nb.timer static -\n' };
+    // The unit-state reads after the provider restart keep the fakes' default (every unit active).
+    if (argv[0] === 'systemctl' && argv[2] !== 'show') return { stdout: 'a.service enabled enabled\nb.timer static -\n' };
     if (argv[0] === 'loginctl') return { stdout: 'no\n' };
     return undefined;
   });

@@ -415,7 +415,8 @@ export function createProvisioning(host: HostServices): ProvisioningStep[] {
           // runner add wrote claude, and only the Runner's own .env selects a provider (R4.17).
           // No Issue exists yet, so every Runner is idle.
           const kit = createKit(host, ctx);
-          await setRunnerProvider(kit, 'scripted', slotsOf(count), count);
+          // When the switch was issued and when the Runners settled, so later checks can name the restart.
+          facts.providerRestart = await setRunnerProvider(kit, 'scripted', slotsOf(count), count);
           await requireProvider(kit, 'scripted', count);
           facts.provider = 'scripted';
           // GHCR :main right before and right after init, so image-digest judges the newest

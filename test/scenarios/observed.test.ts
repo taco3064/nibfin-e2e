@@ -323,6 +323,8 @@ test('observed-job runs on the scripted provider; with real AI it switches every
     scripted.h.calls.some((c) => c.argv[0] === 'systemctl'),
     false,
   );
+  // A run without real AI restarts no Runner, so it records no restart.
+  equal((scripted.out.facts as unknown as ObservedFacts).providerRestart, undefined);
 
   const real = await simulate(PROBE, { realAi: true });
   equal(real.out.status, 'passed', real.out.reason);
@@ -331,10 +333,21 @@ test('observed-job runs on the scripted provider; with real AI it switches every
   for (const slot of ['claude-1', 'claude-2'])
     match(readFileSync(join(real.h.dataHome, 'nibfin', 'runners', slot, '.env'), 'utf8'), /^NIBFIN_PROVIDER=scripted$/m);
   equal(real.h.calls.filter((c) => c.argv[0] === 'systemctl' && c.argv[2] === 'restart').length, 4);
+  // The switch back to scripted is the harness's last Runner restart before the scenarios.
+  const restart = (real.out.facts as unknown as ObservedFacts).providerRestart;
+  equal(restart?.provider, 'scripted');
+  deepEqual(restart?.slots, ['claude-1', 'claude-2']);
+  equal(Date.parse(restart?.settledAt ?? '') - Date.parse(restart?.restartedAt ?? '') >= 10_000, true);
+  // It is the later of the step's two switches, as the log names them.
+  const at = (provider: string) =>
+    new RegExp(`run with NIBFIN_PROVIDER=${provider} \\(restarted at (\\S+),`).exec(real.h.logs.join('\n'))?.[1] ?? '';
+  equal(restart?.restartedAt, at('scripted'));
+  equal(Date.parse(at('scripted')) > Date.parse(at('claude')), true);
 });
 
 test('observed-job with real AI fails when the Runners cannot be put back on scripted', async () => {
   const { out } = await simulate(PROBE, { realAi: true, failRestartFrom: 3 });
   equal(out.status, 'failed');
   match(out.reason, /^putting the Runners back on scripted failed: restarting nibfin-runner-claude-1\.service exited 1: Unit not found$/);
+  equal((out.facts as unknown as ObservedFacts | undefined)?.providerRestart, undefined);
 });
