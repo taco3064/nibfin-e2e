@@ -195,3 +195,16 @@ test("readHoldJob reads the hold's first job once, with its start and end times;
   deepEqual(paths, [`/repos/${EXEC}/actions/runs/7/jobs jobs`]);
   await rejects(readHoldJob(gh, EXEC, { runId: 7, runnerName: 'x' }), /hold run 7 lists no job/);
 });
+
+test('a hold write without a main branch names the repo, the file and the add or remove', async () => {
+  const h = setup();
+  h.repo(EXEC).branches.delete('main');
+  await rejects(
+    installHold(h.kit.github, EXEC),
+    /^Error: o\/exec: branch main does not exist, so the hold workflow \.github\/workflows\/e2e-hold\.yml cannot be added$/,
+  );
+  // The fake's Contents read still lists a file kept in `mainFiles`, so the remove gets past its first read.
+  h.repo(EXEC).mainFiles.add(HOLD_PATH);
+  await rejects(removeHold(h.kit.github, EXEC), /e2e-hold\.yml cannot be removed$/);
+  deepEqual(writesOf(h.fake.writes), []);
+});
