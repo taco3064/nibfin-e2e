@@ -428,7 +428,12 @@ reused). A selected rule with no entry is a coverage gap that files a `request`
 
    `scenarios/lib/` holds the shared helpers. The management scenarios use
    `Check` (collects every mismatch by rule, hides tokens and the Dashboard
-   proof), `waitFor` (bounded polling within the run), `readWorkflow`
+   proof), `waitFor` (bounded polling within the run; with `rateLimits:
+   ctx.rateLimits` the time its own reads spent in the sandbox client's
+   rate-limit waits is added to its deadline up to `extendUntil`, and a window
+   those waits used up fails as `run state:` naming each wait's method, path,
+   seconds and resume time instead of a timeout; dashboard-resolution's
+   pending and record waits opt in), `readWorkflow`
    (line-based workflow reads), `statusValidator` (gh-nibfin's
    `schema/status.schema.json`, draft 2020-12, strict),
    `mainDigest`/`requireCurrentImage` (anonymous GHCR `:main`), the hold
