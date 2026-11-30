@@ -151,7 +151,7 @@ let skipped = '';
 
 /** Launches Chrome (or Google Chrome found on PATH) with its own short profile directory under `.e2e-work/`. */
 async function launch(): Promise<BrowserContext> {
-  const { profileDir, options } = browserLaunchOptions(join(ROOT, '.e2e-work', 'tb-failed-plan'), childEnv(process.env), {});
+  const { profileDir, options } = browserLaunchOptions(join(ROOT, '.e2e-work', 'tb-plan'), childEnv(process.env), {});
   try {
     return await chromium.launchPersistentContext(profileDir, { ...options, channel: 'chrome' });
   } catch (error) {
