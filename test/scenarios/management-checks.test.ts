@@ -3,7 +3,6 @@ import { test } from 'node:test';
 import { flagDiff, normalDefault } from '../../scenarios/management/dashboard.ts';
 import { releaseSteps } from '../../scenarios/management/image-release.ts';
 import { checkInitFiles, ownerUse, type ImageTags } from '../../scenarios/management/init-files.ts';
-import { namesRebaseOnly } from '../../scenarios/management/init-settings.ts';
 import {
   newEnabledUnits,
   onlineEvidence,
@@ -11,6 +10,19 @@ import {
   waitRegistrationsOnline,
   wslconfigChanges,
 } from '../../scenarios/management/runner-add-setup.ts';
+import {
+  CI_HISTORY_NOTE,
+  RULESET_ITEMS,
+  completionProblems,
+  namesNoCiJob,
+  namesNoRulesetsPlan,
+  namesRebaseOnly,
+  namesRulesetItems,
+  provisioningRulesetProblems,
+  rulesetGaps,
+  snapshotProblems,
+} from '../../scenarios/management/init-settings.ts';
+import type { Rule } from '../../scenarios/management/init-settings.ts';
 import {
   newCronEntries,
   newTimerUnits,
@@ -540,4 +552,234 @@ test("R5.26 online: the failure names observed-job's later restart, or that none
   none.r(2).status = 'offline';
   const [q] = (await r526(none.h)).problems;
   match(q ?? '', /^registration myhost-1a2b3c4d-claude-2 is offline after 300 s, .*; no harness provider restart was recorded before this check$/);
+});
+
+/** The ruleset gh-nibfin creates on a main with no ruleset (Proposal R5.76). */
+const initRules = (): Rule[] => [
+  {
+    type: 'pull_request',
+    parameters: {
+      required_approving_review_count: 0,
+      dismiss_stale_reviews_on_push: true,
+      require_code_owner_review: false,
+      require_last_push_approval: false,
+      required_review_thread_resolution: true,
+      allowed_merge_methods: ['merge', 'squash', 'rebase'],
+    },
+  },
+  {
+    type: 'required_status_checks',
+    parameters: { strict_required_status_checks_policy: false, required_status_checks: [{ context: 'test' }] },
+  },
+  { type: 'non_fast_forward' },
+  { type: 'deletion' },
+];
+const texts = (fs: { text: string }[]) => fs.map((f) => f.text);
+const withParams = (rules: Rule[], type: string, params: Record<string, unknown>): Rule[] =>
+  rules.map((r) => (r.type === type ? { ...r, parameters: { ...r.parameters, ...params } } : r));
+
+test('rulesetGaps: an init-like ruleset passes, also without allowed_merge_methods', () => {
+  deepEqual(rulesetGaps(initRules(), ['test'], true), []);
+  const unlisted = initRules().map((r) =>
+    r.type === 'pull_request' ? { ...r, parameters: { ...r.parameters, allowed_merge_methods: undefined } } : r,
+  );
+  deepEqual(rulesetGaps(JSON.parse(JSON.stringify(unlisted)) as Rule[], ['test'], true), []);
+});
+
+test('rulesetGaps names each missing rule or setting, a limited merge-method list, strict true and a missing test', () => {
+  for (const type of ['pull_request', 'required_status_checks', 'non_fast_forward', 'deletion']) {
+    const gaps = rulesetGaps(
+      initRules().filter((r) => r.type !== type),
+      ['test'],
+    );
+    equal(gaps.length, 1, type);
+    match(gaps[0]?.text ?? '', new RegExp(`no ${type} rule`), type);
+  }
+  const one = (rules: Rule[], created = true) => texts(rulesetGaps(rules, ['test'], created));
+  deepEqual(one(withParams(initRules(), 'pull_request', { dismiss_stale_reviews_on_push: false })), [
+    'pull_request dismiss_stale_reviews_on_push is false, expected true',
+  ]);
+  match(one(withParams(initRules(), 'pull_request', { required_review_thread_resolution: false })).join(), /required_review_thread_resolution is false/);
+  match(one(withParams(initRules(), 'pull_request', { required_approving_review_count: 1 })).join(), /required_approving_review_count is 1, expected 0/);
+  deepEqual(one(withParams(initRules(), 'pull_request', { required_approving_review_count: 1 }), false), []);
+  match(one(withParams(initRules(), 'pull_request', { allowed_merge_methods: ['rebase'] })).join(), /allowed_merge_methods is \["rebase"\], expected not limited/);
+  match(
+    one(withParams(initRules(), 'required_status_checks', { strict_required_status_checks_policy: true })).join(),
+    /strict_required_status_checks_policy is true, expected false/,
+  );
+  const noTest = rulesetGaps(withParams(initRules(), 'required_status_checks', { required_status_checks: [{ context: 'lint' }] }), ['test']);
+  equal(noTest.length, 1);
+  match(noTest[0]?.text ?? '', /requires \[lint\], missing the CI job test/);
+  equal(noTest[0]?.ci, true);
+  equal(rulesetGaps(initRules().filter((r) => r.type !== 'required_status_checks'), ['test'])[0]?.ci, true);
+  equal(rulesetGaps(initRules().filter((r) => r.type !== 'deletion'), ['test'])[0]?.ci, undefined);
+});
+
+test("rulesetGaps with 'none': no required check passes; a present one is named under R5.77", () => {
+  const without = initRules().filter((r) => r.type !== 'required_status_checks');
+  deepEqual(rulesetGaps(without, 'none', true), []);
+  deepEqual(rulesetGaps(withParams(initRules(), 'required_status_checks', { required_status_checks: [] }), 'none', true), []);
+  const present = rulesetGaps(initRules(), 'none', true);
+  deepEqual(present.map((f) => f.rule), ['R5.77']);
+  match(present[0]?.text ?? '', /requires \[test\], expected no required status check/);
+  match(texts(rulesetGaps(without.filter((r) => r.type !== 'non_fast_forward'), 'none')).join(), /no non_fast_forward rule/);
+});
+
+/** The seeded ruleset of the drift step, and gh-nibfin's completion of it. */
+const seedRules = (): Rule[] => [
+  {
+    type: 'pull_request',
+    parameters: {
+      required_approving_review_count: 0,
+      dismiss_stale_reviews_on_push: false,
+      require_code_owner_review: false,
+      require_last_push_approval: false,
+      required_review_thread_resolution: false,
+      allowed_merge_methods: ['merge', 'squash', 'rebase'],
+    },
+  },
+  {
+    type: 'required_status_checks',
+    parameters: {
+      strict_required_status_checks_policy: true,
+      do_not_enforce_on_create: false,
+      required_status_checks: [{ context: 'e2e-init-settings' }],
+    },
+  },
+  { type: 'required_linear_history' },
+];
+const completed = (): Rule[] => [
+  {
+    type: 'pull_request',
+    parameters: {
+      required_approving_review_count: 0,
+      dismiss_stale_reviews_on_push: true,
+      require_code_owner_review: false,
+      require_last_push_approval: false,
+      required_review_thread_resolution: true,
+      allowed_merge_methods: ['merge', 'squash', 'rebase'],
+    },
+  },
+  {
+    type: 'required_status_checks',
+    parameters: {
+      strict_required_status_checks_policy: false,
+      do_not_enforce_on_create: false,
+      required_status_checks: [{ context: 'test', integration_id: 15368 }, { context: 'e2e-init-settings' }],
+    },
+  },
+  { type: 'required_linear_history' },
+  { type: 'non_fast_forward' },
+  { type: 'deletion' },
+];
+
+test('completionProblems: the gh-nibfin-style completion of the seed passes, in any rule or context order', () => {
+  deepEqual(completionProblems(seedRules(), completed(), ['test']), []);
+  deepEqual(completionProblems(seedRules(), [...completed()].reverse(), ['test']), []);
+});
+
+test('completionProblems names a changed, removed or extra rule, a missing added rule and a dropped seeded context', () => {
+  const p = (after: Rule[]) => completionProblems(seedRules(), after, ['test']);
+  match(texts(p(withParams(completed(), 'pull_request', { require_code_owner_review: true }))).join(), /^pull_request was .* expected .*only stale-approval dismissal/);
+  match(texts(p(completed().filter((r) => r.type !== 'required_linear_history'))).join(), /the seeded rule required_linear_history .* was removed/);
+  match(texts(p([...completed(), { type: 'creation' }])).join(), /init added the rule \{"type":"creation"\}/);
+  match(texts(p(completed().filter((r) => r.type !== 'deletion'))).join(), /init did not add the missing rule: no deletion rule/);
+  match(
+    texts(p(withParams(completed(), 'required_status_checks', { required_status_checks: [{ context: 'test' }] }))).join(),
+    /lost the seeded \[\{"context":"e2e-init-settings"\}\]/,
+  );
+  match(texts(p([...completed(), { type: 'deletion' }])).join(), /rule deletion appears 2 times/);
+  match(
+    texts(p(withParams(completed(), 'required_status_checks', { do_not_enforce_on_create: true }))).join(),
+    /parameters other than the checks .* init must leave them unchanged/,
+  );
+  const strict = p(withParams(completed(), 'required_status_checks', { strict_required_status_checks_policy: true }));
+  deepEqual(strict.map((f) => f.rule), ['R5.68']);
+  const noTest = p(
+    withParams(completed(), 'required_status_checks', { required_status_checks: [{ context: 'e2e-init-settings' }] }),
+  );
+  equal(noTest.length, 1);
+  equal(noTest[0]?.ci, true);
+  match(noTest[0]?.text ?? '', /missing the CI job test/);
+});
+
+test('provisioningRulesetProblems adds the CI history note only when the gaps concern the CI job or init found none', () => {
+  const detail = (rules: Rule[], enforcement = 'active') => ({ id: 1, name: 'Nibfin protected default branch', enforcement, rules });
+  deepEqual(provisioningRulesetProblems([detail(initRules())], ''), []);
+  const noTest = provisioningRulesetProblems([detail(initRules().filter((r) => r.type !== 'required_status_checks'))], '');
+  equal(noTest.at(-1), CI_HISTORY_NOTE);
+  equal(noTest.length, 2);
+  const lint = provisioningRulesetProblems(
+    [detail(withParams(initRules(), 'required_status_checks', { required_status_checks: [{ context: 'lint' }] }))],
+    '',
+  );
+  equal(lint.at(-1), CI_HISTORY_NOTE);
+  const other = provisioningRulesetProblems([detail(initRules().filter((r) => r.type !== 'deletion'))], '');
+  deepEqual(other, ['no deletion rule (deletion not restricted)']);
+  const mixed = provisioningRulesetProblems(
+    [detail(initRules().filter((r) => r.type !== 'deletion' && r.type !== 'required_status_checks'))],
+    '',
+  );
+  equal(mixed.includes(CI_HISTORY_NOTE), false);
+  const said = provisioningRulesetProblems(
+    [detail(initRules().filter((r) => r.type !== 'required_status_checks' && r.type !== 'deletion'))],
+    'no required status checks: no CI job found',
+  );
+  equal(said.at(-1), CI_HISTORY_NOTE);
+  deepEqual(provisioningRulesetProblems([], ''), ['0 rulesets cover main, expected exactly one']);
+  deepEqual(provisioningRulesetProblems([detail(initRules()), { ...detail(initRules()), id: 2 }], '').length, 1);
+  deepEqual(provisioningRulesetProblems([detail(initRules(), 'evaluate')], ''), [
+    'its enforcement is "evaluate", expected active',
+  ]);
+  match(CI_HISTORY_NOTE, /deletes \.github\/workflows\/ci\.yml from main and adds it back/);
+});
+
+/** gh-nibfin's plan detail lines for the default-branch ruleset (Proposal R5.76). */
+const GH_NIBFIN_RULESET = [
+  'default branch ruleset "Nibfin protected default branch":',
+  '  require a pull request (0 approvals, dismiss stale approvals on push, require conversation resolution)',
+  '  require status checks test',
+  '  block force pushes',
+  '  restrict deletions',
+].join('\n');
+
+test("namesRulesetItems: gh-nibfin's wording and variants name every item; output without them misses each", () => {
+  deepEqual(namesRulesetItems(GH_NIBFIN_RULESET, RULESET_ITEMS), []);
+  deepEqual(
+    namesRulesetItems(
+      'Pull-request required\nStale reviews dismissed\nConversations must be resolved\nRequired status-check: test\nforce-push blocked\nbranch deletion blocked\n',
+      RULESET_ITEMS,
+    ),
+    [],
+  );
+  deepEqual(namesRulesetItems('', RULESET_ITEMS), RULESET_ITEMS);
+  deepEqual(namesRulesetItems('require status checks\nCI job: test', ['status check']), ['status check']);
+  deepEqual(namesRulesetItems('require status checks testing', ['status check']), ['status check']);
+  deepEqual(namesRulesetItems(GH_NIBFIN_RULESET.replace('  block force pushes\n', ''), RULESET_ITEMS), ['force push']);
+});
+
+test("namesNoCiJob and namesNoRulesetsPlan: gh-nibfin's wording and variants pass, other lines do not", () => {
+  equal(namesNoCiJob('  no required status checks: no CI job found'), true);
+  equal(namesNoCiJob('note: no CI job of this repository was found; set the required status checks yourself'), true);
+  equal(namesNoCiJob('Could not find a CI job'), true);
+  equal(namesNoCiJob(GH_NIBFIN_RULESET), false);
+  equal(namesNoCiJob('CI job test found'), false);
+  equal(namesNoCiJob('no CI\njob found'), false);
+  equal(
+    namesNoRulesetsPlan('the plan of this private repository has no rulesets; init creates none and no branch protection'),
+    true,
+  );
+  equal(namesNoRulesetsPlan('rulesets: GitHub answered 403 (upgrade to GitHub Pro)'), true);
+  equal(namesNoRulesetsPlan(GH_NIBFIN_RULESET), false);
+  equal(namesNoRulesetsPlan('plan:\nno rulesets'), false);
+});
+
+test('snapshotProblems compares the restored rulesets with the snapshot field by field, ignoring ids', () => {
+  const d = { id: 1, name: 'N', enforcement: 'active', target: 'branch', conditions: { a: 1 }, rules: initRules(), bypass_actors: [] };
+  deepEqual(snapshotProblems([d], [{ ...d, id: 9 }]), []);
+  deepEqual(snapshotProblems([], []), []);
+  match(snapshotProblems([d], []).join(), /read back as \[\], expected init's \[N\]/);
+  deepEqual(snapshotProblems([d], [{ ...d, id: 9, bypass_actors: [{ actor_id: 5 }] }]), [
+    'ruleset "N" (id 9) reads back bypass_actors [{"actor_id":5}], expected [] as init set it',
+  ]);
 });
