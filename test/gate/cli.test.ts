@@ -7,6 +7,8 @@ import type { Env } from '../../src/host/exec.ts';
 import { map, scenarios } from '../fixtures.ts';
 import { FakeGate } from './fake.ts';
 
+/** The time `select` reads the failure history at. */
+const NOW = Date.parse('2026-11-28T12:00:00Z');
 const base: Env = {
   NIBFIN_GITHUB_TOKEN: 'owner-secret',
   GITHUB_RUN_ID: '7',
@@ -39,6 +41,7 @@ async function gate(
     sources: () => opts.sources ?? [],
     stdout: (t) => (stdout += t),
     stderr: (t) => (stderr += t),
+    now: () => NOW,
   });
   equal(stdout.includes('owner-secret') || stderr.includes('owner-secret'), false);
   return { code, json: JSON.parse(stdout), stderr, gh, tokens };
@@ -195,6 +198,21 @@ test('a GitHub read error exits 1 and names it', async () => {
   const r = await gate(['select', '--delivered', 'taco3064/nibfin-core#3'], { gh });
   equal(r.code, 1);
   equal(r.json.error.kind, 'github');
+});
+
+test('select reads the failure history in every mode, and a failed read keeps exit 0 with registry order', async () => {
+  for (const argv of [['select', '--all'], ['select', '--rule', 'R3.1'], ['select', '--delivered-since', '2026-11-28T00:00:00Z']]) {
+    const ok = await gate(argv);
+    equal(ok.code, 0, argv.join(' '));
+    deepEqual(ok.json.history, { window: { runs: 0, since: '2026-11-21T12:00:00.000Z' }, scenarios: {} }, argv.join(' '));
+    const gh = new FakeGate();
+    gh.deny.set('GET /user', 503);
+    const r = await gate(argv, { gh });
+    equal(r.code, 0, argv.join(' '));
+    deepEqual(r.json.history, { reason: 'GitHub GET /user returned 503: Denied by the fake' });
+    match(r.json.summary, /\| scenario order \| registry order \| the failure history could not be read: GitHub GET \/user returned 503/);
+    deepEqual(r.gh.writes, []);
+  }
 });
 
 test('readResultFiles finds every json file recursively and reports an unreadable directory', () => {
