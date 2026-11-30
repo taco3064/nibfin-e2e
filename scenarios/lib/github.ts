@@ -2,6 +2,7 @@ import type { GitHub } from '../../src/host/github.ts';
 import type { HostState, TaskDetail } from '../../src/host/hoststate.ts';
 import type { RunContext } from '../../src/types.ts';
 import type { MainReading } from './image.ts';
+import type { ProviderRestart } from './runners.ts';
 
 export interface Registration {
   id: number;
@@ -56,6 +57,8 @@ export interface NibfinFacts {
   runnerCount: number;
   /** Windows only; absent on Linux, and never required. */
   startTask?: StartTaskRecord;
+  /** The settled switch of every Runner to `scripted` before init; absent in older facts, and never required. */
+  providerRestart?: ProviderRestart;
 }
 
 /**

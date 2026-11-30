@@ -299,7 +299,8 @@ function modelSim(
     {
       runners: opts.runners,
       respond: (argv) => {
-        if (argv[0] !== 'systemctl') return undefined;
+        // The unit-state reads of the settle after a restart keep the fakes' default (every unit active).
+        if (argv[0] !== 'systemctl' || argv[2] === 'show') return undefined;
         const unit = argv.at(-1) ?? '';
         if (argv[2] === 'stop' || argv[2] === 'start') {
           if (argv[2] === 'start' && opts.failStart) return { code: 1, stderr: 'Unit failed to start' };
@@ -483,7 +484,9 @@ test('model-choice: on a host with four Runners, slots 3 and 4 are stopped while
   const { sim } = modelSim({ runners: 4 });
   const out = await modelChoice(() => sim.kit).run(ctxFor());
   equal(out.status, 'passed', out.reason);
-  const systemctl = sim.calls.filter((c) => c.argv[0] === 'systemctl').map((c) => c.argv.slice(2).join(' '));
+  const systemctl = sim.calls
+    .filter((c) => c.argv[0] === 'systemctl' && c.argv[2] !== 'show')
+    .map((c) => c.argv.slice(2).join(' '));
   deepEqual(systemctl, [
     'stop nibfin-runner-claude-3.service',
     'stop nibfin-runner-claude-4.service',
@@ -514,7 +517,7 @@ test('model-choice: on a host with two Runners, no slot is stopped', async () =>
   const { sim } = modelSim();
   equal((await modelChoice(() => sim.kit).run(ctxFor())).status, 'passed');
   equal(
-    sim.calls.some((c) => c.argv[0] === 'systemctl' && c.argv[2] !== 'restart'),
+    sim.calls.some((c) => c.argv[0] === 'systemctl' && c.argv[2] !== 'restart' && c.argv[2] !== 'show'),
     false,
   );
 });

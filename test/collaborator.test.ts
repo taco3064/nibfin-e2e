@@ -1,7 +1,7 @@
 import { deepEqual, equal, match, rejects, throws } from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { afterEach, beforeEach, test } from 'node:test';
 import type { HostServices } from '../src/host/services.ts';
 import { createProvisioning } from '../src/provisioning.ts';
 import { run } from '../src/run.ts';
@@ -34,6 +34,7 @@ import {
 import type { Classified, Job } from '../scenarios/collaborator/parse.ts';
 import { RUNNER_REQUEST_TITLE } from '../src/host/config.ts';
 import { fakeHostContext, step } from './fixtures.ts';
+import { ACTIVE_UNIT, installFastClock } from './host/fakes.ts';
 import { testDataHome, writeSlotEnv } from './scenarios/kit.ts';
 
 const SHA = 'b'.repeat(40);
@@ -559,11 +560,20 @@ function retireHost(
     github,
     peer: () => peer,
     ghNibfin: ownerGhNibfin,
-    exec: async (argv: string[]) => (events.push(`exec ${argv.join(' ')}`), { code: 0, stdout: '', stderr: '' }),
+    // The unit-state reads of the settle after a restart: every unit active, not recorded.
+    exec: async (argv: string[]) =>
+      argv[2] === 'show'
+        ? { code: 0, stdout: ACTIVE_UNIT, stderr: '' }
+        : (events.push(`exec ${argv.join(' ')}`), { code: 0, stdout: '', stderr: '' }),
     browserEnv: () => ({ XDG_DATA_HOME: dataHome }),
   };
   return { host, events, runners: () => runners };
 }
+
+// The Owner's restore runs on the context's real clock; the settle after each restart polls every 10 s.
+let restoreClock: (() => void) | undefined;
+beforeEach(() => (restoreClock = installFastClock()));
+afterEach(() => restoreClock?.());
 
 /** Runs the collaborator scenarios the rules select, limited to `only` (scenario ids) when given. */
 async function runCollaborator(rules: string[], host: typeof fakeHostContext, only?: string[]) {

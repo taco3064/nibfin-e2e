@@ -4,13 +4,18 @@
 import { deepEqual, equal, match, rejects } from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { afterEach, beforeEach, test } from 'node:test';
 import { beforeRunnerCycle, runnerCycle } from '../../scenarios/dashboard/operations.ts';
 import { runnerEvents } from '../../scenarios/lib/runners.ts';
 import type { ExecResult } from '../../src/host/exec.ts';
 import type { RunContext } from '../../src/types.ts';
-import { fakeHostContext } from '../host/fakes.ts';
+import { ACTIVE_UNIT, fakeHostContext, installFastClock } from '../host/fakes.ts';
 import { testDataHome, writeSlotEnv } from './kit.ts';
+
+// The context's Runner host runs on the real clock; the settle after each restart polls every 10 s.
+let restoreClock: (() => void) | undefined;
+beforeEach(() => (restoreClock = installFastClock()));
+afterEach(() => restoreClock?.());
 
 /**
  * Runners the Dashboard's runner add created with provider claude (or `provider`; claude-1 and claude-2 unless
@@ -55,6 +60,8 @@ function cycleHost(
       },
     },
     exec: async (argv): Promise<ExecResult> => {
+      // The unit-state reads of the settle after a restart: every unit active, not recorded.
+      if (argv[2] === 'show') return { code: 0, stdout: ACTIVE_UNIT, stderr: '' };
       calls.push(argv.join(' '));
       return opts.failRestart && argv[2] === 'restart' ? { code: 1, stdout: '', stderr: 'Unit not found' } : { code: 0, stdout: '', stderr: '' };
     },

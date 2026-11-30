@@ -302,13 +302,143 @@ export async function waitForIdleRunners(
 }
 
 /**
- * Restarts the slots' user services (`nibfin-runner-<slot>.service`) and waits until each
- * registration reads online again, so a changed `.env` reaches the next Job. On Linux the
- * service runs on the host; on Windows inside the podman machine VM, where one POSIX script
- * restarts them all (Proposal R5.10). A failed restart throws naming the unit or the script.
+ * A slot's systemd user service as `systemctl --user show` reports it: the four properties the
+ * Runner checks name, each as systemd prints it (`ActiveEnterTimestamp` is empty when the unit
+ * has not been active on this boot), or the reason it could not be read.
  */
-export async function restartSlots(host: RunnerHost, slots: string[], count: number = runnerCount(host.facts)) {
-  const units = slots.map((slot) => `nibfin-runner-${slot}.service`);
+export type UnitRead =
+  | { activeState: string; subState: string; nRestarts: string; activeEnterTimestamp: string }
+  | { error: string };
+
+const UNIT_PROPS = ['ActiveState', 'SubState', 'NRestarts', 'ActiveEnterTimestamp'];
+const UNIT_MARK = 'nibfin-e2e-unit';
+const unitOf = (slot: string) => `nibfin-runner-${slot}.service`;
+const SHOW = ['systemctl', '--user', 'show', ...UNIT_PROPS.flatMap((p) => ['-p', p])];
+
+/**
+ * One unit's `show` output as a UnitRead. Only the four `KEY=value` lines are kept; any other
+ * line is dropped and never reaches a message. A non-zero exit or a missing `ActiveState` is
+ * an unknown state.
+ */
+export function parseUnitShow(slot: string, code: number, text: string): UnitRead {
+  const props = new Map<string, string>();
+  for (const line of text.replace(/\r/g, '').split('\n')) {
+    const m = /^([A-Za-z]+)=(.*)$/.exec(line);
+    if (m?.[1] !== undefined && UNIT_PROPS.includes(m[1])) props.set(m[1], (m[2] ?? '').trim());
+  }
+  const activeState = props.get('ActiveState');
+  if (code !== 0 || !activeState)
+    return { error: `systemctl --user show ${unitOf(slot)} exited ${code}${activeState ? '' : ' with no ActiveState'}` };
+  return {
+    activeState,
+    subState: props.get('SubState') ?? '',
+    nRestarts: props.get('NRestarts') ?? '',
+    activeEnterTimestamp: props.get('ActiveEnterTimestamp') ?? '',
+  };
+}
+
+/** Whether a UnitRead is a readable unit whose `ActiveState` is `active`. */
+const isActive = (u: UnitRead | undefined) => u !== undefined && 'activeState' in u && u.activeState === 'active';
+
+/**
+ * Each slot's user service state (`systemctl --user show -p ActiveState -p SubState -p
+ * NRestarts -p ActiveEnterTimestamp nibfin-runner-<slot>.service`), keyed by slot. On Linux
+ * one command per unit with the user manager's runtime directory, as `setSlotServices` passes
+ * it; on Windows one script inside the podman machine VM (Proposal R5.10), which prints a
+ * `nibfin-e2e-unit <slot> <exit>` line before each unit's output and never stops at a failed
+ * unit. A unit missing from the output reads as unreadable; a failed VM call throws.
+ */
+export async function slotUnits(
+  host: Pick<RunnerHost, 'exec' | 'env' | 'platform'>,
+  slots: string[],
+): Promise<Map<string, UnitRead>> {
+  const out = new Map<string, UnitRead>();
+  if (host.platform !== 'windows') {
+    const runtime = userRuntimeDir(host.env);
+    const options = runtime === undefined ? {} : { env: { XDG_RUNTIME_DIR: runtime } };
+    for (const slot of slots) {
+      const r = await host.exec([...SHOW, unitOf(slot)], options);
+      out.set(slot, parseUnitShow(slot, r.code, r.stdout));
+    }
+    return out;
+  }
+  const machine = await readMachine(host.exec);
+  // The script has no `set -e`, so a failed `show` only sets that unit's exit and the next unit is still read.
+  const script = [
+    `export XDG_RUNTIME_DIR="\${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"`,
+    ...slots.map(
+      (slot) =>
+        `o=$(${SHOW.join(' ')} ${shQuote(unitOf(slot))} 2>/dev/null); e=$?; printf '%s %s %s\\n' ${UNIT_MARK} ${shQuote(slot)} "$e"; printf '%s\\n' "$o"`,
+    ),
+  ].join('; ');
+  const lines = (await vmExec(host.exec, machine.name, script)).replace(/\r/g, '').split('\n');
+  const sections = new Map<string, { code: number; text: string[] }>();
+  let current: { code: number; text: string[] } | undefined;
+  for (const line of lines) {
+    // Slots are `claude-<n>`, so a marker line needs no unescaping.
+    const m = new RegExp(`^${UNIT_MARK} (claude-[0-9]+) (-?[0-9]+)$`).exec(line);
+    if (m?.[1] !== undefined) sections.set(m[1], (current = { code: Number(m[2]), text: [] }));
+    else current?.text.push(line);
+  }
+  for (const slot of slots) {
+    const section = sections.get(slot);
+    out.set(
+      slot,
+      section
+        ? parseUnitShow(slot, section.code, section.text.join('\n'))
+        : { error: `podman machine ${machine.name} printed no state for ${unitOf(slot)}` },
+    );
+  }
+  return out;
+}
+
+/** A UnitRead as text: `active/running, NRestarts=0, active since <ActiveEnterTimestamp>`, or `unreadable: <reason>`. */
+export function unitText(u: UnitRead | undefined): string {
+  if (!u) return 'unreadable: not read';
+  if ('error' in u) return `unreadable: ${u.error}`;
+  const since = u.activeEnterTimestamp ? `active since ${u.activeEnterTimestamp}` : 'not active since boot';
+  return `${u.activeState}/${u.subState || '?'}, NRestarts=${u.nRestarts || '?'}, ${since}`;
+}
+
+/** One read of a registration: when (the host clock, ms) and its status, or `missing` when it was not listed. */
+export interface StatusRead {
+  at: number;
+  status: string;
+}
+
+/** A host clock time as an ISO-8601 string. */
+export const isoOf = (at: number) => new Date(at).toISOString();
+
+/** Status reads as text: `03:00:26Z offline, 03:00:36Z online, …` (UTC time of day), or `no reads`. */
+export const historyText = (reads: StatusRead[]) =>
+  reads.map((r) => `${isoOf(r.at).slice(11, 19)}Z ${r.status}`).join(', ') || 'no reads';
+
+/** A settled restart of Runner slots onto a provider: when it was issued and when the slots settled (ISO-8601). */
+export interface ProviderRestart {
+  provider: string;
+  slots: string[];
+  restartedAt: string;
+  settledAt: string;
+}
+
+/**
+ * Restarts the slots' user services (`nibfin-runner-<slot>.service`) and waits until they are
+ * settled, so a changed `.env` reaches the next Job: two consecutive reads, one poll interval
+ * apart, in which each slot's registration is online and its unit is `active` with the same
+ * `ActiveEnterTimestamp` (so the unit did not restart between them). One online read is not
+ * enough: GitHub may still list the old session online just after the restart. On Linux the
+ * service runs on the host; on Windows inside the podman machine VM, where one POSIX script
+ * restarts them all (Proposal R5.10). A failed restart throws naming the unit or the script; a
+ * wrong set of registrations throws at once; the timeout names each slot's status history, its
+ * last unit state and the restart time. Returns when the restart was issued and when it settled.
+ */
+export async function restartSlots(
+  host: RunnerHost,
+  slots: string[],
+  count: number = runnerCount(host.facts),
+): Promise<Omit<ProviderRestart, 'provider'>> {
+  const units = slots.map(unitOf);
+  const restartedAt = host.now();
   if (host.platform === 'windows') {
     const machine = await readMachine(host.exec);
     await vmExec(
@@ -325,16 +455,85 @@ export async function restartSlots(host: RunnerHost, slots: string[], count: num
         throw new Error(`restarting ${unit} exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(-1000)}`);
     }
   }
-  let last = '';
-  await remoteWait(host, `Runners ${slots.join(', ')} to be online after their restart`, DEADLINE.runnerOnline, 10_000, async () => {
-    const rs = (await localRunners(host.github, host.sandbox.execution, count)).filter((r) => slots.includes(r.slot));
-    last = rs.filter((r) => r.status !== 'online').map((r) => `${r.slot} is ${r.status}`).join('; ');
-    return last ? undefined : true;
-  }).catch((error: unknown) => {
-    throw new Error(last ? `${error instanceof Error ? error.message : String(error)}: ${last}` : String(error), {
+  const history = new Map<string, StatusRead[]>(slots.map((slot) => [slot, []]));
+  let unitsNow = new Map<string, UnitRead>();
+  let previous: Map<string, UnitRead> | undefined;
+  let readError: unknown;
+  let settledAt: number;
+  try {
+    settledAt = await remoteWait(
+      host,
+      `Runners ${slots.join(', ')} to settle online after their restart`,
+      DEADLINE.runnerOnline,
+      10_000,
+      async () => {
+        const at = host.now();
+        let rs: LocalRunner[];
+        try {
+          rs = await localRunners(host.github, host.sandbox.execution, count);
+        } catch (error) {
+          readError = error;
+          throw error;
+        }
+        try {
+          unitsNow = await slotUnits(host, slots);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          unitsNow = new Map(slots.map((slot) => [slot, { error: reason }]));
+        }
+        for (const slot of slots)
+          history.get(slot)?.push({ at, status: rs.find((r) => r.slot === slot)?.status ?? 'missing' });
+        const now = unitsNow;
+        const good = slots.every((slot) => history.get(slot)?.at(-1)?.status === 'online' && isActive(now.get(slot)));
+        const before = previous;
+        previous = good ? now : undefined;
+        if (!good || !before) return undefined;
+        const enteredAt = (u: UnitRead | undefined) => (u && 'activeState' in u ? u.activeEnterTimestamp : undefined);
+        return slots.every((slot) => enteredAt(before.get(slot)) === enteredAt(now.get(slot))) ? at : undefined;
+      },
+    );
+  } catch (error) {
+    if (host.signal.aborted || error === readError) throw error;
+    const each = slots
+      .map((slot) => `${slot}: history ${historyText(history.get(slot) ?? [])}; unit ${unitText(unitsNow.get(slot))}`)
+      .join('; ');
+    throw new Error(`${error instanceof Error ? error.message : String(error)}: ${each}; restarted at ${isoOf(restartedAt)}`, {
       cause: error,
     });
-  });
+  }
+  return { slots: [...slots], restartedAt: isoOf(restartedAt), settledAt: isoOf(settledAt) };
+}
+
+/** The ProviderRestart a step's facts carry, read only when every field has its type. */
+function restartOf(facts: Record<string, unknown> | undefined): ProviderRestart | undefined {
+  const r = facts?.providerRestart as Partial<ProviderRestart> | undefined;
+  if (
+    !r ||
+    typeof r.provider !== 'string' ||
+    !Array.isArray(r.slots) ||
+    typeof r.restartedAt !== 'string' ||
+    typeof r.settledAt !== 'string'
+  )
+    return undefined;
+  return r as ProviderRestart;
+}
+
+/**
+ * The harness's latest recorded restart of the execution sandbox's Runners before the
+ * scenarios: the `nibfin` step's switch to `scripted` or, in a run with real AI, the
+ * `observed-job` step's switch back to `scripted` when it was restarted later. Undefined when
+ * neither step recorded one.
+ */
+export function latestProviderRestart(
+  facts: (stepId: string) => Record<string, unknown> | undefined,
+): { step: string; restart: ProviderRestart } | undefined {
+  let latest: { step: string; restart: ProviderRestart } | undefined;
+  for (const step of ['nibfin', 'observed-job']) {
+    const restart = restartOf(facts(step));
+    if (restart && (!latest || Date.parse(restart.restartedAt) > Date.parse(latest.restart.restartedAt)))
+      latest = { step, restart };
+  }
+  return latest;
 }
 
 /**

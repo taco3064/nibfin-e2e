@@ -34,6 +34,7 @@ import { runnerCount } from './github.ts';
 import { setRunnerProvider } from './runner-env.ts';
 import type { SandboxProvider } from './runner-env.ts';
 import { slotsOf } from './runners.ts';
+import type { ProviderRestart } from './runners.ts';
 
 /** What the observed-job step saw; scenarios read it through `facts('observed-job')`. */
 export interface ObservedFacts {
@@ -60,6 +61,11 @@ export interface ObservedFacts {
     afterShape?: VolumeFile[] | ReadError;
     afterJobs?: VolumeFile[] | ReadError;
   };
+  /**
+   * In a run with real AI, the settled switch of every Runner back to `scripted` after the
+   * fixture: the harness's last Runner restart before the scenarios. Absent otherwise.
+   */
+  providerRestart?: ProviderRestart;
   /** The login settings after the Review Job. */
   loginAfterJobs?: LoginFacts | ReadError;
   /** Every Job container of the fixture in start order (Shape, Deliver, Review, then extra-<k>), with its projection. */
@@ -176,8 +182,9 @@ export async function runObservedJob(kit: Kit, opts: { realAi?: boolean } = {}):
   });
   if (!switched) return out;
   try {
-    await setRunnerProvider(kit, 'scripted', slots);
-    return out;
+    // Holds only slot names, a provider and times, so it is merged after the facts were redacted.
+    const providerRestart: ProviderRestart = await setRunnerProvider(kit, 'scripted', slots);
+    return { ...out, facts: { ...out.facts, providerRestart } };
   } catch (error) {
     const restore = redact(`putting the Runners back on scripted failed: ${message(error)}`, kit.secrets());
     return { ...out, status: 'failed', reason: out.status === 'failed' ? `${restore}; the step had also failed: ${out.reason}` : restore };

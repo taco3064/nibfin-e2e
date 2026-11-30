@@ -524,14 +524,68 @@ export interface Call {
   options: ExecOptions;
 }
 
-/** Records every call; `respond` answers by the joined argv (first match by prefix). */
+/**
+ * Puts the process on a fast clock until the returned function is called: a poll-sized timer
+ * (1 s to 60 s) fires at once and moves `Date.now` on by its length, so code on the real clock (a
+ * scenario context's or a provisioning step's kit) passes its bounded remote waits, such as
+ * the 10 s polls of the Runners settling after a restart, in no real time while their
+ * deadlines still pass in clock time. Longer timers, such as a scenario's time limit, keep real time.
+ */
+export function installFastClock(): () => void {
+  const realSetTimeout = globalThis.setTimeout;
+  const realNow = Date.now;
+  let offset = 0;
+  globalThis.setTimeout = ((cb: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    if (typeof ms === 'number' && ms >= 1000 && ms <= 60_000) {
+      offset += ms;
+      ms = 0;
+    }
+    return realSetTimeout(cb, ms, ...args);
+  }) as typeof setTimeout;
+  Date.now = () => realNow() + offset;
+  return () => {
+    globalThis.setTimeout = realSetTimeout;
+    Date.now = realNow;
+  };
+}
+
+/** Runs `fn` on the fast clock of `installFastClock`, restoring the real one afterwards. */
+export async function withFastClock<T>(fn: () => Promise<T>): Promise<T> {
+  const restore = installFastClock();
+  try {
+    return await fn();
+  } finally {
+    restore();
+  }
+}
+
+/** What a running Runner unit's `systemctl --user show` prints in the fakes unless a test answers otherwise. */
+export const ACTIVE_UNIT =
+  'ActiveState=active\nSubState=running\nNRestarts=0\nActiveEnterTimestamp=Mon 2026-11-30 03:00:20 UTC\n';
+
+/**
+ * The fakes' default answer to the Runner unit-state reads (`slotUnits`): every unit active
+ * and running, on the host or, for the VM script that marks each unit, inside the podman machine.
+ */
+function unitDefault(argv: string[]): Partial<ExecResult> | undefined {
+  if (argv[0] === 'systemctl' && argv[2] === 'show') return { stdout: ACTIVE_UNIT };
+  const script = argv[0] === 'podman' && argv[2] === 'ssh' ? (argv[4] ?? '') : '';
+  const slots = [...script.matchAll(/nibfin-e2e-unit '(claude-[0-9]+)'/g)].map((m) => m[1]);
+  if (!slots.length) return undefined;
+  return { stdout: slots.map((slot) => `nibfin-e2e-unit ${slot} 0\n${ACTIVE_UNIT}`).join('') };
+}
+
+/**
+ * Records every call; `respond` answers by the joined argv (first match by prefix). A call it
+ * does not answer exits 0 with no output, except the Runner unit-state reads (`unitDefault`).
+ */
 export function fakeExec(
   respond: (argv: string[], options: ExecOptions) => Partial<ExecResult> | undefined = () => undefined,
 ) {
   const calls: Call[] = [];
   const exec: Exec = async (argv, options = {}) => {
     calls.push({ argv, options });
-    return { code: 0, stdout: '', stderr: '', ...respond(argv, options) };
+    return { code: 0, stdout: '', stderr: '', ...(respond(argv, options) ?? unitDefault(argv)) };
   };
   return { exec, calls };
 }

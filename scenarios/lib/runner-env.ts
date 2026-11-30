@@ -5,7 +5,7 @@ import type { Env, ExecResult } from '../../src/host/exec.ts';
 import type { RunContext } from '../../src/types.ts';
 import { runnerCount, whoami } from './github.ts';
 import { gapText, listed, localRunners, restartSlots, slotGaps, slotsOf, waitForIdleRunners } from './runners.ts';
-import type { RunnerHost, SlotGaps, SlotRegistration } from './runners.ts';
+import type { ProviderRestart, RunnerHost, SlotGaps, SlotRegistration } from './runners.ts';
 import { readMachine, shQuote, vmExec } from './vm.ts';
 
 /** A Runner slot's directory (gh-nibfin docs: `${XDG_DATA_HOME:-~/.local/share}/nibfin/runners/<provider>-<n>`). */
@@ -96,13 +96,14 @@ export async function readProviders(host: RunnerHost, slots: string[]): Promise<
  * so their next Job uses it. It first waits until those Runners are online and idle, so no
  * running Job is cut off, and reads each `.env` back before the restart; a wrong value throws
  * as run state. `count` is how many Runners the host has (by default what the `nibfin` step added).
+ * Returns when the restart was issued and when the slots settled (see `restartSlots`).
  */
 export async function setRunnerProvider(
   host: RunnerHost,
   provider: SandboxProvider,
   slots: string[],
   count: number = runnerCount(host.facts),
-): Promise<void> {
+): Promise<ProviderRestart> {
   await waitForIdleRunners(host, count, slots);
   if (host.platform === 'windows') {
     const machine = await readMachine(host.exec);
@@ -124,8 +125,9 @@ export async function setRunnerProvider(
     throw new Error(
       `run state: after setting ${PROVIDER_KEY}=${provider}, ${wrong.map((slot) => `Runner ${slot}'s .env has ${PROVIDER_KEY}=${read.get(slot) ?? 'none'}`).join('; ')} (Proposal R8.27)`,
     );
-  await restartSlots(host, slots, count);
-  host.log(`Runners ${slots.join(', ')} run with ${PROVIDER_KEY}=${provider}`);
+  const restart = await restartSlots(host, slots, count);
+  host.log(`Runners ${slots.join(', ')} run with ${PROVIDER_KEY}=${provider} (restarted at ${restart.restartedAt}, settled at ${restart.settledAt})`);
+  return { provider, ...restart };
 }
 
 /**
