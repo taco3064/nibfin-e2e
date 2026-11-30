@@ -12,6 +12,7 @@ import {
   unfinishedRuns,
 } from '../../src/host/sandbox.ts';
 import type { BranchRule, TreeDeletion, TreeEntry } from '../../src/host/sandbox.ts';
+import type { GitHub } from '../../src/host/github.ts';
 import { excerpt, redact } from './checks.ts';
 import { inspect, runningJobContainers, watchJobContainers } from './containers.ts';
 import type { Projection } from './containers.ts';
@@ -280,13 +281,13 @@ const label = (d: { id: number; name?: string }) => `ruleset "${d.name ?? 'name 
  * Puts each disabled ruleset back as it was read and reads it back. Returns one problem per
  * ruleset whose restore failed or that reads back different from the original.
  */
-async function restoreRulesets(kit: Kit, repo: string, originals: RulesetDetail[]): Promise<string[]> {
+async function restoreRulesets(gh: GitHub, repo: string, originals: RulesetDetail[]): Promise<string[]> {
   const problems: string[] = [];
   for (const o of originals) {
     const path = `/repos/${repo}/rulesets/${o.id}`;
     try {
-      await kit.github.rest('PUT', path, rulesetBody(o, o.enforcement));
-      const { data: got } = await kit.github.rest<RulesetDetail>('GET', path);
+      await gh.rest('PUT', path, rulesetBody(o, o.enforcement));
+      const { data: got } = await gh.rest<RulesetDetail>('GET', path);
       for (const k of RULESET_FIELDS) {
         if (!isDeepStrictEqual(got?.[k], o[k]))
           problems.push(
@@ -303,16 +304,16 @@ async function restoreRulesets(kit: Kit, repo: string, originals: RulesetDetail[
 }
 
 /**
- * Fast-forwards main to the fixture commit. With no rule covering main (no ruleset, or the
+ * Fast-forwards main to `sha`, a fixture commit already created on main's current head (the
+ * fixture content, or the hold workflow's add or remove). With no rule covering main (no ruleset, or the
  * private peer whose plan has none, Proposal R3.55) the ref update is sent directly. Otherwise
  * every repository ruleset covering main, init's default-branch ruleset (R5.76) among them, is
  * set to `disabled` only for the one ref update, then put back as read and read back, whatever
  * the update did. Nothing else waits inside that window, and no bypass actor is added, so
  * Core's own merges stay held to the ruleset. The caller must hold no Nibfin stage that can
- * merge while it runs.
+ * merge while it runs. Rules from a source other than the repository are refused before any write.
  */
-async function moveMain(kit: Kit, repo: string, sha: string): Promise<void> {
-  const gh = kit.github;
+export async function moveMainPastRulesets(gh: GitHub, repo: string, sha: string): Promise<void> {
   const what = `fast-forwarding main to the fixture commit ${sha}`;
   const rules: BranchRule[] = await branchRules(gh, repo);
   if (!rules.length) {
@@ -352,7 +353,7 @@ async function moveMain(kit: Kit, repo: string, sha: string): Promise<void> {
       { cause: error },
     );
   }
-  const problems = await restoreRulesets(kit, repo, disabled);
+  const problems = await restoreRulesets(gh, repo, disabled);
   if (problems.length)
     throw new Error(
       `${repo}: after ${what}, ${problems.join('; ')}${failure ? `; the write itself also failed: ${failure.message}` : ''}`,
@@ -376,7 +377,7 @@ async function writeContent(kit: Kit, repo: string, files: FixtureFile[]): Promi
       head.commit,
       `nibfin-e2e fixture: ${files.map((f) => f.path).join(', ') || 'baseline'}`,
     );
-    await moveMain(kit, repo, commit);
+    await moveMainPastRulesets(kit.github, repo, commit);
   }
   const after = await mainHead(kit.github, repo);
   if (after?.tree !== tree)
@@ -390,7 +391,7 @@ async function writeContent(kit: Kit, repo: string, files: FixtureFile[]): Promi
  * prepareFixture in the same run and keeps that state (closed Issues, idle Runners, cleared
  * settings), and only changes the content between its own cases. While it writes, the caller
  * must hold no Nibfin stage that can merge: a ruleset covering main is disabled for the one
- * ref update (see `moveMain`), and its Jobs still in flight must open no pull request.
+ * ref update (see `moveMainPastRulesets`), and its Jobs still in flight must open no pull request.
  */
 export async function writeFixtureContent(
   kit: Kit,
@@ -407,7 +408,7 @@ export async function writeFixtureContent(
  * then a wait of up to DEADLINE.quiesce for every Runner the `nibfin` step added to be online and idle,
  * and every Runner's `.env` on the expected provider), clear settings (library variables and `e2e-` rulesets),
  * content (main = baseline + `files`, written past any ruleset covering main, such as init's,
- * which stays as init configured it; see `moveMain`), then the fixture ruleset. Every fixture runs it first.
+ * which stays as init configured it; see `moveMainPastRulesets`), then the fixture ruleset. Every fixture runs it first.
  * It returns main's tree and commit as read back after the content write.
  */
 export async function prepareFixture(kit: Kit, repo: string, state: FixtureState): Promise<{ tree: string; commit: string }> {
