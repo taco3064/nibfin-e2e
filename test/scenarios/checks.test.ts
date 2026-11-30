@@ -330,6 +330,53 @@ test('host-prefixed repository ids are read as repository names and agree with t
   deepEqual(snapshotRepos({ result: { repos: { '': {}, 'a b': {}, 'github.com/': {} } } }), []);
 });
 
+test('cross-repository blockedBy, runs and runners objects never bind a repository or add open Issue numbers', () => {
+  const names = ['nibfin-core', 'gh-nibfin', 'nibfin-e2e'];
+  const core = {
+    number: 851,
+    title: 'core work',
+    blockedBy: [
+      { repo: 'taco3064/nibfin-e2e', number: 1110, title: 'e2e', state: 'OPEN', url: 'u' },
+      { repo: 'taco3064/gh-nibfin', number: 558, title: 'cli', state: 'OPEN', url: 'u' },
+    ],
+    runs: [{ repo: 'taco3064/nibfin-core', id: 1, issues: [{ number: 999 }] }],
+  };
+  const snap = {
+    event: 'snapshot',
+    result: {
+      repos: [
+        { repo: 'github.com/taco3064/nibfin-core', issues: [core, { number: 852, state: 'closed' }] },
+        { repo: 'github.com/taco3064/gh-nibfin', issues: [{ number: 557 }, { number: 558 }] },
+        { repo: 'github.com/taco3064/nibfin-e2e', issues: [{ number: 1108 }, { number: 1110 }] },
+      ],
+      runners: [{ job: { repo: 'taco3064/nibfin-e2e', issues: [{ number: 7 }] } }],
+    },
+  };
+  deepEqual(Object.fromEntries(snapshotOpenIssues(snap, names)), {
+    'nibfin-core': [851],
+    'gh-nibfin': [557, 558],
+    'nibfin-e2e': [1108, 1110],
+  });
+  deepEqual(snapshotRepos(snap), [...names].sort());
+  const keyed = {
+    result: {
+      repos: {
+        'nibfin-core': { issues: [core] },
+        'taco3064/gh-nibfin': { issues: [{ number: 560 }] },
+        'github.com/taco3064/nibfin-e2e': { issues: [] },
+      },
+    },
+  };
+  deepEqual(Object.fromEntries(snapshotOpenIssues(keyed, names)), {
+    'nibfin-core': [851],
+    'gh-nibfin': [560],
+    'nibfin-e2e': [],
+  });
+  const runnersOnly = { result: { runners: [{ repo: 'taco3064/gh-nibfin', issues: [{ number: 1 }] }] } };
+  deepEqual(Object.fromEntries(snapshotOpenIssues(runnersOnly, names)), {});
+  deepEqual(snapshotRepos(runnersOnly), []);
+});
+
 test('deploy triggers: push among several passes; manual runs beside a push run pass; a sha with only manual runs fails', () => {
   const yaml =
     'name: Website\non:\n  push:\n    branches: [main]\n    paths:\n      - dashboard/**\n  workflow_dispatch:\njobs:\n  x: {}\n';

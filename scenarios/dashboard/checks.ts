@@ -1468,51 +1468,46 @@ export function messageKind(m: unknown): string | undefined {
   return typeof k === 'string' ? k : undefined;
 }
 
-/** Open Issue numbers per repository name in a snapshot: numbers of open entries in arrays under an `issues` key. */
+/**
+ * Open Issue numbers per repository name in a snapshot. Repositories come only from the snapshot's `repos`
+ * entries (the same source as `snapshotRepos`), and each repository's numbers come only from its entry's own
+ * `issues` array: entries with no `state` or state `open` count. Objects nested in an Issue, such as
+ * cross-repository `blockedBy` entries or `runs`, never bind a repository and never add numbers. When several
+ * entries name the same repository, the first one wins; repositories with no entry are absent from the map.
+ */
 export function snapshotOpenIssues(snapshot: unknown, repos: string[]): Map<string, number[]> {
   const out = new Map<string, number[]>();
-  const visitRepo = (repo: string, node: unknown) => {
+  for (const { id, entry } of snapshotRepoEntries(snapshot)) {
+    const repo = REPO_ID.exec(id)?.[1];
+    if (!repo || !repos.includes(repo) || out.has(repo)) continue;
     const nums = new Set<number>();
-    walk(node, (key, value) => {
-      if (!/^issues$/i.test(key) || !Array.isArray(value)) return;
-      for (const i of value) {
-        const o = i as Record<string, unknown>;
-        if (typeof o?.number !== 'number') continue;
-        const state = String(o.state ?? 'open').toLowerCase();
-        if (state === 'open') nums.add(o.number);
+    if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+      for (const [key, list] of Object.entries(entry)) {
+        if (!/^issues$/i.test(key) || !Array.isArray(list)) continue;
+        for (const i of list) {
+          const o = i as Record<string, unknown>;
+          if (typeof o?.number !== 'number') continue;
+          if (String(o.state ?? 'open').toLowerCase() === 'open') nums.add(o.number);
+        }
       }
-    });
+    }
     out.set(
       repo,
       [...nums].sort((a, b) => a - b),
     );
-  };
-  walk(snapshot, (_key, value) => {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return;
-    const o = value as Record<string, unknown>;
-    const id = [o.repo, o.repository, o.name, o.full_name, o.nameWithOwner].find((x) => typeof x === 'string') as
-      string | undefined;
-    if (!id) return;
-    const repo = repos.find((r) => id === r || id.endsWith(`/${r}`));
-    if (repo && !out.has(repo)) visitRepo(repo, o);
-  });
-  if (out.size < repos.length && snapshot && typeof snapshot === 'object') {
-    // Repositories keyed by name: { repos: { "nibfin-core": {…} } }
-    walk(snapshot, (key, value) => {
-      const repo = repos.find((r) => key === r || key.endsWith(`/${r}`));
-      if (repo && !out.has(repo) && value && typeof value === 'object') visitRepo(repo, value);
-    });
   }
   return out;
 }
 
+/** A repository id of the form `REPO`, `OWNER/REPO` or `HOST/OWNER/REPO`; group 1 is the repository name. */
+const REPO_ID = /^(?:[\w.-]+\/)*([\w.-]+)$/;
+
 /**
- * Repository names a snapshot covers: the last path segment of each `repos` entry id or `repos` object key,
- * for ids of the form `REPO`, `OWNER/REPO` or `HOST/OWNER/REPO`. Empty ids, ids with whitespace and ids
- * ending in `/` are ignored.
+ * Each entry under a `repos` key in a snapshot, with its id: for an array, the entry's first string among
+ * `repo`, `repository`, `full_name`, `nameWithOwner` and `name`; for an object keyed by repository id, the key.
  */
-export function snapshotRepos(snapshot: unknown, candidates: RegExp = /^(?:[\w.-]+\/)*([\w.-]+)$/): string[] {
-  const names = new Set<string>();
+function snapshotRepoEntries(snapshot: unknown): { id: string; entry: unknown }[] {
+  const entries: { id: string; entry: unknown }[] = [];
   walk(snapshot, (key, value) => {
     if (!/^repos$/i.test(key)) return;
     if (Array.isArray(value)) {
@@ -1521,16 +1516,26 @@ export function snapshotRepos(snapshot: unknown, candidates: RegExp = /^(?:[\w.-
         const id = [o?.repo, o?.repository, o?.full_name, o?.nameWithOwner, o?.name].find(
           (x) => typeof x === 'string',
         ) as string | undefined;
-        const m = id ? candidates.exec(id) : null;
-        if (m?.[1]) names.add(m[1]);
+        if (id !== undefined) entries.push({ id, entry: r });
       }
     } else if (value && typeof value === 'object') {
-      for (const k of Object.keys(value)) {
-        const m = candidates.exec(k);
-        if (m?.[1]) names.add(m[1]);
-      }
+      for (const [k, v] of Object.entries(value)) entries.push({ id: k, entry: v });
     }
   });
+  return entries;
+}
+
+/**
+ * Repository names a snapshot covers: the last path segment of each `repos` entry id or `repos` object key,
+ * for ids of the form `REPO`, `OWNER/REPO` or `HOST/OWNER/REPO`. Empty ids, ids with whitespace and ids
+ * ending in `/` are ignored.
+ */
+export function snapshotRepos(snapshot: unknown, candidates: RegExp = REPO_ID): string[] {
+  const names = new Set<string>();
+  for (const { id } of snapshotRepoEntries(snapshot)) {
+    const m = candidates.exec(id);
+    if (m?.[1]) names.add(m[1]);
+  }
   return [...names].sort();
 }
 
