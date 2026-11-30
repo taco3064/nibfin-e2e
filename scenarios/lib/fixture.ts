@@ -402,36 +402,65 @@ export async function writeFixtureContent(
   return writeContent(kit, repo, files);
 }
 
-/** A file to change or add on main by `writeMainFiles`. */
 export interface MainFile {
   path: string;
   content: string;
 }
 
+/** A file to remove from main by `writeMainFiles`; removing a file main does not have is no change. */
+export interface MainDeletion {
+  path: string;
+  delete: true;
+}
+
+const isDeletion = (f: MainFile | MainDeletion): f is MainDeletion => 'delete' in f && f.delete === true;
+
 /**
- * Changes or adds `files` on main by one commit on main's current head, leaving every other
- * path as it is. It reads main first and writes nothing when every file already has the wanted
- * content, so a repeat after a lost response writes at most once. The tree and commit objects are
- * created before main is moved; main is then fast-forwarded through `moveMainPastRulesets`, so a
- * ruleset covering main (init's, Proposal R5.76) is disabled only for that one ref update and is
- * restored and read back. The Contents API is not used because such a ruleset refuses it. When
- * the move fails, the error says whether main was written. The caller must hold no Nibfin stage
- * that can merge while it runs.
+ * Changes, adds or removes `files` on main by one commit on main's current head, leaving every
+ * other path as it is. It reads main first and writes nothing when main already has the wanted
+ * state (each file present with the wanted content, each deletion absent), so a repeat after a
+ * lost response writes at most once. The tree and commit objects are created before main is
+ * moved; main is then fast-forwarded through `moveMainPastRulesets`, so a ruleset covering main
+ * (init's, Proposal R5.76) is disabled only for that one ref update and is restored and read
+ * back. The Contents API is not used because such a ruleset refuses it. Every failure says
+ * whether main was written, and the wanted state is read back after the write. The caller must
+ * hold no Nibfin stage that can merge while it runs.
  */
-export async function writeMainFiles(gh: GitHub, repo: string, files: MainFile[], message: string): Promise<void> {
-  const changed: MainFile[] = [];
-  for (const f of files) if ((await readFile(gh, repo, f.path))?.text !== f.content) changed.push(f);
+export async function writeMainFiles(
+  gh: GitHub,
+  repo: string,
+  files: (MainFile | MainDeletion)[],
+  message: string,
+): Promise<void> {
+  const notWritten = (paths: string, error: unknown) =>
+    new Error(`${repo}: ${paths} could not be written to main; main was not written: ${errorText(error)}`, {
+      cause: error,
+    });
+  const changed: (MainFile | MainDeletion)[] = [];
+  try {
+    for (const f of files) {
+      const now = await readFile(gh, repo, f.path);
+      if (isDeletion(f) ? now !== undefined : now?.text !== f.content) changed.push(f);
+    }
+  } catch (error) {
+    throw notWritten(files.map((f) => f.path).join(', '), error);
+  }
   if (!changed.length) return;
   const paths = changed.map((f) => f.path).join(', ');
-  const head = await mainHead(gh, repo);
-  if (!head) throw new Error(`${repo}: branch main does not exist, so ${paths} cannot be written to it`);
-  const tree = await createTree(
-    gh,
-    repo,
-    changed.map((f) => ({ path: f.path, mode: '100644' as const, content: f.content })),
-    head.tree,
-  );
-  const commit = await createCommit(gh, repo, tree, head.commit, message);
+  let head: { tree: string; commit: string };
+  let commit: string;
+  try {
+    const read = await mainHead(gh, repo);
+    if (!read) throw new Error('branch main does not exist');
+    head = read;
+    const entries: (TreeEntry | TreeDeletion)[] = changed.map((f) =>
+      isDeletion(f) ? { path: f.path, delete: true } : { path: f.path, mode: '100644', content: f.content },
+    );
+    const tree = await createTree(gh, repo, entries, head.tree);
+    commit = await createCommit(gh, repo, tree, head.commit, message);
+  } catch (error) {
+    throw notWritten(paths, error);
+  }
   try {
     await moveMainPastRulesets(gh, repo, commit);
   } catch (error) {
@@ -451,11 +480,21 @@ export async function writeMainFiles(gh: GitHub, repo: string, files: MainFile[]
       cause: error,
     });
   }
+  const wasWritten = `main was written: it is at the commit ${commit}`;
   for (const f of changed) {
-    const after = await readFile(gh, repo, f.path);
-    if (after?.text !== f.content)
+    let after: Awaited<ReturnType<typeof readFile>>;
+    try {
+      after = await readFile(gh, repo, f.path);
+    } catch (error) {
+      throw new Error(`${repo}: ${wasWritten}, but reading ${f.path} back failed: ${errorText(error)}`, {
+        cause: error,
+      });
+    }
+    if (isDeletion(f) ? after !== undefined : after?.text !== f.content)
       throw new Error(
-        `${repo}: after writing ${f.path} to main, it reads back ${after ? 'with other content' : 'absent'}`,
+        isDeletion(f)
+          ? `${repo}: after removing ${f.path} from main, it reads back present; ${wasWritten}`
+          : `${repo}: after writing ${f.path} to main, it reads back ${after ? 'with other content' : 'absent'}; ${wasWritten}`,
       );
   }
 }

@@ -972,3 +972,89 @@ test('a refused ref update in writeMainFiles names the paths and that main was n
   deepEqual(h.repo(EXEC).rulesets, [original]);
   equal(h.repo(EXEC).branches.get('main'), start);
 });
+
+test('writeMainFiles removes a file by one commit past a covering ruleset, which reads back unchanged', async () => {
+  const h = setup();
+  const original = initRuleset();
+  h.repo(EXEC).rulesets = [structuredClone(original)];
+  // Seeded through a tree write: the fake answers a Contents GET on main from mainFiles first.
+  await writeMainFiles(h.kit.github, EXEC, [{ path: ADDED, content: 'added\n' }], 'seed');
+  const before = h.fake.writes.length;
+  const start = h.repo(EXEC).branches.get('main') as string;
+  await writeMainFiles(h.kit.github, EXEC, [{ path: ADDED, delete: true }], 'remove');
+  deepEqual(gitOrRulesetWrites(h, before), [
+    `POST /repos/${EXEC}/git/trees`,
+    `POST /repos/${EXEC}/git/commits`,
+    `PUT /repos/${EXEC}/rulesets/40`,
+    `PATCH /repos/${EXEC}/git/refs/heads/main`,
+    `PUT /repos/${EXEC}/rulesets/40`,
+  ]);
+  deepEqual(h.repo(EXEC).rulesets, [original]);
+  const head = h.repo(EXEC).branches.get('main') as string;
+  deepEqual(h.repo(EXEC).commits.get(head)?.parents, [start]);
+  const files = mainFiles(h, EXEC);
+  equal(files?.has(ADDED), false);
+  ok(files?.has('README.md'));
+});
+
+test('writeMainFiles writes nothing to remove a file main does not have, with and without a covering ruleset', async () => {
+  for (const covered of [false, true]) {
+    const h = setup();
+    if (covered) h.repo(EXEC).rulesets = [initRuleset()];
+    const head = h.repo(EXEC).branches.get('main');
+    await writeMainFiles(h.kit.github, EXEC, [{ path: ADDED, delete: true }], 'remove');
+    deepEqual(gitOrRulesetWrites(h), [], String(covered));
+    equal(h.repo(EXEC).branches.get('main'), head, String(covered));
+  }
+});
+
+test('writeMainFiles removes a file by a direct fast-forward when no rule covers main', async () => {
+  const h = setup();
+  await writeMainFiles(h.kit.github, EXEC, [{ path: ADDED, content: 'added\n' }], 'seed');
+  const before = h.fake.writes.length;
+  const readsBefore = h.fake.reads.length;
+  await writeMainFiles(h.kit.github, EXEC, [{ path: ADDED, delete: true }], 'remove');
+  deepEqual(gitOrRulesetWrites(h, before), [
+    `POST /repos/${EXEC}/git/trees`,
+    `POST /repos/${EXEC}/git/commits`,
+    `PATCH /repos/${EXEC}/git/refs/heads/main`,
+  ]);
+  equal(h.fake.reads.slice(readsBefore).some((x) => /\/rulesets\//.test(x)), false);
+  equal(mainFiles(h, EXEC)?.has(ADDED), false);
+});
+
+test('a failure in writeMainFiles before main is moved names the path and that main was not written, and writes no ruleset', async () => {
+  const h = setup();
+  h.repo(EXEC).rulesets = [initRuleset()];
+  const start = h.repo(EXEC).branches.get('main');
+  h.fake.failures.set(`POST /repos/${EXEC}/git/trees`, 422);
+  const err = await writeMainFiles(h.kit.github, EXEC, [{ path: PIN, content: 'pinned\n' }], 'pin').catch(
+    (e: Error) => e.message,
+  );
+  match(String(err), new RegExp(`^o/exec: ${PIN} could not be written to main; main was not written: `));
+  equal(h.fake.writes.some((x) => x.includes('/rulesets')), false);
+  equal(h.repo(EXEC).branches.get('main'), start);
+});
+
+test('writeMainFiles changes one file and removes another in one commit', async () => {
+  const h = setup();
+  h.repo(EXEC).rulesets = [initRuleset()];
+  await writeMainFiles(h.kit.github, EXEC, [{ path: ADDED, content: 'added\n' }], 'seed');
+  const start = h.repo(EXEC).branches.get('main') as string;
+  const before = h.fake.writes.length;
+  await writeMainFiles(
+    h.kit.github,
+    EXEC,
+    [
+      { path: PIN, content: 'pinned\n' },
+      { path: ADDED, delete: true },
+    ],
+    'mixed',
+  );
+  equal(gitOrRulesetWrites(h, before).filter((x) => x.endsWith('/git/commits')).length, 1);
+  const head = h.repo(EXEC).branches.get('main') as string;
+  deepEqual(h.repo(EXEC).commits.get(head)?.parents, [start]);
+  const files = mainFiles(h, EXEC);
+  equal(files?.get(PIN)?.content, 'pinned\n');
+  equal(files?.has(ADDED), false);
+});
