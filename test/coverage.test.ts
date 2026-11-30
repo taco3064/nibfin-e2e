@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { computeCoverage, crossCheck, loadMap, parseRuleId, validateMap, validateRegistry } from '../src/coverage.ts';
 import { provisioning, scenarios as registered } from '../src/registry.ts';
 import { isExcluded } from '../src/types.ts';
+import type { Scenario } from '../src/types.ts';
 import { map, passed, scenario, scenarioA, scenarios, step } from './fixtures.ts';
 
 test('parseRuleId accepts R<section>.<n> only', () => {
@@ -58,6 +59,31 @@ test('validateRegistry reports duplicates, bad rule ids and unknown steps', () =
     /at least one platform/,
     /unknown provisioning step missing/,
   ]) {
+    ok(
+      errors.some((e) => expected.test(e)),
+      `${expected} in ${errors.join('; ')}`,
+    );
+  }
+});
+
+test('validateRegistry reports order declarations naming unknown scenarios, cycles and a list order that breaks them', () => {
+  const s = (id: string, order: Scenario['order']) => ({ ...scenario(id, ['R3.1'], ['linux'], passed), order });
+  deepEqual(
+    validateRegistry([s('a', { first: true }), s('b', { after: ['a'] }), s('c', { rightAfter: 'b' }), s('z', { last: true })], []),
+    [],
+  );
+  const cases: [Scenario[], RegExp][] = [
+    [[s('a', { after: ['gone'] })], /scenario a: order names unknown scenario gone/],
+    [[s('a', { rightAfter: 'gone' })], /scenario a: order names unknown scenario gone/],
+    [[s('a', { after: ['b'] }), s('b', { after: ['a'] })], /form a cycle among a, b/],
+    [[s('a', { after: ['b'] }), s('b', undefined)], /scenario a: must run after b, but the registry lists it before/],
+    [[s('a', undefined), s('x', undefined), s('b', { rightAfter: 'a' })], /scenario b: must run right after a, but the registry does not list it directly after/],
+    [[s('a', undefined), s('f', { first: true })], /scenario f: runs first, but the registry lists a before it/],
+    [[s('z', { last: true }), s('a', undefined)], /scenario z: runs last, but the registry lists a after it/],
+    [[s('a', { first: true, last: true }), s('b', undefined)], /form a cycle among a, b/],
+  ];
+  for (const [list, expected] of cases) {
+    const errors = validateRegistry(list, []);
     ok(
       errors.some((e) => expected.test(e)),
       `${expected} in ${errors.join('; ')}`,

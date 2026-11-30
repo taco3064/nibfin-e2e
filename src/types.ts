@@ -156,7 +156,26 @@ export interface Scenario {
    * limit has no effect, because the work limit comes first.
    */
   limitMs?: number;
+  /**
+   * Where this scenario must run relative to others, because the two sandboxes and the host
+   * are shared (Proposal R8.19). A reordered leg (see `orderScenarios` in `order.ts`) never
+   * breaks it, and the registry's own list order must satisfy it. A name that is not among
+   * the scenarios a leg runs (not selected, waiting, or on another platform) imposes nothing.
+   */
+  order?: ScenarioOrder;
   run(ctx: RunContext): Promise<ScenarioOutcome>;
+}
+
+/** The kinds of order a scenario can declare; see `Scenario.order`. */
+export interface ScenarioOrder {
+  /** This scenario starts only after every named scenario has ended. */
+  after?: string[];
+  /** This scenario runs immediately after the named one, and the two move as one unit. */
+  rightAfter?: string;
+  /** Runs before every scenario that does not declare `first`. */
+  first?: true;
+  /** Runs after every scenario that does not declare `last`. */
+  last?: true;
 }
 
 /** One coverage map entry: a covered rule, or a rule the coverage map does not test, with its reason. */

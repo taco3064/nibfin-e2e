@@ -218,12 +218,40 @@ test('--plan is exclusive with other selections and is validated', async () => {
       { selection: { all: false, rules: ['R9.9'] }, waiting: [] },
       /not in the coverage map/,
     ],
+    [
+      ['--plan', 'plan.json', ...commit],
+      { selection: { all: true }, waiting: [], history: { window: { runs: 1, since: 'x' } } },
+      /history must be/,
+    ],
   ];
   for (const [argv, plan, expected] of cases) {
     const r = await planCli(argv, plan);
     equal(r.code, 2, JSON.stringify(plan));
     match(r.json.error.messages.join('\n'), expected);
   }
+});
+
+test("a --plan failure history reaches the run, which orders the leg's scenarios by it", async () => {
+  const entries: MapEntry[] = [{ id: 'R3.1', platforms: ['linux'], scenarios: ['a', 'c'] }];
+  const two = [scenario('a', ['R3.1'], ['linux'], passed), scenario('c', ['R3.1'], ['linux'], passed)];
+  const r = await planCli(
+    ['--plan', 'plan.json', ...commit],
+    {
+      selection: { all: false, rules: ['R3.1'] },
+      waiting: [],
+      history: { window: { runs: 5, since: '2026-11-25' }, scenarios: { c: { failures: 2, score: 3 } } },
+    },
+    undefined,
+    { entries, scenarios: two },
+  );
+  equal(r.code, 0);
+  match(r.stderr, /^scenario order: by failure history \(5 runs since 2026-11-25\): c a; moved: c 1 earlier/m);
+  match(r.stderr, /scenario c\n(.|\n)*scenario a\n/);
+  // Results keep registry order.
+  deepEqual(
+    r.json.scenarios.map((s: { id: string }) => s.id),
+    ['a', 'c'],
+  );
 });
 
 test('a --plan scenario restriction runs only the listed scenarios on this platform, with coverage from the whole selection', async () => {
@@ -434,8 +462,8 @@ test('--result writes each checkpoint and the final result by a rename onto the 
   const r = await signalCli(['--rule', 'R3.1', ...commit, '--result', 'out/result.json']);
   equal(r.code, 0);
   equal(r.stdout, '');
-  // The start line, then the verdict line scenario a logs when it ends.
-  match(r.stderr, /^writing the result to out\/result\.json\nscenario a\nscenario a: passed \(\d+s\)\n$/);
+  // The start line, the order line, then the verdict line scenario a logs when it ends.
+  match(r.stderr, /^writing the result to out\/result\.json\nscenario order: registry order \(no failure history in the plan\): a\nscenario a\nscenario a: passed \(\d+s\)\n$/);
   // A checkpoint before the first step and one after scenario a, then the final result; each a write, then a rename.
   equal(r.ops.length, 6);
   for (let i = 0; i < r.ops.length; i += 2) {
