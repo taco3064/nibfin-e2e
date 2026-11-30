@@ -1,3 +1,4 @@
+import { redact } from '../scenarios/lib/check.ts';
 import { computeCoverage } from './coverage.ts';
 import type { Coverage } from './coverage.ts';
 import type { Selected, Selection } from './select.ts';
@@ -234,6 +235,39 @@ function lastLineRecorder(log: (m: string) => void, startedAt: number) {
       return `its last log line, at ${new Date(last.at).toISOString()}, was: ${JSON.stringify(line)}`;
     },
   };
+}
+
+/** How much of the first line of a reason a verdict line quotes. */
+const REASON_MAX = 200;
+
+/** A duration in whole seconds, short: `12s`, `4m12s` or `1h02m03s`. */
+export function short(ms: number): string {
+  const total = Math.max(0, Math.round(ms / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const sec = total % 60;
+  const two = (n: number) => String(n).padStart(2, '0');
+  if (h > 0) return `${h}h${two(m)}m${two(sec)}s`;
+  if (m > 0) return `${m}m${two(sec)}s`;
+  return `${sec}s`;
+}
+
+/**
+ * The log line that says how a provisioning step, scenario or teardown ended: its status, how long it took since its
+ * start line, and for anything not passed the first line of its reason, capped. Work that never started (`startedMs`
+ * undefined) is `not reached` and has no duration. Credentials are masked before the cut, so a cut never leaves part
+ * of a token that the mask no longer recognises.
+ */
+export function verdictLine(kind: string, id: string, outcome: Outcome, startedMs?: number): string {
+  const status = startedMs === undefined ? 'not reached' : outcome.status;
+  const took = startedMs === undefined ? '' : ` (${short(Date.now() - startedMs)})`;
+  let why = '';
+  if (outcome.status !== 'passed') {
+    const first = redact(String(outcome.reason ?? '').split(/\r?\n/)[0] ?? '');
+    const capped = first.length > REASON_MAX ? `${first.slice(0, REASON_MAX)}…` : first;
+    if (capped) why = `: ${capped}`;
+  }
+  return redact(`${kind} ${id}: ${status}${took}${why}`);
 }
 
 const plain = ({ status, reason }: Outcome): Outcome => ({ status, reason });
@@ -494,6 +528,10 @@ export async function run(input: RunInput): Promise<RunResult> {
   const progress = () => {
     if (stopped === undefined) input.onProgress?.(build(CHECKPOINT_REASON));
   };
+  /** Logs how a recorded item ended; like a checkpoint, nothing recorded after an interruption is logged. */
+  const verdict = (kind: string, id: string, outcome: Outcome, startedMs?: number) => {
+    if (stopped === undefined) input.log(verdictLine(kind, id, outcome, startedMs));
+  };
 
   // An interruption settles the run at once with what finished; the work it cut off unwinds through the run-wide signal.
   let settle: (r: RunResult) => void = () => {};
@@ -513,10 +551,12 @@ export async function run(input: RunInput): Promise<RunResult> {
       if (!needed.has(step.id)) continue;
       const blocked = blocker(step.requires ?? [], results);
       let outcome: StepOutcome;
+      let began: number | undefined;
       if (blocked) outcome = blocked;
       else if (pastWork()) outcome = notRun();
       else {
         input.log(`provisioning ${step.id}`);
+        began = Date.now();
         ran.push(step);
         outcome = stepPlain(
           await bounded(
@@ -530,18 +570,21 @@ export async function run(input: RunInput): Promise<RunResult> {
       const r = { id: step.id, ...outcome };
       provisioning.push(r);
       results.set(step.id, r);
+      verdict('provisioning', step.id, r, began);
       progress();
     }
 
     const runScenario = async (s: Scenario, next: number): Promise<ScenarioResult> => {
       let outcome: (ScenarioOutcome & { blockedBy?: string }) | undefined = blocker(s.requires ?? [], results);
       if (!outcome && pastWork()) outcome = notRun();
+      let began: number | undefined;
       if (!outcome) {
         input.log(`scenario ${s.id}`);
         const own: (() => Promise<unknown>)[] = [];
         // The scenario's own signal follows the run-wide one and also aborts at its own time limit, which leaves the run-wide signal alone.
         const ownAbort = new AbortController();
         const startedAt = Date.now();
+        began = startedAt;
         const limitMs = s.limitMs ?? DEFAULT_SCENARIO_LIMIT_MS;
         // Each scenario records its own last line, so concurrent neighbours never see each other's.
         const recorder = lastLineRecorder(input.log, startedAt);
@@ -568,6 +611,7 @@ export async function run(input: RunInput): Promise<RunResult> {
       const r: ScenarioResult = { id: s.id, rules: s.rules, ...outcome };
       // Recorded as it finishes, also inside a concurrent group, so a checkpoint keeps it.
       ranResults.set(r.id, r);
+      verdict('scenario', s.id, r, began);
       progress();
       return r;
     };
@@ -588,32 +632,38 @@ export async function run(input: RunInput): Promise<RunResult> {
       const fn = step.teardown;
       if (!fn) continue;
       if (finalAt !== undefined && (cut || Date.now() >= finalAt)) {
-        teardown.push({
+        const skipped: TeardownResult = {
           id: step.id,
           status: 'failed',
           reason: `not run: the harness's final limit of ${finalBudget} ran out`,
-        });
+        };
+        teardown.push(skipped);
+        verdict('teardown', step.id, skipped);
         progress();
         continue;
       }
       input.log(`teardown ${step.id}`);
+      const began = Date.now();
       const work = (async () => {
         const out = plain(await attempt(() => fn.call(step, tearCtx)));
         await runCleanups(tearCleanups, `teardown ${step.id}`, cleanupTimeoutMs, input.log);
         return out;
       })();
       const got = finalAt === undefined ? { value: await work } : await before(work, finalAt);
-      if (got) teardown.push({ id: step.id, ...got.value });
+      let done: TeardownResult;
+      if (got) done = { id: step.id, ...got.value };
       else {
         cut = true;
         input.log(`teardown ${step.id} did not finish before the harness's final limit of ${finalBudget}`);
         input.onLimit?.();
-        teardown.push({
+        done = {
           id: step.id,
           status: 'failed',
           reason: `did not finish before the harness's final limit of ${finalBudget}`,
-        });
+        };
       }
+      teardown.push(done);
+      verdict('teardown', step.id, done, began);
       progress();
     }
     return build();
