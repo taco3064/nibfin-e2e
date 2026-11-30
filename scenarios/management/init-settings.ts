@@ -1,10 +1,13 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { GitHub } from '../../src/host/github.ts';
-import { branchProtection, rulesets } from '../../src/host/sandbox.ts';
+import { branchProtection, branchRules, describeRulesets, rulesets } from '../../src/host/sandbox.ts';
+import type { BranchRule } from '../../src/host/sandbox.ts';
 import type { RunContext, Scenario } from '../../src/types.ts';
 import { Check, message, tail } from '../lib/check.ts';
-import { approvalRuleset } from '../lib/fixture.ts';
+import { RULESET_FIELDS, rulesetBody, writeFixtureContent } from '../lib/fixture.ts';
+import type { RulesetDetail } from '../lib/fixture.ts';
 import { nibfinFacts, openPulls, registrations, whoami } from '../lib/github.ts';
+import type { Kit, KitFor } from '../lib/kit.ts';
 
 export const FLOW_LABELS = ['request', 'scope', 'shaped', 'delivered', 'pause', 'pending'];
 
@@ -21,7 +24,11 @@ async function volumes(ctx: RunContext): Promise<string[]> {
     .sort();
 }
 
-/** Secret, variables and fork PR approval init sets on one repository (Proposal R5.35). */
+/**
+ * Secret, variables, fork PR approval and the default-branch ruleset init sets on one repository
+ * (Proposal R5.35). The public repository gets a ruleset covering main (R5.76); the private one,
+ * whose plan has no rulesets, gets neither a ruleset nor classic protection (R5.78).
+ */
 async function prerequisites(c: Check, gh: GitHub, repo: string, visibility: 'public' | 'private'): Promise<void> {
   const r = `/repos/${repo}`;
   await c.part('R5.35', async () => {
@@ -51,10 +58,41 @@ async function prerequisites(c: Check, gh: GitHub, repo: string, visibility: 'pu
       c.that(ok, 'R5.35', `${repo} runs fork PR workflows without approval (${JSON.stringify(data)})`);
     }
   });
+  await c.part('R5.35', async () => {
+    const rules = await branchRules(gh, repo);
+    if (visibility === 'public') {
+      // Coverage alone: what the ruleset holds is judged under R5.76.
+      c.that(
+        rules.length > 0,
+        'R5.35',
+        `${repo}: no ruleset covers main after the provisioning init; init's prerequisites include the default-branch ruleset (R5.76)`,
+      );
+    } else {
+      const listed = await rulesets(gh, repo);
+      const protection = await branchProtection(gh, repo);
+      c.that(
+        !rules.length && !listed.length && protection === undefined,
+        'R5.35',
+        `${repo}, whose plan has no rulesets, has ${describeRulesets(rules, listed)}, rulesets listed [${listed.map((x) => x.name).join(', ')}] and branch protection ${protection === undefined ? 'none' : show(protection)} on main after the provisioning init; init adds neither there (R5.78)`,
+      );
+    }
+  });
 }
 
 /** The policy the drift step seeds on the execution sandbox; the `e2e-` prefix lets the fixture cleanup clear it too. */
 const SEED = 'e2e-init-settings';
+
+/** The job of the sandbox CI workflow (`sandbox-template/.github/workflows/ci.yml`), the CI job init should require (Proposal R5.76). */
+export const CI_JOB = 'test';
+/** The sandbox CI workflow the no-CI-job step removes from main and the restore puts back. */
+const CI_WORKFLOW = '.github/workflows/ci.yml';
+
+/**
+ * Added to a failure that only concerns the CI job: init may legitimately have found none
+ * (Proposal R5.77), and the reason can be this scenario's own step rather than the product.
+ */
+export const CI_HISTORY_NOTE =
+  'note: init finds the CI jobs from the CI workflow\'s pull-request runs, and init-settings\' no-CI-job step deletes .github/workflows/ci.yml from main and adds it back in every run; if GitHub does not keep that workflow\'s pull-request runs across the delete and re-add, init legitimately finds no CI job on the next run (Proposal R5.77), so this failure comes from the harness and not from a product defect';
 
 const MERGE_KEYS = ['allow_rebase_merge', 'allow_squash_merge', 'allow_merge_commit'] as const;
 type MergeSettings = Partial<Record<(typeof MERGE_KEYS)[number], boolean>>;
@@ -75,22 +113,224 @@ async function rebaseOnly(c: Check, gh: GitHub, repo: string, when: string): Pro
   });
 }
 
-interface Rule {
+/** One rule of a repository ruleset, as "Get a repository ruleset" returns it. */
+export interface Rule {
   type: string;
   parameters?: Record<string, unknown>;
 }
-interface RulesetDetail {
-  id: number;
-  name: string;
-  target?: unknown;
-  enforcement?: unknown;
-  conditions?: unknown;
-  rules?: Rule[];
+
+const rulesOf = (d: RulesetDetail): Rule[] => (d.rules ?? []) as Rule[];
+
+/** One mismatch with the rule it breaks; `ci` marks one that only concerns the CI job's required check. */
+export interface Finding {
+  rule: 'R5.68' | 'R5.76' | 'R5.77';
+  text: string;
+  ci?: true;
 }
+
+/** The rule types R5.76 asks for on the default branch. */
+const R576_TYPES = ['pull_request', 'required_status_checks', 'non_fast_forward', 'deletion'] as const;
+type R576Type = (typeof R576_TYPES)[number];
+const MERGE_METHODS = ['merge', 'squash', 'rebase'];
 
 const show = (v: unknown) => JSON.stringify(v) ?? 'undefined';
 const without = (o: Record<string, unknown> | undefined, ...keys: string[]) =>
   Object.fromEntries(Object.entries(o ?? {}).filter(([k]) => !keys.includes(k)));
+
+/** The entries of a `required_status_checks` rule, in the order GitHub returns them. */
+function checkEntries(r: Rule | undefined): Record<string, unknown>[] {
+  const list = r?.parameters?.required_status_checks;
+  return Array.isArray(list) ? (list as Record<string, unknown>[]) : [];
+}
+const contextsOf = (r: Rule | undefined) =>
+  checkEntries(r)
+    .map((e) => e.context)
+    .filter((x): x is string => typeof x === 'string');
+
+/**
+ * What one R5.76 rule type lacks: `rule` is the ruleset's rule of that type, if any. `ci` is the
+ * CI job names init should require, or `'none'` when main has no CI job (Proposal R5.77).
+ * `created` asks for 0 approvals, which only a ruleset init created itself must have.
+ */
+function ruleGaps(type: R576Type, rule: Rule | undefined, ci: string[] | 'none', created: boolean): Finding[] {
+  const out: Finding[] = [];
+  const p = rule?.parameters ?? {};
+  if (type === 'pull_request') {
+    if (!rule) return [{ rule: 'R5.76', text: 'no pull_request rule (a pull request required before merging)' }];
+    if (p.dismiss_stale_reviews_on_push !== true)
+      out.push({ rule: 'R5.76', text: `pull_request dismiss_stale_reviews_on_push is ${show(p.dismiss_stale_reviews_on_push)}, expected true` });
+    if (p.required_review_thread_resolution !== true)
+      out.push({
+        rule: 'R5.76',
+        text: `pull_request required_review_thread_resolution is ${show(p.required_review_thread_resolution)}, expected true (all conversations resolved)`,
+      });
+    if (created && p.required_approving_review_count !== 0)
+      out.push({
+        rule: 'R5.76',
+        text: `pull_request required_approving_review_count is ${show(p.required_approving_review_count)}, expected 0`,
+      });
+    const m = p.allowed_merge_methods;
+    if (m !== undefined && !(Array.isArray(m) && MERGE_METHODS.every((x) => (m as unknown[]).includes(x))))
+      out.push({
+        rule: 'R5.76',
+        text: `pull_request allowed_merge_methods is ${show(m)}, expected not limited (merge, squash and rebase)`,
+      });
+    return out;
+  }
+  if (type === 'required_status_checks') {
+    if (ci === 'none') {
+      const named = contextsOf(rule);
+      if (named.length)
+        out.push({
+          rule: 'R5.77',
+          text: `required_status_checks requires [${named.join(', ')}], expected no required status check when init finds no CI job`,
+        });
+      return out;
+    }
+    if (!rule)
+      return [
+        { rule: 'R5.76', text: `no required_status_checks rule, expected one requiring the CI job ${ci.join(', ')}`, ci: true },
+      ];
+    const named = contextsOf(rule);
+    const missing = ci.filter((n) => !named.includes(n));
+    if (missing.length)
+      out.push({
+        rule: 'R5.76',
+        text: `required_status_checks requires [${named.join(', ')}], missing the CI job ${missing.join(', ')}`,
+        ci: true,
+      });
+    if (p.strict_required_status_checks_policy !== false)
+      out.push({
+        rule: 'R5.76',
+        text: `required_status_checks strict_required_status_checks_policy is ${show(p.strict_required_status_checks_policy)}, expected false (branches need not be up to date)`,
+      });
+    return out;
+  }
+  if (!rule)
+    return [
+      {
+        rule: 'R5.76',
+        text: type === 'non_fast_forward' ? 'no non_fast_forward rule (force pushes not blocked)' : 'no deletion rule (deletion not restricted)',
+      },
+    ];
+  return out;
+}
+
+/**
+ * What the rules of one ruleset lack against Proposal R5.76: a pull request before merging with
+ * stale approvals dismissed on push and all conversations resolved, merge methods not limited,
+ * the CI job as required status check without the up-to-date requirement (with `ci` `'none'`: no
+ * required status check, R5.77), and the force-push and deletion rules. `created` also asks for
+ * 0 approvals. Several rules of one type count as one: the first is judged.
+ */
+export function rulesetGaps(rules: Rule[], ci: string[] | 'none', created = false): Finding[] {
+  return R576_TYPES.flatMap((t) => ruleGaps(t, rules.find((r) => r.type === t), ci, created));
+}
+
+/**
+ * The problems of the execution sandbox's default-branch ruleset after the provisioning init:
+ * `covering` is the detail of every ruleset covering main, `out` init's output. Exactly one
+ * active ruleset must cover main and have every R5.76 rule with 0 approvals. When the only gaps
+ * concern the CI job, or init said it found none, CI_HISTORY_NOTE is added last.
+ */
+export function provisioningRulesetProblems(covering: RulesetDetail[], out: string): string[] {
+  if (covering.length !== 1) {
+    const problems = [`${covering.length} rulesets cover main, expected exactly one`];
+    return namesNoCiJob(out) ? [...problems, CI_HISTORY_NOTE] : problems;
+  }
+  const d = covering[0] as RulesetDetail;
+  const problems: string[] = [];
+  if (d.enforcement !== 'active') problems.push(`its enforcement is ${show(d.enforcement)}, expected active`);
+  const gaps = rulesetGaps(rulesOf(d), [CI_JOB], true);
+  problems.push(...gaps.map((g) => g.text));
+  if (!problems.length) return [];
+  const ciOnly = !!gaps.length && gaps.length === problems.length && gaps.every((g) => g.ci);
+  return ciOnly || namesNoCiJob(out) ? [...problems, CI_HISTORY_NOTE] : problems;
+}
+
+const entryKey = (e: Record<string, unknown>) => show(e);
+
+/**
+ * How `after` differs from what init must make of the seeded ruleset `before` (Proposal R5.76,
+ * R5.68): every seeded rule is kept with its parameters, except that a pull_request rule gets
+ * stale-approval dismissal and conversation resolution and a required_status_checks rule loses
+ * the up-to-date requirement (tagged R5.68) and gains the missing `ci` contexts while keeping
+ * its own; each R5.76 rule type the seed lacked is added; nothing else is.
+ */
+export function completionProblems(before: Rule[], after: Rule[], ci: string[]): Finding[] {
+  const out: Finding[] = [];
+  const counts = new Map<string, number>();
+  for (const a of after) counts.set(a.type, (counts.get(a.type) ?? 0) + 1);
+  for (const [t, n] of counts)
+    if (n > 1) out.push({ rule: 'R5.76', text: `rule ${t} appears ${n} times after init, expected once` });
+  for (const b of before) {
+    const a = after.find((r) => r.type === b.type);
+    if (!a) {
+      out.push({ rule: 'R5.76', text: `the seeded rule ${b.type} ${show(b)} was removed by init; it must stay` });
+      continue;
+    }
+    if (b.type === 'pull_request') {
+      const want = { ...b.parameters, dismiss_stale_reviews_on_push: true, required_review_thread_resolution: true };
+      if (!isDeepStrictEqual(a.parameters, want))
+        out.push({
+          rule: 'R5.76',
+          text: `pull_request was ${show(b.parameters)} before init and is ${show(a.parameters)} after, expected ${show(want)} (only stale-approval dismissal and conversation resolution turned on)`,
+        });
+      continue;
+    }
+    if (b.type === 'required_status_checks') {
+      const strict = a.parameters?.strict_required_status_checks_policy;
+      if (strict !== false)
+        out.push({
+          rule: 'R5.68',
+          text: `required_status_checks strict_required_status_checks_policy was ${show(b.parameters?.strict_required_status_checks_policy)} before init and is ${show(strict)} after, expected false (up-to-date requirement off)`,
+        });
+      const seeded = checkEntries(b);
+      const got = checkEntries(a);
+      const gotKeys = new Set(got.map(entryKey));
+      const dropped = seeded.filter((e) => !gotKeys.has(entryKey(e)));
+      if (dropped.length)
+        out.push({
+          rule: 'R5.76',
+          text: `required_status_checks lost the seeded ${show(dropped)}; it now requires ${show(got)}`,
+        });
+      const named = contextsOf(a);
+      const missing = ci.filter((n) => !named.includes(n));
+      if (missing.length)
+        out.push({
+          rule: 'R5.76',
+          text: `required_status_checks requires ${show(got)} after init, missing the CI job ${missing.join(', ')}`,
+          ci: true,
+        });
+      const seededKeys = new Set(seeded.map(entryKey));
+      const extra = got.filter(
+        (e) => !seededKeys.has(entryKey(e)) && !(typeof e.context === 'string' && ci.includes(e.context)),
+      );
+      if (extra.length)
+        out.push({ rule: 'R5.76', text: `required_status_checks gained ${show(extra)}, which is neither seeded nor the CI job` });
+      const rest = (r: Rule) => without(r.parameters, 'strict_required_status_checks_policy', 'required_status_checks');
+      if (!isDeepStrictEqual(rest(a), rest(b)))
+        out.push({
+          rule: 'R5.76',
+          text: `required_status_checks parameters other than the checks and the up-to-date requirement were ${show(rest(b))} before init and are ${show(rest(a))} after; init must leave them unchanged`,
+        });
+      continue;
+    }
+    if (!isDeepStrictEqual(a, b))
+      out.push({ rule: 'R5.76', text: `rule ${b.type} was ${show(b)} before init and is ${show(a)} after; init must leave it unchanged` });
+  }
+  const seededTypes = new Set(before.map((b) => b.type));
+  for (const t of R576_TYPES) {
+    if (seededTypes.has(t)) continue;
+    const a = after.find((r) => r.type === t);
+    const gaps = ruleGaps(t, a, ci, true);
+    out.push(...gaps.map((g) => (a ? g : { ...g, text: `init did not add the missing rule: ${g.text}` })));
+  }
+  for (const a of after)
+    if (!seededTypes.has(a.type) && !(R576_TYPES as readonly string[]).includes(a.type))
+      out.push({ rule: 'R5.76', text: `init added the rule ${show(a)}, which R5.76 does not ask for` });
+  return out;
+}
 
 /** A copy without GitHub's `url` and `*_url` fields, which say nothing about the policy. */
 function noUrls(v: unknown): unknown {
@@ -101,48 +341,6 @@ function noUrls(v: unknown): unknown {
       .filter(([k]) => k !== 'url' && !k.endsWith('_url'))
       .map(([k, x]) => [k, noUrls(x)]),
   );
-}
-
-/** The seeded ruleset after `init`, compared with its own read-back just before `init` (Proposal R5.68). */
-function compareRuleset(c: Check, repo: string, before: RulesetDetail, after: RulesetDetail): void {
-  const where = `${repo} ruleset ${SEED}`;
-  for (const k of ['enforcement', 'target', 'conditions'] as const) {
-    c.that(
-      isDeepStrictEqual(after[k], before[k]),
-      'R5.68',
-      `${where}: ${k} was ${show(before[k])} before init and is ${show(after[k])} after; init must leave it unchanged`,
-    );
-  }
-  const types = (rs: RulesetDetail) => (rs.rules ?? []).map((r) => r.type).sort();
-  c.that(
-    isDeepStrictEqual(types(after), types(before)),
-    'R5.68',
-    `${where}: rules were [${types(before).join(', ')}] before init and are [${types(after).join(', ')}] after; init must add or remove none`,
-  );
-  for (const b of before.rules ?? []) {
-    const a = (after.rules ?? []).find((r) => r.type === b.type);
-    if (!a) continue;
-    if (b.type !== 'required_status_checks') {
-      c.that(
-        isDeepStrictEqual(a, b),
-        'R5.68',
-        `${where}: rule ${b.type} was ${show(b)} before init and is ${show(a)} after; init must leave it unchanged`,
-      );
-      continue;
-    }
-    const strict = a.parameters?.strict_required_status_checks_policy;
-    c.that(
-      strict === false,
-      'R5.68',
-      `${where}: strict_required_status_checks_policy was ${show(b.parameters?.strict_required_status_checks_policy)} before init and is ${show(strict)} after, expected false (up-to-date requirement off)`,
-    );
-    const rest = (r: Rule) => without(r.parameters, 'strict_required_status_checks_policy');
-    c.that(
-      isDeepStrictEqual(rest(a), rest(b)),
-      'R5.68',
-      `${where}: required_status_checks parameters other than the up-to-date requirement were ${show(rest(b))} before init and are ${show(rest(a))} after; init must leave them unchanged`,
-    );
-  }
 }
 
 /** Classic protection on main after `init`, compared with its own read-back just before `init` (Proposal R5.68). */
@@ -202,275 +400,496 @@ export function namesRebaseOnly(out: string): boolean {
   return out.split(/\r?\n/).some((line) => /\brebase\b/i.test(line) && /\b(?:merge|only)\b/i.test(line));
 }
 
-export const initSettings: Scenario = {
-  id: 'init-settings',
-  rules: [
-    'R3.25',
-    'R4.1',
-    'R4.2',
-    'R4.3',
-    'R4.14',
-    'R4.15',
-    'R5.22',
-    'R5.35',
-    'R5.36',
-    'R5.37',
-    'R5.56',
-    'R5.67',
-    'R5.68',
-  ],
-  platforms: ['linux'],
-  requires: ['nibfin'],
-  async run(ctx) {
-    const c = new Check();
-    const gh = ctx.github;
-    const facts = nibfinFacts(ctx);
-    const { execution, peer } = ctx.sandbox;
-    const rule = (l: string) =>
-      l === 'request' || l === 'scope' || l === 'shaped' || l === 'delivered'
-        ? 'R4.1'
-        : l === 'pause'
-          ? 'R4.2'
-          : 'R4.3';
+/** The items of the default-branch ruleset init's preview and read-back list (Proposal R5.76). */
+export type RulesetItem = 'pull request' | 'stale approvals' | 'conversations' | 'status check' | 'force push' | 'deletion';
+export const RULESET_ITEMS: RulesetItem[] = [
+  'pull request',
+  'stale approvals',
+  'conversations',
+  'status check',
+  'force push',
+  'deletion',
+];
+/** Loose terms per item, matched on one line; the status check line must also name the CI job. */
+const ITEM_TERMS: Record<RulesetItem, (line: string) => boolean> = {
+  'pull request': (l) => /pull[ -]?request/i.test(l),
+  'stale approvals': (l) => /stale/i.test(l),
+  conversations: (l) => /conversation/i.test(l),
+  'status check': (l) => /status[ -]check/i.test(l) && new RegExp(`\\b${CI_JOB}\\b`).test(l),
+  'force push': (l) => /force[ -]?push/i.test(l),
+  deletion: (l) => /delet/i.test(l),
+};
 
-    for (const repo of [execution, peer]) {
-      const have = await labels(gh, repo);
-      for (const l of FLOW_LABELS) c.that(have.includes(l), rule(l), `${repo} has no label ${l} after init`);
-    }
+/** The items init's output does not name, in whatever words init uses: each item's terms on some line. */
+export function namesRulesetItems(out: string, items: RulesetItem[]): RulesetItem[] {
+  const lines = out.split(/\r?\n/);
+  return items.filter((i) => !lines.some(ITEM_TERMS[i]));
+}
 
-    const inits = facts.commands.filter((x) => x.args[0] === 'init');
-    for (const [repo, cmd] of [
-      [execution, inits[0]],
-      [peer, inits[1]],
-    ] as const) {
-      const link = `https://github.com/${repo}/settings`;
-      c.that(
-        !!cmd && (cmd.stdout + cmd.stderr).includes(link),
-        'R4.15',
-        `init for ${repo} does not print the settings link ${link}`,
-      );
-    }
+/** Whether init's output says it found no CI job (Proposal R5.77): a line naming CI with a negation and find/found. */
+export function namesNoCiJob(out: string): boolean {
+  return out
+    .split(/\r?\n/)
+    .some((l) => /\bCI\b/.test(l) && /\b(?:no|not|none)\b/i.test(l) && /found|find/i.test(l));
+}
 
-    const me = await whoami(gh);
-    for (const [repo, n] of [
-      [execution, facts.executionPr],
-      [peer, facts.peerPr],
-    ] as const) {
-      const { data } = await gh.rest<{ user: { login: string } }>('GET', `/repos/${repo}/pulls/${n}`);
-      c.that(
-        data.user.login === me.login,
-        'R5.22',
-        `${repo} init PR #${n} was opened by ${data.user.login}, expected the gh login ${me.login}`,
-      );
-    }
+/** Whether init's output says the plan has no rulesets (Proposal R5.78): a line naming rulesets with the plan, 403 or the upgrade. */
+export function namesNoRulesetsPlan(out: string): boolean {
+  return out.split(/\r?\n/).some((l) => /ruleset/i.test(l) && /\bplan\b|403|upgrade/i.test(l));
+}
 
-    const execRegs = await registrations(gh, execution);
-    const peerRegs = await registrations(gh, peer);
-    c.that(
-      execRegs.length === facts.runnerCount && peerRegs.length === 0,
-      'R5.56',
-      `after init on both, ${execution} has ${execRegs.length} registrations (expected ${facts.runnerCount}) and ${peer} ${peerRegs.length} (expected 0)`,
+/** The rules covering main and the detail of each ruleset they come from. */
+async function covering(gh: GitHub, repo: string): Promise<{ rules: BranchRule[]; details: RulesetDetail[] }> {
+  const rules = await branchRules(gh, repo);
+  const details: RulesetDetail[] = [];
+  for (const id of [...new Set(rules.map((r) => r.ruleset_id))])
+    details.push((await gh.rest<RulesetDetail>('GET', `/repos/${repo}/rulesets/${id}`)).data);
+  return { rules, details };
+}
+
+/** The rulesets and rules read, for a failure message (Proposal R1.14). */
+const describeRead = (read: { rules: BranchRule[]; details: RulesetDetail[] }) =>
+  `read: ${describeRulesets(read.rules, read.details)}; rules ${show(read.details.map((d) => ({ name: d.name, rules: d.rules })))}`;
+
+/**
+ * The covering rulesets after a restore, compared field by field with the snapshot (ids
+ * ignored): one problem per missing, extra or different ruleset.
+ */
+export function snapshotProblems(snapshot: RulesetDetail[], now: RulesetDetail[]): string[] {
+  const byName = (l: RulesetDetail[]) => [...l].sort((a, b) => a.name.localeCompare(b.name));
+  const want = byName(snapshot);
+  const got = byName(now);
+  const problems: string[] = [];
+  if (want.length !== got.length)
+    problems.push(
+      `rulesets covering main read back as [${got.map((d) => d.name).join(', ')}], expected init's [${want.map((d) => d.name).join(', ')}]`,
     );
-    c.that(
-      execRegs.length > 0 && peerRegs.length === 0,
+  for (const w of want) {
+    const g = got.find((x) => x.name === w.name);
+    if (!g) continue;
+    for (const k of RULESET_FIELDS)
+      if (!isDeepStrictEqual(g[k], w[k]))
+        problems.push(`ruleset "${w.name}" (id ${g.id}) reads back ${k} ${show(g[k])}, expected ${show(w[k])} as init set it`);
+  }
+  return problems;
+}
+
+/** Deletes every ruleset covering main and fails when one still covers it. */
+async function deleteCovering(gh: GitHub, repo: string, why: string): Promise<void> {
+  const r = `/repos/${repo}`;
+  for (const id of new Set((await branchRules(gh, repo)).map((x) => x.ruleset_id)))
+    await gh.rest('DELETE', `${r}/rulesets/${id}`, undefined, [404]);
+  const left = await covering(gh, repo);
+  if (left.rules.length)
+    throw new Error(`${repo}: deleting the rulesets covering main ${why} did not stick; ${describeRead(left)}`);
+}
+
+export function initSettings(kitFor: KitFor): Scenario {
+  return {
+    id: 'init-settings',
+    rules: [
+      'R3.25',
+      'R4.1',
+      'R4.2',
+      'R4.3',
+      'R4.14',
+      'R4.15',
+      'R5.22',
+      'R5.35',
+      'R5.36',
       'R5.37',
-      `init chooses the execution or peer set by where the Runners are registered, but ${execution} has ${execRegs.length} and ${peer} ${peerRegs.length}`,
+      'R5.56',
+      'R5.67',
+      'R5.68',
+      'R5.76',
+      'R5.77',
+      'R5.78',
+    ],
+    platforms: ['linux'],
+    requires: ['nibfin'],
+    run: (ctx) => run(ctx, kitFor(ctx)),
+  };
+}
+
+async function run(ctx: RunContext, kit: Kit) {
+  const c = new Check();
+  const gh = kit.github;
+  const facts = nibfinFacts(ctx);
+  const { execution, peer } = ctx.sandbox;
+  const rule = (l: string) =>
+    l === 'request' || l === 'scope' || l === 'shaped' || l === 'delivered' ? 'R4.1' : l === 'pause' ? 'R4.2' : 'R4.3';
+
+  for (const repo of [execution, peer]) {
+    const have = await labels(gh, repo);
+    for (const l of FLOW_LABELS) c.that(have.includes(l), rule(l), `${repo} has no label ${l} after init`);
+  }
+
+  const inits = facts.commands.filter((x) => x.args[0] === 'init');
+  for (const [repo, cmd] of [
+    [execution, inits[0]],
+    [peer, inits[1]],
+  ] as const) {
+    const link = `https://github.com/${repo}/settings`;
+    c.that(
+      !!cmd && (cmd.stdout + cmd.stderr).includes(link),
+      'R4.15',
+      `init for ${repo} does not print the settings link ${link}`,
+    );
+  }
+
+  const me = await whoami(gh);
+  for (const [repo, n] of [
+    [execution, facts.executionPr],
+    [peer, facts.peerPr],
+  ] as const) {
+    const { data } = await gh.rest<{ user: { login: string } }>('GET', `/repos/${repo}/pulls/${n}`);
+    c.that(
+      data.user.login === me.login,
+      'R5.22',
+      `${repo} init PR #${n} was opened by ${data.user.login}, expected the gh login ${me.login}`,
+    );
+  }
+
+  const execRegs = await registrations(gh, execution);
+  const peerRegs = await registrations(gh, peer);
+  c.that(
+    execRegs.length === facts.runnerCount && peerRegs.length === 0,
+    'R5.56',
+    `after init on both, ${execution} has ${execRegs.length} registrations (expected ${facts.runnerCount}) and ${peer} ${peerRegs.length} (expected 0)`,
+  );
+  c.that(
+    execRegs.length > 0 && peerRegs.length === 0,
+    'R5.37',
+    `init chooses the execution or peer set by where the Runners are registered, but ${execution} has ${execRegs.length} and ${peer} ${peerRegs.length}`,
+  );
+
+  await prerequisites(c, gh, execution, 'public');
+  await prerequisites(c, gh, peer, 'private');
+
+  // The reset allows all three merge methods and leaves no ruleset or branch protection, so
+  // rebase-only and the default-branch ruleset come from the provisioning init.
+  for (const repo of [execution, peer]) await rebaseOnly(c, gh, repo, 'after the provisioning init');
+  const outOf = (cmd: { stdout: string; stderr: string } | undefined) => (cmd ? cmd.stdout + cmd.stderr : '');
+  const execOut = outOf(inits[0]);
+  const peerOut = outOf(inits[1]);
+  await c.part('R5.76', async () => {
+    const read = await covering(gh, execution);
+    const problems = provisioningRulesetProblems(read.details, execOut);
+    c.that(
+      !problems.length,
+      'R5.76',
+      `${execution}: the default-branch ruleset after the provisioning init: ${problems.join('; ')}; ${describeRead(read)}`,
+    );
+  });
+  const missing = namesRulesetItems(execOut, RULESET_ITEMS);
+  c.that(
+    !missing.length,
+    'R5.76',
+    `the provisioning init's output for ${execution} does not name the ruleset items ${missing.join(', ')}${inits[0] ? `: ${tail(inits[0])}` : ' (no init command was recorded)'}`,
+  );
+  await c.part('R3.25', async () => {
+    const read = await covering(gh, execution);
+    const ids = new Set(read.details.map((d) => d.id));
+    const listed = await rulesets(gh, execution);
+    const others = listed.filter((x) => !ids.has(x.id));
+    c.that(
+      !others.length,
+      'R3.25',
+      `${execution} has the rulesets ${others.map((x) => `"${x.name}" (id ${x.id})`).join(', ')} besides the one covering main after the provisioning init; init imposes no policy beyond its merge settings and the default-branch ruleset (R5.67–R5.68, R5.76–R5.78)`,
+    );
+    const extra = read.details.flatMap((d) =>
+      rulesOf(d)
+        .filter((x) => !(R576_TYPES as readonly string[]).includes(x.type))
+        .map((x) => `${x.type} in "${d.name}"`),
+    );
+    c.that(
+      !extra.length,
+      'R3.25',
+      `${execution}: the ruleset covering main has the rules ${extra.join(', ')}, which R5.76 does not name; ${describeRead(read)}`,
+    );
+    c.that(
+      (await branchProtection(gh, execution)) === undefined,
+      'R3.25',
+      `${execution}: main has classic branch protection after the provisioning init on a sandbox the reset left with none; init adds none`,
+    );
+  });
+  await c.part('R5.78', async () => {
+    const listed = await rulesets(gh, peer);
+    const rules = await branchRules(gh, peer);
+    const protection = await branchProtection(gh, peer);
+    const what = `rulesets listed [${listed.map((x) => x.name).join(', ')}], ${describeRulesets(rules, listed)}, branch protection ${protection === undefined ? 'none' : show(protection)}`;
+    c.that(
+      !listed.length && !rules.length,
+      'R5.78',
+      `${peer}, whose plan has no rulesets, has a ruleset after the provisioning init (${what}); init creates none there`,
+    );
+    c.that(
+      protection === undefined,
+      'R5.78',
+      `${peer}: main has classic branch protection after the provisioning init (${what}); init does not fall back to it`,
+    );
+    c.that(
+      !listed.length && !rules.length && protection === undefined,
+      'R3.25',
+      `${peer}: the provisioning init added policy (${what}); it imposes none there`,
+    );
+  });
+  c.that(
+    namesNoRulesetsPlan(peerOut),
+    'R5.78',
+    `the provisioning init's output for ${peer} does not say that its plan has no rulesets${inits[1] ? `: ${tail(inits[1])}` : ' (no init command was recorded)'}`,
+  );
+
+  // init's own rulesets on execution main, which every restore below puts back. A read failure
+  // ends the scenario here, before anything is changed.
+  const initRulesets = (await covering(gh, execution)).details;
+
+  // Drift on the execution repository, then init again: it converges and opens no PR.
+  const r = `/repos/${execution}`;
+  let seededId: number | undefined;
+  let failure: unknown;
+  try {
+    await gh.rest('PATCH', r, {
+      delete_branch_on_merge: true,
+      pull_request_creation_policy: 'all',
+      allow_squash_merge: true,
+      allow_merge_commit: true,
+    });
+    await gh.rest('DELETE', `${r}/labels/request`, undefined, [404]);
+    await deleteCovering(gh, execution, 'before seeding');
+
+    // Exactly one default-branch ruleset (the Proposal leaves several open) that lacks most of
+    // R5.76 and requires branches to be up to date, and classic protection that also requires it,
+    // each with one rule R5.76 and R5.68 do not name.
+    seededId = (
+      await gh.rest<{ id: number }>('POST', `${r}/rulesets`, {
+        name: SEED,
+        target: 'branch',
+        enforcement: 'active',
+        conditions: { ref_name: { include: ['~DEFAULT_BRANCH'], exclude: [] } },
+        bypass_actors: [],
+        rules: [
+          {
+            type: 'pull_request',
+            parameters: {
+              required_approving_review_count: 0,
+              dismiss_stale_reviews_on_push: false,
+              require_code_owner_review: false,
+              require_last_push_approval: false,
+              required_review_thread_resolution: false,
+            },
+          },
+          {
+            type: 'required_status_checks',
+            parameters: { strict_required_status_checks_policy: true, required_status_checks: [{ context: SEED }] },
+          },
+          { type: 'required_linear_history' },
+        ],
+      })
+    ).data.id;
+    await gh.rest('PUT', `${r}/branches/main/protection`, {
+      required_status_checks: { strict: true, contexts: [SEED] },
+      enforce_admins: null,
+      required_pull_request_reviews: null,
+      restrictions: null,
+      required_linear_history: true,
+    });
+    const drifted = await mergeSettings(gh, execution);
+    if (drifted.allow_squash_merge !== true || drifted.allow_merge_commit !== true)
+      throw new Error(`seeding squash and merge commit on ${execution} did not take: ${show(drifted)}`);
+    const rulesetBefore = (await gh.rest<RulesetDetail>('GET', `${r}/rulesets/${seededId}`)).data;
+    const seededTypes = rulesOf(rulesetBefore)
+      .map((x) => x.type)
+      .sort();
+    const strictBefore = rulesOf(rulesetBefore).find((x) => x.type === 'required_status_checks')?.parameters
+      ?.strict_required_status_checks_policy;
+    if (
+      strictBefore !== true ||
+      !isDeepStrictEqual(seededTypes, ['pull_request', 'required_linear_history', 'required_status_checks'])
+    )
+      throw new Error(
+        `seeding ruleset ${SEED} on ${execution} did not take: its rules read ${show(rulesetBefore.rules)}`,
+      );
+    const seededCover = await covering(gh, execution);
+    if (!isDeepStrictEqual([...new Set(seededCover.rules.map((x) => x.ruleset_id))], [seededId]))
+      throw new Error(`seeding ruleset ${SEED} on ${execution} did not make it the only one covering main; ${describeRead(seededCover)}`);
+    const protectionBefore = await branchProtection(gh, execution);
+    const seeded = protectionBefore as
+      | { required_status_checks?: { strict?: unknown }; required_linear_history?: { enabled?: unknown } }
+      | undefined;
+    if (seeded?.required_status_checks?.strict !== true || seeded.required_linear_history?.enabled !== true) {
+      throw new Error(`seeding branch protection on ${execution} main did not take: it reads ${show(protectionBefore)}`);
+    }
+    const rulesetIdsBefore = (await rulesets(gh, execution)).map((x) => x.id).sort((a, b) => a - b);
+
+    const regsBefore = (await registrations(gh, execution)).length;
+    const volsBefore = await volumes(ctx);
+    const prsBefore = (await openPulls(gh, execution)).map((p) => p.number);
+    const again = await ctx.ghNibfin(['init', '--yes']);
+    c.that(again.code === 0, 'R5.35', `init --yes on a drifted ${execution} exited ${again.code}: ${tail(again)}`);
+    const { data } = await gh.rest<{ delete_branch_on_merge?: boolean; pull_request_creation_policy?: string }>(
+      'GET',
+      r,
+    );
+    c.that(
+      data.pull_request_creation_policy === 'collaborators_only',
+      'R4.14',
+      `pull_request_creation_policy is ${String(data.pull_request_creation_policy)} after init, expected collaborators_only`,
+    );
+    c.that(
+      data.delete_branch_on_merge === false,
+      'R5.35',
+      `delete_branch_on_merge is ${String(data.delete_branch_on_merge)} after init, expected false`,
+    );
+    c.that(
+      (await labels(gh, execution)).includes('request'),
+      'R5.35',
+      'init did not recreate the deleted label request',
+    );
+    const prsAfter = (await openPulls(gh, execution)).map((p) => p.number).filter((n) => !prsBefore.includes(n));
+    c.that(
+      !prsAfter.length,
+      'R5.35',
+      `init on a repository whose main has the workflows opened PR ${prsAfter.map((n) => `#${n}`).join(', ')}`,
+    );
+    const regsAfter = (await registrations(gh, execution)).length;
+    c.that(regsAfter === regsBefore, 'R5.36', `init changed the runner registrations from ${regsBefore} to ${regsAfter}`);
+    const volsAfter = await volumes(ctx);
+    c.that(
+      volsAfter.join(',') === volsBefore.join(','),
+      'R5.36',
+      `init changed the Podman volumes from [${volsBefore.join(', ')}] to [${volsAfter.join(', ')}]`,
     );
 
-    await prerequisites(c, gh, execution, 'public');
-    await prerequisites(c, gh, peer, 'private');
-
-    // The reset allows all three merge methods and leaves no ruleset or branch protection,
-    // so rebase-only comes from the provisioning init, and init must have added no policy.
-    for (const repo of [execution, peer]) await rebaseOnly(c, gh, repo, 'after the provisioning init');
-    for (const repo of [execution, peer]) {
-      await c.part('R5.68', async () => {
-        const rs = await rulesets(gh, repo);
+    await rebaseOnly(c, gh, execution, 'after init --yes on a drift that re-enabled squash and merge commit');
+    await c.part('R5.76', async () => {
+      const rulesetAfter = (await gh.rest<RulesetDetail>('GET', `${r}/rulesets/${seededId}`)).data;
+      const where = `${execution} ruleset ${SEED}`;
+      const read = `rules before init ${show(rulesetBefore.rules)}, after ${show(rulesetAfter.rules)}`;
+      const found = completionProblems(rulesOf(rulesetBefore), rulesOf(rulesetAfter), [CI_JOB]);
+      const note = found.length && found.every((f) => f.ci) ? `; ${CI_HISTORY_NOTE}` : '';
+      for (const f of found) c.fail(f.rule, `${where}: ${f.text}; ${read}${note}`);
+      for (const k of ['enforcement', 'target', 'conditions', 'bypass_actors'] as const)
         c.that(
-          !rs.length,
-          'R5.68',
-          `${repo} has ruleset ${rs.map((x) => x.name).join(', ')} after the provisioning init on a sandbox the reset left with none; init must add none`,
+          isDeepStrictEqual(rulesetAfter[k], rulesetBefore[k]),
+          'R5.76',
+          `${where}: ${k} was ${show(rulesetBefore[k])} before init and is ${show(rulesetAfter[k])} after; init must leave it unchanged (R5.68)`,
         );
-        c.that(
-          (await branchProtection(gh, repo)) === undefined,
-          'R5.68',
-          `${repo}: main has branch protection after the provisioning init on a sandbox the reset left with none; init must add none`,
-        );
-      });
-    }
+    });
+    await c.part('R5.68', async () =>
+      compareProtection(c, execution, protectionBefore as Record<string, unknown>, await branchProtection(gh, execution)),
+    );
+    await c.part('R3.25', async () => {
+      const idsAfter = (await rulesets(gh, execution)).map((x) => x.id).sort((a, b) => a - b);
+      c.that(
+        isDeepStrictEqual(idsAfter, rulesetIdsBefore),
+        'R3.25',
+        `init changed the rulesets of ${execution} from [${rulesetIdsBefore.join(', ')}] to [${idsAfter.join(', ')}]; it imposes no policy beyond its merge settings and the default-branch ruleset (R5.67–R5.68, R5.76–R5.78), and completes the ruleset already covering main instead of adding one (R5.76)`,
+      );
+    });
+    const out = again.stdout + again.stderr;
+    for (const [change, named] of PREVIEW_TERMS)
+      c.that(named(out), 'R5.68', `the output of init --yes on ${execution} does not name the change to ${change}: ${tail(again)}`);
+    const unnamed = namesRulesetItems(out, ['stale approvals', 'conversations', 'status check', 'force push', 'deletion']);
+    c.that(
+      !unnamed.length,
+      'R5.76',
+      `the output of init --yes on ${execution} does not name the ruleset items it completed: ${unnamed.join(', ')}: ${tail(again)}`,
+    );
+    c.that(
+      namesRebaseOnly(out),
+      'R5.67',
+      `the output of init --yes on ${execution} does not name the change of merge methods to rebase only: ${tail(again)}`,
+    );
+  } catch (error) {
+    failure = error;
+  }
 
-    // Drift on the execution repository, then init again: it converges and opens no PR.
-    const r = `/repos/${execution}`;
-    let seededId: number | undefined;
-    let failure: unknown;
-    try {
+  // Leave the repository as the provisioning init set it, whatever happened in a step: main's
+  // content (after the no-CI-job step), no seeded policy, init's settings, and init's own rulesets
+  // re-created from the snapshot and read back.
+  const restore = async (rewrite: boolean): Promise<string[]> => {
+    if (rewrite) await writeFixtureContent(kit, execution, []);
+    const ids = new Set((await rulesets(gh, execution)).filter((x) => x.name === SEED).map((x) => x.id));
+    if (seededId !== undefined) ids.add(seededId);
+    for (const id of ids) await gh.rest('DELETE', `${r}/rulesets/${id}`, undefined, [404]);
+    await deleteCovering(gh, execution, 'during the restore');
+    if ((await branchProtection(gh, execution)) !== undefined) await gh.rest('DELETE', `${r}/branches/main/protection`);
+    const { data } = await gh.rest<
+      { delete_branch_on_merge?: boolean; pull_request_creation_policy?: string } & MergeSettings
+    >('GET', r);
+    if (
+      data.delete_branch_on_merge !== false ||
+      data.pull_request_creation_policy !== 'collaborators_only' ||
+      !isRebaseOnly(data)
+    ) {
       await gh.rest('PATCH', r, {
-        delete_branch_on_merge: true,
-        pull_request_creation_policy: 'all',
-        allow_squash_merge: true,
-        allow_merge_commit: true,
+        delete_branch_on_merge: false,
+        pull_request_creation_policy: 'collaborators_only',
+        ...REBASE_ONLY,
       });
-      await gh.rest('DELETE', `${r}/labels/request`, undefined, [404]);
-
-      // A default-branch ruleset and classic protection that both require branches to be up to date, plus one more rule each.
-      const base = approvalRuleset(SEED).body;
-      const checks = {
-        type: 'required_status_checks',
-        parameters: { strict_required_status_checks_policy: true, required_status_checks: [{ context: SEED }] },
-      };
-      seededId = (
-        await gh.rest<{ id: number }>('POST', `${r}/rulesets`, { ...base, rules: [...(base.rules as Rule[]), checks] })
-      ).data.id;
-      await gh.rest('PUT', `${r}/branches/main/protection`, {
-        required_status_checks: { strict: true, contexts: [SEED] },
-        enforce_admins: null,
-        required_pull_request_reviews: null,
-        restrictions: null,
-        required_linear_history: true,
-      });
-      const drifted = await mergeSettings(gh, execution);
-      if (drifted.allow_squash_merge !== true || drifted.allow_merge_commit !== true)
-        throw new Error(`seeding squash and merge commit on ${execution} did not take: ${show(drifted)}`);
-      const rulesetBefore = (await gh.rest<RulesetDetail>('GET', `${r}/rulesets/${seededId}`)).data;
-      const strictBefore = rulesetBefore.rules?.find((x) => x.type === 'required_status_checks')?.parameters
-        ?.strict_required_status_checks_policy;
-      if (strictBefore !== true)
-        throw new Error(
-          `seeding ruleset ${SEED} on ${execution} did not take: strict_required_status_checks_policy reads ${show(strictBefore)}`,
-        );
-      const protectionBefore = await branchProtection(gh, execution);
-      const seeded = protectionBefore as
-        { required_status_checks?: { strict?: unknown }; required_linear_history?: { enabled?: unknown } } | undefined;
-      if (seeded?.required_status_checks?.strict !== true || seeded.required_linear_history?.enabled !== true) {
-        throw new Error(
-          `seeding branch protection on ${execution} main did not take: it reads ${show(protectionBefore)}`,
-        );
-      }
-      const rulesetIdsBefore = (await rulesets(gh, execution)).map((x) => x.id).sort((a, b) => a - b);
-
-      const regsBefore = (await registrations(gh, execution)).length;
-      const volsBefore = await volumes(ctx);
-      const prsBefore = (await openPulls(gh, execution)).map((p) => p.number);
-      const again = await ctx.ghNibfin(['init', '--yes']);
-      c.that(again.code === 0, 'R5.35', `init --yes on a drifted ${execution} exited ${again.code}: ${tail(again)}`);
-      const { data } = await gh.rest<{ delete_branch_on_merge?: boolean; pull_request_creation_policy?: string }>(
-        'GET',
-        r,
-      );
-      c.that(
-        data.pull_request_creation_policy === 'collaborators_only',
-        'R4.14',
-        `pull_request_creation_policy is ${String(data.pull_request_creation_policy)} after init, expected collaborators_only`,
-      );
-      c.that(
-        data.delete_branch_on_merge === false,
-        'R5.35',
-        `delete_branch_on_merge is ${String(data.delete_branch_on_merge)} after init, expected false`,
-      );
-      c.that(
-        (await labels(gh, execution)).includes('request'),
-        'R5.35',
-        'init did not recreate the deleted label request',
-      );
-      const prsAfter = (await openPulls(gh, execution)).map((p) => p.number).filter((n) => !prsBefore.includes(n));
-      c.that(
-        !prsAfter.length,
-        'R5.35',
-        `init on a repository whose main has the workflows opened PR ${prsAfter.map((n) => `#${n}`).join(', ')}`,
-      );
-      const regsAfter = (await registrations(gh, execution)).length;
-      c.that(
-        regsAfter === regsBefore,
-        'R5.36',
-        `init changed the runner registrations from ${regsBefore} to ${regsAfter}`,
-      );
-      const volsAfter = await volumes(ctx);
-      c.that(
-        volsAfter.join(',') === volsBefore.join(','),
-        'R5.36',
-        `init changed the Podman volumes from [${volsBefore.join(', ')}] to [${volsAfter.join(', ')}]`,
-      );
-
-      await rebaseOnly(c, gh, execution, 'after init --yes on a drift that re-enabled squash and merge commit');
-      await c.part('R5.68', async () => {
-        const rulesetAfter = (await gh.rest<RulesetDetail>('GET', `${r}/rulesets/${seededId}`)).data;
-        compareRuleset(c, execution, rulesetBefore, rulesetAfter);
-      });
-      await c.part('R5.68', async () =>
-        compareProtection(
-          c,
-          execution,
-          protectionBefore as Record<string, unknown>,
-          await branchProtection(gh, execution),
-        ),
-      );
-      await c.part('R3.25', async () => {
-        const idsAfter = (await rulesets(gh, execution)).map((x) => x.id).sort((a, b) => a - b);
-        c.that(
-          isDeepStrictEqual(idsAfter, rulesetIdsBefore),
-          'R3.25',
-          `init changed the rulesets of ${execution} from [${rulesetIdsBefore.join(', ')}] to [${idsAfter.join(', ')}]; it imposes no policy beyond its merge settings`,
-        );
-      });
-      const out = again.stdout + again.stderr;
-      for (const [change, named] of PREVIEW_TERMS)
-        c.that(
-          named(out),
-          'R5.68',
-          `the output of init --yes on ${execution} does not name the change to ${change}: ${tail(again)}`,
-        );
-      c.that(
-        namesRebaseOnly(out),
-        'R5.67',
-        `the output of init --yes on ${execution} does not name the change of merge methods to rebase only: ${tail(again)}`,
-      );
-    } catch (error) {
-      failure = error;
     }
-    // Leave the repository as init set it, whatever happened above; the seeded policy goes first.
-    const restore = async (): Promise<string[]> => {
-      const ids = new Set((await rulesets(gh, execution)).filter((x) => x.name === SEED).map((x) => x.id));
-      if (seededId !== undefined) ids.add(seededId);
-      for (const id of ids) await gh.rest('DELETE', `${r}/rulesets/${id}`, undefined, [404]);
-      if ((await branchProtection(gh, execution)) !== undefined)
-        await gh.rest('DELETE', `${r}/branches/main/protection`);
-      const { data } = await gh.rest<
-        { delete_branch_on_merge?: boolean; pull_request_creation_policy?: string } & MergeSettings
-      >('GET', r);
-      if (
-        data.delete_branch_on_merge !== false ||
-        data.pull_request_creation_policy !== 'collaborators_only' ||
-        !isRebaseOnly(data)
-      ) {
-        await gh.rest('PATCH', r, {
-          delete_branch_on_merge: false,
-          pull_request_creation_policy: 'collaborators_only',
-          ...REBASE_ONLY,
-        });
-      }
-      if (!(await labels(gh, execution)).includes('request')) await gh.rest('POST', `${r}/labels`, { name: 'request' });
-      const left: string[] = [];
-      for (const x of await rulesets(gh, execution))
-        if (x.name === SEED || ids.has(x.id)) left.push(`ruleset ${x.name}`);
-      if ((await branchProtection(gh, execution)) !== undefined) left.push('branch protection on main');
-      return left;
-    };
-    const also = () => (failure === undefined ? '' : `; the step had also failed: ${message(failure)}`);
+    if (!(await labels(gh, execution)).includes('request')) await gh.rest('POST', `${r}/labels`, { name: 'request' });
+    for (const d of initRulesets) await gh.rest('POST', `${r}/rulesets`, rulesetBody(d, undefined));
+    const left: string[] = [];
+    for (const x of await rulesets(gh, execution))
+      if (x.name === SEED || ids.has(x.id)) left.push(`ruleset ${x.name} (id ${x.id})`);
+    if ((await branchProtection(gh, execution)) !== undefined) left.push('branch protection on main');
+    left.push(...snapshotProblems(initRulesets, (await covering(gh, execution)).details));
+    return left;
+  };
+  const finish = async (step: string, rewrite: boolean, failed: unknown): Promise<void> => {
+    const also = failed === undefined ? '' : `; the step had also failed: ${message(failed)}`;
     let left: string[];
     try {
-      left = await restore();
+      left = await restore(rewrite);
     } catch (error) {
-      throw new Error(`restoring ${execution} after the drift step failed: ${message(error)}${also()}`, {
-        cause: error,
-      });
+      throw new Error(`restoring ${execution} after ${step} failed: ${message(error)}${also}`, { cause: error });
     }
-    if (left.length)
-      throw new Error(
-        `removing the seeded policy from ${execution} did not stick: ${left.join(' and ')} remain${also()}`,
-      );
-    if (failure !== undefined) throw failure;
-    return c.outcome(
-      `labels, PR creation policy, rebase-only merge, settings link, Secret, variables and fork approval set on both sandboxes with no ruleset or protection added; a second init converged with no PR, restored rebase-only and turned off only the up-to-date requirement of a seeded ruleset and branch protection`,
+    if (left.length) throw new Error(`restoring ${execution} after ${step} did not stick: ${left.join('; ')}${also}`);
+    if (failed !== undefined) throw failed;
+  };
+  await finish('the drift step', false, failure);
+
+  // No CI job (Proposal R5.77): main without the sandbox CI workflow and with no ruleset.
+  let noCiFailure: unknown;
+  try {
+    const open = (await gh.list<{ number: number; pull_request?: unknown }>(`${r}/issues?state=open`)).filter(
+      (i) => i.pull_request === undefined,
     );
-  },
-};
+    if (open.length)
+      throw new Error(
+        `${execution} has open Issue ${open.map((i) => `#${i.number}`).join(', ')}; the no-CI-job step writes main past init's ruleset, which needs no Nibfin stage able to merge, so it did not start`,
+      );
+    await writeFixtureContent(kit, execution, [{ path: CI_WORKFLOW, delete: true }]);
+    await deleteCovering(gh, execution, 'before the no-CI-job init');
+    const noCi = await ctx.ghNibfin(['init', '--yes']);
+    c.that(
+      noCi.code === 0,
+      'R5.35',
+      `init --yes on ${execution} with no CI workflow on main exited ${noCi.code}: ${tail(noCi)}`,
+    );
+    await c.part('R5.77', async () => {
+      const read = await covering(gh, execution);
+      const where = `${execution} after init --yes with no CI workflow on main`;
+      if (read.details.length !== 1) {
+        c.fail('R5.77', `${where}: ${read.details.length} rulesets cover main, expected exactly one; ${describeRead(read)}`);
+        return;
+      }
+      for (const f of rulesetGaps(rulesOf(read.details[0] as RulesetDetail), 'none', true))
+        c.fail(f.rule, `${where}: ${f.text}; ${describeRead(read)}`);
+    });
+    c.that(
+      namesNoCiJob(noCi.stdout + noCi.stderr),
+      'R5.77',
+      `the output of init --yes on ${execution} with no CI workflow on main does not say that no CI job was found: ${tail(noCi)}`,
+    );
+  } catch (error) {
+    noCiFailure = error;
+  }
+  await finish('the no-CI-job step', true, noCiFailure);
+
+  return c.outcome(
+    `labels, PR creation policy, rebase-only merge, settings link, Secret, variables and fork approval set on both sandboxes; the public one got the default-branch ruleset with every R5.76 rule and the private one, without rulesets on its plan, none and no protection; a second init converged with no PR, restored rebase-only, completed a seeded ruleset in place and turned off only the up-to-date requirement of it and of branch protection; with no CI workflow init created the ruleset without required checks and said so; init's rulesets were restored`,
+  );
+}

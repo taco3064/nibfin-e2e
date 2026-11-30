@@ -66,7 +66,7 @@ export const scenarios: Scenario[] = [
   runnerAlwaysOn,
   // Alone, before the scenarios that file fixture Issues and with no fixture Job running: stops and restarts the Windows podman machine.
   podmanMachineDetached,
-  initSettings,
+  initSettings((ctx) => createKit(services, ctx)),
   initFiles,
   imageDigest,
   extensionReleases,
