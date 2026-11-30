@@ -25,6 +25,11 @@ import {
   ROW_TIME,
   RUNNER_ROW,
   runnerBusyMissed,
+  runnerIdleMissed,
+  idleRunnerOf,
+  idleStart,
+  idleWithin,
+  jobEndOf,
   runnerIssueMissing,
   busyWithin,
   judgeRunnerRows,
@@ -37,6 +42,8 @@ import type {
   ContainerStart,
   ERun,
   ERunRecord,
+  IdleRead,
+  IdleWait,
   JudgeRead,
   ManualRefresh,
   PauseView,
@@ -123,12 +130,8 @@ export async function awaitText(page: Page, re: RegExp, ms: number, after = 0): 
 /**
  * A manual refresh. The page's own Refresh control when it has one; otherwise a fresh
  * server and page on the same view, since reloading would re-send a spent one-time proof (R9.26).
+ * Returns the page to read and which of the two was used.
  */
-async function refreshed(ctx: RunContext, secrets: Secrets, page: Page, view: View, repo?: string): Promise<Page> {
-  return (await refreshedBy(ctx, secrets, page, view, repo)).page;
-}
-
-/** The same manual refresh as `refreshed`, also saying whether the Refresh control or a fresh view was used. */
 async function refreshedBy(
   ctx: RunContext,
   secrets: Secrets,
@@ -703,8 +706,11 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
     let runnerPage = runner;
     // How a manual Runner view was refreshed, for the R9.2 failure text.
     let runnerRefresh: ManualRefresh | undefined;
+    // The row text the busy check matched: evidence of how the Dashboard names the Runner, for the idle failure.
+    let busyRowText: string | undefined;
     if (markers.runner === 'live') {
       const busy = await runnerBusy;
+      busyRowText = judgeReads.findLast((r) => r.matched)?.row;
       const reloaded = busy.ms !== undefined && !(await sameDocument(runner));
       if (busy.ms === undefined || reloaded) {
         const missed = busy.ms === undefined ? busy : undefined;
@@ -745,6 +751,7 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
         .waitFor({ state: 'attached', timeout: DRAW_MS })
         .catch(() => {});
       const judged = await judgeRunnerRows(readRows(runnerPage), issue.number, Date.now);
+      busyRowText = judged.row;
       if (!judged.matched) {
         const read = await runnerRead(ctx, runnerPage);
         fail(
@@ -824,41 +831,101 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
     );
     check(busyRunner, 'R9.23', `the self-hosted job of #${issue.number} to name its Runner`, 'no runner_name yet');
     await gh.rest('POST', `/repos/${exec}/issues/${issue.number}/labels`, { labels: ['pause'] });
-    await gh.rest('POST', `/repos/${exec}/actions/runs/${(mine[0] as { id: number }).id}/cancel`, undefined, [409]);
+    const runId = (mine[0] as { id: number }).id;
+    await gh.rest('POST', `/repos/${exec}/actions/runs/${runId}/cancel`, undefined, [409]);
+    const cancelAt = Date.now();
     settled = true;
-    // Only the row of the Runner that ran E: other rows, legends and the timeline may say "busy".
-    const runnerRows = (p: Page) =>
-      p.locator('li, [role="listitem"], [role="row"], article, section').filter({ hasText: busyRunner });
-    const idle = async (p: Page = runner) => {
-      // One non-waiting read of the Runner's rows, so an absent row never stalls a poll.
-      const row = await visibleTexts(runnerRows(p))
-        .then((t) => t.at(-1) ?? '')
-        .catch(() => '');
-      return /\bidle\b/i.test(row) && !new RegExp(`#${issue.number}\\b`).test(row);
+    // Only the row of the Runner that ran E, judged on the same Runner row reads as the busy
+    // check (`idleRow`): other rows, legends and the timeline may say "busy" or hold #E.
+    const idleRunner = idleRunnerOf(busyRunner);
+    const idleReads: IdleRead[] = [];
+    // E's Job end as GitHub records it (the self-hosted job's completed_at), from a fresh read of E's run.
+    let endRun: ERun | undefined;
+    let endRunAt = cancelAt;
+    const jobEnd = async () => {
+      endRun = await readERun(ctx, issue.number, runsSince);
+      endRunAt = Date.now();
+      return jobEndOf(endRun, runId);
     };
+    // Read when the check fails, so the failure shows what the page and E's run held at its end (R1.14).
+    const idleMissed = async (
+      p: Page,
+      wait: IdleWait,
+      windowMs: number,
+      extra: Pick<Parameters<typeof runnerIdleMissed>[0], 'refresh' | 'reloaded'>,
+    ) => {
+      const last = await runnerRead(ctx, p);
+      const fresh = await readERun(ctx, issue.number, runsSince);
+      const freshAt = Date.now();
+      // An unreadable fresh read gives way to the last one that was read, if any.
+      const keep = fresh.error !== undefined && endRun !== undefined;
+      return runnerIdleMissed({
+        issue: issue.number,
+        runner: idleRunner,
+        busyRow: busyRowText,
+        wait,
+        windowMs,
+        cancelAt,
+        reads: idleReads,
+        last,
+        runId,
+        run: keep ? (endRun as ERun) : fresh,
+        runReadAt: keep ? endRunAt : freshAt,
+        ...extra,
+      });
+    };
+    let idleWait: IdleWait;
     if (markers.runner === 'live') {
-      const ms = await seenWithin(runner, idle, POLL_MS + TOLERANCE_MS);
-      check(
-        ms !== undefined && (await sameDocument(runner)),
-        'R9.23',
-        `Runner ${busyRunner} back to idle without navigation after the Job ended`,
-        'still busy or not shown',
-      );
+      // The window counts from E's Job end once GitHub records it, else from the cancel request.
+      const windowMs = POLL_MS + TOLERANCE_MS;
+      idleWait = await idleWithin({
+        read: readRows(runner),
+        runner: idleRunner,
+        n: issue.number,
+        cancelAt,
+        windowMs,
+        everyMs: 1000,
+        reads: idleReads,
+        jobEnd,
+        now: Date.now,
+        sleep,
+      });
+      const reloaded = idleWait.ms !== undefined && !(await sameDocument(runner));
+      if (idleWait.ms === undefined || reloaded)
+        fail(
+          'R9.23',
+          `Runner ${busyRunner} back to idle without navigation within ${windowMs / 1000} s of E's Job end (or of the cancel, when the Job end was not known)`,
+          await idleMissed(runner, idleWait, windowMs, { reloaded }),
+        );
     } else {
-      await sleep(POLL_MS);
-      const again = await refreshed(ctx, secrets, runner, 'runner');
-      // Wait for the Runner's row to be drawn as idle; the check below still judges the last row.
-      await runnerRows(again)
-        .filter({ hasText: /\bidle\b/i })
-        .last()
-        .waitFor({ state: 'attached', timeout: DRAW_MS })
-        .catch(() => {});
-      check(
-        await idle(again),
-        'R9.5',
-        `Runner ${busyRunner} idle after a refresh once the Job ended`,
-        'still busy or not shown',
-      );
+      // A manual view is refreshed one poll interval after E's Job end, or after the cancel when
+      // GitHub has not recorded the end by then; the idle row must then be drawn within DRAW_MS.
+      await sleep(Math.max(0, cancelAt + POLL_MS - Date.now()));
+      const end = await jobEnd();
+      const refreshFrom = idleStart(end, cancelAt);
+      await sleep(Math.max(0, refreshFrom.at + POLL_MS - Date.now()));
+      const r = await refreshedBy(ctx, secrets, runner, 'runner');
+      const refreshAt = Date.now();
+      idleWait = await idleWithin({
+        read: readRows(r.page),
+        runner: idleRunner,
+        n: issue.number,
+        cancelAt: refreshAt,
+        from: 'refresh',
+        windowMs: DRAW_MS,
+        everyMs: 1000,
+        reads: idleReads,
+        now: Date.now,
+        sleep,
+      });
+      if (idleWait.ms === undefined)
+        fail(
+          'R9.5',
+          `Runner ${busyRunner} idle within ${DRAW_MS / 1000} s of a refresh made ${POLL_MS / 1000} s after E's Job end (or after the cancel, when the Job end was not known)`,
+          await idleMissed(r.page, idleWait, DRAW_MS, {
+            refresh: { method: r.method, at: refreshAt, start: refreshFrom },
+          }),
+        );
     }
     // Counted among E's labelled starts only; other Nibfin-image starts are named, not counted.
     const ended = selectJobStart(watcher.starts(), exec, issue.number, from - 5000);
@@ -871,7 +938,7 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
       );
     }
     notes.push(
-      `E's Job: run strip in progress after ${Math.round(stripMs / 1000)} s${repoLive ? '' : ' (manual repo view, after a refresh)'}, Runner busy then idle, one local Job`,
+      `E's Job: run strip in progress after ${Math.round(stripMs / 1000)} s${repoLive ? '' : ' (manual repo view, after a refresh)'}, Runner busy then idle ${Math.round((idleWait.ms as number) / 1000)} s after the ${idleWait.start.from}, one local Job`,
     );
 
     // R9.5 timeline from the job record.
