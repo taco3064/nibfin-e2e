@@ -6,6 +6,8 @@ import type { Env, Exec, Start } from './exec.ts';
 import { createGitHub } from './github.ts';
 import type { GitHub } from './github.ts';
 import type { PeerHandle } from './peer.ts';
+import { createRateLimitTracker } from './ratelimit.ts';
+import type { RateLimitTracker } from './ratelimit.ts';
 
 /** What the host steps use to reach the machine and GitHub. Tests replace each part. */
 export interface HostServices {
@@ -16,6 +18,8 @@ export interface HostServices {
   start: Start;
   fetch: typeof fetch;
   github: GitHub;
+  /** Records the rate-limit waits of `github`'s reads made inside its `observe`; absent in fakes. */
+  rateLimits?: RateLimitTracker;
   repoRoot: string;
   /** `<repo root>/.e2e-work/`: deleted and recreated on first use in this process. */
   workDir(): string;
@@ -37,12 +41,14 @@ export function createServices(
   let fresh = false;
   const sandboxToken = () => requireEnv(env, 'E2E_SANDBOX_TOKEN');
   const peerToken = () => requireEnv(env, 'E2E_PEER_GITHUB_TOKEN');
+  const rateLimits = createRateLimitTracker();
   return {
     env,
     exec: createExec(env, log),
     start: createStart(env, log),
     fetch,
-    github: createGitHub(sandboxToken, fetch, undefined, { log }, { log }),
+    github: createGitHub(sandboxToken, fetch, undefined, { log, onWait: rateLimits.record }, { log }),
+    rateLimits,
     repoRoot,
     workDir() {
       const dir = join(repoRoot, '.e2e-work');

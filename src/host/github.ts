@@ -68,6 +68,27 @@ export interface RateLimitWait {
   sleep?: (ms: number) => Promise<void>;
   /** Defaults to `Date.now`. */
   now?: () => number;
+  /**
+   * Called once for each wait the client actually starts, right before it sleeps, with
+   * what was waited for and how long; never headers, a body or the token. Lets a caller
+   * account for the time its reads spent waiting without parsing the log line.
+   */
+  onWait?: (w: RateLimitWaited) => void;
+}
+
+/** One rate-limit wait the client started, as `RateLimitWait.onWait` receives it. */
+export interface RateLimitWaited {
+  method: string;
+  /** The request path, as the log line names it. */
+  path: string;
+  /** The rate-limit status GitHub answered with (403 or 429). */
+  status: number;
+  /** When the sleep began, in epoch ms. */
+  startedAt: number;
+  /** How long the client sleeps. */
+  ms: number;
+  /** When the client resumes, in epoch ms: for a primary limit its reset plus one second. */
+  until: number;
 }
 
 /**
@@ -394,6 +415,8 @@ export function createGitHub(
       if (wait && delay !== undefined) {
         if (waited + delay <= maxWaitMs) {
           wait.log(`GitHub ${method} ${path} rate-limited (${a.res.status}); waiting ${seconds(delay)} s`);
+          const startedAt = now();
+          wait.onWait?.({ method, path, status: a.res.status, startedAt, ms: delay, until: startedAt + delay });
           await sleep(delay);
           waited += delay;
           if (!a.res.headers.has('retry-after') && a.res.headers.get('x-ratelimit-remaining')?.trim() !== '0')

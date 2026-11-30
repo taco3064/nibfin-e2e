@@ -3,6 +3,7 @@ import type { Env, ExecResult, Running } from './host/exec.ts';
 import type { GitHub } from './host/github.ts';
 import type { HostOperations } from './host/operations.ts';
 import type { PeerHandle } from './host/peer.ts';
+import type { RateLimitTracker } from './host/ratelimit.ts';
 
 /** Proposal rule id, `R<section>.<n>`, for example `R5.12`. */
 export type RuleId = string;
@@ -75,6 +76,11 @@ export interface HostContext extends HostOperations {
   claudeSettings(): Promise<Record<string, unknown> | undefined>;
   /** GitHub REST and GraphQL with the sandbox token. */
   github: GitHub;
+  /**
+   * Records the rate-limit waits of `github`'s reads made inside its `observe`, so a wait can
+   * tell time lost to them apart; absent where the client does not report its waits.
+   */
+  rateLimits?: RateLimitTracker;
   /** Sets the execution sandbox's visibility, runs `fn`, then restores public; each change is read back. */
   withExecutionVisibility<T>(visibility: Visibility, fn: () => Promise<T>): Promise<T>;
   /** Starts `gh nibfin …` alongside the caller in the execution clone, with `GH_TOKEN`; `path` replaces the child's `PATH`. */

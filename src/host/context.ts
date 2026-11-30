@@ -32,6 +32,7 @@ export function createHostContext(host: HostServices): HostContext {
     workPath: (...parts) => join(host.workDir(), ...parts),
     claudeSettings: async () => (await readClaudeSettings(host.exec)).settings,
     github: host.github,
+    rateLimits: host.rateLimits,
     startGhNibfin: (args, options = {}) =>
       deferredRunning(limitWait(args), () =>
         host.start(['gh', 'nibfin', ...args], { cwd: executionDir, ghToken: host.sandboxToken(), path: options.path }),

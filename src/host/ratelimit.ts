@@ -1,5 +1,6 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { DEFAULT_MAX_WAIT_MS, resetDelay } from './github.ts';
-import type { GitHub } from './github.ts';
+import type { GitHub, RateLimitWaited } from './github.ts';
 
 /** The token's core REST limit as `GET /rate_limit` reports it. */
 export interface CoreLimit {
@@ -81,4 +82,51 @@ export async function waitForCoreLimit(github: GitHub, opts: CoreLimitWait): Pro
   opts.log(`GitHub core REST limit has ${read.remaining} of ${read.limit} left; waiting ${s} s for the reset${before}`);
   await sleep(delay);
   return { read, waitedMs: delay };
+}
+
+/** Receives the rate-limit waits of the reads made inside one `RateLimitTracker.observe`. */
+export type RateLimitSink = (w: RateLimitWaited) => void;
+
+/**
+ * Ties a GitHub client's rate-limit waits to the call chain whose request waited. Scenarios
+ * share one client and may run concurrently, so a client-wide history would mix their
+ * waits; instead each wait reaches only the sinks of the `observe` calls it ran inside.
+ * Nothing is kept beyond those sinks.
+ */
+export interface RateLimitTracker {
+  /** The client's `RateLimitWait.onWait`: hands the wait to every sink of the current call chain; outside `observe` it does nothing. */
+  record: RateLimitSink;
+  /** Runs `fn` so that every wait of a request it starts also reaches `sink`; nested observers each see the waits. */
+  observe<T>(fn: () => Promise<T>, sink: RateLimitSink): Promise<T>;
+}
+
+export function createRateLimitTracker(): RateLimitTracker {
+  const store = new AsyncLocalStorage<readonly RateLimitSink[]>();
+  return {
+    record(w) {
+      for (const sink of store.getStore() ?? []) sink(w);
+    },
+    observe(fn, sink) {
+      return store.run([...(store.getStore() ?? []), sink], fn);
+    },
+  };
+}
+
+/**
+ * How much of `[from, to]` the waits covered, in ms: the union of their `[startedAt, until]`
+ * intervals clipped to that span, so waits that overlap (parallel reads) count once.
+ */
+export function rateLimitedMs(waits: readonly RateLimitWaited[], from: number, to: number): number {
+  const spans = waits
+    .map((w) => [Math.max(from, w.startedAt), Math.min(to, w.until)] as const)
+    .filter(([a, b]) => b > a)
+    .sort((x, y) => x[0] - y[0]);
+  let total = 0;
+  let end = -Infinity;
+  for (const [a, b] of spans) {
+    if (b <= end) continue;
+    total += b - Math.max(a, end);
+    end = b;
+  }
+  return total;
 }
