@@ -3,8 +3,9 @@
 // blocker's marker, by number only or repeating the title and link, and whatever the document
 // order. A blocker named inside a dependent's card is a mention: it never becomes that blocker's
 // box nor decides the graph root, and a fixture shown only as a mention gets no box and a reason.
-// A pair without a joining segment still fails, naming both boxes, how each was chosen, the
-// segment count and the ends that miss.
+// A pair without a joining segment still fails, naming the element the edges were read from, both
+// boxes, how each was chosen, the segment count and the ends that miss. Edges drawn in a layer beside
+// the node layer are read from the outermost ancestor showing the same fixture marks.
 import { deepEqual, equal, match, ok } from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
@@ -206,4 +207,79 @@ test('a layer wrapper holding two cards is never either fixture\'s box', async (
   deepEqual(box(read, A.number).geometry, await rect(p, 'A'));
   deepEqual(box(read, fx('D').number).geometry, await rect(p, 'D'));
   equal(edgeFound(read, [B, A], FIXTURES), true);
+});
+
+// The layered graph (Proposal R9.3, R1.14): edges drawn in an edge svg beside the node layer, both
+// inside one graph region, as a graph library draws them. The nodes' common ancestor is then the
+// node layer, which holds no edge; the read must still find the edges in the sibling layer.
+const path = (x1: number, y1: number, x2: number, y2: number) =>
+  `<path d="M${x1} ${y1} L${x2} ${y2}" stroke="black" fill="none" />`;
+const PATH_BA = path(120, 300, 500, 140);
+const PATH_FA = path(900, 300, 550, 140);
+/** A small stage icon inside a card: a short path whose ends both lie on that card. */
+const glyph = '<svg style="position:absolute;right:4px;top:4px" width="16" height="16"><path d="M2 2 L14 14" stroke="black" /></svg>';
+const gcard = (k: Exclude<FixtureKey, 'E'>, extra = '') => card(k, `${glyph}${extra}`);
+/** An arrowhead marker, as edges use, drawn as a 10-unit path. */
+const marker = '<defs><marker id="arrow" markerWidth="10" markerHeight="10"><path d="M0 0 L10 5 L0 10 z" /></marker></defs>';
+const layered = (cards: string, paths: string, extra = '') =>
+  `<div id="region" style="position:relative;width:1300px;height:650px">` +
+  `<div id="nodes" style="position:absolute;left:0;top:0;width:1300px;height:650px">${cards}${extra}</div>` +
+  `<svg id="edges" style="position:absolute;left:0;top:0" width="1300" height="650">${marker}${paths}</svg>` +
+  `</div>`;
+const layeredCards = `${gcard('A')}${gcard('D')}${card('B', `${glyph}${waiting(['A', 'P'], false)}${cMarker}`)}${card('F', `${glyph}${waiting(['A'], false)}`)}${gcard('P')}`;
+
+/** Asserts the read found the layered edges and kept every box on its card. */
+async function layeredFound(p: Page, read: GraphRead) {
+  for (const k of ['A', 'B', 'F', 'P'] as const) deepEqual(box(read, NUMBERS[k]).geometry, await rect(p, k));
+  match(box(read, B.number).how, / in the graph;/);
+  equal(edgeFound(read, [B, A], FIXTURES), true);
+  equal(edgeFound(read, [fx('F'), A], FIXTURES), true);
+}
+
+test('edges drawn in an edge layer beside the node layer are read, and card glyphs alone join no pair', async (t) => {
+  const got = await readGraph(t, layered(layeredCards, PATH_BA + PATH_FA));
+  if (!got) return;
+  const [p, read] = got;
+  await layeredFound(p, read);
+  match(read.region, /^<[a-z]+>, \d+ levels? above the nodes' common ancestor <div> of #1040's and #1042's cards$/);
+  // Each card's glyph is read as a segment with both ends on that card, and those alone join nothing.
+  const cards = await Promise.all((['A', 'B', 'D', 'F', 'P'] as const).map((k) => rect(p, k)));
+  const on = (q: { x: number; y: number }, r: { x: number; y: number; width: number; height: number }) =>
+    q.x >= r.x && q.x <= r.x + r.width && q.y >= r.y && q.y <= r.y + r.height;
+  const glyphs = read.segments.filter((s) => cards.some((r) => on(s.from, r) && on(s.to, r) && Math.abs(s.from.x - s.to.x) < 20));
+  ok(glyphs.length >= 5, `card glyphs among the segments read: ${JSON.stringify(read.segments)}`);
+  equal(edgeFound({ ...read, segments: glyphs }, [B, A], FIXTURES), false);
+  equal(edgeFound({ ...read, segments: glyphs }, [fx('F'), A], FIXTURES), false);
+});
+
+test('a card naming no fixture, with its own icon, in the node layer does not hide the edge layer', async (t) => {
+  const other = `<article style="position:absolute;left:1000px;top:20px;width:200px;height:120px"><h3>Unrelated work</h3><a href="${REPO}/9999">#9999</a>${glyph}</article>`;
+  const got = await readGraph(t, layered(layeredCards, PATH_BA + PATH_FA, other));
+  if (!got) return;
+  const [p, read] = got;
+  await layeredFound(p, read);
+  match(read.region, /above the nodes' common ancestor <div>/);
+});
+
+test('a layered graph without a joining edge fails, naming the region read, both boxes and the ends that miss', async (t) => {
+  const got = await readGraph(t, layered(layeredCards, path(700, 600, 650, 560)));
+  if (!got) return;
+  const [, read] = got;
+  equal(edgeFound(read, [B, A], FIXTURES), false);
+  const boxes = new Map(read.boxes);
+  // Built as the repo view's R9.3 failure builds it.
+  const text = `read in ${read.region}; ${edgeEndsDetail([boxes.get(B.number), boxes.get(A.number)], read.segments)}`;
+  match(text, /^read in <[a-z]+>, \d+ levels? above the nodes' common ancestor <div> of #1040's and #1042's cards; /);
+  match(text, /; node boxes 20,300 200×120 \(<article>, .*\) and 400,20 200×120 \(<article>, .*\); \d+ segments read; /);
+  match(text, /ends missing a node box \(±12 px\): .*path \(700,600\)→\(650,560\)/);
+});
+
+test('the edge region stops below an ancestor holding a second copy of a fixture mark', async (t) => {
+  const list = `<ul id="list" style="margin:0;width:300px"><li>${link('A', `#${NUMBERS.A}`)}</li></ul>`;
+  const got = await readGraph(t, `${list}${layered(layeredCards, PATH_BA + PATH_FA)}`);
+  if (!got) return;
+  const [p, read] = got;
+  await layeredFound(p, read);
+  // <main> holds the list's copy of A as well, so the region is the graph region <div> one level up.
+  equal(read.region, "<div>, 1 level above the nodes' common ancestor <div> of #1040's and #1042's cards");
 });
