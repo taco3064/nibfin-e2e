@@ -2441,7 +2441,8 @@ const isoAt = (t: number) => new Date(t).toISOString();
 
 /**
  * Where a `pending` removal the page did not show within its window was lost (R1.14): one
- * verdict line, then the reads it rests on. GitHub is judged first, then the server's data,
+ * verdict line, then the reads it rests on. GitHub is judged first, then the server's data (a
+ * fresh page that draws no element for the fixture is unreadable, not a pending shown),
  * and only when both have the change is the original page named. When the original page's
  * extra read shows the change, `late` is added; the window has still failed.
  */
@@ -2451,6 +2452,7 @@ export function postDecisionVerdict(x: { github: GithubRead; server: ServerRead;
   if ('unreadable' in github) verdict = `unreadable: GitHub read failed: ${github.unreadable}`;
   else if (github.labels.includes('pending')) verdict = 'GitHub still had pending';
   else if ('unreadable' in server) verdict = `unreadable: ${server.unreadable}`;
+  else if (!server.present) verdict = 'unreadable: the fresh page drew no element for the fixture';
   else if (!resolutionCleared(server)) verdict = 'server data still shows pending';
   else verdict = 'server data cleared it but the original page did not redraw';
   const reads = [
