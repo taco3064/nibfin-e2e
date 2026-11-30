@@ -636,6 +636,8 @@ export interface IssueOpening {
   collapsed: boolean;
   /** Whether opening the row was tried and worked. */
   opened: RowOpening;
+  /** How many collapsed Issue groups were clicked open to draw the element; 0 when none were. */
+  groupsOpened: number;
 }
 
 /**
@@ -647,15 +649,16 @@ export interface IssueOpening {
 export async function openIssue(page: Page, title: string, ms: number): Promise<IssueOpening> {
   const el = issueElement(page, title).first();
   let drawn = (await counted(el)) > 0;
+  let groupsOpened = 0;
   if (!drawn) {
-    await openIssueGroups(page);
+    groupsOpened = await openIssueGroups(page);
     drawn = await reaches(el, 'attached', ms);
   }
-  if (!drawn) return { drawn, collapsed: false, opened: 'not tried' };
+  if (!drawn) return { drawn, collapsed: false, opened: 'not tried', groupsOpened };
   const row = collapsedRow(el, title);
   const collapsed = (await counted(row)) > 0;
-  if (!collapsed) return { drawn, collapsed, opened: 'not tried' };
-  return { drawn, collapsed, opened: (await clicked(row.first())) ? 'opened' : 'click failed' };
+  if (!collapsed) return { drawn, collapsed, opened: 'not tried', groupsOpened };
+  return { drawn, collapsed, opened: (await clicked(row.first())) ? 'opened' : 'click failed', groupsOpened };
 }
 
 /** Bound on one `elementRead`, so a vanished page returns an absent read instead of hanging. */
@@ -687,7 +690,8 @@ const REPO_SHOWN_READ_MS = 5_000;
  * and the texts of up to three of their owners (the nearest list item, article or row, else the
  * link itself); the visible `h1`–`h4` headings; the names of the collapsed disclosures shown
  * (`aria-expanded="false"` buttons), Issue groups (see {@link ISSUE_GROUP}) first; and the texts of the visible `role=status` and
- * `role=alert` elements. One bounded page read; undefined when the page cannot be read.
+ * `role=alert` elements; and how many distinct list items, articles or rows own an Issue link of any
+ * repository (the view's Issue elements). One bounded page read; undefined when the page cannot be read.
  */
 export function readRepoShown(page: Page, repo: string): Promise<RepoShown | undefined> {
   return bounded(
@@ -700,13 +704,15 @@ export function readRepoShown(page: Page, repo: string): Promise<RepoShown | und
           if (t && list.length < max && !list.includes(t)) list.push(t);
         };
         const urls = new Set<string>();
+        const elements = new Set<ReadElement>();
         for (const body of bodies as ReadElement[]) {
           for (const a of Array.from(body.querySelectorAll('a[href]'))) {
             const href = ((a as unknown as { href?: string }).href ?? '').toLowerCase();
             const m = /^(https:\/\/github\.com\/[^/?#]+\/[^/?#]+\/issues\/\d+)(?=$|[?#])/.exec(href);
+            const owner = m ? a.closest(SEL) : null;
+            if (owner) elements.add(owner);
             if (!m || !href.startsWith(prefix) || urls.has(m[1] as string)) continue;
             urls.add(m[1] as string);
-            const owner = a.closest(SEL);
             add(out.linkTexts, (owner ? read.text(owner) : '') || read.label(a), arg.links);
           }
           for (const h of Array.from(body.querySelectorAll('h1, h2, h3, h4')))
@@ -721,6 +727,7 @@ export function readRepoShown(page: Page, repo: string): Promise<RepoShown | und
             if (read.shown(st)) add(out.status, read.text(st), arg.parts);
         }
         out.links = urls.size;
+        out.elements = elements.size;
         return out;
       }),
       { repo, links: SHOWN_LINKS_MAX, parts: SHOWN_PARTS_MAX, group: ISSUE_GROUP.source },
