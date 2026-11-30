@@ -1,4 +1,4 @@
-import { deepEqual, equal, ok } from 'node:assert/strict';
+import { deepEqual, doesNotMatch, equal, ok } from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   buttonNamesFromAriaSnapshot,
@@ -6,6 +6,7 @@ import {
   issuesNotDrawnMessage,
   noToggleMessage,
   statusSnippets,
+  viewStatus,
 } from '../../scenarios/dashboard/checks.ts';
 
 const SNAPSHOT = [
@@ -79,4 +80,72 @@ test('the no-control failure names each element read, its buttons and the unread
   ok(m.includes('"C": buttons could not be read'), m);
   ok(m.endsWith('0 drawn element(s) left unread'), m);
   ok(noToggleMessage({ repo: 'o/r', titles: ['A'] }, 7, [], 2).endsWith('2 drawn element(s) left unread'));
+});
+
+// The repo view's toolbar count, run legend and section heading, as the failing run quoted them.
+const LEGEND = 'Dependency graph · 0 shown as context Succeeded Failed Skipped or cancelled Running Issues without dependencies';
+
+test('the graph legend and section headings are never read as loading or error text', () => {
+  deepEqual(statusSnippets(LEGEND), []);
+  deepEqual(statusSnippets('Not started · 35 Issues Last run failed Failed'), []);
+  deepEqual(viewStatus([], LEGEND), []);
+});
+
+test('failure reports and loading labels are still read as status', () => {
+  const refresh = statusSnippets(`${LEGEND} Refresh failed: E_X: the read timed out`);
+  equal(refresh.length, 1);
+  ok(refresh[0]?.includes('Refresh failed: E_X'), refresh[0]);
+  ok(statusSnippets('The view failed to read blockers')[0]?.includes('failed to read'));
+  const reading = statusSnippets(`${LEGEND} Reading open Issues… Reading blockers…`);
+  equal(reading.length, 1);
+  ok(reading[0]?.includes('Reading open Issues…'), JSON.stringify(reading));
+});
+
+test('view status puts role=status and role=alert texts first, without repeats', () => {
+  deepEqual(viewStatus(undefined, undefined), undefined);
+  deepEqual(viewStatus(['Reading octocat/git-consortium…'], undefined), ['Reading octocat/git-consortium…']);
+  const s = viewStatus(['Refresh failed: E_X: timed out'], `${LEGEND} Refresh failed: E_X: timed out`);
+  deepEqual(s, ['Refresh failed: E_X: timed out']);
+  const long = viewStatus([`Open Issues could not be read: E_Y: ${'z'.repeat(200)}`], 'Loading Issues…');
+  equal(long?.length, 2);
+  ok(long?.every((t) => t.length <= 80), JSON.stringify(long));
+  equal(long?.[1], 'Loading Issues…');
+  equal(viewStatus(['a error', 'b error', 'c error', 'd error'], '')?.length, 3);
+});
+
+test('the not-drawn failure names the Issue links, sections and collapsed groups the view showed', () => {
+  const m = issuesNotDrawnMessage(
+    { repo: 'octocat/git-consortium', titles: ['A', 'B'] },
+    60_000,
+    { open: 'octocat/git-consortium', notInNibfin: 'Does not use Nibfin' },
+    [],
+    {
+      shown: {
+        links: 35,
+        linkTexts: ['#1 First, stage Not started, No runs', '#2 Second', '#3 Third'],
+        headings: ['Dependency graph', 'Issues without dependencies'],
+        collapsed: ['Not started · 35 Issues'],
+        status: [],
+      },
+      groupsOpened: 1,
+    },
+  );
+  ok(m.includes('the view shows 35 Issue link(s) of octocat/git-consortium ("#1 First, stage Not started, No runs", "#2 Second", "#3 Third")'), m);
+  ok(m.includes('sections: "Dependency graph", "Issues without dependencies"'), m);
+  ok(m.includes('collapsed: "Not started · 35 Issues"'), m);
+  ok(m.includes('opened 1 Issue group(s)'), m);
+  ok(m.endsWith('no loading or error text'), m);
+  doesNotMatch(m, /Succeeded|Skipped or cancelled/);
+
+  const empty = issuesNotDrawnMessage({ repo: 'o/r', titles: ['A'] }, 60_000, {}, [], {
+    shown: { links: 0, linkTexts: [], headings: [], collapsed: [], status: [] },
+    groupsOpened: 0,
+  });
+  ok(empty.includes('the view shows no Issue links of o/r; no section headings; no collapsed disclosures; opened 0 Issue group(s)'), empty);
+  const unread = issuesNotDrawnMessage({ repo: 'o/r', titles: ['A'] }, 60_000, {}, undefined, { shown: undefined, groupsOpened: 2 });
+  ok(unread.includes("the view's Issue links, sections and disclosures could not be read; opened 2 Issue group(s)"), unread);
+});
+
+test('the no-control failure names how many Issue rows were opened', () => {
+  ok(noToggleMessage({ repo: 'o/r', titles: ['A'] }, 1, [], 0, 3).endsWith('0 drawn element(s) left unread; opened 3 Issue row(s)'));
 });
