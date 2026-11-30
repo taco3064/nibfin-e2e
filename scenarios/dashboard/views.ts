@@ -26,6 +26,7 @@ import {
   lightProblem,
   localeProblems,
   quote,
+  READ_SKEW_SECONDS,
   repoImageProblems,
   repoIssueRead,
   sameRepo,
@@ -2109,20 +2110,24 @@ export const dashboardViews = defineScenario({
       { locale: 'en-US', timezoneId: 'Asia/Taipei' },
     ]);
     const [zh = [], de = [], tpe = []] = texts;
-    const problems = localeProblems(zh, de);
+    const problems = localeProblems(zh, de, ['zh-TW', 'de-DE']);
     check(
       !problems.length,
       'R9.7',
       'one English date and time format whatever the browser locale',
       problems.join('; '),
     );
+    const shift = shiftedBy(zh, tpe, 8 * 60);
     check(
-      shiftedBy(zh, tpe, 8 * 60),
+      shift.ok,
       'R9.7',
       'times shifted by 8 h in Asia/Taipei against UTC',
-      `[${zh.slice(0, 3).join(' | ')}] vs [${tpe.slice(0, 3).join(' | ')}]`,
+      shift.closest
+        ? `closest pair is text ${shift.closest.index}: "${shift.closest.a}" in UTC vs "${shift.closest.b}" in Asia/Taipei, ` +
+            `shifted by ${shift.closest.shiftSeconds} s instead of ${8 * 3600} s (±${READ_SKEW_SECONDS} s)`
+        : `no pair has a clock time on both pages (${zh.length} texts in UTC, ${tpe.length} in Asia/Taipei)`,
     );
-    notes.push(`dates: ${zh.length} texts, same under zh-TW and de-DE, shifted in Asia/Taipei`);
+    notes.push(`dates: ${zh.length} texts, same format under zh-TW and de-DE, shifted in Asia/Taipei`);
     return notes.join('; ');
   },
 });

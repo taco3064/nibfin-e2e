@@ -10,6 +10,10 @@ import {
   commandInputs,
   commandSchemaFrom,
   countNear,
+  clockMinutes,
+  clockSeconds,
+  clockValues,
+  dateFormat,
   dateTexts,
   deployProblems,
   fieldProblems,
@@ -33,6 +37,8 @@ import {
   pauseResumePreconditions,
   describePauseView,
   quietProblems,
+  READ_SKEW_SECONDS,
+  sameDateFormat,
   redact,
   sessionFrom,
   shiftedBy,
@@ -407,20 +413,79 @@ test('the timeline interval matches the job record within one minute', () => {
   equal(intervalMatches([], '2026-11-26T10:04:00Z', '2026-11-26T10:09:00Z'), false);
 });
 
-test('dates are compared across locales and shifted across time zones', () => {
+test('dates are compared across locales by format and shifted across time zones', () => {
   const utc = dateTexts(['Nov 26, 2026, 10:04', 'Runner 1', '24 hours', 'started 10:15 PM']);
   deepEqual(utc, ['Nov 26, 2026, 10:04', 'started 10:15 PM']);
   deepEqual(localeProblems(utc, [...utc]), []);
-  ok(localeProblems(utc, ['26.11.2026, 10:04', 'started 22:15']).some((p) => p.startsWith('texts differ')));
-  ok(
-    localeProblems(['2026年11月26日 10:04'], ['2026年11月26日 10:04']).some((p) =>
-      p.includes('not in an English format'),
-    ),
-  );
   deepEqual(localeProblems([], []), ['no date or time text on the page']);
-  ok(shiftedBy(['Nov 26, 2026, 10:04'], ['Nov 26, 2026, 18:04'], 480));
-  ok(shiftedBy(['Nov 26, 2026, 20:00'], ['Nov 27, 2026, 04:00'], 480));
-  equal(shiftedBy(['10:04'], ['10:04'], 480), false);
+});
+
+test('clock values are read to the second and minutes stay as before', () => {
+  equal(clockSeconds('Data from 20:22:16'), 20 * 3600 + 22 * 60 + 16);
+  equal(clockSeconds('10:15 PM'), 22 * 3600 + 15 * 60);
+  equal(clockSeconds('12:05:09 AM'), 5 * 60 + 9);
+  equal(clockSeconds('Runner 1'), undefined);
+  equal(clockMinutes('20:22:59'), 20 * 60 + 22);
+  deepEqual(clockValues('Busy 10:04 – 10:09:30'), [10 * 3600 + 4 * 60, 10 * 3600 + 9 * 60 + 30]);
+});
+
+test('the date format abstracts values and keeps separators, order, month style and AM/PM', () => {
+  equal(dateFormat('Nov 26, 2026, 10:04'), '{Mon} {n}, {n}, {n}:{n}');
+  equal(dateFormat('Wednesday, November 9, 2026 9:04 pm'), '{Weekday}, {Month} {n}, {n} {n}:{n} {ap}');
+  ok(sameDateFormat('May 1, 2026', 'Apr 30, 2026'));
+  ok(sameDateFormat('April 30, 2026', 'May 1, 2026'));
+  equal(sameDateFormat('Apr 30, 2026', 'April 30, 2026'), false);
+  equal(sameDateFormat('26. Dez. 2026', '26. Dec. 2026'), false);
+});
+
+test('R9.7 locale texts read from separate servers pass across second, minute and midnight boundaries', () => {
+  // The lists of release gate run 46493942728, one second apart between the two servers' reads.
+  const zh = ['20:22:16', 'Data from 20:22:16', '20:22:16', '20:22:16', 'Data from 20:22:16'];
+  const de = ['20:22:17', 'Data from 20:22:17', '20:22:17', '20:22:17', 'Data from 20:22:17'];
+  deepEqual(localeProblems(zh, de, ['zh-TW', 'de-DE']), []);
+  deepEqual(localeProblems(['Nov 26, 2026, 10:04'], ['Nov 26, 2026, 10:05']), []);
+  deepEqual(localeProblems(['10:04:59'], ['10:05:00']), []);
+  deepEqual(localeProblems(['Nov 26, 2026, 23:59:59'], ['Nov 27, 2026, 00:00:00']), []);
+});
+
+test('R9.7 locale problems name the format, language, count and skew that differ', () => {
+  const names: [string, string] = ['zh-TW', 'de-DE'];
+  deepEqual(localeProblems(['Nov 26, 2026, 10:04'], ['26.11.2026, 10:04'], names), [
+    'text 0 differs in format: "Nov 26, 2026, 10:04" under zh-TW vs "26.11.2026, 10:04" under de-DE',
+  ]);
+  deepEqual(localeProblems(['a', 'started 22:15'], ['a', 'started 10:15 PM'], names), [
+    'text 1 differs in format: "started 22:15" under zh-TW vs "started 10:15 PM" under de-DE',
+  ]);
+  ok(
+    localeProblems(['Dec 26, 2026, 10:04'], ['26. Dez. 2026, 10:04']).some((p) => p.startsWith('text 0 differs in format')),
+  );
+  deepEqual(localeProblems(['2026年11月26日 10:04'], ['2026年11月26日 10:04']), [
+    '"2026年11月26日 10:04" is not in an English format',
+    '"2026年11月26日 10:04" is not in an English format',
+  ]);
+  deepEqual(localeProblems(['10:04', '10:05'], ['10:04'], names), [
+    '2 texts under zh-TW vs 1 under de-DE; text 1 "10:05" under zh-TW has no partner',
+  ]);
+  deepEqual(localeProblems(['10:04:00'], ['10:09:00'], names), [
+    `text 0 "10:04:00" vs "10:09:00" differs in clock value by 300 s, beyond ${READ_SKEW_SECONDS} s`,
+  ]);
+});
+
+test('R9.7 Asia/Taipei times are shifted by 8 h within the read skew', () => {
+  ok(shiftedBy(['Nov 26, 2026, 10:04'], ['Nov 26, 2026, 18:04'], 480).ok);
+  ok(shiftedBy(['Nov 26, 2026, 20:00'], ['Nov 27, 2026, 04:00'], 480).ok);
+  ok(shiftedBy(['20:22:16'], ['04:22:17'], 480).ok);
+  ok(shiftedBy(['10:04'], ['18:05'], 480).ok);
+  ok(shiftedBy(['20:00:59'], ['04:01:00'], 480).ok);
+  deepEqual(shiftedBy(['x', '10:04'], ['y', '10:04'], 480), {
+    ok: false,
+    closest: { index: 1, a: '10:04', b: '10:04', shiftSeconds: 0 },
+  });
+  deepEqual(shiftedBy(['10:04'], ['18:10'], 480), {
+    ok: false,
+    closest: { index: 0, a: '10:04', b: '18:10', shiftSeconds: 8 * 3600 + 360 },
+  });
+  deepEqual(shiftedBy(['Runner 1'], ['10:04'], 480), { ok: false });
 });
 
 test('the R9.20 target F needs scope+pause without shaped and the open, undelivered, paused blocker A', () => {

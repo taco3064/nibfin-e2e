@@ -1723,37 +1723,160 @@ export function dateTexts(texts: string[]): string[] {
     .filter((t) => t && t.length < 80 && (CLOCK.test(t) || MONTH.test(t)));
 }
 
-/** Minutes after midnight of the first clock time in a text. */
-export function clockMinutes(text: string): number | undefined {
+/** Seconds after midnight of the first clock time in a text; a clock without seconds counts as :00. */
+export function clockSeconds(text: string): number | undefined {
   const m = CLOCK.exec(text);
   if (!m) return undefined;
   let h = Number(m[1]);
   const ampm = m[4]?.toUpperCase();
   if (ampm === 'PM' && h < 12) h += 12;
   if (ampm === 'AM' && h === 12) h = 0;
-  return h * 60 + Number(m[2]);
+  return h * 3600 + Number(m[2]) * 60 + Number(m[3] ?? 0);
 }
 
-/** Problems with date texts seen under two locales in one time zone (Proposal R9.7). */
-export function localeProblems(a: string[], b: string[]): string[] {
+/** Minutes after midnight of the first clock time in a text. */
+export function clockMinutes(text: string): number | undefined {
+  const s = clockSeconds(text);
+  return s === undefined ? undefined : Math.floor(s / 60);
+}
+
+/** Seconds after midnight of every clock time in a text, in order. */
+export function clockValues(text: string): number[] {
+  return [...text.matchAll(new RegExp(CLOCK.source, 'gi'))].map((m) => clockSeconds(m[0]) as number);
+}
+
+/** Signed difference `to - from` in seconds, taken the short way round the 24 h clock (−12 h to +12 h). */
+function clockDiff(from: number, to: number): number {
+  const d = (((to - from) % 86_400) + 86_400) % 86_400;
+  return d > 43_200 ? d - 86_400 : d;
+}
+
+/**
+ * How far apart, in seconds, the clock values of two pages may be when each page reads its data
+ * from its own Dashboard server: the servers start one after another and each reads on its own,
+ * so the same time can show a second or, for texts without seconds, a minute apart.
+ */
+export const READ_SKEW_SECONDS = 120;
+
+const FULL_MONTH = 'January|February|March|April|June|July|August|September|October|November|December';
+const SHORT_MONTH = 'Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sept|Sep|Oct|Nov|Dec';
+const FULL_DAY = 'Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday';
+const SHORT_DAY = 'Mon|Tues|Tue|Wed|Thurs|Thu|Fri|Sat|Sun';
+const FORMAT_WORD = new RegExp(
+  `\\b(?:(May)|(${FULL_MONTH})|(${SHORT_MONTH})|(${FULL_DAY})|(${SHORT_DAY})|(AM|PM|am|pm))\\b`,
+  'g',
+);
+
+/**
+ * The format of a date or time text with its values abstracted: each run of digits becomes {n},
+ * an English month name {Month} (full) or {Mon} (abbreviated; May fits both and becomes {May}),
+ * an English weekday {Weekday} or {Wkd}, and AM/PM {AP} or {ap} by its case. Everything else,
+ * separators, order and any word in another language, stays as it is.
+ */
+export function dateFormat(text: string): string {
+  return text
+    .replace(FORMAT_WORD, (_w, may, fullM, shortM, fullD, shortD, ap: string | undefined) =>
+      may
+        ? '{May}'
+        : fullM
+          ? '{Month}'
+          : shortM
+            ? '{Mon}'
+            : fullD
+              ? '{Weekday}'
+              : shortD
+                ? '{Wkd}'
+                : ap === (ap as string).toUpperCase()
+                  ? '{AP}'
+                  : '{ap}',
+    )
+    .replace(/\d+/g, '{n}');
+}
+
+/** True when two date texts have the same format once their values are abstracted; May matches either month style. */
+export function sameDateFormat(a: string, b: string): boolean {
+  const fa = dateFormat(a);
+  const fb = dateFormat(b);
+  if (fa === fb) return true;
+  const fits = (pattern: string, other: string) =>
+    new RegExp(
+      `^${pattern
+        .split('{May}')
+        .map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+        .join('\\{(?:May|Mon|Month)\\}')}$`,
+    ).test(other);
+  return (fa.includes('{May}') && fits(fa, fb)) || (fb.includes('{May}') && fits(fb, fa));
+}
+
+/**
+ * Problems with date texts seen under two locales in one time zone (Proposal R9.7): the texts must
+ * pair up one to one, have the same English format, and show the same clock values within
+ * READ_SKEW_SECONDS, since each locale's page reads its data from its own server.
+ */
+export function localeProblems(a: string[], b: string[], names: [string, string] = ['first', 'second']): string[] {
   const out: string[] = [];
   if (!a.length) out.push('no date or time text on the page');
-  if (a.join('\n') !== b.join('\n'))
-    out.push(`texts differ between locales: [${a.slice(0, 5).join(' | ')}] vs [${b.slice(0, 5).join(' | ')}]`);
-  for (const t of [...a, ...b]) if (/[^\u0020-\u024f\s·–—→]/.test(t)) out.push(`"${t}" is not in an English format`);
+  if (a.length !== b.length) {
+    const longer = a.length > b.length ? 0 : 1;
+    const i = Math.min(a.length, b.length);
+    out.push(
+      `${a.length} texts under ${names[0]} vs ${b.length} under ${names[1]}; ` +
+        `text ${i} "${(longer ? b : a)[i]}" under ${names[longer]} has no partner`,
+    );
+  }
+  const n = Math.min(a.length, b.length);
+  let formatReported = false;
+  for (let i = 0; i < n; i++) {
+    const x = a[i] as string;
+    const y = b[i] as string;
+    if (!sameDateFormat(x, y)) {
+      if (!formatReported)
+        out.push(`text ${i} differs in format: "${x}" under ${names[0]} vs "${y}" under ${names[1]}`);
+      formatReported = true;
+      continue;
+    }
+    const xs = clockValues(x);
+    const ys = clockValues(y);
+    const skew = Math.max(0, ...xs.map((s, k) => (k < ys.length ? Math.abs(clockDiff(s, ys[k] as number)) : 0)));
+    if (skew > READ_SKEW_SECONDS)
+      out.push(`text ${i} "${x}" vs "${y}" differs in clock value by ${skew} s, beyond ${READ_SKEW_SECONDS} s`);
+  }
+  for (const t of [...a, ...b]) if (/[^ -ɏ\s·–—→]/.test(t)) out.push(`"${t}" is not in an English format`);
   return out;
 }
 
-/** True when some pair of times differs by `offsetMinutes` (mod 24 h). */
-export function shiftedBy(a: string[], b: string[], offsetMinutes: number): boolean {
+/** Whether some pair of times shows a zone shift, and the pair that came closest to it. */
+export interface TimeShift {
+  ok: boolean;
+  /** The pair whose shift is closest to the expected one; absent when no pair has a clock time on both sides. */
+  closest?: { index: number; a: string; b: string; shiftSeconds: number };
+}
+
+/**
+ * Whether some pair of times in `b` is `offsetMinutes` (mod 24 h) later than in `a`, within
+ * `toleranceSeconds`: the two pages read their data from separate servers, so the clock values
+ * may straddle a second, minute or midnight boundary.
+ */
+export function shiftedBy(
+  a: string[],
+  b: string[],
+  offsetMinutes: number,
+  toleranceSeconds = READ_SKEW_SECONDS,
+): TimeShift {
+  let closest: TimeShift['closest'];
+  let best = Infinity;
   const n = Math.min(a.length, b.length);
   for (let i = 0; i < n; i++) {
-    const x = clockMinutes(a[i] as string);
-    const y = clockMinutes(b[i] as string);
+    const x = clockSeconds(a[i] as string);
+    const y = clockSeconds(b[i] as string);
     if (x === undefined || y === undefined) continue;
-    if ((((y - x - offsetMinutes) % 1440) + 1440) % 1440 === 0) return true;
+    const off = Math.abs(clockDiff(offsetMinutes * 60, clockDiff(x, y)));
+    if (off < best) {
+      best = off;
+      closest = { index: i, a: a[i] as string, b: b[i] as string, shiftSeconds: (((y - x) % 86_400) + 86_400) % 86_400 };
+    }
   }
-  return false;
+  return closest ? { ok: best <= toleranceSeconds, closest } : { ok: false };
 }
 
 /** True when the shown clock times bracket the job within a minute (UTC times shown in UTC). */
