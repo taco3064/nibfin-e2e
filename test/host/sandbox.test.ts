@@ -407,6 +407,30 @@ test('a runner that stays busy fails within the wait limit, naming the runner, i
   ]);
 });
 
+test('a busy runner released at 60s gets no force-cancel for a cancelled run still completing', async () => {
+  const { fake, repo, deps, clock, logs } = setup();
+  repo.runs.push({ id: 41, name: 'Nibfin', status: 'in_progress' });
+  repo.runners.push({ id: 61, name: 'host-claude-1', status: 'offline', busy: true });
+  // The run stays unfinished throughout; the runner is released once 60s have passed.
+  const sleep = deps.sleep;
+  deps.sleep = async (ms: number) => {
+    await sleep?.(ms);
+    if (clock.t >= 60_000) for (const rn of repo.runners) rn.busy = false;
+  };
+  deepEqual(await resetSandbox(deps, 'o/exec', 'public'), []);
+  deepEqual(repo.runners, []);
+  equal(clock.t, 60_000);
+  equal(
+    fake.writes.some((w) => w.includes('force-cancel')),
+    false,
+    fake.writes.join(', '),
+  );
+  deepEqual(logs.slice(0, 2), [
+    'o/exec: cancel requested for workflow run 41 (Nibfin, in_progress)',
+    'o/exec: waited 60s for runner(s) host-claude-1 to be released; released',
+  ]);
+});
+
 test('a runner refused with no in-progress job of the repository says so', async () => {
   const { repo, deps } = setup();
   repo.runners.push({ id: 61, name: 'host-claude-1', status: 'offline', busy: true });
