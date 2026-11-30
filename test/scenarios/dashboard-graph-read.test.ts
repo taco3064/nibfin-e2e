@@ -61,10 +61,14 @@ let context: BrowserContext | undefined;
 let page: Page | undefined;
 let skipped = '';
 
-/** Launches Chrome the way `openPage` does: the Chrome channel, then `which google-chrome`. */
+/**
+ * Launches Chrome the way `openPage` does: the Chrome channel, then `which google-chrome`. The work
+ * directory name stays short because Chrome puts its singleton socket under it, and a Unix socket
+ * path longer than about 107 bytes aborts Chrome on CI's deep checkout path.
+ */
 async function launch(): Promise<BrowserContext> {
   const { profileDir, options } = browserLaunchOptions(
-    join(ROOT, '.e2e-work', 'test-browser-graph-read'),
+    join(ROOT, '.e2e-work', 'tb-graph'),
     childEnv(process.env),
     {},
   );
