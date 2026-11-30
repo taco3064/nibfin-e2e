@@ -747,12 +747,14 @@ async function visibilitySettled(deps: SandboxDeps, repo: string, change: Visibi
   const now = deps.now ?? Date.now;
   const sleep = sleeper(deps);
   const start = now();
+  // Only a read that follows a poll sleep counts as a wait; the first read's own round trip does not.
+  let slept = false;
   for (;;) {
     const { data } = await deps.github.rest<{ visibility?: string }>('GET', `/repos/${repo}`);
     const waited = now() - start;
     const seconds = Math.round(waited / 1000);
     if (data.visibility === change.to) {
-      if (waited > 0)
+      if (slept)
         deps.log(`${repo}: visibility read back ${change.to} after waiting ${seconds}s for the change from ${change.from}`);
       return;
     }
@@ -762,6 +764,7 @@ async function visibilitySettled(deps: SandboxDeps, repo: string, change: Visibi
           'no write after the change was sent; rerun the sandboxes step, and if this repeats, check the repository\'s visibility on GitHub',
       );
     await sleep(Math.min(VISIBILITY_POLL_MS, VISIBILITY_WAIT_MS - waited));
+    slept = true;
   }
 }
 

@@ -325,6 +325,15 @@ test('a reset waits for a changed visibility to read back before it sends the ne
   deepEqual(logs, ['o/exec: settings visibility', 'o/exec: visibility read back public after waiting 6s for the change from private']);
 });
 
+test('a changed visibility that reads back on the first read logs no wait, even when that read takes time', async () => {
+  const { deps, clock, logs } = afterVisibilityChange();
+  // The clock moves on every reading of it, as a real request's round trip would.
+  deps.now = () => (clock.t += 700);
+  deepEqual(await resetSandbox(deps, 'o/exec', 'public'), []);
+  equal(clock.sleeps, 0);
+  deepEqual(logs, ['o/exec: settings visibility']);
+});
+
 test('a visibility that never reads back fails within the wait, naming the change, the last value and the time, with no write after it', async () => {
   const { fake, deps, clock } = afterVisibilityChange();
   fake.visibilityLag.set('o/exec', undefined);
