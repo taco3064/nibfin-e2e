@@ -718,6 +718,8 @@ interface GraphRead {
   edgeLike: string[];
   /** The two lists joined, so a later read can tell whether either changed. */
   sig: string;
+  /** Set when the page could not be read at all: the read's own error, so a failure does not claim an empty graph. */
+  error?: string;
 }
 
 /** The part of a DOM element the graph read uses beyond the reader's; the project has no DOM typings. */
@@ -843,13 +845,20 @@ const graphRead = inPage((arg: GraphArg, _unused: unknown, read): GraphRead | bo
  * Reads the graph's edges until every pair in `pairs` has a candidate naming it (see
  * `edgeNamesPair`) or `DRAW_WAIT_MS` has passed, waiting between reads with bounded
  * `page.waitForFunction` calls that end when the read changes. It never throws: the last read is
- * returned for the caller to judge, and it is what a failure reports.
+ * returned for the caller to judge, and it is what a failure reports. When the page cannot be read
+ * at all, it stops and returns the read's own error instead of an empty graph, so a failure names
+ * that cause rather than claiming the Dashboard drew nothing, and the loop does not spin on a read
+ * that keeps failing.
  */
 async function graphEdges(page: Page, arg: GraphArg, pairs: [GraphIssue, GraphIssue][]): Promise<GraphRead> {
   const deadline = Date.now() + DRAW_WAIT_MS;
-  const empty: GraphRead = { candidates: [], edgeLike: [], sig: '' };
   for (;;) {
-    const got = ((await page.evaluate(graphRead, arg).catch(() => null)) as GraphRead | null) ?? empty;
+    let got: GraphRead;
+    try {
+      got = (await page.evaluate(graphRead, arg)) as GraphRead;
+    } catch (e) {
+      return { candidates: [], edgeLike: [], sig: '', error: e instanceof Error ? e.message : String(e) };
+    }
     const found = pairs.every((pair) => got.candidates.some((c) => edgeNamesPair(c, pair, arg.fixtures)));
     if (found || Date.now() >= deadline) return got;
     await page
@@ -962,7 +971,7 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
       graph.candidates.some((c) => edgeNamesPair(c, pair, fixtures)),
       'R9.3',
       `an edge from ${from} (${num(f[from])}) to its blocker ${to} (${num(f[to])}) that can be told apart`,
-      () => edgeLikeDetail(graph.edgeLike),
+      () => edgeLikeDetail(graph.edgeLike, graph.error),
     );
   }
   const bNode = page
