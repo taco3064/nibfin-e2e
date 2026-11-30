@@ -27,6 +27,7 @@ import {
   localeProblems,
   quote,
   repoImageProblems,
+  repoIssueRead,
   sameRepo,
   segmentJoins,
   settledRunStats,
@@ -51,6 +52,7 @@ import { blockedBy, ensureFixtures, me, openIssues, readIssue, sleep, until } fr
 import type { Fixtures, Issue } from './github.ts';
 import {
   bodyText,
+  bounded,
   button,
   closeDialog,
   currentStage,
@@ -62,9 +64,13 @@ import {
   issueElement,
   mustButton,
   openDashboard,
+  openIssue,
   openPage,
+  openRepo,
+  PAUSE_RESUME,
   reaches,
   readAutoShown,
+  readRepoShown,
   readUpdateMarker,
   repoImageRead,
   repoOptions,
@@ -191,6 +197,49 @@ export async function issueFeatures(el: Locator, issue: Issue, strip?: RunStrip)
 async function mustIssue(page: Page, issue: Issue, rule: string, where: string): Promise<Locator> {
   const el = issueElement(page, issue.title);
   if (!(await el.count())) fail(rule, `${issue.repo}${num(issue)} (${issue.title}) in the ${where}`, 'not listed');
+  return el;
+}
+
+/** Bound on each page-state read the repo-view Issue failure names, so a vanished page never hangs it. */
+const STATE_READ_MS = 5_000;
+
+/**
+ * The repo view's own element for `issue` (Proposal R9.2), read the way the view draws it: waits up
+ * to DRAW_WAIT_MS for it, opening collapsed Issue groups and its collapsed compact row as
+ * `openIssue` does, and after opening a row waits for its pause or resume control so the full item
+ * is drawn before its features are read. A missing element fails R9.2 with what the view showed
+ * instead: the open repository, the Issue's graph node, the Issue elements, the groups and row
+ * opened and the view's links, sections, disclosures and status texts (R1.14). What had to be
+ * opened goes to `notes`.
+ */
+async function repoIssue(page: Page, issue: Issue, repo: string, notes: string[]): Promise<Locator> {
+  const end = Date.now() + DRAW_WAIT_MS;
+  const el = issueElement(page, issue.title);
+  let opening = await openIssue(page, issue.title, DRAW_WAIT_MS);
+  let found = opening.drawn || (await reaches(el.first(), 'attached', Math.max(1, end - Date.now())));
+  if (found && !opening.drawn) {
+    // Drawn after openIssue's wait: open its collapsed row now, keeping the groups opened before.
+    const late = await openIssue(page, issue.title, 1);
+    opening = { ...late, groupsOpened: opening.groupsOpened + late.groupsOpened };
+    found = late.drawn;
+  }
+  if (opening.opened === 'opened')
+    await reaches(el.first().getByRole('button', { name: PAUSE_RESUME }).first(), 'attached', REDRAW_WAIT_MS);
+  const base = { repo: issue.repo, issue, opening, found, waitMs: DRAW_WAIT_MS };
+  if (found) {
+    const r = repoIssueRead(base);
+    if (r.found && r.note) notes.push(r.note);
+    return el;
+  }
+  const node = page.getByText(new RegExp(`#${issue.number}\\b|${escapeRe(issue.title)}`)).first();
+  const nodeRead = await bounded(
+    (async () => ((await node.count()) ? { drawn: true, text: await visibleText(node) } : { drawn: false, text: '' }))(),
+    STATE_READ_MS,
+  );
+  const open = await bounded(openRepo(page), STATE_READ_MS);
+  const shown = await readRepoShown(page, repo);
+  const r = repoIssueRead({ ...base, open, node: nodeRead, shown });
+  if (!r.found) fail('R9.2', r.expected, r.detail);
   return el;
 }
 
@@ -2027,7 +2076,7 @@ export const dashboardViews = defineScenario({
       await repoView(page, ctx, f, notes);
       markers.repo = await readUpdateMarker(page);
       // The Runner view shows an Issue only while a Runner is busy with it; dashboard-updates (also R9.2) compares it there.
-      const repoEl = await mustIssue(page, f.A, 'R9.2', 'repo view');
+      const repoEl = await repoIssue(page, f.A, ctx.sandbox.execution, notes);
       const repoFeatures = await issueFeatures(repoEl, f.A);
       check(
         JSON.stringify(repoFeatures) === JSON.stringify(personFeatures),
