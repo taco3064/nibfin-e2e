@@ -80,7 +80,10 @@ async function writeHold(gh: GitHub, repo: string, change: 'add' | 'remove'): Pr
   const present = (f: { text: string } | undefined) => (change === 'add' ? f?.text === HOLD_WORKFLOW : f === undefined);
   if (present(await readFile(gh, repo, HOLD_PATH))) return;
   const head = await mainHead(gh, repo);
-  if (!head) throw new Error(`${repo}: branch main does not exist, so the hold workflow ${HOLD_PATH} cannot be ${change}ed`);
+  if (!head)
+    throw new Error(
+      `${repo}: branch main does not exist, so the hold workflow ${HOLD_PATH} cannot be ${change === 'add' ? 'added' : 'removed'}`,
+    );
   const entry =
     change === 'add'
       ? { path: HOLD_PATH, mode: '100644' as const, content: HOLD_WORKFLOW }
