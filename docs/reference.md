@@ -364,12 +364,11 @@ text only, and the Dashboard's responses are never mocked or intercepted.
 - The scenarios create fixture Issues titled `[e2e #298] Dashboard fixture …`
   with `pause` or `pending` in the create call, so none of them is dispatched;
   only fixture E (created by `dashboard-updates`) starts one local Job.
-- `dashboard-operations` and `dashboard-updates` require earlier work in the
-  sandboxes to have settled: no running Nibfin container, no unpaused `scope` or
-  `request` Issue other than the fixtures, and no open pull request or queued or
-  in-progress run in the execution sandbox. Otherwise they fail with a
-  precondition reason naming what is still active, and assert nothing about the
-  product.
+- `dashboard-updates` requires earlier work in the sandboxes to have settled:
+  no running Nibfin container, no unpaused `scope` or `request` Issue other than
+  the fixtures, and no open pull request or queued or in-progress run in the
+  execution sandbox. Otherwise it fails with a precondition reason naming what is
+  still active, and asserts nothing about the product.
 - `dashboard-operations` removes and re-adds the claude Runners through the
   Dashboard, leaving two online Runners as provisioning did.
 

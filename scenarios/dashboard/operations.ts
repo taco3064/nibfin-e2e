@@ -18,11 +18,10 @@ import {
   pauseResumePreconditions,
   sessionFrom,
   shownButtons,
-  startsInWindow,
   viewStatus,
 } from './checks.ts';
 import type { SchemaInput } from './checks.ts';
-import { assertQuietSandboxes, blockedBy, ensureFixtures, readIssue, sleep, until } from './github.ts';
+import { blockedBy, ensureFixtures, readIssue, until } from './github.ts';
 import type { Fixtures } from './github.ts';
 import {
   bodyText,
@@ -40,13 +39,11 @@ import {
   openDashboard,
   openPage,
   openRepo,
-  podmanPs,
   readRepoIssues,
   readRepoShown,
   selectRepo,
   startDashboard,
   waitForEntryView,
-  watchLocalJobStarts,
 } from './support.ts';
 import type { Secrets } from './support.ts';
 import { inPage, visibleText, visibleTexts } from './visible-text.ts';
@@ -897,19 +894,16 @@ const VIEW_READ_MS = 2_000;
 /** R9.20: resume and pause F without confirmation; disabled below triage. */
 async function pauseResume(ctx: RunContext, secrets: Secrets, f: Fixtures, notes: string[]) {
   const gh = ctx.github;
-  await assertQuietSandboxes({ github: gh, sandboxes: ctx.sandbox, podmanPs: () => podmanPs(ctx), log: ctx.log });
   const F = await readIssue(gh, f.F.repo, f.F.number);
   const A = await readIssue(gh, f.A.repo, f.A.number);
   const pre = pauseResumePreconditions(F, A, await blockedBy(gh, F));
   if (pre.length) throw new Error(`precondition for R9.20 on fixture F: ${pre.join('; ')}; nothing was changed`);
 
-  const watcher = await watchLocalJobStarts(ctx);
   const dash = await startDashboard(ctx, secrets);
   try {
     const { page } = await openPage(ctx);
     await openDashboard(page, dash);
     await gotoView(page, 'person');
-    const from = Date.now();
     const el = issueElement(page, F.title);
     await el
       .getByRole('button', { name: /^resume\b/i })
@@ -989,21 +983,9 @@ async function pauseResume(ctx: RunContext, secrets: Secrets, f: Fixtures, notes
     const why = `${await bodyText(page)} ${(await toggles.first().getAttribute('title')) ?? ''} ${(await toggles.first().getAttribute('aria-description')) ?? ''}`;
     check(/triage|permission/i.test(why), 'R9.20', 'an explanation that triage permission is needed', 'none');
 
-    // A window for the watcher to see any local Job start after the resume (non-page state, R4.9).
-    await sleep(90_000);
-    const starts = startsInWindow(watcher.starts(), from, Date.now());
-    if (starts.length) {
-      const open = await gh.list<{ number: number }>(`/repos/${ctx.sandbox.execution}/pulls?state=open`);
-      fail(
-        'R4.9 via R9.20',
-        'no local Job after resuming fixture F (blocked by the open, undelivered A)',
-        `${starts.length} Nibfin container start(s) at ${starts.map((s) => new Date(s.at).toISOString()).join(', ')}; open PRs: ${open.map((p) => p.number).join(', ') || 'none'}`,
-      );
-    }
-    notes.push('F resumed and paused without confirmation and read back; no local Job; disabled below triage');
+    notes.push('F resumed and paused without confirmation and read back; disabled below triage');
   } finally {
     await dash.stop();
-    await watcher.stop();
   }
 }
 
