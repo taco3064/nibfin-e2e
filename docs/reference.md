@@ -188,7 +188,9 @@ writes no file.
   failed scenario whose `causedBy` names a scenario that also failed in the same
   leg's result is listed, with its rules and actual result, in that scenario's
   `Scenario failed` request instead of its own (Proposal R8.20); otherwise it is
-  filed on its own.
+  filed on its own. With `--requests-out <file>` it first writes every request it
+  is about to file to `<file>`; see
+  [Requests file](../README.md#requests-file---requests-out).
 - An `interrupted` result is a usable result in both `report` and `report --leg`
   (Proposal R8.28). Its recorded failures are filed with the same titles, grouping,
   dedup and Origin-chain comments as any other. The steps, scenarios and teardowns it
@@ -210,7 +212,9 @@ writes no file.
   coverage check are left to the final `report`, which still runs after both
   legs and files whatever the legs did not (a leg whose step did not run or
   crashed, a job that never reached it). It exits `1` only for the leg's own
-  failures or a failed filing.
+  failures, a failed filing or a failed `--requests-out` write. It takes
+  `--requests-out <file>` like the final `report`, and writes only the leg's own
+  requests there (see [Requests file](../README.md#requests-file---requests-out)).
 - `select --delivered <owner/repo>#<n> --since-last-retest` plans every Issue delivered
   since the baseline: the newest completed retest run of `e2e.yml` that was not cancelled
   and tested its selection. A run tested its selection when it left exactly one valid
