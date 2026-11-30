@@ -1201,8 +1201,7 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
   const graph = await graphEdges(page, { fixtures, ends: [f.A.number, f.B.number] }, pairs);
   // R1.14: a missing edge names the element the edges were read from, both node boxes with how
   // each was chosen (or why it is missing), the segments read and the ends that missed, then the
-  // edge-like names; a failed read names
-  // only its error.
+  // edge-like names; a failed read names only its error.
   const graphBoxes = new Map(graph.boxes);
   const graphMissing = new Map(graph.missing);
   for (const [from, to] of EDGE_PAIRS) {
