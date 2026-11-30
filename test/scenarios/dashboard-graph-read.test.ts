@@ -9,6 +9,9 @@
 // A blocker from another repository is found by its own drawn node, never by a same-numbered
 // Issue of the viewed repository; a visually hidden label is never a box, and a fixture shown only
 // as hidden text or mentions fails as a missing node, not as a missing edge.
+// Closed C's collapsed marker is read from B's box as the graph read chose it: a marker inside B's
+// card or drawn beside it is found, a graph container, a wide control or an edge is never taken for
+// it, a marker holding a link is only hovered, and no marker names where C appears instead.
 import { deepEqual, doesNotMatch, equal, match, ok } from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
@@ -16,11 +19,17 @@ import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import type { BrowserContext, Page } from 'playwright-core';
-import { EDGE_END_TOLERANCE_PX, edgeEndsDetail, fixtureTitle } from '../../scenarios/dashboard/checks.ts';
-import type { FixtureKey, GraphIssue } from '../../scenarios/dashboard/checks.ts';
+import {
+  chooseClosedMarker,
+  closedMarkerFailure,
+  EDGE_END_TOLERANCE_PX,
+  edgeEndsDetail,
+  fixtureTitle,
+} from '../../scenarios/dashboard/checks.ts';
+import type { FixtureKey, GraphIssue, MarkerRead } from '../../scenarios/dashboard/checks.ts';
 import { browserLaunchOptions } from '../../scenarios/dashboard/support.ts';
-import { edgeFound, graphEdgeFailure, graphRead } from '../../scenarios/dashboard/views.ts';
-import type { GraphArg, GraphFixture, GraphRead } from '../../scenarios/dashboard/views.ts';
+import { edgeFound, graphEdgeFailure, graphRead, markerRead } from '../../scenarios/dashboard/views.ts';
+import type { GraphArg, GraphFixture, GraphRead, MarkerArg } from '../../scenarios/dashboard/views.ts';
 import { childEnv } from '../../src/host/exec.ts';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
@@ -372,4 +381,104 @@ test('a hidden label beside a real node is never the box and is counted as hidde
   deepEqual(a.geometry, await rect(p, 'A'));
   match(a.how, /^<article>, grown from its <article> mark by title, 2 marks of which 1 mention, in the graph; .*; 1 hidden mark$/);
   equal(edgeFound(read, [B, A], FIXTURES), true);
+});
+
+// R9.3's collapsed closed-blocker marker on B, read from B's box as the graph read chose it.
+
+/** Reads B's marker for C from the graph read's boxes, with B's box and how it was chosen. */
+async function readMarker(p: Page, read: GraphRead): Promise<MarkerRead> {
+  const arg: MarkerArg = {
+    fixtures: FIXTURES,
+    repo: 'o/r',
+    boxes: read.boxes,
+    b: B.number,
+    c: NUMBERS.C,
+    tol: EDGE_END_TOLERANCE_PX,
+  };
+  const got = (await p.evaluate(markerRead, arg)) as MarkerRead;
+  return { ...got, box: new Map(read.boxes).get(B.number) };
+}
+const bEnd = { key: 'B', number: NUMBERS.B, repo: 'o/r' };
+const cEnd = { key: 'C', number: NUMBERS.C, repo: 'o/r' };
+
+test("a marker button inside B's card is chosen inside and clicked", async (t) => {
+  const button = '<button aria-label="1 closed blocker" aria-expanded="false">+1</button>';
+  const cards = `${card('A')}${card('B', `${waiting(['A', 'P'], false)}${button}`)}${card('P')}`;
+  const got = await readGraph(t, graph(cards, EDGE_BA));
+  if (!got) return;
+  const [p, read] = got;
+  deepEqual(box(read, B.number).geometry, await rect(p, 'B'));
+  equal(new Map(read.missing).get(NUMBERS.C), 'closed: collapsed marker, no box');
+  const chosen = chooseClosedMarker((await readMarker(p, read)).items);
+  equal(chosen?.act, 'click');
+  equal(chosen?.item.place, 'inside');
+  equal(chosen?.item.role, 'button');
+  equal(chosen?.item.name, '1 closed blocker');
+  equal(chosen?.item.text, '+1');
+});
+
+test("a marker drawn beside B's card, outside it, is chosen as attached", async (t) => {
+  // Touching B's right border (B spans 20–220 × 300–420), outside the article.
+  const beside = '<button aria-expanded="false" style="position:absolute;left:222px;top:300px;width:40px;height:20px">+1 closed</button>';
+  const cards = `${card('A')}${card('B', waiting(['A', 'P'], false))}${beside}${card('P')}`;
+  const got = await readGraph(t, graph(cards, EDGE_BA));
+  if (!got) return;
+  const [p, read] = got;
+  deepEqual(box(read, B.number).geometry, await rect(p, 'B'));
+  equal(new Map(read.missing).get(NUMBERS.C), 'closed: collapsed marker, no box');
+  const chosen = chooseClosedMarker((await readMarker(p, read)).items);
+  equal(chosen?.act, 'click');
+  equal(chosen?.item.place, 'attached');
+  equal(chosen?.item.text, '+1 closed');
+  match(chosen?.item.why ?? '', /^<button> 40×20 touching B's box$/);
+});
+
+test('a named graph container, a wide closed-blockers control and a named edge are never B\'s marker', async (t) => {
+  const page = '<button>Open</button>';
+  const cards = `${card('A')}${card('B', `${waiting(['A', 'P'], false)}${page}`)}${card('P')}`;
+  // A control as wide as the graph overlapping B's bottom, and a short edge group ending on B's right border.
+  const wide = '<button style="position:absolute;left:0;top:410px;width:1300px;height:30px">Show closed blockers</button>';
+  const edge = '<g aria-label="closed blocker edge"><path d="M220 360 L250 330" stroke="black" fill="none" /></g>';
+  const body =
+    '<div id="graph" aria-label="Dependency graph – closed blockers collapsed" style="position:relative;width:1300px;height:650px">' +
+    `${svg(EDGE_BA + edge)}${cards}${wide}</div>`;
+  const got = await readGraph(t, body);
+  if (!got) return;
+  const [p, read] = got;
+  deepEqual(box(read, B.number).geometry, await rect(p, 'B'));
+  equal(edgeFound(read, [B, A], FIXTURES), true);
+  const marker = await readMarker(p, read);
+  equal(chooseClosedMarker(marker.items), undefined);
+  const { detail } = closedMarkerFailure(marker, bEnd, cEnd, 'o/r');
+  match(detail, /controls inside: button "Open"; attached: none; /);
+  doesNotMatch(detail, /Show closed blockers|Dependency graph|closed blocker edge/);
+  match(detail, new RegExp(`^B's node ${(await rect(p, 'B')).x},300 200×120 \\(<article>, grown from its <h3> mark by title`));
+  match(detail, /C \(#1041\): nowhere on the page$/);
+});
+
+test("the closed-blocker span around a link to C in B's card is chosen by name and only hovered", async (t) => {
+  const got = await readGraph(t, graph(`${card('A')}${cardB(false)}${card('P')}`, EDGE_BA));
+  if (!got) return;
+  const [p, read] = got;
+  const marker = await readMarker(p, read);
+  const chosen = chooseClosedMarker(marker.items);
+  equal(chosen?.act, 'hover');
+  equal(chosen?.item.name, 'closed blocker');
+  equal(chosen?.item.at, undefined);
+  // C's number is drawn inside B's node, in the link the span holds.
+  ok(marker.c.some((s) => /^drawn text <a> /.test(s.how) && s.where === "inside B's node"), JSON.stringify(marker.c));
+});
+
+test('no marker on B names each place C appears and how: an accessible name in A\'s node and a tooltip', async (t) => {
+  const named = `<span aria-label="after #${NUMBERS.C}">•</span>`;
+  const tip = `<div role="tooltip" style="position:absolute;left:700px;top:600px">#${NUMBERS.C} closed</div>`;
+  const cards = `${card('A', named)}${card('B', waiting(['A', 'P'], false))}${card('P')}${tip}`;
+  const got = await readGraph(t, graph(cards, EDGE_BA));
+  if (!got) return;
+  const [p, read] = got;
+  deepEqual(box(read, A.number).geometry, await rect(p, 'A'));
+  const marker = await readMarker(p, read);
+  equal(chooseClosedMarker(marker.items), undefined);
+  const { detail } = closedMarkerFailure(marker, bEnd, cEnd, 'o/r');
+  match(detail, new RegExp(`C \\(#1041\\): accessible name of <span> in #${NUMBERS.A}'s node, tooltip elsewhere$`));
 });
