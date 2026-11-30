@@ -130,6 +130,7 @@
   { "id": "R4.58", "notE2e": "由 Nibfin 自我開發驗證（R8.15），status 與 Dashboard 的顯示由 R5.44、R9.5 驗" },
   { "id": "R4.59", "notE2e": "由 Nibfin 自我開發驗證（R8.15）" },
   { "id": "R4.60", "notE2e": "由 Nibfin 自我開發驗證（R8.15）" },
+  { "id": "R4.61", "notE2e": "由 Nibfin 自我開發驗證（R8.15）" },
   {
     "id": "R4.37",
     "notE2e": "重試是內部行為，真實 GitHub 上看不到重試次數，由 nibfin-core 與 gh-nibfin 的單元測試確保"
