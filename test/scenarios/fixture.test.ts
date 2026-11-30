@@ -8,6 +8,7 @@ import {
   quiesceContainers,
   quiesceTimeout,
   writeFixtureContent,
+  writeMainFiles,
 } from '../../scenarios/lib/fixture.ts';
 import { project } from '../../scenarios/lib/containers.ts';
 import type { Projection } from '../../scenarios/lib/containers.ts';
@@ -884,4 +885,90 @@ test('content and symlink entries are written as before next to a deletion', asy
   deepEqual(files?.get('a.txt'), { mode: '100644', content: 'a\n' });
   deepEqual(files?.get('l'), { mode: '120000', content: 'a.txt' });
   equal(files?.has('README.md'), false);
+});
+
+const PIN = '.github/workflows/nibfin-issue.yml';
+const ADDED = '.github/workflows/nibfin-extra.yml';
+const gitOrRulesetWrites = (h: ReturnType<typeof setup>, from = 0) =>
+  h.fake.writes.slice(from).filter((x) => x.includes('/git/') || x.includes('/rulesets'));
+
+test('writeMainFiles writes nothing when main already has the wanted content, with and without a covering ruleset', async () => {
+  for (const covered of [false, true]) {
+    const h = setup();
+    if (covered) h.repo(EXEC).rulesets = [initRuleset()];
+    const files = [{ path: PIN, content: 'pinned\n' }];
+    await writeMainFiles(h.kit.github, EXEC, files, 'pin');
+    const before = h.fake.writes.length;
+    const head = h.repo(EXEC).branches.get('main');
+    await writeMainFiles(h.kit.github, EXEC, files, 'pin');
+    deepEqual(gitOrRulesetWrites(h, before), [], String(covered));
+    equal(h.repo(EXEC).branches.get('main'), head, String(covered));
+  }
+});
+
+test('writeMainFiles changes and adds files by one commit past a covering ruleset, which reads back unchanged', async () => {
+  const h = setup();
+  const original = initRuleset();
+  h.repo(EXEC).rulesets = [structuredClone(original)];
+  const start = h.repo(EXEC).branches.get('main') as string;
+  await writeMainFiles(
+    h.kit.github,
+    EXEC,
+    [
+      { path: PIN, content: 'pinned\n' },
+      { path: ADDED, content: 'added\n' },
+    ],
+    'pin',
+  );
+  deepEqual(gitOrRulesetWrites(h), [
+    `POST /repos/${EXEC}/git/trees`,
+    `POST /repos/${EXEC}/git/commits`,
+    `PUT /repos/${EXEC}/rulesets/40`,
+    `PATCH /repos/${EXEC}/git/refs/heads/main`,
+    `PUT /repos/${EXEC}/rulesets/40`,
+  ]);
+  deepEqual(h.repo(EXEC).rulesets, [original]);
+  const head = h.repo(EXEC).branches.get('main') as string;
+  deepEqual(h.repo(EXEC).commits.get(head)?.parents, [start]);
+  const files = mainFiles(h, EXEC);
+  equal(files?.get(PIN)?.content, 'pinned\n');
+  equal(files?.get(ADDED)?.content, 'added\n');
+  ok(files?.has('README.md'));
+});
+
+test('writeMainFiles fast-forwards main directly when no rule covers main', async () => {
+  const h = setup();
+  await writeMainFiles(h.kit.github, EXEC, [{ path: PIN, content: 'pinned\n' }], 'pin');
+  deepEqual(gitOrRulesetWrites(h), [
+    `POST /repos/${EXEC}/git/trees`,
+    `POST /repos/${EXEC}/git/commits`,
+    `PATCH /repos/${EXEC}/git/refs/heads/main`,
+  ]);
+  equal(h.fake.reads.some((x) => /\/rulesets\//.test(x)), false);
+  equal(mainFiles(h, EXEC)?.get(PIN)?.content, 'pinned\n');
+});
+
+test('a refused ref update in writeMainFiles names the paths and that main was not written, and restores the ruleset', async () => {
+  const h = setup();
+  const original = initRuleset();
+  h.repo(EXEC).rulesets = [structuredClone(original)];
+  const start = h.repo(EXEC).branches.get('main');
+  h.fake.failures.set(`PATCH /repos/${EXEC}/git/refs/heads/main`, 422);
+  const err = await writeMainFiles(
+    h.kit.github,
+    EXEC,
+    [
+      { path: PIN, content: 'pinned\n' },
+      { path: ADDED, content: 'added\n' },
+    ],
+    'pin',
+  ).catch((e: Error) => e.message);
+  match(
+    String(err),
+    new RegExp(
+      `^o/exec: ${PIN}, ${ADDED} could not be written to main; main was not written: it is still at ${String(start)}; o/exec: fast-forwarding main .* was refused: `,
+    ),
+  );
+  deepEqual(h.repo(EXEC).rulesets, [original]);
+  equal(h.repo(EXEC).branches.get('main'), start);
 });

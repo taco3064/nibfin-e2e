@@ -14,6 +14,7 @@ import {
 import type { BranchRule, TreeDeletion, TreeEntry } from '../../src/host/sandbox.ts';
 import type { GitHub } from '../../src/host/github.ts';
 import { excerpt, redact } from './checks.ts';
+import { readFile } from './github.ts';
 import { inspect, runningJobContainers, watchJobContainers } from './containers.ts';
 import type { Projection } from './containers.ts';
 import { baselineOf } from './kit.ts';
@@ -399,6 +400,64 @@ export async function writeFixtureContent(
   files: FixtureFile[],
 ): Promise<{ tree: string; commit: string }> {
   return writeContent(kit, repo, files);
+}
+
+/** A file to change or add on main by `writeMainFiles`. */
+export interface MainFile {
+  path: string;
+  content: string;
+}
+
+/**
+ * Changes or adds `files` on main by one commit on main's current head, leaving every other
+ * path as it is. It reads main first and writes nothing when every file already has the wanted
+ * content, so a repeat after a lost response writes at most once. The tree and commit objects are
+ * created before main is moved; main is then fast-forwarded through `moveMainPastRulesets`, so a
+ * ruleset covering main (init's, Proposal R5.76) is disabled only for that one ref update and is
+ * restored and read back. The Contents API is not used because such a ruleset refuses it. When
+ * the move fails, the error says whether main was written. The caller must hold no Nibfin stage
+ * that can merge while it runs.
+ */
+export async function writeMainFiles(gh: GitHub, repo: string, files: MainFile[], message: string): Promise<void> {
+  const changed: MainFile[] = [];
+  for (const f of files) if ((await readFile(gh, repo, f.path))?.text !== f.content) changed.push(f);
+  if (!changed.length) return;
+  const paths = changed.map((f) => f.path).join(', ');
+  const head = await mainHead(gh, repo);
+  if (!head) throw new Error(`${repo}: branch main does not exist, so ${paths} cannot be written to it`);
+  const tree = await createTree(
+    gh,
+    repo,
+    changed.map((f) => ({ path: f.path, mode: '100644' as const, content: f.content })),
+    head.tree,
+  );
+  const commit = await createCommit(gh, repo, tree, head.commit, message);
+  try {
+    await moveMainPastRulesets(gh, repo, commit);
+  } catch (error) {
+    let written: string;
+    try {
+      const now = await mainHead(gh, repo);
+      written =
+        now?.commit === commit
+          ? `main was written: it is at the commit ${commit}`
+          : now?.commit === head.commit
+            ? `main was not written: it is still at ${head.commit}`
+            : `main is at ${String(now?.commit)}, neither the commit ${commit} nor the head ${head.commit} it started from`;
+    } catch (readError) {
+      written = `whether main was written is unknown: reading main afterwards failed: ${errorText(readError)}`;
+    }
+    throw new Error(`${repo}: ${paths} could not be written to main; ${written}; ${errorText(error)}`, {
+      cause: error,
+    });
+  }
+  for (const f of changed) {
+    const after = await readFile(gh, repo, f.path);
+    if (after?.text !== f.content)
+      throw new Error(
+        `${repo}: after writing ${f.path} to main, it reads back ${after ? 'with other content' : 'absent'}`,
+      );
+  }
 }
 
 /**
