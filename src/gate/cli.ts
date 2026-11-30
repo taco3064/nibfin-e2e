@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -31,6 +31,8 @@ export interface GateDeps {
   scenarios: Scenario[];
   steps: ProvisioningStep[];
   readFile(path: string): string;
+  /** Writes `text` to `path`, replacing the file; used only for `report --requests-out`. */
+  writeFile(path: string, text: string): void;
   /** Every `*.json` file under a directory, recursively. */
   readResults(dir: string): ResultFile[];
   /** The checkout's `scenarios/**` `*.ts` files, by repository path; read only for a nibfin-e2e Issue's changed scenarios. */
@@ -50,14 +52,14 @@ const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
 export const USAGE = `usage: npm run gate -- <subcommand>
   select (--delivered <owner/repo>#<n> [--since-last-retest] | --delivered-since <YYYY-MM-DDTHH:MM:SSZ>
           | --rule R<s>.<n> ... --section <n> ... | --all [--real-ai])
-  report [--plan <path>] --results <dir>
-  report --leg --results <dir>
+  report [--plan <path>] --results <dir> [--requests-out <file>]
+  report --leg --results <dir> [--requests-out <file>]
   proposal-updated`;
 
 /**
- * Runs one gate subcommand: 0 ok; 1 a failure, a selected gap, a failed write or read-back, no usable
- * plan, or a failed coverage or release check in an `--all` run (with `--leg`: only the leg's own failures or a
- * failed filing); 2 usage or input error.
+ * Runs one gate subcommand: 0 ok; 1 a failure, a selected gap, a failed write or read-back, a failed
+ * `--requests-out` write, no usable plan, or a failed coverage or release check in an `--all` run (with
+ * `--leg`: only the leg's own failures, a failed filing or a failed requests-file write); 2 usage or input error.
  */
 export async function main(argv: string[], deps: GateDeps): Promise<number> {
   const print = (doc: unknown) => deps.stdout(JSON.stringify(doc, null, 2) + '\n');
@@ -78,7 +80,12 @@ export async function main(argv: string[], deps: GateDeps): Promise<number> {
       all: { type: 'boolean' },
       'real-ai': { type: 'boolean' },
     },
-    report: { plan: { type: 'string' }, results: { type: 'string' }, leg: { type: 'boolean' } },
+    report: {
+      plan: { type: 'string' },
+      results: { type: 'string' },
+      leg: { type: 'boolean' },
+      'requests-out': { type: 'string' },
+    },
     'proposal-updated': {},
   } as const;
   if (sub !== 'select' && sub !== 'report' && sub !== 'proposal-updated')
@@ -245,6 +252,9 @@ export async function main(argv: string[], deps: GateDeps): Promise<number> {
     if (values.leg && planPath !== undefined)
       usage.push('report --leg cannot take --plan: the final report files plan gaps');
     if (values.leg && !runner) usage.push('report --leg needs RUNNER_NAME, the runner of this leg');
+    const requestsOut = values['requests-out'] as string | undefined;
+    if (requestsOut !== undefined && requestsOut.trim() === '')
+      usage.push('--requests-out needs a file path');
     if (usage.length || !runEnv || resultsDir === undefined) return fail('usage', usage);
     let plan: { text: string } | { error: string };
     if (values.leg) plan = { error: 'not read in leg mode' };
@@ -264,6 +274,9 @@ export async function main(argv: string[], deps: GateDeps): Promise<number> {
         results: deps.readResults(resultsDir),
         registry: { entries: map.entries, scenarios: deps.scenarios, steps: deps.steps },
         ...(values.leg && runner ? { leg: { runner } } : {}),
+        ...(requestsOut !== undefined
+          ? { requestsOut: (doc) => deps.writeFile(requestsOut, JSON.stringify(doc, null, 2) + '\n') }
+          : {}),
       });
       print(output);
       return failed ? 1 : 0;
@@ -349,6 +362,7 @@ if (import.meta.main) {
     scenarios,
     steps: provisioning,
     readFile: (path) => readFileSync(path, 'utf8'),
+    writeFile: (path, text) => writeFileSync(path, text, 'utf8'),
     readResults: readResultFiles,
     sources: () => readScenarioSources(fileURLToPath(new URL('../..', import.meta.url))),
     stdout: (t) => process.stdout.write(t),

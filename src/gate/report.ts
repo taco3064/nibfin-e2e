@@ -10,6 +10,8 @@ import { isRetestRun, laterRetest } from './delivery-retest.ts';
 import type { LaterRetest } from './delivery-retest.ts';
 import { NOT_IN_MAP, releaseCheck } from './plan.ts';
 import type { Gap } from './plan.ts';
+import { requestsFile } from './requests.ts';
+import type { RequestsFile } from './requests.ts';
 
 export interface RunEnv {
   runId: string;
@@ -352,6 +354,11 @@ export interface ReportInput {
    * other jobs, plan gaps and the coverage check to the final report; the plan is not read.
    */
   leg?: { runner: string };
+  /**
+   * Receives every request this run decided to file, before any filing write (Proposal R13.4).
+   * When it throws, a `requests file` row says so, the run fails and filing still goes on.
+   */
+  requestsOut?: (doc: RequestsFile) => void;
 }
 
 /**
@@ -716,6 +723,19 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
     });
   }
 
+  // The decisions leave the run as data before anything is filed, so a filer outside the gate
+  // gets them even when a filing read or write fails (Proposal R13.4, R8.20).
+  let requestsFailed = false;
+  if (input.requestsOut) {
+    try {
+      input.requestsOut(requestsFile(env, run.run_attempt ?? 1, leg, subjects));
+      decisions.push({ subject: 'requests file', decision: 'written', reason: plural(subjects.length, 'request') });
+    } catch (error) {
+      requestsFailed = true;
+      decisions.push({ subject: 'requests file', decision: 'failed', reason: cap((error as Error).message, 300) });
+    }
+  }
+
   const filed: Filed[] = [];
   if (subjects.length) {
     const ctx = await filingContext(
@@ -728,7 +748,7 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
   }
   for (const f of filed)
     decisions.push({ subject: f.title, decision: f.decision, reason: f.url ? `${f.url}: ${f.reason}` : f.reason });
-  const filingFailed = filed.some((f) => f.decision === 'failed');
+  const filingFailed = filed.some((f) => f.decision === 'failed') || requestsFailed;
 
   if (leg) {
     // A leg fails only for its own failures and filings; the final report judges the rest.

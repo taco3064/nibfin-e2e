@@ -1,7 +1,8 @@
-import { deepEqual, equal, match } from 'node:assert/strict';
+import { deepEqual, equal, match, rejects } from 'node:assert/strict';
 import { test } from 'node:test';
 import { report } from '../../src/gate/report.ts';
 import type { ResultFile } from '../../src/gate/report.ts';
+import type { RequestsFile } from '../../src/gate/requests.ts';
 import { map, passed, scenario, step } from '../fixtures.ts';
 import { FakeGate } from './fake.ts';
 import type { FakeJob } from './fake.ts';
@@ -1046,4 +1047,161 @@ test('a failed or timed-out job with no result in a retest is filed even when a 
     // A job that was not cancelled never needs the later runs.
     equal(gh.reads.filter((r) => r.includes('/actions/workflows/')).length, 0, conclusion);
   }
+});
+
+test('--requests-out gets every request the final report files, in filing order, before any write', async () => {
+  const gh = gate([job('linux', 'failure', 'host-l'), job('windows', 'failure', 'host-w'), job('select', 'timed_out', null)]);
+  const results: ResultFile[] = [
+    {
+      path: 'l.json',
+      text: result('linux', 'host-l', { provisioning: [{ id: 'host', status: 'failed', reason: 'no podman' }] }),
+    },
+    {
+      path: 'w.json',
+      text: result('windows', 'host-w', { provisioning: [{ id: 'host', status: 'failed', reason: 'no machine' }] }),
+    },
+  ];
+  const docs: RequestsFile[] = [];
+  let writesBefore = -1;
+  const { output, failed } = await report({
+    gh,
+    env,
+    plan: plan({ gaps: [{ id: 'R5.14', missing: ['macos'] }] }),
+    results,
+    registry,
+    requestsOut: (doc) => {
+      writesBefore = gh.writes.length;
+      docs.push(doc);
+    },
+  });
+  equal(failed, true);
+  equal(writesBefore, 0);
+  equal(docs.length, 1);
+  const doc = docs[0] as RequestsFile;
+  deepEqual(Object.keys(doc), ['version', 'run', 'leg', 'requests']);
+  deepEqual(doc.version, 1);
+  deepEqual(doc.run, {
+    id: '7',
+    attempt: 2,
+    url: 'https://github.com/taco3064/nibfin-e2e/actions/runs/7',
+    marker: '<!-- nibfin-e2e:run 7 -->',
+  });
+  equal(doc.leg, null);
+  deepEqual(
+    doc.requests.map((r) => r.title),
+    output.filed.map((f) => f.title),
+  );
+  deepEqual(
+    doc.requests.map((r) => r.title),
+    ['Provisioning failed: host', 'Job failed: select', 'Coverage gap: R5.14'],
+  );
+  const [legs, job_, gap] = doc.requests;
+  deepEqual(legs?.legs?.platforms, ['linux', 'windows']);
+  deepEqual(legs?.legs?.markers, {
+    linux: '<!-- nibfin-e2e:run 7 leg linux -->',
+    windows: '<!-- nibfin-e2e:run 7 leg windows -->',
+  });
+  deepEqual(
+    legs?.legs?.texts.map((t) => t.platforms),
+    [['linux'], ['windows'], ['linux', 'windows']],
+  );
+  match(legs?.legs?.texts[0]?.text ?? '', /\*\*Provisioning failed\*\* in 1 leg\.[\s\S]*no podman/);
+  equal(/no machine/.test(legs?.legs?.texts[0]?.text ?? ''), false);
+  equal(legs?.legs?.texts[2]?.text, legs?.body);
+  equal(/nibfin-e2e:run/.test(JSON.stringify(doc.requests.map((r) => [r.body, r.legs?.texts]))), false);
+  deepEqual(Object.keys(job_ ?? {}), ['title', 'body']);
+  deepEqual(Object.keys(gap ?? {}), ['title', 'body']);
+  // The same bodies are filed, with the markers the file names.
+  const filedBodies = gh.repo(E2E).map((i) => i.body);
+  for (const r of doc.requests) equal(filedBodies.some((b) => b.includes(r.body)), true, r.title);
+  match(output.summary, /\| requests file \| written \| 3 requests \|/);
+});
+
+test('--requests-out in leg mode names the leg and holds only its own requests; an empty run writes none', async () => {
+  const gh = gate([job('run (windows-2025)', null, 'host-w', 'in_progress'), job('linux', 'failure', 'host-l')]);
+  const docs: RequestsFile[] = [];
+  const results: ResultFile[] = [
+    {
+      path: 'leg/result.json',
+      text: result('windows', 'host-w', { teardown: [{ id: 'host', status: 'failed', reason: 'runner left' }] }),
+    },
+  ];
+  const leg = await report({
+    gh,
+    env,
+    plan: { error: 'not read in leg mode' },
+    results,
+    registry,
+    leg: { runner: 'host-w' },
+    requestsOut: (doc) => docs.push(doc),
+  });
+  equal(leg.failed, true);
+  deepEqual(docs[0]?.leg, { runner: 'host-w' });
+  deepEqual(
+    docs[0]?.requests.map((r) => r.title),
+    ['Teardown failed: host'],
+  );
+  deepEqual(docs[0]?.requests[0]?.legs?.texts.map((t) => t.platforms), [['windows']]);
+
+  const empty = await report({ gh: gate(), env, plan: plan(), results: [], registry, requestsOut: (doc) => docs.push(doc) });
+  equal(empty.failed, false);
+  deepEqual(docs[1]?.requests, []);
+  match(empty.output.summary, /\| requests file \| written \| 0 requests \|/);
+});
+
+test('a failed requests-file write fails the run and filing still goes on; without the callback nothing changes', async () => {
+  const results: ResultFile[] = [
+    {
+      path: 'l.json',
+      text: result('linux', 'host-l', { provisioning: [{ id: 'host', status: 'failed', reason: 'no podman' }] }),
+    },
+  ];
+  const broken = gate([job('linux', 'failure', 'host-l')]);
+  const bad = await report({
+    gh: broken,
+    env,
+    plan: plan(),
+    results,
+    registry,
+    requestsOut: () => {
+      throw new Error('EACCES: permission denied');
+    },
+  });
+  equal(bad.failed, true);
+  deepEqual(
+    bad.output.filed.map((f) => [f.title, f.decision]),
+    [['Provisioning failed: host', 'created']],
+  );
+  match(bad.output.summary, /\| requests file \| failed \| EACCES: permission denied \|/);
+
+  const plain = await report({ gh: gate([job('linux', 'failure', 'host-l')]), env, plan: plan(), results, registry });
+  deepEqual(
+    plain.output.decisions,
+    bad.output.decisions.filter((d) => d.subject !== 'requests file'),
+  );
+  equal(/requests file/.test(plain.output.summary), false);
+
+  // A passing run is failed only by its requests-file write.
+  const quiet = await report({
+    gh: gate(),
+    env,
+    plan: plan(),
+    results: [],
+    registry,
+    requestsOut: () => {
+      throw new Error('ENOSPC');
+    },
+  });
+  equal(quiet.failed, true);
+});
+
+test('a GitHub read failing before the decision writes no requests file', async () => {
+  const gh = gate();
+  gh.crash = { at: 'GET /repos/taco3064/nibfin-e2e/actions/runs/7/jobs' };
+  let called = false;
+  await rejects(
+    report({ gh, env, plan: plan(), results: [], registry, requestsOut: () => (called = true) }),
+    /simulated crash/,
+  );
+  equal(called, false);
 });
