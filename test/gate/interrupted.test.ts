@@ -142,6 +142,7 @@ async function select(gh: FakeGate, ref: string): Promise<PlanJson> {
     sources: () => [],
     stdout: (t) => (stdout += t),
     stderr: (t) => (stderr += t),
+    now: () => Date.parse('2026-11-28T12:00:00Z'),
   });
   equal(code, 0, stdout + stderr);
   equal(stdout.includes('owner-secret') || stderr.includes('owner-secret'), false);

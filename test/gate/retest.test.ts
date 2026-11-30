@@ -35,7 +35,7 @@ function deliveredAt(gh: FakeGate, repo: string, closed: string, rules: string, 
 }
 
 async function plan(gh: FakeGate, request: PlanRequest): Promise<Plan> {
-  const out = await makePlan(gh, map, scenarios, request);
+  const out = await makePlan(gh, map, scenarios, request, undefined, () => Date.parse('2026-11-28T12:00:00Z'));
   if ('usage' in out) throw new Error(out.usage.join('; '));
   return out.plan;
 }

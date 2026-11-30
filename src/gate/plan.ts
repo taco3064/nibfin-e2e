@@ -4,12 +4,16 @@ import type { GitHub } from '../host/github.ts';
 import { select } from '../select.ts';
 import { isExcluded } from '../types.ts';
 import type { MapEntry, Platform, RuleId, Scenario } from '../types.ts';
-import { releaseCheckReason } from '../run.ts';
+import { orderScenarios } from '../order.ts';
+import { historyScores, legScenarios, orderLine, releaseCheckReason } from '../run.ts';
 import type { WaitingRule } from '../run.ts';
 import { LEG_PLATFORMS } from '../plan-file.ts';
-import type { LegPlatform, ScenarioRestriction } from '../plan-file.ts';
+import type { LegPlatform, PlanHistory, ScenarioRestriction } from '../plan-file.ts';
+import type { Selection } from '../select.ts';
 import { authorityCitations } from './citations.ts';
 import { decisionTable } from './decisions.ts';
+import { cap, fence } from './file.ts';
+import { HISTORY_WINDOW_DAYS, readFailureHistory } from './history.ts';
 import type { Decision } from './decisions.ts';
 import { listDeliveredSince, readImpact } from './impact.ts';
 import type { ChangeContext, ImpactSource, IssueRef } from './impact.ts';
@@ -74,6 +78,11 @@ export interface Plan {
    */
   notInMode: { id: RuleId; reason: string }[];
   waiting: WaitingRule[];
+  /**
+   * The failure history each leg orders its scenarios by (Proposal R8.28): per scenario, its recent
+   * failures and score, or why it could not be read, in which case the legs run in registry order.
+   */
+  history: PlanHistory;
   excluded: { id: RuleId; reason: string }[];
   /** Selected ids the coverage map does not hold. */
   unknown: RuleId[];
@@ -119,7 +128,8 @@ export type PlanOutcome = { plan: Plan } | { usage: string[] };
 
 /**
  * Decides what to rerun from GitHub state; the result is printed as one JSON document.
- * `sources` reads the checkout's `scenarios/**` files for a nibfin-e2e Issue's changed scenarios.
+ * `sources` reads the checkout's `scenarios/**` files for a nibfin-e2e Issue's changed scenarios;
+ * `now` is the time the failure history is read at.
  */
 export async function makePlan(
   gh: GitHub,
@@ -127,6 +137,7 @@ export async function makePlan(
   scenarios: Scenario[],
   request: PlanRequest,
   sources: ChangeContext['sources'] = () => [],
+  now: () => number = Date.now,
 ): Promise<PlanOutcome> {
   const decisions: Decision[] = [];
   let source: ImpactSource | null = null;
@@ -296,6 +307,17 @@ export async function makePlan(
     reason: selection.all ? '--all' : `rules: ${runIds.join(', ') || 'none'}${restricted}`,
   });
 
+  // A failed read never fails the plan: the legs then run in registry order (Proposal R1.14).
+  let history: PlanHistory;
+  let ignored: string[] = [];
+  try {
+    ({ history, ignored } = await readFailureHistory(gh, scenarios.map((s) => s.id), now()));
+  } catch (error) {
+    history = { reason: cap(error instanceof Error ? error.message : String(error), 1000) };
+  }
+  const order = scenarioOrder(entries, scenarios, { selection, waiting, realAi, history }, execute, ignored);
+  decisions.push(order.decision);
+
   const plan: Plan = {
     mode: request.mode,
     source,
@@ -306,6 +328,7 @@ export async function makePlan(
     realAi,
     notInMode,
     waiting,
+    history,
     excluded,
     unknown,
     gaps,
@@ -313,7 +336,7 @@ export async function makePlan(
     coverage,
     execute,
     decisions,
-    summary: decisionTable('Gate plan', decisions),
+    summary: `${decisionTable('Gate plan', decisions)}\n${order.block}`,
   };
   return { plan };
 }
@@ -379,4 +402,77 @@ function resumeScenarios(
     }
   }
   return { restriction, resumed: { runs: resume.runs, since, leftOut } };
+}
+
+/**
+ * The order each leg will run its scenarios in, computed as the leg does from the same plan (its
+ * selection, restriction, waiting rules and history), and the summary decision that names it and
+ * why (Proposal R1.14). A decision cell is capped, so the per-leg order lines go in `block`, each
+ * the line the leg itself logs.
+ */
+function scenarioOrder(
+  entries: MapEntry[],
+  scenarios: Scenario[],
+  plan: { selection: Plan['selection']; waiting: WaitingRule[]; realAi: boolean; history: PlanHistory },
+  execute: boolean,
+  ignored: string[],
+): { decision: Decision; block: string } {
+  const { history } = plan;
+  // The selection as the harness reads it back from the plan (`parsePlan`).
+  const selection: Selection = plan.selection.all
+    ? { all: true }
+    : { all: false, rules: plan.selection.rules, sections: [] };
+  const { selected } = select(entries, scenarios, selection, { realAi: plan.realAi });
+  const scores = historyScores(history);
+  const legs = LEG_PLATFORMS.map((platform) => {
+    const only = plan.selection.all ? undefined : plan.selection.scenarios?.[platform];
+    const { toRun } = legScenarios(selected, platform, { only, waiting: plan.waiting });
+    const ordering = orderScenarios(toRun, scores);
+    return {
+      platform,
+      toRun,
+      ordering,
+      moved: ordering.placements.filter((p) => p.from !== p.to).length,
+      scored: toRun.some((s) => (scores?.get(s.id) ?? 0) > 0),
+      line: toRun.length ? orderLine(ordering, history) : 'scenario order: no scenario runs on this leg',
+    };
+  });
+  const block = [
+    '### Scenario order per leg',
+    '',
+    ...legs.flatMap((l) => [`**${l.platform}**`, '', fence(l.line), '']),
+  ].join('\n');
+  const listed = ignored.length ? `; ignored, not in the registry: ${ignored.join(', ')}` : '';
+  const subject = 'scenario order';
+  if ('reason' in history)
+    return {
+      decision: {
+        subject,
+        decision: 'registry order',
+        reason: `the failure history could not be read: ${cap(history.reason, 300)}`,
+      },
+      block,
+    };
+  const window = `${history.window.runs} failing runs since ${history.window.since}`;
+  const fallbacks = legs.filter((l) => l.ordering.fallback !== undefined);
+  const fellBack = fallbacks.map((l) => `${l.platform}: ${l.ordering.fallback}`).join('; ');
+  if (legs.some((l) => l.moved > 0)) {
+    const moved = legs.map((l) => `${l.platform} ${l.moved}`).join(', ');
+    const kept = fellBack ? `; registry order kept on ${fellBack}` : '';
+    return {
+      decision: {
+        subject,
+        decision: 'by failure history',
+        reason: `${window}; scenarios moved: ${moved}${kept}${listed}`,
+      },
+      block,
+    };
+  }
+  let why: string;
+  if (!execute || legs.every((l) => l.toRun.length === 0)) why = 'nothing runs in this plan';
+  else if (fellBack) why = `the order declarations could not be satisfied (${fellBack})`;
+  else if (!legs.some((l) => l.scored))
+    why = `no scenario run in this plan failed in the last ${HISTORY_WINDOW_DAYS} days (${window})`;
+  else why = `the order declarations keep every scenario in place (${window})`;
+  return { decision: { subject, decision: 'registry order', reason: `${why}${listed}` }, block };
 }

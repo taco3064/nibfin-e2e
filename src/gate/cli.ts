@@ -37,6 +37,8 @@ export interface GateDeps {
   sources(): SourceFile[];
   stdout(text: string): void;
   stderr(text: string): void;
+  /** The time `select` reads the failure history at, in epoch ms; defaults to `Date.now`. */
+  now?: () => number;
 }
 
 /** How long one `select` read may wait for the rate limit: below the 10-minute select job timeout. */
@@ -225,7 +227,7 @@ export async function main(argv: string[], deps: GateDeps): Promise<number> {
           }
         }
       }
-      const out = await makePlan(client, map.entries, deps.scenarios, request, () => deps.sources());
+      const out = await makePlan(client, map.entries, deps.scenarios, request, () => deps.sources(), deps.now ?? Date.now);
       if ('usage' in out) return fail('usage', out.usage);
       print(out.plan);
       return 0;

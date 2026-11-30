@@ -21,7 +21,7 @@ const shape = (text: string, user = 'taco3064') => ({
 });
 
 async function plan(gh: FakeGate, request: PlanRequest): Promise<Plan> {
-  const out = await makePlan(gh, map, scenarios, request);
+  const out = await makePlan(gh, map, scenarios, request, undefined, () => Date.parse('2026-11-28T12:00:00Z'));
   if ('usage' in out) throw new Error(out.usage.join('; '));
   return out.plan;
 }
@@ -105,7 +105,7 @@ test('an Issue not closed with delivered selects nothing', async () => {
     equal(p.execute, false);
     match(p.decisions[0]?.decision ?? '', /not delivered/);
     deepEqual(
-      gh.reads.filter((r) => r.includes('scope')),
+      gh.reads.filter((r) => r.includes('state=open&labels=scope')),
       [],
     );
   }

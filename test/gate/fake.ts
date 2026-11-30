@@ -10,8 +10,12 @@ export interface FakeIssue {
   assignees: string[];
   pull_request?: boolean;
   updated_at: string;
+  /** Defaults to `updated_at`. */
+  created_at?: string;
   closed_at?: string;
-  comments: { body: string; user: string; updated_at: string; html_url: string }[];
+  /** The author's login; defaults to the fake's `login`, the Owner. */
+  user?: string;
+  comments: { body: string; user: string; updated_at: string; created_at?: string; html_url: string }[];
 }
 
 export interface FakeJob {
@@ -128,6 +132,9 @@ export class FakeGate implements GitHub {
       labels: i.labels.map((name) => ({ name })),
       assignees: i.assignees.map((login) => ({ login })),
       updated_at: i.updated_at,
+      created_at: i.created_at ?? i.updated_at,
+      user: { login: i.user ?? this.login },
+      comments: i.comments.length,
       ...(i.closed_at ? { closed_at: i.closed_at } : {}),
       ...(i.pull_request ? { pull_request: {} } : {}),
     };
@@ -277,7 +284,13 @@ export class FakeGate implements GitHub {
       const since = q.get('since');
       return issue.comments
         .filter((c) => !since || c.updated_at >= since)
-        .map((c) => ({ body: c.body, user: { login: c.user }, html_url: c.html_url, updated_at: c.updated_at }));
+        .map((c) => ({
+          body: c.body,
+          user: { login: c.user },
+          html_url: c.html_url,
+          updated_at: c.updated_at,
+          created_at: c.created_at ?? c.updated_at,
+        }));
     }
     if (method === 'POST' && n === undefined) {
       const created = this.addIssue(repo, {

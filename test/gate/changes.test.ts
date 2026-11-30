@@ -63,7 +63,9 @@ function e2eIssue(
 }
 
 async function plan(gh: FakeGate, repo = E2E, src: () => SourceFile[] = () => sources): Promise<Plan> {
-  const out = await makePlan(gh, map, scenarios, { mode: 'delivered', ref: { repo, number: 1 } }, src);
+  const out = await makePlan(gh, map, scenarios, { mode: 'delivered', ref: { repo, number: 1 } }, src, () =>
+    Date.parse('2026-11-28T12:00:00Z'),
+  );
   if ('usage' in out) throw new Error(out.usage.join('; '));
   return out.plan;
 }
@@ -237,7 +239,8 @@ test('core Issues read no PR files; e2e scope Issues mark no rule waiting', asyn
     false,
   );
   equal(
-    gh.reads.some((r) => r.startsWith(`/repos/${E2E}/`)),
+    // The failure history lists every state; only the open `scope` read marks rules waiting.
+    gh.reads.some((r) => r.startsWith(`/repos/${E2E}/`) && !r.includes('state=all&labels=')),
     false,
   );
 });
