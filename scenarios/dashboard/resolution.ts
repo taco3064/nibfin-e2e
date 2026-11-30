@@ -48,26 +48,36 @@ import {
   nextStepLines,
   ownWordsComment,
   ownWordsIndex,
+  postDecisionVerdict,
+  repairControlMissing,
+  resolutionCleared,
+  resolutionShown,
   shownButtons,
+  shownResolution,
   stateOfRecord,
 } from './checks.ts';
-import type { ResolutionState } from './checks.ts';
+import type { GithubRead, ResolutionState, ServerRead } from './checks.ts';
 import { sleep, until } from './github.ts';
 import { PREVIEW } from './operations.ts';
-import type { Secrets } from './support.ts';
+import type { Dashboard, Secrets } from './support.ts';
 import { inPage, visibleText, visibleTexts } from './visible-text.ts';
 import type { ReadElement } from './visible-text.ts';
 import {
+  anyViewControl,
+  bodyText,
   button,
   closeDialog,
   defineScenario,
   dialog,
+  elementRead,
   elementState,
+  findButton,
   gotoView,
   issueElement,
   issueHistory,
   mustButton,
   openDashboard,
+  openIssue,
   openPage,
   readAutoShown,
   readUpdateMarker,
@@ -694,6 +704,15 @@ export function failUnlessAborted(signal: AbortSignal | undefined, c: Checks, ru
   c.fail(rule, problem);
 }
 
+/** The fixture repository's runs, jobs and job logs, read for a failure. */
+const runReader = (k: Kit): RunReader => ({
+  exec: k.exec,
+  runs: () => k.obs.fresh().then((s) => s.runs),
+  jobs: (id) => k.obs.jobs(k.exec, id),
+  log: (id) => k.gh.download(`/repos/${k.exec}/actions/jobs/${id}/logs`).then((d) => d.text),
+  secrets: k.ctx.secretValues(),
+});
+
 /**
  * What a fixture showed, read once for its failure: the Issue's summary line, its latest
  * resolution record and its runs and jobs since pending was added. A read that fails is named
@@ -714,17 +733,7 @@ async function observed(
     (x) => x.record,
     (error: unknown) => briefRecord(message(error), 200),
   );
-  const runs = await runsAfterPending(
-    {
-      exec: k.exec,
-      runs: () => k.obs.fresh().then((s) => s.runs),
-      jobs: (id) => k.obs.jobs(k.exec, id),
-      log: (id) => k.gh.download(`/repos/${k.exec}/actions/jobs/${id}/logs`).then((d) => d.text),
-      secrets: k.ctx.secretValues(),
-    },
-    f.n,
-    f.pendingAt,
-  );
+  const runs = await runsAfterPending(runReader(k), f.n, f.pendingAt);
   const recordCodes = typeof record === 'object' ? causeCodes(record.body) : [];
   return recordWaitFailure({
     fixture: f,
@@ -805,8 +814,12 @@ async function checkShown(
 
 /**
  * Opens the fixture's 「排除」 dialog and checks its header (R9.53) and that the control is
- * enabled where pause/resume are (R9.56). Waits up to `drawMs` for the dialog to draw its run-log
- * and record-comment links, then judges what it shows. Returns the dialog and its text.
+ * enabled where pause/resume are (R9.56). The fixture's element is first opened when it is in a
+ * collapsed Issue group or is a collapsed compact row, which draws no controls (see `openIssue`);
+ * when the control is still missing, the R9.53 failure names whether the element was a collapsed
+ * row, how opening it went, the buttons shown and the state shown. Waits up to `drawMs` for the
+ * dialog to draw its run-log and record-comment links, then judges what it shows. Returns the
+ * dialog and its text.
  */
 export async function openRepair(
   page: Page,
@@ -815,8 +828,19 @@ export async function openRepair(
   r: ResolutionRecord,
   drawMs = DRAW_MS,
 ): Promise<{ d: Locator; text: string }> {
+  const opening = await openIssue(page, f.title, OPEN_ISSUE_MS);
   const el = issueElement(page, f.title);
-  const control = await mustButton(el, REPAIR, 'R9.53', `the ${f.name} fixture #${f.n}`);
+  const lookup = await findButton(el, REPAIR);
+  if (!('found' in lookup))
+    throw new Error(
+      `R9.53: ${repairControlMissing({
+        where: `the ${f.name} fixture #${f.n}`,
+        ...opening,
+        buttons: lookup.shown,
+        state: resolutionShown(await elementRead(page, f.title)),
+      })}`,
+    );
+  const control = lookup.found;
   const toggle = el.getByRole('button', { name: /^(pause|resume)\b/i }).first();
   const toggleEnabled = (await toggle.count()) > 0 && !(await toggle.isDisabled());
   const disabled = await control.isDisabled();
@@ -971,6 +995,7 @@ async function chooseDialog(
   me: string,
   mode: ChooseMode,
   refresh: ViewRefresh,
+  dash: Pick<Dashboard, 'origin'>,
 ): Promise<void> {
   const { d, text } = await openRepair(page, c, f, r);
   const radios = d.getByRole('radio');
@@ -1060,20 +1085,97 @@ async function chooseDialog(
     `the 「排除」 dialog of #${f.n} reports the decision unconfirmed: ${quote(final)}`,
   );
   await closeDialog(page);
+  // Judged on the shown state and pending marker, never on link wording such as the record link.
+  const shownNow = async () => {
+    await openIssue(page, f.title, OPEN_ISSUE_MS);
+    return elementRead(page, f.title);
+  };
   const after = await until(
     async () => {
       await refresh.maybe();
-      return visibleText(issueElement(page, f.title)).catch(() => '');
+      return shownNow();
     },
-    (t) => !/\bpending\b/i.test(t),
+    resolutionCleared,
     90_000,
     WATCH_MS,
   );
-  c.check(
+  if (resolutionCleared(after)) return;
+  // The window has failed; these reads only name where the change was lost (R1.14).
+  const github = await githubAfter(k, f, r);
+  const lateRead = await shownNow();
+  const late = { marker: refresh.describe(), read: lateRead, at: Date.now() };
+  const server = await serverRead(page, dash, k.exec, f.title);
+  c.fail(
     'R9.54',
-    !/\bpending\b/i.test(after),
-    `the Dashboard still shows #${f.n} with pending 90 s after the decision: ${quote(after)}`,
+    `the Dashboard still shows #${f.n} with ${resolutionShown(after)} 90 s after the decision: ${quote(shownResolution(after).judged)}; ${postDecisionVerdict({ github, server, late })}`,
   );
+}
+
+/**
+ * The fixture's labels on GitHub, with its runs since pending was added when `pending` is still
+ * there, or why they could not be read. Never throws.
+ */
+async function githubAfter(k: Kit, f: Fixture, r: ResolutionRecord): Promise<GithubRead> {
+  try {
+    const { labels } = await issueHistory(k.gh, k.exec, f.n);
+    if (!labels.includes('pending')) return { labels };
+    const runs = await runsAfterPending(runReader(k), f.n, f.pendingAt);
+    return { labels, runs: repairRunsText({ ...runs, recordCodes: causeCodes(r.body) }) };
+  } catch (error) {
+    return { unreadable: briefRecord(message(error), 200) };
+  }
+}
+
+/** Overall bound on reading the server's data on a fresh page. */
+const SERVER_READ_MS = 60_000;
+/** How long the fresh page may take to offer the repo view. */
+const SERVER_VIEW_MS = 20_000;
+/** How long `openIssue` waits for an Issue's element after opening its groups. */
+const OPEN_ISSUE_MS = 3_000;
+
+/**
+ * The fixture's element as the Dashboard server's data shows it now: a fresh page in the same
+ * browser opens the server's root (no fragment, so the one-time session proof of R9.26 is never
+ * sent again), the repo view and the fixture repository, then reads the element. Bounded at
+ * 60 s; anything that fails reads as unreadable with its reason. The page is always closed.
+ */
+async function serverRead(page: Page, dash: Pick<Dashboard, 'origin'>, repo: string, title: string): Promise<ServerRead> {
+  let fresh: Page | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const reason = (error: unknown) => ({ unreadable: briefRecord(message(error), 200) });
+  try {
+    fresh = await page.context().newPage();
+    const p = fresh;
+    const work = async (): Promise<ServerRead> => {
+      await p.goto(`${dash.origin}/`, { waitUntil: 'domcontentloaded', timeout: SERVER_VIEW_MS });
+      const offered = await anyViewControl(p, 'repo')
+        .waitFor({ state: 'attached', timeout: SERVER_VIEW_MS })
+        .then(
+          () => true,
+          () => false,
+        );
+      if (!offered)
+        return {
+          unreadable: `a fresh page on ${dash.origin}/ offered no repo view within ${SERVER_VIEW_MS / 1000} s: ${quote(await bodyText(p), 200)}`,
+        };
+      await gotoView(p, 'repo');
+      await selectRepo(p, repo);
+      await openIssue(p, title, OPEN_ISSUE_MS);
+      return { ...(await elementRead(p, title)), at: Date.now() };
+    };
+    const timeout = new Promise<ServerRead>((resolve) => {
+      timer = setTimeout(
+        () => resolve({ unreadable: `the fresh page's read did not finish within ${SERVER_READ_MS / 1000} s` }),
+        SERVER_READ_MS,
+      );
+    });
+    return await Promise.race([work().catch(reason), timeout]);
+  } catch (error) {
+    return reason(error);
+  } finally {
+    clearTimeout(timer);
+    await fresh?.close().catch(() => {});
+  }
 }
 
 /** The dialog's button names, or undefined when they cannot be read within `STATE_READ_MS`. */
@@ -1453,7 +1555,7 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
       );
       throwIfAborted(ctx.signal);
       try {
-        await chooseDialog(page, k, c, f, f.record, me, mode, refresh);
+        await chooseDialog(page, k, c, f, f.record, me, mode, refresh, dash);
       } catch (error) {
         failUnlessAborted(ctx.signal, c, 'R9.54', message(error));
       }
