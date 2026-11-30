@@ -80,6 +80,12 @@ export function runMarker(runId: string): string {
 }
 
 /**
+ * A body or comment the gate wrote: it starts with a `runMarker` line (as every write does), whose
+ * run id is the first group. A leg marker, whose id is followed by ` leg`, never matches.
+ */
+export const RUN_MARKER_LINE = /^<!-- nibfin-e2e:run ([^\s>]+) -->(?:\r?\n|$)/;
+
+/**
  * Hidden marker for one leg's occurrences in a body or comment the gate writes, next to the run
  * marker, so a later filing in the same run (another leg or the final report) adds only the legs
  * not yet filed.
