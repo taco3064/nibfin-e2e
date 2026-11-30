@@ -6,7 +6,10 @@
 // A pair without a joining segment still fails, naming the element the edges were read from, both
 // boxes, how each was chosen, the segment count and the ends that miss. Edges drawn in a layer beside
 // the node layer are read from the outermost ancestor showing the same fixture marks.
-import { deepEqual, equal, match, ok } from 'node:assert/strict';
+// A blocker from another repository is found by its own drawn node, never by a same-numbered
+// Issue of the viewed repository; a visually hidden label is never a box, and a fixture shown only
+// as hidden text or mentions fails as a missing node, not as a missing edge.
+import { deepEqual, doesNotMatch, equal, match, ok } from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -16,7 +19,7 @@ import type { BrowserContext, Page } from 'playwright-core';
 import { EDGE_END_TOLERANCE_PX, edgeEndsDetail, fixtureTitle } from '../../scenarios/dashboard/checks.ts';
 import type { FixtureKey, GraphIssue } from '../../scenarios/dashboard/checks.ts';
 import { browserLaunchOptions } from '../../scenarios/dashboard/support.ts';
-import { edgeFound, graphRead } from '../../scenarios/dashboard/views.ts';
+import { edgeFound, graphEdgeFailure, graphRead } from '../../scenarios/dashboard/views.ts';
 import type { GraphArg, GraphFixture, GraphRead } from '../../scenarios/dashboard/views.ts';
 import { childEnv } from '../../src/host/exec.ts';
 
@@ -102,14 +105,21 @@ after(async () => {
   await context?.close().catch(() => {});
 });
 
-/** Renders `body`, reads the graph with A and B as the ends, and returns the page and the read. */
-async function readGraph(t: { skip(m: string): void }, body: string): Promise<[Page, GraphRead] | undefined> {
+/**
+ * Renders `body`, reads the graph of the viewed repository o/r with A and B as the ends, and
+ * returns the page and the read.
+ */
+async function readGraph(
+  t: { skip(m: string): void },
+  body: string,
+  fixtures: GraphFixture[] = FIXTURES,
+): Promise<[Page, GraphRead] | undefined> {
   if (!page) {
     t.skip(skipped);
     return undefined;
   }
   await page.setContent(`<!doctype html><html><body style="margin:0"><main>${body}</main></body></html>`);
-  const arg: GraphArg = { fixtures: FIXTURES, ends: [A.number, B.number] };
+  const arg: GraphArg = { fixtures, repo: 'o/r', ends: [A.number, B.number] };
   const got = (await page.evaluate(graphRead, arg)) as GraphRead;
   return [page, got];
 }
@@ -282,4 +292,84 @@ test('the edge region stops below an ancestor holding a second copy of a fixture
   await layeredFound(p, read);
   // <main> holds the list's copy of A as well, so the region is the graph region <div> one level up.
   equal(read.region, "<div>, 1 level above the nodes' common ancestor <div> of #1040's and #1042's cards");
+});
+
+// A blocker from another repository and visually hidden labels (Proposal R9.3, R9.2, R1.14), drawn
+// as the Dashboard draws them: each node holds its card, whose heading shows `#n` (or
+// `owner/repo#n` for another repository) and the title; a blocker's card names its dependent in a
+// "Blocks" line; a Waiting-on chip shows the qualified number and keeps the title in a 1×1 clipped
+// label; and a node may end with a 1×1 clipped label naming it.
+const PEER = 'https://github.com/o/peer/issues';
+const XFIXTURES: GraphFixture[] = FIXTURES.map((f) => (f.number === P.number ? { ...f, repo: 'o/peer' } : f));
+const SR = 'position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0';
+const sr = (text: string) => `<span style="${SR}">${text}</span>`;
+const ref = (k: 'A' | 'B' | 'P') => (k === 'P' ? `o/peer#${NUMBERS.P}` : `#${NUMBERS[k]}`);
+const href = (k: 'A' | 'B' | 'P') => `${k === 'P' ? PEER : REPO}/${NUMBERS[k]}`;
+/** A Waiting-on chip: the qualified number drawn, the title only in a hidden label. */
+const chip = (k: 'A' | 'P') =>
+  `<li><a href="${href(k)}"><span>${k === 'P' ? ref(k) : `o/r#${NUMBERS[k]}`}</span>${sr(fixtureTitle(k))}</a></li>`;
+/** A node as the Dashboard draws it: optional lines before the card, the card, and the trailing hidden label. */
+const xnode = (k: 'A' | 'B' | 'P', inner: string, label: boolean, before = '') =>
+  `<div id="${k}" style="${pos(k)}">${before}<article><h3><a href="${href(k)}"><span>${ref(k)}</span> ${fixtureTitle(k)}</a></h3>` +
+  `${inner}</article>${label ? sr(ref(k)) : ''}</div>`;
+const xA = (label: boolean) => xnode('A', '', label);
+const xB = (label: boolean) => xnode('B', `<p>Waiting on</p><ul>${chip('A')}${chip('P')}</ul>`, label);
+const xP = (label: boolean) => xnode('P', `<p><span>Blocks</span> #${NUMBERS.B}</p>`, label, '<p>Context: blocks a shown Issue</p>');
+/** An unrelated Issue of the viewed repository with P's number. */
+const decoy = `<article id="decoy" style="${pos('D')}"><h3>Unrelated work</h3><a href="${REPO}/${NUMBERS.P}">#${NUMBERS.P}</a></article>`;
+// B's node right border to P's node left border.
+const EDGE_BP = line(220, 360, 1000, 510);
+const xEnd = (k: 'B' | 'P') => ({ key: k, number: NUMBERS[k], repo: k === 'P' ? 'o/peer' : 'o/r' });
+
+for (const label of [true, false])
+  test(`a blocker from another repository is found by its own drawn node and joined to B (${label ? 'with' : 'without'} hidden node labels)`, async (t) => {
+    const got = await readGraph(t, graph(`${xA(label)}${decoy}${xB(label)}${xP(label)}`, EDGE_BA + EDGE_BP), XFIXTURES);
+    if (!got) return;
+    const [p, read] = got;
+    const bp = box(read, P.number);
+    deepEqual(bp.geometry, await rect(p, 'P'));
+    match(bp.how, /^<div>, grown from its <h3> mark by title, 2 marks of which 1 mention, in the graph; /);
+    if (label) match(bp.how, /; 1 hidden mark$/);
+    else doesNotMatch(bp.how, /hidden/);
+    const bb = box(read, B.number);
+    deepEqual(bb.geometry, await rect(p, 'B'));
+    match(bb.how, /^<div>, grown from its <h3> mark by title, 2 marks of which 1 mention, in the graph; /);
+    deepEqual(box(read, A.number).geometry, await rect(p, 'A'));
+    equal(edgeFound(read, [B, P], XFIXTURES), true);
+    equal(edgeFound(read, [B, A], XFIXTURES), true);
+    // With no segment, the failure is an edge miss naming both boxes, P by its qualified number.
+    const failure = graphEdgeFailure({ ...read, segments: [] }, xEnd('B'), xEnd('P'), 'o/r');
+    equal(failure.expected, `an edge from B (#${NUMBERS.B}) to its blocker P (o/peer#${NUMBERS.P}) that can be told apart`);
+    match(failure.detail, /^read in <[a-z]+>.*; node boxes 20,300 200×120 \(<div>, .*\) and 1000,450 200×120 \(<div>, .*\); no segments read; /);
+  });
+
+test('a blocker from another repository is not taken from a same-numbered Issue of the viewed repository', async (t) => {
+  const got = await readGraph(t, graph(`${xA(true)}${decoy}${xB(true)}`, EDGE_BA), XFIXTURES);
+  if (!got) return;
+  const [, read] = got;
+  equal(new Map(read.boxes).has(P.number), false);
+  equal(new Map(read.missing).get(P.number), `only mentioned inside #${B.number}'s card`);
+});
+
+test('a blocker shown only as hidden text and a Waiting-on mention has no node, and the failure says so', async (t) => {
+  const got = await readGraph(t, graph(`${xA(true)}${xB(true)}${sr(ref('P'))}`, EDGE_BA + EDGE_BP), XFIXTURES);
+  if (!got) return;
+  const [, read] = got;
+  equal(new Map(read.boxes).has(P.number), false);
+  const why = `only hidden text (<span> 1×1) and mentioned inside #${B.number}'s card`;
+  equal(new Map(read.missing).get(P.number), why);
+  equal(edgeFound(read, [B, P], XFIXTURES), false);
+  const failure = graphEdgeFailure(read, xEnd('B'), xEnd('P'), 'o/r');
+  equal(failure.expected, `fixture P (o/peer#${NUMBERS.P}) as a full node in the repo view's graph, so its edge from B can be found`);
+  equal(failure.detail, `P: no node (${why})`);
+});
+
+test('a hidden label beside a real node is never the box and is counted as hidden', async (t) => {
+  const got = await readGraph(t, graph(`${sr(`#${NUMBERS.A}`)}${card('A')}${cardB(false)}${card('P')}`, EDGE_BA));
+  if (!got) return;
+  const [p, read] = got;
+  const a = box(read, A.number);
+  deepEqual(a.geometry, await rect(p, 'A'));
+  match(a.how, /^<article>, grown from its <article> mark by title, 2 marks of which 1 mention, in the graph; .*; 1 hidden mark$/);
+  equal(edgeFound(read, [B, A], FIXTURES), true);
 });
