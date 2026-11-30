@@ -222,7 +222,7 @@ test('uncollapsed cards open nothing and are read as before', async (t) => {
   equal(r.rowsOpened, 0);
 });
 
-test('what the view shows is read: Issue links, headings, collapsed disclosures and status', async (t) => {
+test('what the view shows is read: Issue links, headings, collapsed disclosures, status and Issue elements', async (t) => {
   const other = '<ul><li><a href="https://github.com/x/y/issues/4">#4 elsewhere</a></li></ul>';
   const p = await render(
     t,
@@ -236,10 +236,12 @@ test('what the view shows is read: Issue links, headings, collapsed disclosures 
     headings: ['Dependency graph', 'Issues without dependencies'],
     collapsed: ['Not started · 8 Issues', 'Paused · 4 Issues'],
     status: ['Reading open Issues…'],
+    elements: 1,
   });
   await p.getByRole('button', { name: 'Not started · 8 Issues' }).click();
   const after = await readRepoShown(p, 'o/r');
   equal(after?.links, 8);
+  equal(after?.elements, 9, 'the other repository\'s Issue element counts too');
   equal(after?.linkTexts.length, 3);
   ok(after?.linkTexts[0]?.startsWith('#1 Compact Issue A'), JSON.stringify(after));
   equal(after?.collapsed[0], 'Paused · 4 Issues', 'Issue groups are named first');

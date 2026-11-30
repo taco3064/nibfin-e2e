@@ -1097,9 +1097,13 @@ export interface RepoViewState {
   notInNibfin?: string;
 }
 
+/** The repository the repo view shows as open, as a failure states it. */
+function openRepoState(open: string | undefined): string {
+  return open === undefined ? 'no open repository could be read' : `the view shows ${open} as the open repository`;
+}
+
 function repoViewState(view: RepoViewState): string {
-  const open =
-    view.open === undefined ? 'no open repository could be read' : `the view shows ${view.open} as the open repository`;
+  const open = openRepoState(view.open);
   const marker =
     view.notInNibfin === undefined
       ? ', with no not-using-Nibfin marker'
@@ -1210,7 +1214,8 @@ export function viewStatus(roles: string[] | undefined, text: string | undefined
  * What the repo view showed when the expected Issues were not found (see `readRepoShown`):
  * how many distinct Issue links of the repository it showed and the short texts of up to three
  * of them, its visible section headings, the names of the collapsed disclosures it still showed
- * and the texts of its `role=status` and `role=alert` elements.
+ * and the texts of its `role=status` and `role=alert` elements; `elements` is how many list items,
+ * articles or rows own an Issue link of any repository, when the read counted them.
  */
 export interface RepoShown {
   links: number;
@@ -1218,6 +1223,7 @@ export interface RepoShown {
   headings: string[];
   collapsed: string[];
   status: string[];
+  elements?: number;
 }
 
 /** A {@link RepoShown} as a failure states it, with how many Issue groups the read opened. */
@@ -1230,6 +1236,93 @@ function repoShownState(repo: string, shown: RepoShown | undefined, groupsOpened
   const sections = shown.headings.length ? `sections: ${quotedNames(shown.headings)}` : 'no section headings';
   const collapsed = shown.collapsed.length ? `collapsed: ${quotedNames(shown.collapsed)}` : 'no collapsed disclosures';
   return `${links}; ${sections}; ${collapsed}; ${opened}`;
+}
+
+/** How the repo-view read opened an Issue's element (see `openIssue`). */
+export interface RepoIssueOpening {
+  /** Whether the element was drawn when `openIssue` returned. */
+  drawn: boolean;
+  /** Whether the element was a collapsed compact row. */
+  collapsed: boolean;
+  /** Whether opening that row was tried and worked. */
+  opened: RowOpening;
+  /** How many collapsed Issue groups were clicked open. */
+  groupsOpened: number;
+}
+
+/** The outcome of the repo view's read of one Issue's element (see {@link repoIssueRead}). */
+export type RepoIssueResult = { found: true; note?: string } | { found: false; expected: string; detail: string };
+
+/**
+ * Judges the repo view's read of one Issue's own element (Proposal R9.2): `found` says whether the
+ * element was present after a wait of up to `waitMs` that opened collapsed Issue groups and the
+ * element's collapsed row. When found, the note names what had to be opened (none when nothing was).
+ * When missing, the detail names what the view showed instead (R1.14): the open repository, whether
+ * the Issue's graph node is drawn and its text (`node` undefined: unreadable), how many Issue elements
+ * the view holds, the groups and row opened, and the view's links, sections, collapsed disclosures and
+ * status or alert texts (`shown` undefined: unreadable). When none of these reads worked, it says the
+ * view could not be read, with the opening facts only.
+ */
+export function repoIssueRead(x: {
+  repo: string;
+  issue: { number: number; title: string };
+  opening: RepoIssueOpening;
+  found: boolean;
+  waitMs: number;
+  open?: string;
+  node?: { drawn: boolean; text: string };
+  shown?: RepoShown;
+}): RepoIssueResult {
+  const { opening } = x;
+  const row =
+    opening.opened === 'opened'
+      ? 'opened its collapsed row'
+      : opening.opened === 'click failed'
+        ? 'its collapsed row did not open (click failed)'
+        : undefined;
+  if (x.found) {
+    const parts = [
+      ...(opening.groupsOpened ? [`opened ${opening.groupsOpened} Issue group(s)`] : []),
+      ...(row ? [row] : []),
+    ];
+    return parts.length
+      ? { found: true, note: `R9.2 repo view: #${x.issue.number} (${x.issue.title}): ${parts.join('; ')}` }
+      : { found: true };
+  }
+  const expected = `${x.repo}#${x.issue.number} (${x.issue.title}) in the repo view`;
+  const rowState = row ?? (opening.drawn ? 'its element was not a collapsed row' : 'no element to open a row in');
+  const head = `not listed within ${x.waitMs / 1000} s`;
+  if (x.open === undefined && x.node === undefined && x.shown === undefined)
+    return {
+      found: false,
+      expected,
+      detail: `${head}; the repo view could not be read; opened ${opening.groupsOpened} Issue group(s); ${rowState}`,
+    };
+  const node =
+    x.node === undefined
+      ? `its graph node (#${x.issue.number} or its title) could not be read`
+      : x.node.drawn
+        ? `its graph node is drawn: ${quote(x.node.text)}`
+        : `no graph node with #${x.issue.number} or its title is drawn`;
+  const elements =
+    x.shown?.elements === undefined
+      ? 'the number of Issue elements could not be read'
+      : `the view holds ${x.shown.elements} Issue element(s)`;
+  const status = x.shown === undefined
+    ? undefined
+    : x.shown.status.length
+      ? `status: ${quotedNames(x.shown.status)}`
+      : 'no status or alert text';
+  const detail = [
+    head,
+    openRepoState(x.open),
+    node,
+    elements,
+    repoShownState(x.repo, x.shown, opening.groupsOpened),
+    rowState,
+    ...(status ? [status] : []),
+  ].join('; ');
+  return { found: false, expected, detail };
 }
 
 /** What the below-triage check expected: the repository and its open Issues' titles. */
