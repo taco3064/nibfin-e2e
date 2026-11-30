@@ -70,3 +70,10 @@ test('the failure detail counts the edge-like elements and lists their names wit
   equal((text.match(/"/g) ?? []).length, EDGE_NAMES_MAX * 2);
   equal(text.includes('x'.repeat(60)), false);
 });
+
+test('the failure detail names a failed read instead of claiming an empty graph', () => {
+  const text = edgeLikeDetail([], 'Execution context was destroyed');
+  equal(text, 'the graph could not be read: "Execution context was destroyed"');
+  equal(text.includes('no edge-like elements'), false);
+  equal(edgeLikeDetail([], 'y'.repeat(500)).includes('y'.repeat(201)), false);
+});

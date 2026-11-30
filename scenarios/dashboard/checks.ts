@@ -2435,9 +2435,11 @@ export const EDGE_NAMES_MAX = 20;
 /**
  * What an R9.3 failure says it saw in the graph: how many edge-like elements there were and up to
  * `EDGE_NAMES_MAX` of their accessible names, each quoted and cut to 60 characters, or that there
- * were none.
+ * were none. When the page could not be read (`error` set), it says so with the read's error, cut
+ * to 200 characters, since nothing about the graph was observed then.
  */
-export function edgeLikeDetail(names: string[]): string {
+export function edgeLikeDetail(names: string[], error?: string): string {
+  if (error !== undefined) return `the graph could not be read: ${quote(error || '(no message)', 200)}`;
   if (!names.length) return 'no edge-like elements in the graph';
   const shown = names.slice(0, EDGE_NAMES_MAX).map((n) => quote(n, 60));
   const more = names.length - shown.length;
