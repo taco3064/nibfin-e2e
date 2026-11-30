@@ -11,7 +11,7 @@ import {
   rulesets,
   unfinishedRuns,
 } from '../../src/host/sandbox.ts';
-import type { BranchRule, TreeEntry } from '../../src/host/sandbox.ts';
+import type { BranchRule, TreeDeletion, TreeEntry } from '../../src/host/sandbox.ts';
 import { excerpt, redact } from './checks.ts';
 import { inspect, runningJobContainers, watchJobContainers } from './containers.ts';
 import type { Projection } from './containers.ts';
@@ -28,8 +28,11 @@ export { waitForIdleRunners } from './runners.ts';
 export const LIBRARY_VARIABLES = ['NIBFIN_MODEL', 'NIBFIN_CONTAINER_LIMITS', 'NIBFIN_MEMORY'] as const;
 export type LibraryVariable = (typeof LIBRARY_VARIABLES)[number];
 
-/** A fixture file: text content, or a symlink to `symlink`. */
-export type FixtureFile = { path: string; content: string } | { path: string; symlink: string };
+/** A fixture file: text content, a symlink to `symlink`, or a baseline path the fixture removes. */
+export type FixtureFile =
+  | { path: string; content: string }
+  | { path: string; symlink: string }
+  | { path: string; delete: true };
 
 export interface FixtureRuleset {
   /** Must start with `e2e-`. */
@@ -238,16 +241,18 @@ async function clearE2eRulesets(kit: Kit, repo: string): Promise<void> {
     throw new Error(`${repo}: rulesets ${left.map((r) => r.name).join(', ')} are still present after deleting them`);
 }
 
-function entries(files: FixtureFile[]): TreeEntry[] {
+function entries(files: FixtureFile[]): (TreeEntry | TreeDeletion)[] {
   return files.map((f) =>
-    'symlink' in f
-      ? { path: f.path, mode: '120000', content: f.symlink }
-      : { path: f.path, mode: '100644', content: f.content },
+    'delete' in f
+      ? { path: f.path, delete: true }
+      : 'symlink' in f
+        ? { path: f.path, mode: '120000', content: f.symlink }
+        : { path: f.path, mode: '100644', content: f.content },
   );
 }
 
 /** A repository ruleset as "Get a repository ruleset" returns it; `bypass_actors` only to a caller who may edit it. */
-interface RulesetDetail {
+export interface RulesetDetail {
   id: number;
   name: string;
   target?: string;
@@ -258,10 +263,10 @@ interface RulesetDetail {
 }
 
 /** The fields a restore writes back and its read-back compares. */
-const RULESET_FIELDS = ['enforcement', 'target', 'conditions', 'rules', 'bypass_actors'] as const;
+export const RULESET_FIELDS = ['enforcement', 'target', 'conditions', 'rules', 'bypass_actors'] as const;
 
 /** The update body that keeps every field of the ruleset as read, with `enforcement` set. */
-function rulesetBody(d: RulesetDetail, enforcement: string | undefined): Record<string, unknown> {
+export function rulesetBody(d: RulesetDetail, enforcement: string | undefined): Record<string, unknown> {
   const body: Record<string, unknown> = { name: d.name };
   for (const k of RULESET_FIELDS) if (d[k] !== undefined) body[k] = d[k];
   if (enforcement !== undefined) body.enforcement = enforcement;

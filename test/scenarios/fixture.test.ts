@@ -842,3 +842,46 @@ test('on the peer whose plan has no rulesets the content write is direct', async
   equal(h.fake.writes.some((x) => x.includes('/rulesets')), false);
   ok(h.fake.writes.includes(`PATCH /repos/${PEER}/git/refs/heads/main`));
 });
+
+test('a deletion entry removes the path from main, with and without a ruleset covering main; the empty write brings it back', async () => {
+  const CI = '.github/workflows/nibfin-issue.yml';
+  for (const covered of [false, true]) {
+    const h = setup();
+    const original = initRuleset();
+    if (covered) h.repo(EXEC).rulesets = [structuredClone(original)];
+    const { tree } = await writeFixtureContent(h.kit, EXEC, [{ path: CI, delete: true }]);
+    deepEqual([...(mainFiles(h, EXEC)?.keys() ?? [])], ['README.md'], String(covered));
+    equal(h.repo(EXEC).commits.get(h.repo(EXEC).branches.get('main') as string)?.tree, tree);
+    const sent = h.fake.writes.filter((x) => x.includes('/git/') || x.includes('/rulesets'));
+    deepEqual(
+      sent,
+      covered
+        ? [
+            `POST /repos/${EXEC}/git/trees`,
+            `POST /repos/${EXEC}/git/commits`,
+            `PUT /repos/${EXEC}/rulesets/40`,
+            `PATCH /repos/${EXEC}/git/refs/heads/main`,
+            `PUT /repos/${EXEC}/rulesets/40`,
+          ]
+        : [`POST /repos/${EXEC}/git/trees`, `POST /repos/${EXEC}/git/commits`, `PATCH /repos/${EXEC}/git/refs/heads/main`],
+      String(covered),
+    );
+    if (covered) deepEqual(h.repo(EXEC).rulesets, [original]);
+    const back = await writeFixtureContent(h.kit, EXEC, []);
+    equal(back.tree, BASE_TREE);
+    deepEqual([...(mainFiles(h, EXEC)?.keys() ?? [])].sort(), [CI, 'README.md']);
+  }
+});
+
+test('content and symlink entries are written as before next to a deletion', async () => {
+  const h = setup();
+  await writeFixtureContent(h.kit, EXEC, [
+    { path: 'a.txt', content: 'a\n' },
+    { path: 'l', symlink: 'a.txt' },
+    { path: 'README.md', delete: true },
+  ]);
+  const files = mainFiles(h, EXEC);
+  deepEqual(files?.get('a.txt'), { mode: '100644', content: 'a\n' });
+  deepEqual(files?.get('l'), { mode: '120000', content: 'a.txt' });
+  equal(files?.has('README.md'), false);
+});

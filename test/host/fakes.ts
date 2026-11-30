@@ -363,8 +363,10 @@ export class FakeGitHub {
       const base = baseSha === undefined ? new Map() : this.trees.get(baseSha);
       if (!base) return { status: 422, data: { message: 'base_tree is not a tree' } };
       const files = new Map(base);
-      for (const e of body?.tree as { path: string; mode: string; content: string }[])
-        files.set(e.path, { mode: e.mode, content: e.content });
+      // An entry with `sha: null` deletes its path, as GitHub's trees API does.
+      for (const e of body?.tree as { path: string; mode: string; content?: string; sha?: null }[])
+        if (e.sha === null) files.delete(e.path);
+        else files.set(e.path, { mode: e.mode, content: String(e.content) });
       const sha = fakeTreeSha(files);
       this.trees.set(sha, files);
       return { status: 201, data: { sha } };
