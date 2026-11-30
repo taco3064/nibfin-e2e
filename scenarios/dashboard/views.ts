@@ -731,8 +731,14 @@ export interface GraphRead {
   boxes: [number, NodeBox][];
   /** Why each fixture without a node box has none, by fixture number (see `graphRead`). */
   missing: [number, string][];
-  /** The ends of each drawn `path`, `line` and `polyline` in the graph root, in viewport pixels. */
+  /**
+   * The ends of each drawn `path`, `line` and `polyline` in the edge region, in viewport pixels:
+   * the outermost ancestor of the nodes' common ancestor that shows the same fixture marks (see
+   * `graphRead`), so an edge layer drawn beside the node layer is read.
+   */
   segments: GraphSegment[];
+  /** Which element the segments and edge-like names were read from and how it was chosen, for a failure; '' when none. */
+  region: string;
   /** The lists above joined, so a later read can tell whether any changed. */
   sig: string;
   /** Set when the page could not be read at all: the read's own error, so a failure does not claim an empty graph. */
@@ -793,13 +799,25 @@ interface GraphElement extends ReadElement {
  *   `how` says how it was chosen. A closed fixture is a collapsed marker (R9.3) and gets no box;
  *   its marks still stop growth. A fixture without a box gets its reason in `missing`.
  *
- * The graph root is the nearest common ancestor of the two `ends` fixtures' largest non-mention
- * grown elements (ties to document order), else the first `svg`. Edge-like elements are looked
- * for inside it: each `path`, `line` and `polyline` counted on its own and named by its nearest
- * named self or ancestor below the root that holds no node (else its tag), and each element with
- * role `img`, `graphics-symbol` or `graphics-object`.
+ * The graph root (the node root) is the nearest common ancestor of the two `ends` fixtures'
+ * largest non-mention grown elements (ties to document order), else the first `svg`. It decides
+ * only the node boxes above.
  *
- * Segments: each `path`, `line` and `polyline` in the root, reduced to its two drawn ends: a
+ * The edge region is where edges are read. A graph may draw its edges in a layer beside its node
+ * layer, so the nodes' common ancestor need not hold them. The region is the outermost ancestor of
+ * the node root, the node root included, that holds exactly the same fixture marks: the same
+ * fixtures, each with the same number of marks. It is found by fixture marks alone, never by
+ * drawn shapes, class names, roles or labels (R9.3 fixes no markup): other cards and icons in the
+ * node layer cannot stop it short, and an ancestor holding another copy of a fixture (a list, a
+ * panel, another view) is never reached. Shapes it holds that are not edges cannot join two boxes,
+ * so reading them changes no result. With the first-`svg` fallback, the region is that `svg`.
+ *
+ * Edge-like elements are looked for inside the region: each `path`, `line` and `polyline`
+ * counted on its own and named by its nearest named self or ancestor below the region that holds
+ * no node (else its tag), and each element with role `img`, `graphics-symbol` or
+ * `graphics-object`.
+ *
+ * Segments: each `path`, `line` and `polyline` in the region, reduced to its two drawn ends: a
  * line's `x1`/`y1` and `x2`/`y2`, a path's or polyline's points at length 0 and at its total
  * length, each mapped through the element's `getScreenCTM()` into the viewport pixels the boxes
  * use, rounded to 0.1 px. An element whose matrix, length or points cannot be read, or are not
@@ -931,6 +949,31 @@ export const graphRead = inPage((arg: GraphArg, _unused: unknown, read): GraphRe
   root ??= doc.body.querySelectorAll('svg')[0] ?? null;
   const inRoot = (el: GraphElement) => !!root && el !== root && within(el, root);
 
+  // The edge region: the outermost ancestor of the node root, the node root included, holding the
+  // same fixture marks as the node root (each fixture with the same count). Only fixture marks
+  // decide it, so stray cards and glyphs in the node layer never stop it below an edge layer.
+  const sameMarks = (x: Map<number, number> | undefined, y: Map<number, number> | undefined) =>
+    !!x && !!y && x.size === y.size && [...x].every(([n, c]) => y.get(n) === c);
+  let region = root;
+  let levels = 0;
+  if (root && a && b) {
+    const marks = held.get(root);
+    for (let up = root.parentElement; up && sameMarks(held.get(up), marks); up = up.parentElement) {
+      region = up;
+      levels++;
+    }
+  }
+  let regionText = '';
+  if (region && root) {
+    const rootText =
+      a && b
+        ? `the nodes' common ancestor ${tagOf(root)} of #${arg.ends[0]}'s and #${arg.ends[1]}'s cards`
+        : `the first <svg>, as #${arg.ends[0]} or #${arg.ends[1]} has no own card`;
+    regionText = levels
+      ? `${tagOf(region)}, ${levels} ${levels === 1 ? 'level' : 'levels'} above ${rootText}`
+      : `${tagOf(region)}, ${rootText}`;
+  }
+
   // Node boxes: per open fixture, its own grown element inside the root, else its largest, with
   // how it was chosen; a fixture without one gets the reason.
   const boxes: [number, NodeBox][] = [];
@@ -966,14 +1009,14 @@ export const graphRead = inPage((arg: GraphArg, _unused: unknown, read): GraphRe
 
   const segments: GraphSegment[] = [];
   const edgeLike: string[] = [];
-  if (root) {
+  if (region) {
     // Each path, line and polyline is one entry. Its name comes from the nearest named self or
-    // ancestor below the root that holds no node, so a named graph wrapper or node card never
+    // ancestor below the region that holds no node, so a named graph wrapper or node card never
     // stands in for (and merges) the edges inside it; without one, the entry is its own tag.
     const namers = new Set<GraphElement>();
-    for (const p of Array.from(root.querySelectorAll('path, line, polyline'))) {
+    for (const p of Array.from(region.querySelectorAll('path, line, polyline'))) {
       let namer: GraphElement | null = null;
-      for (let at: GraphElement | null = p; at && at !== root && !holdsNode.has(at); at = at.parentElement)
+      for (let at: GraphElement | null = p; at && at !== region && !holdsNode.has(at); at = at.parentElement)
         if (nameOf(at)) {
           namer = at;
           break;
@@ -1003,11 +1046,13 @@ export const graphRead = inPage((arg: GraphArg, _unused: unknown, read): GraphRe
       }
     }
     // A role element already counted as a path's name is not counted again.
-    for (const el of Array.from(root.querySelectorAll('[role="img"], [role="graphics-symbol"], [role="graphics-object"]')))
+    for (const el of Array.from(region.querySelectorAll('[role="img"], [role="graphics-symbol"], [role="graphics-object"]')))
       if (!namers.has(el)) edgeLike.push(nameOf(el) || `<${el.nodeName.toLowerCase()}>`);
   }
-  const sig = JSON.stringify([candidates, edgeLike, boxes, missing, segments]);
-  return arg.sig === undefined ? { candidates, edgeLike, boxes, missing, segments, sig } : sig !== arg.sig;
+  const sig = JSON.stringify([candidates, edgeLike, boxes, missing, segments, regionText]);
+  return arg.sig === undefined
+    ? { candidates, edgeLike, boxes, missing, segments, region: regionText, sig }
+    : sig !== arg.sig;
 }) as (arg: GraphArg) => GraphRead | boolean;
 
 /**
@@ -1039,7 +1084,7 @@ async function graphEdges(page: Page, arg: GraphArg, pairs: [GraphIssue, GraphIs
       got = (await page.evaluate(graphRead, arg)) as GraphRead;
     } catch (e) {
       const error = e instanceof Error ? e.message : String(e);
-      return { candidates: [], edgeLike: [], boxes: [], missing: [], segments: [], sig: '', error };
+      return { candidates: [], edgeLike: [], boxes: [], missing: [], segments: [], region: '', sig: '', error };
     }
     const found = pairs.every((pair) => edgeFound(got, pair, arg.fixtures));
     if (found || Date.now() >= deadline) return got;
@@ -1154,8 +1199,9 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
   }));
   const pairs = EDGE_PAIRS.map(([from, to]): [GraphIssue, GraphIssue] => [f[from], f[to]]);
   const graph = await graphEdges(page, { fixtures, ends: [f.A.number, f.B.number] }, pairs);
-  // R1.14: a missing edge names both node boxes with how each was chosen (or why it is missing),
-  // the segments read and the ends that missed, then the edge-like names; a failed read names
+  // R1.14: a missing edge names the element the edges were read from, both node boxes with how
+  // each was chosen (or why it is missing), the segments read and the ends that missed, then the
+  // edge-like names; a failed read names
   // only its error.
   const graphBoxes = new Map(graph.boxes);
   const graphMissing = new Map(graph.missing);
@@ -1171,7 +1217,7 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
       () =>
         graph.error !== undefined
           ? edgeLikeDetail([], graph.error)
-          : `${edgeEndsDetail(boxes, graph.segments, EDGE_END_TOLERANCE_PX, why)}; ${edgeLikeDetail(graph.edgeLike)}`,
+          : `read in ${graph.region || 'no element'}; ${edgeEndsDetail(boxes, graph.segments, EDGE_END_TOLERANCE_PX, why)}; ${edgeLikeDetail(graph.edgeLike)}`,
     );
   }
   const bNode = page
