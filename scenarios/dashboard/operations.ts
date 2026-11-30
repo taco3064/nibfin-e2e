@@ -7,6 +7,7 @@ import { requireProvider, restoreOwnerSlots, setRunnerProvider } from '../lib/ru
 import { gapText, recordRunnerEvent, runnerHostOf, slotsOf } from '../lib/runners.ts';
 import {
   buttonNamesFromAriaSnapshot,
+  buttonsFromAriaSnapshot,
   check,
   CONFIRM,
   commandSchemaFrom,
@@ -20,7 +21,7 @@ import {
   shownButtons,
   viewStatus,
 } from './checks.ts';
-import type { SchemaInput } from './checks.ts';
+import type { SchemaInput, SnapshotButton } from './checks.ts';
 import { blockedBy, ensureFixtures, readIssue, until } from './github.ts';
 import type { Fixtures } from './github.ts';
 import {
@@ -249,11 +250,16 @@ export type ConfirmWaitKind =
   | 'changedNoConfirm'
   | 'nothing';
 
+/**
+ * Whether a named button could stand for a confirm step that {@link CONFIRM} does not match: it
+ * has a name, and neither {@link CONFIRM}, {@link PREVIEW} nor {@link NOT_CONFIRM} matches it.
+ */
+const unmatchedConfirmLike = (b: string) =>
+  b !== '(unnamed)' && !CONFIRM.test(b) && !PREVIEW.test(b) && !NOT_CONFIRM.test(b);
+
 /** The buttons a dialog shows that look like a confirm step but {@link CONFIRM} does not match. */
 function confirmLikeButtons(s: ConfirmWaitState): string[] {
-  return (s.buttons ?? []).filter(
-    (b) => b !== '(unnamed)' && !CONFIRM.test(b) && !PREVIEW.test(b) && !NOT_CONFIRM.test(b),
-  );
+  return (s.buttons ?? []).filter(unmatchedConfirmLike);
 }
 
 /**
@@ -343,6 +349,128 @@ export function describeConfirmWait(
   return { rule, observed: `${state}; ${details.join('; ')}` };
 }
 
+/** Wording that an operation succeeded or was applied; after a failure it must not appear in the plan result (R9.21). */
+const SUCCESS = /\b(success|succeeded|applied)\b/i;
+
+/** One region of the dialog that shows the result of a plan: an alert (a failure) or a status. */
+export interface PlanResultRegion {
+  role: 'alert' | 'status';
+  text: string;
+}
+
+/** The init dialog's parts by region after Preview (see {@link FailedPlanRead}). */
+export interface PlanRegions {
+  /** Each shown `role="alert"` or `role="status"` region outside the help text, in document order. */
+  results: PlanResultRegion[];
+  /** The command's description and help text: what `aria-describedby` names and each `details`. */
+  help: string[];
+  /** The remaining text the dialog shows (inputs, preview lines), used only to say what it showed. */
+  rest: string[];
+  /** The dialog's `data-phase`, only reported. */
+  phase?: string;
+}
+
+/**
+ * What the init dialog showed after Preview on a repository the account cannot administer,
+ * read once with every part bounded (see `readFailedPlan`). The dialog's parts are kept apart so
+ * the R9.21 failure checks judge only the plan result, never the command's help text (R9.13).
+ */
+export interface FailedPlanRead {
+  /** A dialog or alertdialog is still open; undefined when that could not be read. */
+  open: boolean | undefined;
+  /** The dialog's parts by region; undefined when they could not be read. */
+  regions: PlanRegions | undefined;
+  /** The buttons the dialog shows; undefined when they could not be read. */
+  buttons: SnapshotButton[] | undefined;
+  items: PreviewItem[];
+  heading?: string;
+}
+
+/**
+ * Judges R9.21's failure branch on init's plan result: a failure (an alert, or a result with a
+ * cause code) that shows its reason code and a next step, with no confirm button anywhere in the
+ * dialog and no success wording in the plan result. The help text is never judged; success
+ * wording found there is only reported. Returns undefined when the check passes, or else the
+ * expected and observed text for an R9.21 failure. The first case that applies is reported:
+ * a dialog part that could not be read (so unreadable buttons never pass the confirm check), no
+ * failure shown, then the code, next-step and no-success-or-confirm checks in that order. Each
+ * failure names the confirm-like buttons, every success word with its context and where it was,
+ * the code and next step found, and a bounded excerpt of the plan result (R1.14).
+ */
+export function failedPlanProblem(r: FailedPlanRead, repo: string): { expected: string; observed: string } | undefined {
+  const quote = (t: string, n: number) => `"${clip(t, n)}"`;
+  const results = r.regions?.results ?? [];
+  const resultsText = results.map((x) => x.text).join(' ');
+  const planResult = results.length
+    ? `plan result: ${quote(results.map((x) => `${x.role}: ${x.text}`).join(' | '), 400)}`
+    : 'no alert or status shown';
+  if (r.open !== true || r.regions === undefined || r.buttons === undefined) {
+    const unread = [
+      ...(r.open === undefined ? ['whether the dialog is open could not be read'] : []),
+      ...(r.open === false ? ['the dialog closed'] : []),
+      ...(r.regions === undefined ? ["the dialog's regions could not be read"] : []),
+      ...(r.buttons === undefined ? ["the dialog's buttons could not be read"] : []),
+    ];
+    const read = [
+      ...(r.heading === undefined ? [] : [`heading ${quote(r.heading, 120)}`]),
+      ...(r.regions === undefined ? [] : [planResult]),
+    ];
+    return {
+      expected: `init on ${repo} to fail with a reason code and next step, and no confirm step`,
+      observed: [...unread, ...read].join('; '),
+    };
+  }
+  const success: string[] = [];
+  const findSuccess = (text: string, where: string) => {
+    for (const m of text.matchAll(new RegExp(SUCCESS.source, 'gi'))) {
+      const at = m.index ?? 0;
+      const around = `${at > 40 ? '…' : ''}${text.slice(Math.max(0, at - 40), at + m[0].length + 40)}${at + m[0].length + 40 < text.length ? '…' : ''}`;
+      success.push(`"${m[0]}" in ${where}: "${around.replace(/\s+/g, ' ').trim()}"`);
+    }
+  };
+  findSuccess(resultsText, 'the plan result');
+  for (const h of r.regions.help) findSuccess(h, 'the help text');
+  const inResult = SUCCESS.test(resultsText);
+  const names = r.buttons.map((b) => b.name);
+  const confirmLike = names.filter((n) => CONFIRM.test(n) || unmatchedConfirmLike(n));
+  const confirms = names.filter((n) => CONFIRM.test(n));
+  const buttonsText = confirmLike.length
+    ? `confirm-like buttons: ${confirmLike.map((n) => `button ${quote(n, 40)} (CONFIRM ${CONFIRM.test(n) ? 'matches' : 'does not match'})`).join(', ')}`
+    : 'no confirm-like button';
+  const successText = success.length ? `success wording: ${success.join(', ')}` : 'no success wording';
+  const code = results.map((x) => CAUSE_CODE.exec(x.text)?.[0]).find((c) => c !== undefined);
+  const nextStep = NEXT_STEP.test(resultsText)
+    ? (results.find((x) => NEXT_STEP.test(x.text))?.text ?? resultsText)
+    : undefined;
+  const changed = r.items.filter((i) => !i.noChange).length;
+  if (!results.some((x) => x.role === 'alert') && code === undefined) {
+    const shown = [
+      `phase ${r.regions.phase === undefined ? 'not shown' : quote(r.regions.phase, 40)}`,
+      results.length ? results.map((x) => `${x.role}: ${quote(x.text, 160)}`).join(', ') : 'no alert or status shown',
+      `${changed} items change, ${r.items.length - changed} No change needed`,
+      shownButtons(names),
+      buttonsText,
+      ...(success.length ? [successText] : []),
+      `dialog: ${r.regions.rest.length ? quote(r.regions.rest.join(' '), 400) : 'no other text'}`,
+    ];
+    return {
+      expected: `init on ${repo} to fail with a reason code and next step (R9.21)`,
+      observed: `init on ${repo} did not fail: ${shown.join('; ')}`,
+    };
+  }
+  const observed = [
+    `reason code ${code ?? 'none found'}`,
+    `next step ${nextStep === undefined ? 'none found' : quote(nextStep, 160)}`,
+    buttonsText,
+    successText,
+    planResult,
+  ].join('; ');
+  if (code === undefined) return { expected: 'a failure to show its reason code', observed };
+  if (nextStep === undefined) return { expected: 'a failure to show the next step', observed };
+  if (confirms.length || inResult) return { expected: 'no success or confirm step after a failure', observed };
+  return undefined;
+}
+
 /** The dialog's heading (or its accessible label when it has no heading), or undefined when none can be read. */
 async function dialogHeading(d: Locator): Promise<string | undefined> {
   const read = async () => {
@@ -407,6 +535,57 @@ async function readConfirmWaitState(
       : undefined,
     excerpt: text,
     elapsedMs,
+  };
+}
+
+/**
+ * The dialog's parts by region (see {@link FailedPlanRead}), read in the page with the shared
+ * reader. A result region is a shown `role="alert"` or `role="status"` element outside every
+ * `details` and not inside another result region; the help text is what the dialog's
+ * `aria-describedby` names plus each `details`; the rest is every other shown element holding
+ * text of its own (the filter `dialogSegments` uses), outside the help, the heading, the labelled-by
+ * title and the result regions.
+ */
+const readPlanRegions = inPage((root, _arg: unknown, read) => {
+  const r = root as ReadElement;
+  const all = [r, ...Array.from(r.querySelectorAll('*'))];
+  const ids = (attr: string) => new Set((r.getAttribute(attr) ?? '').split(/\s+/).filter(Boolean));
+  const described = ids('aria-describedby');
+  const labelled = ids('aria-labelledby');
+  const withId = (set: Set<string>) => all.filter((e) => set.has(e.getAttribute('id') ?? ''));
+  const helpRoots = [...withId(described), ...Array.from(r.querySelectorAll('details'))];
+  const headings = [...withId(labelled), ...Array.from(r.querySelectorAll('h1, h2, h3, h4, h5, h6, [role="heading"]'))];
+  const resultRoots = Array.from(r.querySelectorAll('[role="alert"], [role="status"]')).filter(
+    (e) => read.shown(e) && !e.closest('details') && !e.parentElement?.closest('[role="alert"], [role="status"]'),
+  );
+  const inside = (e: ReadElement, roots: ReadElement[]) => {
+    for (let a: ReadElement | null = e; a && a !== r.parentElement; a = a.parentElement) if (roots.includes(a)) return true;
+    return false;
+  };
+  const phased = r.getAttribute('data-phase') === null ? r.querySelectorAll('[data-phase]')[0] : r;
+  return {
+    results: resultRoots
+      .map((e) => ({ role: e.getAttribute('role') === 'alert' ? ('alert' as const) : ('status' as const), text: read.text(e) }))
+      .filter((x) => x.text !== ''),
+    help: helpRoots.map((e) => read.text(e)).filter((t) => t !== ''),
+    rest: all
+      .filter((e) => read.shown(e) && read.ownText(e) && !inside(e, [...helpRoots, ...headings, ...resultRoots]))
+      .map((e) => read.text(e)),
+    phase: phased?.getAttribute('data-phase') ?? undefined,
+  };
+});
+
+/** Reads the init dialog after Preview for {@link failedPlanProblem}; each part is bounded, and an unreadable one is left undefined or empty. */
+export async function readFailedPlan(page: Page, d: Locator): Promise<FailedPlanRead> {
+  const count = await bounded(openDialogs(page).count(), STATE_READ_MS);
+  const open = count === undefined ? undefined : count > 0;
+  if (!open) return { open, regions: undefined, buttons: undefined, items: [] };
+  return {
+    open,
+    regions: await bounded(d.evaluate(readPlanRegions), STATE_READ_MS),
+    buttons: await bounded(d.ariaSnapshot({ timeout: STATE_READ_MS }).then(buttonsFromAriaSnapshot), STATE_READ_MS),
+    items: (await bounded(readPreviewItems(d), STATE_READ_MS)) ?? [],
+    heading: await dialogHeading(d),
   };
 }
 
@@ -692,19 +871,22 @@ async function failedPlan(page: Page, ctx: RunContext, notes: string[]) {
   await (await repoOperation(page, READ_ONLY_REPO, 'init', 'R9.21')).click();
   const d = await dialog(page);
   await (await mustButton(d, PREVIEW, 'R9.21', 'the init dialog')).click();
-  // Wait up to 120 s for a cause code or failure wording; the checks below then name the text at the deadline.
-  const text = await waitForDialogText(d, [{ has: [CAUSE_CODE] }, { has: [/\bfail|error\b/i] }], 120_000);
-  const head = text ? text.slice(0, 300) : 'the dialog text could not be read';
-  check(CAUSE_CODE.test(text), 'R9.21', 'a failure to show its reason code', head);
-  check(NEXT_STEP.test(text), 'R9.21', 'a failure to show the next step', head);
-  check(
-    !(await d.getByRole('button', { name: CONFIRM }).count()) && !/\b(success|succeeded|applied)\b/i.test(text),
-    'R9.21',
-    'no success or confirm step after a failure',
-    head,
-  );
+  // Wait up to 120 s for the plan to end: every end draws an alert or status region or a confirm
+  // button, and planning draws none. The help text cannot end the wait. At the deadline the
+  // dialog is read and judged anyway, so the failure names what it showed.
+  await d
+    .locator('[role="alert"], [role="status"]')
+    .or(d.getByRole('button', { name: CONFIRM }))
+    .filter({ visible: true })
+    .first()
+    .waitFor({ state: 'visible', timeout: 120_000 })
+    .catch(() => {});
+  const r = await readFailedPlan(page, d);
+  const p = failedPlanProblem(r, READ_ONLY_REPO);
+  if (p) fail('R9.21', p.expected, p.observed);
   await closeDialog(page);
-  notes.push(`init on ${READ_ONLY_REPO} fails with a code and next step`);
+  const code = r.regions?.results.map((x) => CAUSE_CODE.exec(x.text)?.[0]).find((c) => c !== undefined);
+  notes.push(`init on ${READ_ONLY_REPO} fails with code ${code ?? '(none)'} and a next step`);
 }
 
 type Registrations = () => Promise<{ name: string; status: string }[]>;
