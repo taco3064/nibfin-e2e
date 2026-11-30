@@ -232,6 +232,9 @@ async function gate(argv: string[], gh = new FakeGate()) {
     readFile: () => {
       throw new Error('not read');
     },
+    writeFile: () => {
+      throw new Error('not written');
+    },
     readResults: () => [],
     sources: () => [],
     stdout: (t) => (stdout += t),

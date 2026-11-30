@@ -19,13 +19,20 @@ const base: Env = {
 
 async function gate(
   argv: string[],
-  opts: { env?: Env; files?: Record<string, string>; gh?: FakeGate; sources?: SourceFile[] } = {},
+  opts: {
+    env?: Env;
+    files?: Record<string, string>;
+    gh?: FakeGate;
+    sources?: SourceFile[];
+    writeFile?: (path: string, text: string) => void;
+  } = {},
 ) {
   const gh = opts.gh ?? new FakeGate();
   gh.runs.set('7', { created_at: '2026-11-27T09:00:00Z', run_attempt: 1 });
   let stdout = '';
   let stderr = '';
   const tokens: string[] = [];
+  const written: [string, string][] = [];
   const code = await main(argv, {
     env: opts.env ?? base,
     github: (token) => (tokens.push(token()), gh),
@@ -37,6 +44,10 @@ async function gate(
       if (text === undefined) throw new Error(`ENOENT ${path}`);
       return text;
     },
+    writeFile: (path, text) => {
+      opts.writeFile?.(path, text);
+      written.push([path, text]);
+    },
     readResults: () => [],
     sources: () => opts.sources ?? [],
     stdout: (t) => (stdout += t),
@@ -44,7 +55,8 @@ async function gate(
     now: () => NOW,
   });
   equal(stdout.includes('owner-secret') || stderr.includes('owner-secret'), false);
-  return { code, json: JSON.parse(stdout), stderr, gh, tokens };
+  for (const [, text] of written) equal(text.includes('owner-secret'), false);
+  return { code, json: JSON.parse(stdout), stderr, gh, tokens, written };
 }
 
 test('bad input exits 2 with one JSON document and makes no GitHub call', async () => {
@@ -77,6 +89,14 @@ test('bad input exits 2 with one JSON document and makes no GitHub call', async 
       /GITHUB_REPOSITORY must be taco3064\/nibfin-e2e/,
     ],
     [['report', '--results', 'r'], { ...base, GITHUB_RUN_ID: undefined }, {}, /GITHUB_RUN_ID/],
+    [['report', '--results', 'r', '--requests-out', ''], base, {}, /--requests-out needs a file path/],
+    [
+      ['report', '--leg', '--results', 'r', '--requests-out', ' '],
+      { ...base, RUNNER_NAME: 'host-w' },
+      {},
+      /--requests-out needs a file path/,
+    ],
+    [['report', '--results', 'r', '--requests-out'], base, {}, /requests-out/],
     [['proposal-updated'], base, {}, /cannot read GITHUB_EVENT_PATH/],
     [['proposal-updated'], base, { 'event.json': '{"action":"other"}' }, /action must be proposal-updated/],
     [['proposal-updated'], { ...base, GITHUB_EVENT_PATH: undefined }, { 'event.json': event }, /GITHUB_EVENT_PATH/],
@@ -86,7 +106,7 @@ test('bad input exits 2 with one JSON document and makes no GitHub call', async 
     const r = await gate(argv, { env, files });
     equal(r.code, 2, argv.join(' '));
     match(r.json.error.messages.join('\n'), expected, argv.join(' '));
-    deepEqual([r.gh.reads, r.gh.writes, r.tokens], [[], [], []], argv.join(' '));
+    deepEqual([r.gh.reads, r.gh.writes, r.tokens, r.written], [[], [], [], []], argv.join(' '));
   }
 });
 
@@ -238,4 +258,88 @@ test('select --real-ai is only for --all', async () => {
   equal(all.code, 0);
   equal(all.json.realAi, true);
   equal((await gate(['select', '--all'])).json.realAi, false);
+});
+
+test('report --requests-out writes the requests file before filing, in both modes; without it nothing is written', async () => {
+  const plan = JSON.stringify({
+    selection: { all: false, rules: ['R5.14'] },
+    gaps: [{ id: 'R5.14', missing: ['macos'] }],
+    unselectedGaps: [],
+    coverage: { passed: true, covered: 1, total: 1 },
+    source: null,
+  });
+  const gh = new FakeGate();
+  let writesBefore = -1;
+  const r = await gate(['report', '--plan', 'plan.json', '--results', 'r', '--requests-out', 'out/requests.json'], {
+    files: { 'plan.json': plan },
+    gh,
+    writeFile: () => (writesBefore = gh.writes.length),
+  });
+  equal(r.code, 1);
+  equal(writesBefore, 0);
+  equal(r.written.length, 1);
+  const [path, text] = r.written[0] as [string, string];
+  equal(path, 'out/requests.json');
+  equal(text.endsWith('}\n'), true);
+  const doc = JSON.parse(text);
+  deepEqual([doc.version, doc.run.id, doc.run.attempt, doc.leg], [1, '7', 1, null]);
+  deepEqual(
+    doc.requests.map((q: { title: string }) => q.title),
+    ['Coverage gap: R5.14'],
+  );
+  deepEqual(
+    r.json.filed.map((f: { title: string }) => f.title),
+    ['Coverage gap: R5.14'],
+  );
+  match(r.json.summary, /\| requests file \| written \| 1 request \|/);
+
+  const legGh = new FakeGate();
+  legGh.jobs.set('7', [
+    { name: 'run (ubuntu-24.04)', status: 'in_progress', conclusion: null, runner_name: 'host-l', html_url: 'j', steps: [] },
+  ]);
+  const leg = await gate(['report', '--leg', '--results', 'leg', '--requests-out', 'leg.json'], {
+    env: { ...base, RUNNER_NAME: 'host-l' },
+    gh: legGh,
+  });
+  equal(leg.code, 1);
+  const legDoc = JSON.parse(leg.written[0]?.[1] ?? '');
+  deepEqual(legDoc.leg, { runner: 'host-l' });
+  deepEqual(
+    legDoc.requests.map((q: { title: string }) => q.title),
+    ['Job failed: run (ubuntu-24.04)'],
+  );
+
+  const none = await gate(['report', '--plan', 'plan.json', '--results', 'r'], { files: { 'plan.json': plan } });
+  deepEqual(none.written, []);
+  equal(/requests file/.test(none.json.summary), false);
+});
+
+test('a failed requests-file write exits 1 and the requests are still filed', async () => {
+  const plan = JSON.stringify({
+    selection: { all: false, rules: [] },
+    gaps: [],
+    unselectedGaps: [],
+    coverage: { passed: true, covered: 1, total: 1 },
+    source: null,
+  });
+  const ok = await gate(['report', '--plan', 'plan.json', '--results', 'r', '--requests-out', 'x.json'], {
+    files: { 'plan.json': plan },
+  });
+  equal(ok.code, 0);
+  deepEqual(JSON.parse(ok.written[0]?.[1] ?? '').requests, []);
+  const gh = new FakeGate();
+  gh.jobs.set('7', [{ name: 'select', status: 'completed', conclusion: 'failure', runner_name: null, html_url: 'j', steps: [] }]);
+  const r = await gate(['report', '--plan', 'plan.json', '--results', 'r', '--requests-out', 'x.json'], {
+    files: { 'plan.json': plan },
+    gh,
+    writeFile: () => {
+      throw new Error('EROFS: read-only file system');
+    },
+  });
+  equal(r.code, 1);
+  deepEqual(
+    r.json.filed.map((f: { title: string; decision: string }) => [f.title, f.decision]),
+    [['Job failed: select', 'created']],
+  );
+  match(r.json.summary, /\| requests file \| failed \| EROFS: read-only file system \|/);
 });

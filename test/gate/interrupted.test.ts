@@ -138,6 +138,9 @@ async function select(gh: FakeGate, ref: string): Promise<PlanJson> {
     readFile: () => {
       throw new Error('not read');
     },
+    writeFile: () => {
+      throw new Error('not written');
+    },
     readResults: () => [],
     sources: () => [],
     stdout: (t) => (stdout += t),
