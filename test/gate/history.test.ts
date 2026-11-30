@@ -11,6 +11,7 @@ import {
 import { makePlan } from '../../src/gate/plan.ts';
 import type { Plan, PlanRequest } from '../../src/gate/plan.ts';
 import { runMarker } from '../../src/host/config.ts';
+import { ordered } from '../../src/order.ts';
 import { parsePlan } from '../../src/plan-file.ts';
 import type { MapEntry, Scenario } from '../../src/types.ts';
 import { passed, scenario } from '../fixtures.ts';
@@ -270,4 +271,35 @@ test('a history read that fails after the client retries leaves registry order, 
     /scenario order: registry order \(the failure history could not be read: GitHub GET \/user returned 502: Denied by the fake\): a b c d/,
   );
   equal('error' in parsePlan(JSON.parse(JSON.stringify(p))), false);
+});
+
+test('with scores but no move, the summary says whether declarations or registry order kept it', async () => {
+  // Only the first scenario failed: score order is registry order.
+  const gh = new FakeGate();
+  request(gh, 'a', '1', 1);
+  const first = await plan(gh);
+  equal(first.history && 'scenarios' in first.history && first.history.scenarios.a?.failures, 1);
+  deepEqual(orderRow(first), [
+    {
+      subject: 'scenario order',
+      decision: 'registry order',
+      reason: `the scenarios that failed recently already run first in registry order (1 failing runs since ${START})`,
+    },
+  ]);
+  // b failed but must run after a: the declaration keeps it in place.
+  const held = new FakeGate();
+  request(held, 'b', '2', 1);
+  const list = [
+    scenario('a', ['R3.1'], ['linux'], passed),
+    ordered(scenario('b', ['R3.1'], ['linux'], passed), { after: ['a'] }),
+  ];
+  const out = await makePlan(held, [{ id: 'R3.1', platforms: ['linux'], scenarios: ['a', 'b'] }], list, { mode: 'all' }, undefined, () => NOW);
+  if ('usage' in out) throw new Error(out.usage.join('; '));
+  deepEqual(orderRow(out.plan), [
+    {
+      subject: 'scenario order',
+      decision: 'registry order',
+      reason: `the order declarations keep every scenario in place (1 failing runs since ${START})`,
+    },
+  ]);
 });
