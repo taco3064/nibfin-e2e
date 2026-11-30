@@ -180,7 +180,7 @@
   { "id": "R5.23", "platforms": ["linux"], "scenarios": ["dashboard"] },
   { "id": "R5.24", "notE2e": "開發流程，由單元測試確保" },
   { "id": "R5.25", "platforms": ["linux"], "scenarios": ["runner-add-setup"] },
-  { "id": "R5.81", "notE2e": "在 GitHub 網頁按下建立是人工步驟，閘門無人看管；setup 的結果由 R5.80、R5.85 驗" },
+  { "id": "R5.81", "notE2e": "在 GitHub 網頁按下建立與安裝是人工步驟，閘門無人看管；setup 的結果由 R5.80、R5.85 驗" },
   { "id": "R5.86", "notE2e": "e2e 閘門沒有 organization 與其成員帳號" },
   { "id": "R5.26", "platforms": ["linux"], "scenarios": ["runner-add-setup"] },
   { "id": "R5.27", "platforms": ["linux", "windows"], "scenarios": ["runner-add-setup"] },
