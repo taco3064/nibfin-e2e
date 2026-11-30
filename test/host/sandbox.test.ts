@@ -2,7 +2,7 @@ import { deepEqual, equal, match, rejects } from 'node:assert/strict';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createHostContext } from '../../src/host/context.ts';
-import { GitHubNoResponse, createGitHub } from '../../src/host/github.ts';
+import { GitHubError, GitHubNoResponse, createGitHub } from '../../src/host/github.ts';
 import {
   branchRules,
   commitOnMain,
@@ -11,9 +11,12 @@ import {
   requiredChecks,
   planHasNoRulesets,
   readTemplate,
+  REFUSED_PAUSE_MS,
+  RESET_PASSES,
   resetSandbox,
   setVisibility,
   treeSha,
+  VISIBILITY_WAIT_MS,
 } from '../../src/host/sandbox.ts';
 import type { HostServices } from '../../src/host/services.ts';
 import { FakeGitHub, cleanRepo, fakeExec } from './fakes.ts';
@@ -150,11 +153,13 @@ test("any other 403 on branch protection fails with GitHub's message", async () 
 test('a write that does not stick is reported by the read-back', async () => {
   const { fake, repo, deps } = setup();
   repo.labels.push('scope');
-  repo.settings.visibility = 'private';
+  // A settings change other than visibility: a visibility change that does not stick fails
+  // the reset in its read-back wait instead (see the visibility tests below).
+  repo.settings.allow_squash_merge = false;
   fake.failures.set('DELETE /repos/o/exec/labels/scope', 204);
   fake.failures.set('PATCH /repos/o/exec', 200);
   deepEqual(await resetSandbox(deps, 'o/exec', 'public'), [
-    'o/exec: visibility is "private", expected "public"',
+    'o/exec: allow_squash_merge is false, expected true',
     'o/exec: label scope exists',
   ]);
 });
@@ -259,6 +264,79 @@ test('an HTTP error still fails the reset at once, without another pass', async 
   );
   equal(count(fake.writes, 'DELETE /repos/o/exec/labels/scope'), 1);
   deepEqual(logs, []);
+});
+
+// The sandbox is private and the reset makes it public; a branch is left to delete after the change.
+function afterVisibilityChange() {
+  const t = setup();
+  t.repo.settings.visibility = 'private';
+  t.repo.branches.set('e2e-hook-digest-1', 'c0');
+  return { ...t, branch: 'DELETE /repos/o/exec/git/refs/heads/e2e-hook-digest-1' };
+}
+
+test('a write refused with 403 right after a visibility change is converged by the next pass', async () => {
+  const { fake, repo, deps, clock, logs, branch } = afterVisibilityChange();
+  fake.failures.set(branch, 403);
+  fake.failureTimes.set(branch, 1);
+  deepEqual(await resetSandbox(deps, 'o/exec', 'public'), []);
+  equal(repo.settings.visibility, 'public');
+  deepEqual([...repo.branches.keys()], ['main']);
+  equal(count(fake.writes, branch), 2);
+  // The second pass reads the new visibility and sends no second change.
+  equal(count(fake.writes, 'PATCH /repos/o/exec'), 1);
+  deepEqual(logs, [
+    'o/exec: settings visibility',
+    'o/exec: GitHub DELETE /repos/o/exec/git/refs/heads/e2e-hook-digest-1 returned 403: refused by fake after changing visibility from private to public; reading the sandbox again and converging from what it reports (pass 2 of 3)',
+  ]);
+  deepEqual([clock.sleeps, clock.t], [1, REFUSED_PAUSE_MS]);
+});
+
+test('a 403 that persists after a visibility change fails naming the change, the refused call and the passes', async () => {
+  const { fake, deps, logs, branch } = afterVisibilityChange();
+  fake.failures.set(branch, 403);
+  await rejects(resetSandbox(deps, 'o/exec', 'public'), (e: unknown) => {
+    equal(
+      (e as Error).message,
+      'o/exec: the reset changed visibility from private to public in pass 1, and GitHub DELETE /repos/o/exec/git/refs/heads/e2e-hook-digest-1 returned 403: refused by fake in each of the 3 passes since then (3 of 3 passes made); ' +
+        "the visibility read back as changed before these calls, so a 403 that keeps coming points to the token's permissions or an account policy rather than the change still settling; " +
+        "check the sandbox token's permissions on this repository, then rerun the sandboxes step",
+    );
+    const cause = (e as Error).cause;
+    equal(cause instanceof GitHubError, true);
+    equal((cause as GitHubError).status, 403);
+    return true;
+  });
+  equal(count(fake.writes, branch), RESET_PASSES);
+  equal(count(fake.writes, 'PATCH /repos/o/exec'), 1);
+  equal(logs.filter((l) => l.includes('after changing visibility from private to public')).length, RESET_PASSES - 1);
+});
+
+test('a reset waits for a changed visibility to read back before it sends the next write', async () => {
+  const { fake, deps, clock, logs, branch } = afterVisibilityChange();
+  fake.visibilityLag.set('o/exec', 2);
+  // Every wait happens while the settings PATCH is still the last write sent.
+  const last: (string | undefined)[] = [];
+  const sleep = deps.sleep;
+  deps.sleep = async (ms: number) => (last.push(fake.writes.at(-1)), sleep(ms));
+  deepEqual(await resetSandbox(deps, 'o/exec', 'public'), []);
+  deepEqual(last, ['PATCH /repos/o/exec', 'PATCH /repos/o/exec']);
+  equal(clock.sleeps, 2);
+  deepEqual(fake.writes.slice(0, 2), ['PATCH /repos/o/exec', branch]);
+  deepEqual(logs, ['o/exec: settings visibility', 'o/exec: visibility read back public after waiting 6s for the change from private']);
+});
+
+test('a visibility that never reads back fails within the wait, naming the change, the last value and the time, with no write after it', async () => {
+  const { fake, deps, clock } = afterVisibilityChange();
+  fake.visibilityLag.set('o/exec', undefined);
+  await rejects(
+    resetSandbox(deps, 'o/exec', 'public'),
+    new Error(
+      `o/exec: the reset changed visibility from private to public in pass 1 of 3, but GitHub still reports private after ${VISIBILITY_WAIT_MS / 1000}s of ${VISIBILITY_WAIT_MS / 1000}s; ` +
+        "no write after the change was sent; rerun the sandboxes step, and if this repeats, check the repository's visibility on GitHub",
+    ),
+  );
+  deepEqual(fake.writes, ['PATCH /repos/o/exec']);
+  equal(clock.t, VISIBILITY_WAIT_MS);
 });
 
 test('setVisibility reads the visibility back', async () => {

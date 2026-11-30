@@ -122,6 +122,15 @@ export class FakeGitHub {
   urls: string[] = [];
   /** "METHOD path" answered with this status and no effect (a 2xx status fakes a write that does not stick). */
   failures = new Map<string, number>();
+  /** How many calls the "METHOD path" in `failures` answers with its status; after that it is removed. Unset means every call. */
+  failureTimes = new Map<string, number>();
+  /**
+   * Repository full name → how many reads of `GET /repos/{repo}` after a PATCH that changes the
+   * visibility still report the previous visibility, as while GitHub is applying the change
+   * (`undefined`: every read). The PATCH itself applies at once.
+   */
+  visibilityLag = new Map<string, number | undefined>();
+  private lagging = new Map<string, { previous: unknown; reads?: number }>();
   /**
    * "METHOD path" that loses its response: fetch rejects like Node does on a dropped
    * socket (`UND_ERR_SOCKET`). With `applied` the write takes effect on the fake first.
@@ -168,9 +177,27 @@ export class FakeGitHub {
       if (lose.applied) this.route(method, path, url.searchParams, body);
       throw lostResponse();
     }
-    const fail = this.failures.get(`${method} ${path}`);
-    if (fail) return json(fail, fail < 300 ? {} : { message: 'refused by fake' });
+    const key = `${method} ${path}`;
+    const fail = this.failures.get(key);
+    if (fail) {
+      const times = this.failureTimes.get(key);
+      if (times !== undefined && times <= 1) {
+        this.failures.delete(key);
+        this.failureTimes.delete(key);
+      } else if (times !== undefined) this.failureTimes.set(key, times - 1);
+      return json(fail, fail < 300 ? {} : { message: 'refused by fake' });
+    }
+    const name = /^\/repos\/([^/]+\/[^/]+)$/.exec(path)?.[1];
+    const lag = name !== undefined && this.visibilityLag.has(name);
+    const before = lag ? this.repos.get(name)?.settings.visibility : undefined;
     const out = this.route(method, path, url.searchParams, body);
+    if (lag && method === 'PATCH' && body?.visibility !== undefined && body.visibility !== before)
+      this.lagging.set(name, { previous: before, reads: this.visibilityLag.get(name) });
+    const pending = lag && method === 'GET' ? this.lagging.get(name) : undefined;
+    if (pending && (pending.reads === undefined || pending.reads > 0)) {
+      if (pending.reads !== undefined) pending.reads--;
+      return json(out.status, { ...(out.data as object), visibility: pending.previous });
+    }
     if (Array.isArray(out.data) || (out.key && out.data)) {
       const page = Number(url.searchParams.get('page') ?? '1');
       const per = Number(url.searchParams.get('per_page') ?? '30');

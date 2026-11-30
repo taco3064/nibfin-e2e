@@ -384,6 +384,10 @@ export interface SandboxDeps {
   sleep?: (ms: number) => Promise<void>;
 }
 
+/** The deps' sleep, or a real timer when none is given. */
+const sleeper = (deps: SandboxDeps) =>
+  deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+
 /** Workflow run statuses GitHub lists that have not completed. */
 const UNFINISHED = ['queued', 'in_progress', 'waiting', 'pending', 'requested'] as const;
 /** How long the reset waits in all for busy runner registrations to be released and refused deletes to be accepted. */
@@ -472,7 +476,7 @@ interface Refusal {
 async function releaseRunners(deps: SandboxDeps, repo: string, initial: Runner[]): Promise<void> {
   const { github: gh, log } = deps;
   const now = deps.now ?? Date.now;
-  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const sleep = sleeper(deps);
   const cancelled: number[] = [];
   const forced: number[] = [];
   for (const run of await unfinishedRuns(gh, repo)) {
@@ -589,6 +593,20 @@ async function releaseRunners(deps: SandboxDeps, repo: string, initial: Runner[]
 
 /** Read-and-converge passes a reset makes before a write or read that keeps getting no response fails it. */
 export const RESET_PASSES = 3;
+/** How long a pass waits in all, after it changes the visibility, for GitHub to report the new value. */
+export const VISIBILITY_WAIT_MS = 60_000;
+/** How often the pass reads the visibility again while it waits. */
+const VISIBILITY_POLL_MS = 3_000;
+/** The pause before the pass that follows a 403 after a visibility change, so the passes do not all fall in one settling window. */
+export const REFUSED_PAUSE_MS = 5_000;
+
+/** A visibility change a pass sent: the value the sandbox had and the value it was set to. */
+interface VisibilityChange {
+  from: string;
+  to: Visibility;
+  /** The pass that sent it. */
+  pass: number;
+}
 
 /**
  * Converges a sandbox to the known state, writing only what differs, then reads every
@@ -599,14 +617,46 @@ export const RESET_PASSES = 3;
  * write) leaves its outcome on GitHub unknown, so it is never sent again blindly: the
  * reset reads the sandbox again and converges from what that read reports, so an item a
  * lost write already changed gets no second write. After RESET_PASSES passes that each
- * ended with no response, the last one fails the reset. Every other error fails it at once.
+ * ended with no response, the last one fails the reset.
+ *
+ * GitHub can refuse writes with a 403 for a short time after the visibility changes, even
+ * once it reports the new value. So after a pass of this reset has changed the visibility,
+ * a 403 is handled the same way: a short pause, then a fresh read and another pass, within
+ * the same RESET_PASSES. A 403 still there on the last pass fails the reset naming the
+ * visibility change, GitHub's refusal and the passes made. Every other error, and a 403 in
+ * a reset that changed no visibility, fails it at once.
  */
 export async function resetSandbox(deps: SandboxDeps, repo: string, visibility: Visibility): Promise<string[]> {
   const tree = treeSha(deps.template);
+  // The visibility change this reset sent, kept for every later pass: their fresh read
+  // already shows the new value, but their 403s still follow the change.
+  let changed: VisibilityChange | undefined;
+  // Passes that ended with a 403 after the change.
+  let refused = 0;
   for (let pass = 1; ; pass++) {
     try {
-      return await convergePass(deps, repo, visibility, tree, await read(deps.github, repo));
+      const s = await read(deps.github, repo);
+      return await convergePass(deps, repo, visibility, tree, s, pass, (c) => void (changed ??= c));
     } catch (err) {
+      if (changed && err instanceof GitHubError && err.status === 403) {
+        refused++;
+        const change = `visibility from ${changed.from} to ${changed.to}`;
+        if (pass >= RESET_PASSES) {
+          const since = pass - changed.pass + 1;
+          const which = refused === since ? `each of the ${since} passes` : `${refused} of the ${since} passes`;
+          throw new Error(
+            `${repo}: the reset changed ${change} in pass ${changed.pass}, and ${err.message} in ${which} since then (${pass} of ${RESET_PASSES} passes made); ` +
+              'the visibility read back as changed before these calls, so a 403 that keeps coming points to the token\'s permissions or an account policy rather than the change still settling; ' +
+              'check the sandbox token\'s permissions on this repository, then rerun the sandboxes step',
+            { cause: err },
+          );
+        }
+        deps.log(
+          `${repo}: ${err.message} after changing ${change}; reading the sandbox again and converging from what it reports (pass ${pass + 1} of ${RESET_PASSES})`,
+        );
+        await sleeper(deps)(REFUSED_PAUSE_MS);
+        continue;
+      }
       if (!(err instanceof GitHubNoResponse)) throw err;
       if (pass >= RESET_PASSES)
         throw new GitHubNoResponse(
@@ -620,13 +670,19 @@ export async function resetSandbox(deps: SandboxDeps, repo: string, visibility: 
   }
 }
 
-/** One pass of the reset: converges from the state `s` just read, then reads every item back. */
+/**
+ * One pass of the reset: converges from the state `s` just read, then reads every item back.
+ * When it changes the visibility, it tells `onVisibility` and waits for GitHub to report the
+ * new value before it sends any other write.
+ */
 async function convergePass(
   deps: SandboxDeps,
   repo: string,
   visibility: Visibility,
   tree: string,
   s: State,
+  pass: number,
+  onVisibility: (change: VisibilityChange) => void,
 ): Promise<string[]> {
   const { github: gh, log } = deps;
   const r = `/repos/${repo}`;
@@ -637,6 +693,11 @@ async function convergePass(
   if (Object.keys(settings).length) {
     log(`${repo}: settings ${Object.keys(settings).join(', ')}`);
     await gh.rest('PATCH', r, settings);
+    if ('visibility' in settings) {
+      const change = { from: String(s.settings.visibility), to: visibility, pass };
+      onVisibility(change);
+      await visibilitySettled(deps, repo, change);
+    }
   }
   // Both policies go before the commit on main, so neither can refuse it.
   for (const rs of s.rulesets) await gh.rest('DELETE', `${r}/rulesets/${rs.id}`);
@@ -675,6 +736,33 @@ async function convergePass(
 export async function onlineRunners(gh: GitHub, repo: string): Promise<string[]> {
   const runners = await gh.list<{ name: string; status: string }>(`/repos/${repo}/actions/runners`, 'runners');
   return runners.filter((r) => r.status === 'online').map((r) => r.name);
+}
+
+/**
+ * Reads the visibility back after a reset pass changed it, every VISIBILITY_POLL_MS for up
+ * to VISIBILITY_WAIT_MS, until GitHub reports the new value. If it never does, the reset
+ * fails at once: the wait is spent, and another pass would only send the change again.
+ */
+async function visibilitySettled(deps: SandboxDeps, repo: string, change: VisibilityChange): Promise<void> {
+  const now = deps.now ?? Date.now;
+  const sleep = sleeper(deps);
+  const start = now();
+  for (;;) {
+    const { data } = await deps.github.rest<{ visibility?: string }>('GET', `/repos/${repo}`);
+    const waited = now() - start;
+    const seconds = Math.round(waited / 1000);
+    if (data.visibility === change.to) {
+      if (waited > 0)
+        deps.log(`${repo}: visibility read back ${change.to} after waiting ${seconds}s for the change from ${change.from}`);
+      return;
+    }
+    if (waited >= VISIBILITY_WAIT_MS)
+      throw new Error(
+        `${repo}: the reset changed visibility from ${change.from} to ${change.to} in pass ${change.pass} of ${RESET_PASSES}, but GitHub still reports ${String(data.visibility)} after ${seconds}s of ${VISIBILITY_WAIT_MS / 1000}s; ` +
+          'no write after the change was sent; rerun the sandboxes step, and if this repeats, check the repository\'s visibility on GitHub',
+      );
+    await sleep(Math.min(VISIBILITY_POLL_MS, VISIBILITY_WAIT_MS - waited));
+  }
 }
 
 /** Sets the visibility and reads it back. */
