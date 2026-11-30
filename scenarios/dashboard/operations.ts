@@ -19,7 +19,7 @@ import {
   sessionFrom,
   shownButtons,
   startsInWindow,
-  statusSnippets,
+  viewStatus,
 } from './checks.ts';
 import type { SchemaInput } from './checks.ts';
 import { assertQuietSandboxes, blockedBy, ensureFixtures, readIssue, sleep, until } from './github.ts';
@@ -42,6 +42,7 @@ import {
   openRepo,
   podmanPs,
   readRepoIssues,
+  readRepoShown,
   selectRepo,
   startDashboard,
   waitForEntryView,
@@ -962,18 +963,22 @@ async function pauseResume(ctx: RunContext, secrets: Secrets, f: Fixtures, notes
     if (!seen.drawn.length) {
       const open = await openRepo(page);
       const text = await bounded(bodyText(page), VIEW_READ_MS);
+      // What the view showed instead: its Issue links, sections, collapsed disclosures and
+      // status elements, so the failure names it (R1.14) and quotes only real status text.
+      const shown = await readRepoShown(page, READ_ONLY_REPO);
       throw new Error(
         issuesNotDrawnMessage(
           expected,
           ISSUES_DRAW_MS,
           { open, notInNibfin: notInNibfinMarker([text ?? '']) },
-          text === undefined ? undefined : statusSnippets(text),
+          viewStatus(shown?.status, text),
+          { shown, groupsOpened: seen.groupsOpened },
         ),
       );
     }
     const toggles = seen.toggles;
     const n = await toggles.count();
-    if (!n) throw new Error(noToggleMessage(expected, seen.drawn.length, seen.reads, seen.unread));
+    if (!n) throw new Error(noToggleMessage(expected, seen.drawn.length, seen.reads, seen.unread, seen.rowsOpened));
     for (let i = 0; i < n; i++)
       check(
         await toggles.nth(i).isDisabled(),

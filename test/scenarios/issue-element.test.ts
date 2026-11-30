@@ -1,5 +1,6 @@
 // The Dashboard scenarios' Issue lookup (Proposal R9.19, R9.2): each fixture's own element,
-// never a "Waiting on" entry inside another Issue's element that repeats its title and link.
+// never a "Waiting on" entry inside another Issue's element that repeats its title and link, and a
+// long list's compact row both before and after it opens to the full item.
 import { equal, match, doesNotMatch, ok } from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
@@ -138,3 +139,23 @@ test('registering the Issue engine twice in one process does not throw', async (
   await registerIssueEngine();
   await registerIssueEngine();
 });
+
+// A compact row of a long list of Issues without dependencies: a collapsed button naming the
+// Issue and its link; opening the row nests the full Issue item, an article with its own link.
+const rowA = (open: boolean) =>
+  `<li><div><button aria-expanded="${open}" aria-label="#1 ${A}, stage Not started, No runs"><span>#1</span> <span>${A}</span></button>` +
+  `<a href="${REPO}/1">#1 on GitHub</a></div>` +
+  (open ? `<article><h3>${A}</h3><a href="${REPO}/1">#1</a><button disabled>Pause</button></article>` : '') +
+  '</li>';
+
+for (const open of [false, true]) {
+  test(`a compact row is the match for its title, ${open ? 'opened to its nested item' : 'collapsed'}`, async (t) => {
+    const p = await render(t, `<h3>Issues without dependencies</h3><div><ul>${rowA(open)}<li><div><button aria-expanded="false" aria-label="#2 ${B}">#2 ${B}</button><a href="${REPO}/2">#2</a></div></li></ul></div>`);
+    if (!p) return;
+    const el = issueElement(p, A);
+    equal(await el.count(), 1);
+    equal(await el.evaluate((e) => e.nodeName), 'LI');
+    equal(await el.getByRole('button', { name: /^pause\b/i }).count(), open ? 1 : 0);
+    doesNotMatch(await only(p, A), /fixture B/);
+  });
+}
