@@ -26,7 +26,17 @@ import {
   shownState,
   updateMarkerState,
 } from './checks.ts';
-import type { ContainerStart, FormField, IssueRead, LabelEvent, Reply, ResolutionState, RunnerRow, SessionUrl } from './checks.ts';
+import type {
+  ContainerStart,
+  FormField,
+  IssueRead,
+  LabelEvent,
+  RepoShown,
+  Reply,
+  ResolutionState,
+  RunnerRow,
+  SessionUrl,
+} from './checks.ts';
 import { sleep, until } from './github.ts';
 import { inPage, visibleText, visibleTexts } from './visible-text.ts';
 import type { ReadElement } from './visible-text.ts';
@@ -492,15 +502,56 @@ export interface RepoIssuesRead {
   reads: IssueRead[];
   /** How many drawn elements were not read for their buttons. */
   unread: number;
+  /** How many collapsed Issue groups were opened to draw their Issues. */
+  groupsOpened: number;
+  /** How many collapsed Issue rows were opened to draw their full items with their controls. */
+  rowsOpened: number;
 }
+
+/**
+ * The accessible name of a disclosure that holds a group of Issues: it ends in their count, such
+ * as "Not started · 35 Issues". A long list of Issues without dependencies starts with such
+ * groups collapsed, and a closed group does not draw its Issues at all.
+ */
+export const ISSUE_GROUP = /\b\d+\s+Issues?\s*$/i;
+/** Most collapsed Issue groups one read opens; a repository's groups are a handful of stages. */
+const GROUPS_OPEN_MAX = 12;
+/** How often the draw wait looks for an expected Issue or a collapsed Issue group. */
+const DRAW_POLL_MS = 250;
+/** Longest part of the toggle wait, at most a quarter of it, that runs before collapsed Issue rows are opened. */
+const TOGGLE_FIRST_MS = 2_000;
+
+/** `s` as a regular expression matching it literally, case-insensitive. */
+const literal = (s: string) => new RegExp(s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+
+/** The time left until `end`, at least 1 ms, because a Playwright timeout of 0 means no timeout. */
+const left = (end: number) => Math.max(1, end - Date.now());
+
+/** Clicks `l` within the short read bound and says whether the click happened; never throws. */
+const clicked = (l: Locator) =>
+  l.click({ timeout: SHOWN_READ_MS }).then(
+    () => true,
+    () => false,
+  );
 
 /**
  * Waits up to `drawMs` for any of the Issues titled `titles` to be drawn as its own element,
  * then up to `toggleMs` for a pause or resume control inside those elements (a control may draw
  * after its card). Every wait targets the first match, because Playwright's waits are strict and
- * would otherwise fail as soon as two elements matched. When no control is found, the buttons of
- * at most `maxRead` drawn elements are read, with their disabled state, so the caller can name
- * them. Never throws, so the caller always reaches its own named failure.
+ * would otherwise fail as soon as two elements matched.
+ *
+ * A long list draws its Issues in collapsed disclosures: a group per stage (see {@link ISSUE_GROUP})
+ * that draws nothing while closed, and in it a compact row per Issue that draws the full item,
+ * with its controls, only when opened. So the draw wait also ends when a collapsed Issue group is
+ * shown; each one is then clicked open (at most 12) and the rest of `drawMs` waits for the Issues.
+ * When no control is found in the first part of `toggleMs`, the collapsed disclosure inside each
+ * of the first `maxRead` drawn elements whose name holds that Issue's title is clicked open, and
+ * the rest of `toggleMs` waits for a control. Only these UI disclosures are clicked; a click that
+ * fails counts as not opened.
+ *
+ * When no control is found, the buttons of at most `maxRead` drawn elements are read, with their
+ * disabled state, so the caller can name them. Never throws, so the caller always reaches its own
+ * named failure.
  */
 export async function readRepoIssues(
   page: Page,
@@ -510,19 +561,106 @@ export async function readRepoIssues(
   const each = titles.map((t) => issueElement(page, t));
   const union = each.reduce((a, b) => a.or(b));
   const toggles = union.getByRole('button', { name: PAUSE_RESUME });
-  const drawn: RepoIssuesRead['drawn'] = [];
-  if (!(await reaches(union.first(), 'attached', opts.drawMs))) return { drawn, toggles, reads: [], unread: 0 };
-  const found = await reaches(toggles.first(), 'attached', opts.toggleMs);
-  for (const [i, el] of each.entries())
-    if (((await bounded(el.count(), SHOWN_READ_MS)) ?? 0) > 0) drawn.push({ title: titles[i] as string, el: el.first() });
-  if (found) return { drawn, toggles, reads: [], unread: 0 };
+  const groups = page.getByRole('button', { expanded: false, name: ISSUE_GROUP });
+  const counted = async (l: Locator) => (await bounded(l.count(), SHOWN_READ_MS)) ?? 0;
+  const none = { toggles, reads: [], unread: 0 };
+
+  const drawEnd = Date.now() + opts.drawMs;
+  const shown = await until(
+    async () => ({ issues: await counted(union), groups: await counted(groups) }),
+    (x) => x.issues > 0 || x.groups > 0,
+    opts.drawMs,
+    DRAW_POLL_MS,
+  );
+  let groupsOpened = 0;
+  if (shown.groups > 0) {
+    const n = Math.min(await counted(groups), GROUPS_OPEN_MAX);
+    // An opened group no longer matches, so the next collapsed one is always the first.
+    for (let i = 0; i < n; i++) if (await clicked(groups.first())) groupsOpened++;
+  }
+  if (!(await reaches(union.first(), 'attached', left(drawEnd))))
+    return { drawn: [], ...none, groupsOpened, rowsOpened: 0 };
+
+  const drawnNow = async () => {
+    const drawn: RepoIssuesRead['drawn'] = [];
+    for (const [i, el] of each.entries())
+      if ((await counted(el)) > 0) drawn.push({ title: titles[i] as string, el: el.first() });
+    return drawn;
+  };
+  const toggleEnd = Date.now() + opts.toggleMs;
+  let found = await reaches(toggles.first(), 'attached', Math.max(1, Math.min(TOGGLE_FIRST_MS, opts.toggleMs / 4)));
+  let drawn = await drawnNow();
+  let rowsOpened = 0;
+  if (!found) {
+    for (const d of drawn.slice(0, opts.maxRead)) {
+      const row = d.el.getByRole('button', { expanded: false, name: literal(d.title) });
+      if ((await counted(row)) > 0 && (await clicked(row.first()))) rowsOpened++;
+    }
+    found = await reaches(toggles.first(), 'attached', left(toggleEnd));
+    if (rowsOpened) drawn = await drawnNow();
+  }
+  if (found) return { drawn, ...none, groupsOpened, rowsOpened };
   const reads: IssueRead[] = [];
   for (const d of drawn.slice(0, opts.maxRead))
     reads.push({
       title: d.title,
       buttons: await d.el.ariaSnapshot({ timeout: SHOWN_READ_MS }).then(buttonsFromAriaSnapshot, () => undefined),
     });
-  return { drawn, toggles, reads, unread: drawn.length - reads.length };
+  return { drawn, toggles, reads, unread: drawn.length - reads.length, groupsOpened, rowsOpened };
+}
+
+/** How many link texts, headings and disclosure names `readRepoShown` returns at most. */
+const SHOWN_LINKS_MAX = 3;
+const SHOWN_PARTS_MAX = 8;
+/** Bound on `readRepoShown`'s page read. */
+const REPO_SHOWN_READ_MS = 5_000;
+
+/**
+ * What the repo view shows of `repo` (OWNER/REPO), for a failure that found none of its expected
+ * Issues: the distinct `https://github.com/<repo>/issues/<n>` links (compared case-insensitively)
+ * and the texts of up to three of their owners (the nearest list item, article or row, else the
+ * link itself); the visible `h1`–`h4` headings; the names of the collapsed disclosures shown
+ * (`aria-expanded="false"` buttons), Issue groups (see {@link ISSUE_GROUP}) first; and the texts of the visible `role=status` and
+ * `role=alert` elements. One bounded page read; undefined when the page cannot be read.
+ */
+export function readRepoShown(page: Page, repo: string): Promise<RepoShown | undefined> {
+  return bounded(
+    page.locator('body').evaluateAll(
+      inPage((bodies, arg: { repo: string; links: number; parts: number; group: string }, read): RepoShown => {
+        const SEL = 'li, article, [role="listitem"], [role="row"], [role="article"]';
+        const out: RepoShown = { links: 0, linkTexts: [], headings: [], collapsed: [], status: [] };
+        const prefix = `https://github.com/${arg.repo}/issues/`.toLowerCase();
+        const add = (list: string[], t: string, max: number) => {
+          if (t && list.length < max && !list.includes(t)) list.push(t);
+        };
+        const urls = new Set<string>();
+        for (const body of bodies as ReadElement[]) {
+          for (const a of Array.from(body.querySelectorAll('a[href]'))) {
+            const href = ((a as unknown as { href?: string }).href ?? '').toLowerCase();
+            const m = /^(https:\/\/github\.com\/[^/?#]+\/[^/?#]+\/issues\/\d+)(?=$|[?#])/.exec(href);
+            if (!m || !href.startsWith(prefix) || urls.has(m[1] as string)) continue;
+            urls.add(m[1] as string);
+            const owner = a.closest(SEL);
+            add(out.linkTexts, (owner ? read.text(owner) : '') || read.label(a), arg.links);
+          }
+          for (const h of Array.from(body.querySelectorAll('h1, h2, h3, h4')))
+            if (read.shown(h)) add(out.headings, read.text(h), arg.parts);
+          const group = new RegExp(arg.group, 'i');
+          const closed = Array.from(body.querySelectorAll('button[aria-expanded="false"], [role="button"][aria-expanded="false"]'))
+            .filter((b) => read.shown(b))
+            .map((b) => read.label(b));
+          for (const t of [...closed.filter((t) => group.test(t)), ...closed.filter((t) => !group.test(t))])
+            add(out.collapsed, t, arg.parts);
+          for (const st of Array.from(body.querySelectorAll('[role="status"], [role="alert"]')))
+            if (read.shown(st)) add(out.status, read.text(st), arg.parts);
+        }
+        out.links = urls.size;
+        return out;
+      }),
+      { repo, links: SHOWN_LINKS_MAX, parts: SHOWN_PARTS_MAX, group: ISSUE_GROUP.source },
+    ),
+    REPO_SHOWN_READ_MS,
+  );
 }
 
 /** The stage the track marks current: aria-current, or "stage: X" text. */
