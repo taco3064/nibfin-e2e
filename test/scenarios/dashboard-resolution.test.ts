@@ -31,6 +31,7 @@ import {
 import type { ElementRead, LabelEvent } from '../../scenarios/dashboard/checks.ts';
 import {
   awaitRecord,
+  boundedWait,
   cutBy,
   failUnlessAborted,
   fixtureRuns,
@@ -41,6 +42,8 @@ import {
   replyConfirmMissing,
   replyStep,
   RESOLUTION_LIMIT_MS,
+  recordFixtureFailure,
+  recordNotStarted,
   recordWaitFailure,
   repairCase,
   repairRunsText,
@@ -50,7 +53,10 @@ import {
   waitLimit,
   waitNotStarted,
 } from '../../scenarios/dashboard/resolution.ts';
-import type { IssueRead } from '../../scenarios/dashboard/resolution.ts';
+import type { IssueRead, ScenarioRateLimits } from '../../scenarios/dashboard/resolution.ts';
+import { RateLimitedWait, rateLimitedNotStarted, waitFor } from '../../scenarios/lib/wait.ts';
+import type { RateLimitWaited } from '../../src/host/github.ts';
+import { createRateLimitTracker } from '../../src/host/ratelimit.ts';
 import { defineScenario } from '../../scenarios/dashboard/support.ts';
 import { Checks } from '../../scenarios/lib/analysis.ts';
 import type { Comment, Job, Run } from '../../scenarios/lib/analysis.ts';
@@ -865,4 +871,105 @@ test('a missing 「排除」 names the collapsed row, how opening it went, the b
     repairControlMissing({ where: 'x', drawn: false, collapsed: false, opened: 'not tried', buttons: undefined, state: 'no element drawn' }),
     /the element was not drawn; opening it: not tried; the buttons shown could not be read; state shown: no element drawn$/,
   );
+});
+
+// A window lost to the harness's GitHub rate-limit waits is run state, not an R9.52 verdict (R1.14).
+const rlWait = (startedAt: number, ms: number, path = '/repos/o/exec/issues/1228/comments'): RateLimitWaited => ({
+  method: 'GET',
+  path,
+  status: 403,
+  startedAt,
+  ms,
+  until: startedAt + ms,
+});
+const fixture1228 = { name: 'invalid-config', n: 1228 };
+
+test('a RateLimitedWait from the pending wait is recorded as run state with the fixture, not as R9.52', async () => {
+  let t = T0;
+  const tracker = createRateLimitTracker();
+  const rl: ScenarioRateLimits = { spent: [], rateLimits: tracker, workEndsAt: T0 + 40 * MIN, by: 'budget' };
+  const what = '#1228 to get pending and a comment after its Job was refused';
+  const pending = boundedWait(waitBudget(15 * MIN, rl.workEndsAt, T0), 15 * MIN, what, rl);
+  equal(pending.extendUntil, T0 + 20 * MIN);
+  const error = await waitFor(
+    async () => {
+      // The client's wait inside the read: 1575 s, until the limit resets.
+      tracker.record(rlWait(t, 1575_000));
+      t += 1575_000;
+      return { labels: [] as string[] };
+    },
+    (x) => x.labels.includes('pending'),
+    { what, ...pending, intervalMs: 20_000, now: () => t, sleep: async (ms) => void (t += ms) },
+  ).catch((e: unknown) => e);
+  ok(error instanceof RateLimitedWait);
+  deepEqual(rl.spent, [rlWait(T0, 1575_000)]);
+  const c = new Checks();
+  const causes: string[] = [];
+  await recordFixtureFailure(new AbortController().signal, c, fixture1228, error, async (cause) => {
+    causes.push(cause);
+    return 'the invalid-config fixture #1228 reached no finished resolution record: …';
+  });
+  const reason = c.outcome('ok').reason;
+  match(reason, /^run state: the invalid-config fixture #1228 got no full window: the wait for #1228 to get pending/);
+  match(reason, new RegExp(`GET /repos/o/exec/issues/1228/comments waited 1575 s until ${new Date(T0 + 1575_000).toISOString()}`));
+  doesNotMatch(reason, /R9\.52/);
+  equal(causes.length, 1);
+});
+
+test('a wait failure not caused by rate limiting is still recorded under R9.52 with its own cause', async () => {
+  const c = new Checks();
+  await recordFixtureFailure(undefined, c, fixture1228, new Error('#1228 got no pending with a comment within 15 min: timed out'), async (cause) => `observed: ${cause}`);
+  match(c.outcome('ok').reason, /^R9\.52: observed: #1228 got no pending with a comment within 15 min: timed out$/);
+  const aborted = new AbortController();
+  aborted.abort(new Error('work limit'));
+  const after = new Checks();
+  await rejects(recordFixtureFailure(aborted.signal, after, fixture1228, rateLimitedNotStarted('x', [rlWait(T0, MIN)], 'b'), async () => ''), /work limit/);
+  equal(after.failed, false);
+});
+
+test('awaitRecord passes a RateLimitedWait on whole, without comment text', async () => {
+  const s = scripted([issueState([recordComment(UNFINISHED, 60_000)])]);
+  const cut = [rlWait(T0 - 30 * MIN, 26 * MIN, '/repos/o/exec/issues/9/events')];
+  const err = await awaitRecord(s.read, 9, T0, { ...s.options, deadlineMs: 5 * MIN, cutBy: cut }).catch((e: unknown) => e);
+  ok(err instanceof RateLimitedWait);
+  match(err.message, /^run state: the wait for a finished resolution record on #9 timed out after 300 s/);
+  doesNotMatch(err.message, /last seen/);
+});
+
+test('a later wait the work bound does not start is run state when earlier rate-limit time covers the shortfall', () => {
+  const rl: ScenarioRateLimits = { spent: [rlWait(T0 - 40 * MIN, 26 * MIN)], workEndsAt: T0 + 15 * MIN, by: 'budget' };
+  const b = waitBudget(15 * MIN, rl.workEndsAt, T0);
+  ok(b.ms <= 0);
+  throws(
+    () => boundedWait(b, 15 * MIN, 'a finished resolution record on #1228', rl),
+    (e: unknown) =>
+      e instanceof RateLimitedWait &&
+      /^run state: the wait for a finished resolution record on #1228 was not started: .*waited 1560 s until .*; the wait was not started for lack of harness budget: 15 min left/.test(e.message),
+  );
+  // A bound that cuts a started wait short passes the earlier waits on as cutBy.
+  const shorter = waitBudget(15 * MIN, T0 + 30 * MIN, T0);
+  deepEqual(boundedWait(shorter, 15 * MIN, 'x', { ...rl, workEndsAt: T0 + 30 * MIN }).cutBy, rl.spent);
+
+  const c = new Checks();
+  recordNotStarted(c, rl.spent, 15 * MIN, b.ms, 'the invalid-config fixture', notReached('invalid-config', undefined, b.leftMs));
+  match(c.outcome('ok').reason, /^run state: the wait for the invalid-config fixture was not started: .*; the invalid-config fixture was not reached for lack of harness budget/);
+});
+
+test('without recorded rate-limit time, or with too little, a budget cut is still the R9.52 budget text', () => {
+  const b = waitBudget(15 * MIN, T0 + 15 * MIN, T0);
+  for (const spent of [[], [rlWait(T0 - 40 * MIN, 5 * MIN)]]) {
+    const rl: ScenarioRateLimits = { spent, workEndsAt: T0 + 15 * MIN, by: 'budget' };
+    throws(
+      () => boundedWait(b, 15 * MIN, 'x', rl),
+      (e: unknown) => e instanceof Error && !(e instanceof RateLimitedWait) && e.message === waitNotStarted(b.leftMs),
+    );
+    const c = new Checks();
+    recordNotStarted(c, spent, 15 * MIN, b.ms, 'the invalid-config fixture', notReached('invalid-config', undefined, b.leftMs));
+    match(c.outcome('ok').reason, /^R9\.52: the invalid-config fixture was not reached for lack of harness budget/);
+  }
+  // A full-length bound without rate-limit time keeps today's deadline and no cut.
+  const full = boundedWait(waitBudget(15 * MIN, undefined, T0), 15 * MIN, 'x', { spent: [], by: 'budget' });
+  equal(full.deadlineMs, 15 * MIN);
+  equal(full.extendUntil, undefined);
+  equal(full.cutBy, undefined);
 });

@@ -4,7 +4,14 @@ import { createHostContext } from '../../src/host/context.ts';
 import { deferredRunning } from '../../src/host/exec.ts';
 import type { Running } from '../../src/host/exec.ts';
 import { createGitHub } from '../../src/host/github.ts';
-import { describeLimit, readCoreLimit, waitForCoreLimit } from '../../src/host/ratelimit.ts';
+import type { RateLimitWaited } from '../../src/host/github.ts';
+import {
+  createRateLimitTracker,
+  describeLimit,
+  rateLimitedMs,
+  readCoreLimit,
+  waitForCoreLimit,
+} from '../../src/host/ratelimit.ts';
 import type { HostServices } from '../../src/host/services.ts';
 import { fakeExec, fakeRunning } from './fakes.ts';
 
@@ -178,4 +185,72 @@ test('deferredRunning: a start that throws surfaces from waitFor and stop; after
   await child.waitFor(/out/, 10);
   deepEqual(await child.stop(), { code: 0, stdout: 'out', stderr: '' });
   equal(inner.stops, 1);
+});
+
+const wait = (startedAt: number, ms: number, path = '/x'): RateLimitWaited => ({
+  method: 'GET',
+  path,
+  status: 403,
+  startedAt,
+  ms,
+  until: startedAt + ms,
+});
+
+test('RateLimitTracker: observe hands a wait only to the sinks of its own call chain, nested ones included', async () => {
+  const t = createRateLimitTracker();
+  const a: string[] = [];
+  const inner: string[] = [];
+  const b: string[] = [];
+  const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 1));
+  // Each "client call" awaits a timer before reporting, as the client reports after its request.
+  const call = async (path: string) => {
+    await tick();
+    t.record(wait(NOW, 1000, path));
+  };
+  await Promise.all([
+    t.observe(
+      async () => {
+        await Promise.all([call('/a1'), t.observe(() => call('/a2'), (w) => inner.push(w.path))]);
+      },
+      (w) => a.push(w.path),
+    ),
+    t.observe(() => call('/b1'), (w) => b.push(w.path)),
+    call('/none'),
+  ]);
+  deepEqual(a.sort(), ['/a1', '/a2']);
+  deepEqual(inner, ['/a2']);
+  deepEqual(b, ['/b1']);
+});
+
+test('RateLimitTracker: record outside any observe does nothing', () => {
+  const t = createRateLimitTracker();
+  t.record(wait(NOW, 1000));
+});
+
+test('rateLimitedMs: the union of the waits clipped to the span, overlaps counted once', () => {
+  equal(rateLimitedMs([], NOW, NOW + 10_000), 0);
+  equal(rateLimitedMs([wait(NOW, 5000), wait(NOW + 3000, 5000)], NOW, NOW + 100_000), 8000);
+  equal(rateLimitedMs([wait(NOW, 5000), wait(NOW + 1000, 1000)], NOW, NOW + 100_000), 5000);
+  equal(rateLimitedMs([wait(NOW - 5000, 10_000), wait(NOW + 20_000, 1000)], NOW, NOW + 20_500), 5500);
+});
+
+test('the sandbox client reports its rate-limit waits only to the observing read', async () => {
+  const t = createRateLimitTracker();
+  const answers = [
+    new Response(JSON.stringify({ message: 'API rate limit exceeded' }), {
+      status: 403,
+      headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(NOW / 1000 + 30) },
+    }),
+    new Response('{}', { status: 200 }),
+  ];
+  const fetchFn = (async () => answers.shift() as Response) as typeof fetch;
+  const github = createGitHub(() => TOKEN, fetchFn, undefined, {
+    log: () => {},
+    sleep: async () => {},
+    now: () => NOW,
+    onWait: t.record,
+  });
+  const seen: RateLimitWaited[] = [];
+  await t.observe(() => github.rest('GET', '/repos/o/r/issues/1'), (w) => seen.push(w));
+  deepEqual(seen, [{ method: 'GET', path: '/repos/o/r/issues/1', status: 403, startedAt: NOW, ms: 31_000, until: NOW + 31_000 }]);
 });
