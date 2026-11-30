@@ -832,6 +832,10 @@ test('the post-decision verdict is unreadable when GitHub or the server data can
     }),
     /^verdict: unreadable: a fresh page on http:\/\/127\.0\.0\.1:1\/ offered no repo view within 20 s: "Sign in"; /,
   );
+  match(
+    postDecisionVerdict({ github: { labels: ['pause'] }, server: { present: false, text: '', linkTexts: [], at: READ_AT }, late: page }),
+    /^verdict: unreadable: the fresh page drew no element for the fixture; .*server data .*: no element drawn/,
+  );
 });
 
 test('a change the original page shows only on its extra read is still a failure, named as late (R9.54, R9.24)', () => {
