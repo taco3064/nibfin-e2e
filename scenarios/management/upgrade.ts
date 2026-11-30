@@ -2,6 +2,7 @@ import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import type { GitHub } from '../../src/host/github.ts';
 import type { Outcome, RunContext, Scenario } from '../../src/types.ts';
 import { Check, tail } from '../lib/check.ts';
 import { parseHelp } from '../lib/gh.ts';
@@ -64,6 +65,63 @@ export const upgrade: Scenario = {
 };
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/**
+ * How long, and how often, the R5.1 half re-reads the workflow listing after deleting the hold
+ * workflow: GitHub may list a deleted workflow that has run history only some time after the
+ * deleting commit, so one immediate read is not enough. Two minutes keeps the wait inside the run.
+ */
+export const HOLD_LISTING = { deadlineMs: 2 * 60_000, intervalMs: 10_000 };
+
+type ListedWorkflow = { path: string; state: string };
+
+const SHOWN_WORKFLOWS = 10;
+
+/**
+ * Why R5.1 was not exercised: GitHub never listed the deleted hold workflow in time. Names the
+ * last listing's paths and states (the first ten, then how many more), or the last read's error
+ * when that read failed (Proposal R1.14).
+ */
+export function holdListingReason(last: ListedWorkflow[] | string, deadlineMs = HOLD_LISTING.deadlineMs): string {
+  const head = `GitHub did not list the deleted ${HOLD_PATH} within ${Math.round(deadlineMs / 1000)} s after its removal from main`;
+  if (typeof last === 'string') return `${head}; the last read failed: ${last}`;
+  if (!last.length) return `${head}; the last listing had no workflows`;
+  const shown = last.slice(0, SHOWN_WORKFLOWS).map((w) => `${w.path} (${w.state})`).join(', ');
+  const more = last.length > SHOWN_WORKFLOWS ? ` … and ${last.length - SHOWN_WORKFLOWS} more` : '';
+  return `${head}; the last listing had ${shown}${more}`;
+}
+
+/**
+ * Re-reads `GET /repos/{repo}/actions/workflows` within {@link HOLD_LISTING} until it includes the
+ * deleted {@link HOLD_PATH}, whatever its state. Returns the reason when the deadline passes first;
+ * an aborted run ends the wait with the abort reason instead.
+ */
+export async function waitForDeletedHold(
+  gh: GitHub,
+  repo: string,
+  opts: { signal?: AbortSignal; now?: () => number; sleep?: (ms: number) => Promise<void> } = {},
+): Promise<{ listed: true } | { listed: false; reason: string }> {
+  let last: ListedWorkflow[] | string = [];
+  try {
+    await waitFor(
+      async () => {
+        try {
+          last = await gh.list<ListedWorkflow>(`/repos/${repo}/actions/workflows`, 'workflows');
+        } catch (error) {
+          last = message(error);
+          throw error;
+        }
+        return last;
+      },
+      (ws) => ws.some((w) => w.path === HOLD_PATH),
+      { what: `GitHub to list the deleted ${HOLD_PATH}`, ...HOLD_LISTING, ...opts },
+    );
+    return { listed: true };
+  } catch (error) {
+    if (opts.signal?.aborted) throw error;
+    return { listed: false, reason: holdListingReason(last) };
+  }
+}
 
 /**
  * Proposal R5.1, R5.38–R5.40, R5.54, R6.22: upgrade on a current and an outdated repository.
@@ -143,15 +201,12 @@ async function checks(ctx: RunContext): Promise<Outcome> {
     const changed = changedKeys(settingsBefore, settingsAfter);
     c.that(!changed.length, 'R6.22', `upgrade changed the login volume's settings.json keys ${changed.join(', ')}`);
 
-    // R5.1: a workflow GitHub still lists after its file was deleted must not fail upgrade.
+    // R5.1: a workflow GitHub still lists after its file was deleted must not fail upgrade. When
+    // GitHub never lists it, R5.1 is not exercised, but the R5.38 and R5.54 checks still run.
     await removeHold(gh, repo);
     holdFile = false;
-    const listed = await gh.list<{ path: string; state: string }>(`/repos/${repo}/actions/workflows`, 'workflows');
-    if (!listed.some((w) => w.path === HOLD_PATH))
-      return {
-        status: 'failed',
-        reason: `precondition not reached: GitHub no longer lists the deleted ${HOLD_PATH}`,
-      };
+    const held = await waitForDeletedHold(gh, repo, { signal: ctx.signal });
+    if (!held.listed) c.fail('R5.1', `not exercised: ${held.reason}`);
 
     const file = await readFile(gh, repo, ISSUE_WF);
     if (!file) return { status: 'failed', reason: `precondition not reached: ${repo} has no ${ISSUE_WF} on main` };
@@ -163,7 +218,7 @@ async function checks(ctx: RunContext): Promise<Outcome> {
       'nibfin-e2e: change nibfin-issue.yml',
     );
     const before2 = await pulls();
-    const pre2 = await upgradeOnce('R5.1');
+    const pre2 = await upgradeOnce(held.listed ? 'R5.1' : 'R5.38');
     if (pre2) return pre2;
     const opened2 = (await pulls()).filter((n) => !before2.includes(n));
     if (
