@@ -116,6 +116,11 @@ export class FakeGitHub {
   reads: string[] = [];
   /** Called on each accepted cancel or force-cancel, for example to finish the run and free its runner. */
   onCancel?: (repo: FakeRepo, runId: number, force: boolean) => void;
+  /**
+   * When it returns true, DELETE of the runner answers GitHub's "currently running a job" 422
+   * even though the runner is listed idle, as GitHub does while it still counts a job on it.
+   */
+  refuseRunnerDelete?: (repo: FakeRepo, runner: FakeRepo['runners'][number]) => boolean;
   private n = 0;
 
   fetch: typeof fetch = async (input, init) => {
@@ -359,7 +364,7 @@ export class FakeGitHub {
     if (rest === '/actions/runners') return ok({ runners: repo.runners }, 'runners');
     if ((x = /^\/actions\/runners\/(\d+)$/.exec(rest))) {
       const runner = repo.runners.find((r) => r.id === Number(x?.[1]));
-      if (method === 'DELETE' && runner?.busy)
+      if (method === 'DELETE' && runner && (runner.busy || this.refuseRunnerDelete?.(repo, runner)))
         return {
           status: 422,
           data: { message: `Bad request - Runner ${runner.name} is currently running a job and cannot be deleted.` },
