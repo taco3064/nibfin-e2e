@@ -33,7 +33,7 @@ Decide by Proposal R8.15:
   decision for the Owner.
 
 A rule the request does not add or change keeps its current entry. A rule the Proposal
-deletes keeps its id, as the repository's README says for the map.
+deletes keeps its id, as the repository's docs/reference.md says for the map.
 
 ## In the Issues
 
