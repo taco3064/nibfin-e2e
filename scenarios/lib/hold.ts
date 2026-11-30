@@ -1,6 +1,8 @@
 import { GitHubError } from '../../src/host/github.ts';
 import type { GitHub } from '../../src/host/github.ts';
-import { deleteFile, putFile } from './github.ts';
+import { createCommit, createTree, mainHead } from '../../src/host/sandbox.ts';
+import { moveMainPastRulesets } from './fixture.ts';
+import { readFile } from './github.ts';
 import { sleep, waitFor } from './wait.ts';
 
 export const HOLD_PATH = '.github/workflows/e2e-hold.yml';
@@ -62,9 +64,67 @@ async function jobs(gh: GitHub, repo: string, runId: number): Promise<Job[]> {
   return gh.list<Job>(`/repos/${repo}/actions/runs/${runId}/jobs`, 'jobs');
 }
 
-/** Commits the hold workflow to main (idempotent). */
+const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/**
+ * Adds or removes the hold workflow on main by one commit. It reads main first and writes
+ * nothing when main already has the wanted state, so a repeat after a lost response writes at
+ * most once. The tree and commit objects are created on main's current head before main is
+ * moved; main is then fast-forwarded through `moveMainPastRulesets`, which sends the ref update
+ * directly when no rule covers main (the private peer has no rulesets, Proposal R5.78) and
+ * otherwise disables each covering repository ruleset (init's, R5.76) only for that update and
+ * restores and reads it back. The Contents API is not used because such a ruleset refuses it.
+ * The caller must hold no Nibfin stage that can merge while it runs.
+ */
+async function writeHold(gh: GitHub, repo: string, change: 'add' | 'remove'): Promise<void> {
+  const present = (f: { text: string } | undefined) => (change === 'add' ? f?.text === HOLD_WORKFLOW : f === undefined);
+  if (present(await readFile(gh, repo, HOLD_PATH))) return;
+  const head = await mainHead(gh, repo);
+  if (!head) throw new Error(`${repo}: branch main does not exist, so the hold workflow ${HOLD_PATH} cannot be ${change}ed`);
+  const entry =
+    change === 'add'
+      ? { path: HOLD_PATH, mode: '100644' as const, content: HOLD_WORKFLOW }
+      : { path: HOLD_PATH, delete: true as const };
+  const tree = await createTree(gh, repo, [entry], head.tree);
+  const commit = await createCommit(
+    gh,
+    repo,
+    tree,
+    head.commit,
+    `nibfin-e2e: ${change} the hold fixture workflow`,
+  );
+  try {
+    await moveMainPastRulesets(gh, repo, commit);
+  } catch (error) {
+    let written: string;
+    try {
+      const now = await mainHead(gh, repo);
+      written =
+        now?.commit === commit
+          ? `main was written: it is at the hold commit ${commit}`
+          : now?.commit === head.commit
+            ? `main was not written: it is still at ${head.commit}`
+            : `main is at ${String(now?.commit)}, neither the hold commit ${commit} nor the head ${head.commit} it started from`;
+    } catch (readError) {
+      written = `whether main was written is unknown: reading main afterwards failed: ${errorText(readError)}`;
+    }
+    throw new Error(
+      `${repo}: the hold workflow ${HOLD_PATH} could not be ${change === 'add' ? 'added to' : 'removed from'} main; ${written}; ${errorText(error)}`,
+      { cause: error },
+    );
+  }
+  const after = await readFile(gh, repo, HOLD_PATH);
+  if (!present(after))
+    throw new Error(
+      change === 'add'
+        ? `${repo}: after adding the hold workflow, ${HOLD_PATH} on main reads back ${after ? 'with other content' : 'absent'}`
+        : `${repo}: after removing the hold workflow, ${HOLD_PATH} is still on main`,
+    );
+}
+
+/** Commits the hold workflow to main (idempotent), past any ruleset covering main. */
 export async function installHold(gh: GitHub, repo: string): Promise<void> {
-  await putFile(gh, repo, HOLD_PATH, HOLD_WORKFLOW, 'nibfin-e2e: add the hold fixture workflow');
+  await writeHold(gh, repo, 'add');
 }
 
 /** Dispatches a hold and waits until its job runs on a Runner. */
@@ -141,8 +201,9 @@ export async function readHoldJob(gh: GitHub, repo: string, hold: Hold): Promise
   };
 }
 
+/** Removes the hold workflow from main by a commit (nothing when it is absent), past any ruleset covering main. */
 export async function removeHold(gh: GitHub, repo: string): Promise<void> {
-  await deleteFile(gh, repo, HOLD_PATH, 'nibfin-e2e: remove the hold fixture workflow');
+  await writeHold(gh, repo, 'remove');
 }
 
 export { sleep };
