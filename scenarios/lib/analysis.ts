@@ -175,6 +175,15 @@ export class Checks {
     this.problems.push(`${rule}: not exercised: ${why}`);
   }
 
+  /**
+   * A failing problem with the run itself, not with any rule (for example a wait whose window
+   * went to the harness's own rate-limit waits): recorded as `run state: <problem>`, so the
+   * scenario fails without a rule verdict for it.
+   */
+  runState(problem: string): void {
+    this.problems.push(problem.startsWith('run state: ') ? problem : `run state: ${problem}`);
+  }
+
   note(text: string): void {
     this.notes.push(text);
   }

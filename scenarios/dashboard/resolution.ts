@@ -8,6 +8,8 @@
 // side is the shared R9.20 rule, verified by dashboard-operations.
 import type { Locator, Page } from 'playwright-core';
 import { throwIfAborted } from '../../src/abort.ts';
+import type { RateLimitWaited } from '../../src/host/github.ts';
+import type { RateLimitTracker } from '../../src/host/ratelimit.ts';
 import type { RunContext } from '../../src/types.ts';
 import { writeMainFiles } from '../lib/fixture.ts';
 import { whoami } from '../lib/github.ts';
@@ -25,7 +27,7 @@ import type { ResolutionRecord } from '../lib/resolution.ts';
 import { requireProvider } from '../lib/runner-env.ts';
 import { withScript } from '../lib/script.ts';
 import { runnerHostOf, withRunnerHistory } from '../lib/runners.ts';
-import { waitFor } from '../lib/wait.ts';
+import { rateLimitCut, rateLimitedCause, rateLimitedNotStarted, waitFor } from '../lib/wait.ts';
 import type { WaitOptions } from '../lib/wait.ts';
 import { Checks, describeComments, markerOf, parseWakeTitle, time } from '../lib/analysis.ts';
 import type { Comment, Job, Run } from '../lib/analysis.ts';
@@ -326,6 +328,15 @@ function issueRead(k: Kit, n: number, pendingAt: number): () => Promise<IssueRea
   };
 }
 
+/** The failure of a record wait that timed out: the unfinished record it saw, or that none appeared. */
+function noFinishedRecord(unfinished: ResolutionRecord | undefined, n: number, mins: number, pendingAt: number): Error {
+  return new Error(
+    unfinished
+      ? `the latest resolution record ${unfinished.url} on #${n} never named one of the six R4.41 classes within ${mins} min after pending was added at ${iso(pendingAt)}: ${briefRecord(unfinished.body)}`
+      : `no resolution record on #${n} within ${mins} min after pending was added at ${iso(pendingAt)}`,
+  );
+}
+
 /**
  * Waits until the latest resolution record after `pendingAt` is finished: it names one of the
  * R4.41 classes (R4.49). The unfinished record shown as 自動排除中 (R9.52) is waited past, and
@@ -346,15 +357,14 @@ export async function awaitRecord(
       (s) => (s.record !== undefined && isFinishedRecord(s.record)) || s.state !== 'open' || !s.labels.includes('pending'),
       options,
     );
-  } catch {
-    // waitFor's message quotes raw comment text, so it is not reported.
+  } catch (error) {
+    // waitFor's message quotes raw comment text, so it is not reported. A window lost to the
+    // harness's rate-limit waits is run state; its message quotes no comment text and is kept.
     throwIfAborted(options.signal);
-    const unfinished = last?.record;
-    throw new Error(
-      unfinished
-        ? `the latest resolution record ${unfinished.url} on #${n} never named one of the six R4.41 classes within ${mins} min after pending was added at ${iso(pendingAt)}: ${briefRecord(unfinished.body)}`
-        : `no resolution record on #${n} within ${mins} min after pending was added at ${iso(pendingAt)}`,
-    );
+    const rateLimited = rateLimitedCause(error);
+    if (rateLimited) throw rateLimited;
+    // The timeout's own message is left out on purpose (see above), so it is not the cause.
+    throw noFinishedRecord(last?.record, n, mins, pendingAt);
   }
   const r = last.record;
   if (r && isFinishedRecord(r)) return { ...last, record: r };
@@ -702,6 +712,87 @@ export function recordWaitFailure(r: {
 export function failUnlessAborted(signal: AbortSignal | undefined, c: Checks, rule: string, problem: string): void {
   throwIfAborted(signal);
   c.fail(rule, problem);
+}
+
+/**
+ * The run-state failure of a fixture whose wait lost its window to the harness's GitHub
+ * rate-limit waits (Proposal R1.14): the rate-limit waits named by `cause` come first, and what
+ * the fixture showed (`observed`) follows as context.
+ */
+export function rateLimitedFailure(fixture: { name: string; n: number }, cause: Error, observedText: string): string {
+  return `the ${fixture.name} fixture #${fixture.n} got no full window: ${cause.message.replace(/^run state: /, '')}; observed: ${observedText}`;
+}
+
+/**
+ * What a scenario's waits share to give back time lost to the harness's GitHub rate-limit
+ * waits: the waits its opted-in waits saw so far (`spent`), the tracker, its work limit and
+ * which limit that is.
+ */
+export interface ScenarioRateLimits {
+  spent: RateLimitWaited[];
+  rateLimits?: RateLimitTracker;
+  workEndsAt?: number;
+  by: CutBy;
+}
+
+/**
+ * A wait's options from its budget `b` for the `ms` it asked for: the bounded deadline, the
+ * rate-limit tracker, how far the deadline may move (the record reserve before the work limit),
+ * and the earlier rate-limit waits that explain a cut window. Throws without starting the wait
+ * when no time is left: as run state when those earlier waits took the time, otherwise the
+ * budget text as today.
+ */
+export function boundedWait(b: WaitBudget, ms: number, what: string, rl: ScenarioRateLimits) {
+  const cut = rateLimitCut(ms, b.ms, rl.spent);
+  if (b.ms <= 0) {
+    if (cut) throw rateLimitedNotStarted(what, cut, waitNotStarted(b.leftMs, rl.by));
+    throw new Error(waitNotStarted(b.leftMs, rl.by));
+  }
+  return {
+    deadlineMs: b.ms,
+    rateLimits: rl.rateLimits,
+    extendUntil: rl.workEndsAt === undefined ? undefined : rl.workEndsAt - RECORD_RESERVE_MS,
+    cutBy: cut,
+    onRateLimited: (w: RateLimitWaited) => void rl.spent.push(w),
+  } satisfies Partial<WaitOptions>;
+}
+
+/**
+ * Records a fixture not started for lack of time: run state naming the earlier rate-limit
+ * waits when they took the `requestedMs − grantedMs` it lacks, otherwise the R9.52 budget text.
+ */
+export function recordNotStarted(
+  c: Checks,
+  spent: readonly RateLimitWaited[],
+  requestedMs: number,
+  grantedMs: number,
+  what: string,
+  budget: string,
+): void {
+  const cut = rateLimitCut(requestedMs, grantedMs, spent);
+  if (cut) c.runState(rateLimitedNotStarted(what, cut, budget).message);
+  else c.fail('R9.52', budget);
+}
+
+/**
+ * Records a fixture whose pending or record wait failed: run state when its window went to the
+ * harness's rate-limit waits, otherwise the R9.52 failure as today. `observe` reads what the
+ * fixture showed, given the cause. After an abort it rethrows the abort reason and records nothing.
+ */
+export async function recordFixtureFailure(
+  signal: AbortSignal | undefined,
+  c: Checks,
+  fixture: { name: string; n: number },
+  error: unknown,
+  observe: (cause: string) => Promise<string>,
+): Promise<void> {
+  throwIfAborted(signal);
+  const rateLimited = rateLimitedCause(error);
+  if (rateLimited) {
+    const seen = await observe('its window went to the rate-limit waits named before');
+    throwIfAborted(signal);
+    c.runState(rateLimitedFailure(fixture, rateLimited, seen));
+  } else failUnlessAborted(signal, c, 'R9.52', await observe(message(error)));
 }
 
 /** The fixture repository's runs, jobs and job logs, read for a failure. */
@@ -1338,6 +1429,12 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
   let words: Fixture | undefined;
   let config: Fixture | undefined;
   let filePut = false;
+  /**
+   * The harness's GitHub rate-limit waits seen by this scenario's opted-in waits (the pending
+   * wait and the record waits), so a later wait the work bound cuts short can tell whether
+   * they took its time.
+   */
+  const rl: ScenarioRateLimits = { spent: [], rateLimits: ctx.rateLimits, workEndsAt: ctx.workEndsAt, by };
   /** One fixture's waits, each bounded by the time left before the work limit; `limit` is the one the last wait ran into. */
   const limits = (deadlineMs: number) => {
     let limit: WaitLimit = { by: 'stage', deadlineMs };
@@ -1345,16 +1442,20 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
       get limit(): WaitLimit {
         return limit;
       },
-      /** The wait's bounded deadline; throws without starting it when no time is left. */
-      bound(ms: number): number {
+      /**
+       * The wait's bounded deadline and its rate-limit options; throws without starting it when
+       * no time is left, as run state when earlier rate-limit waits took that time.
+       */
+      bound(ms: number, what: string) {
         throwIfAborted(ctx.signal);
         const b = waitBudget(ms, ctx.workEndsAt, Date.now(), by);
         limit = waitLimit(b, ms);
-        if (b.ms <= 0) throw new Error(waitNotStarted(b.leftMs, by));
-        return b.ms;
+        return boundedWait(b, ms, what, rl);
       },
     };
   };
+  const notStarted = (requestedMs: number, grantedMs: number, what: string, budget: string) =>
+    recordNotStarted(c, rl.spent, requestedMs, grantedMs, what, budget);
   /**
    * A decision fixture's stop with pending and its finished record (等你選擇). Not started when the
    * budget leaves no time to wait; its Issue is then left to the final pause. A failure names what
@@ -1365,7 +1466,7 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
       throwIfAborted(ctx.signal);
       const start = waitBudget(DEADLINE.stage, ctx.workEndsAt, Date.now(), by);
       if (start.ms <= 0) {
-        c.fail('R9.52', notReached(f.name, f.n, start.leftMs, by));
+        notStarted(DEADLINE.stage, start.ms, `the record of the ${f.name} fixture #${f.n}`, notReached(f.name, f.n, start.leftMs, by));
         return;
       }
       // awaitDecisionStop keeps its own stage deadline; only the record wait is bounded here.
@@ -1373,17 +1474,17 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
       try {
         await awaitDecisionStop(k, f.n, k.show(exec, f.n));
         f.pendingAt = await pendingAddedAt(k.gh, exec, f.n);
+        const what = `a finished resolution record on #${f.n}`;
         const got = await awaitRecord(issueRead(k, f.n, f.pendingAt), f.n, f.pendingAt, {
-          what: `a finished resolution record on #${f.n}`,
-          deadlineMs: lim.bound(DEADLINE.stage),
+          what,
+          ...lim.bound(DEADLINE.stage, what),
           intervalMs: 20_000,
           signal: ctx.signal,
         });
         f.record = got.record;
         f.comments = got.comments;
       } catch (error) {
-        throwIfAborted(ctx.signal);
-        failUnlessAborted(ctx.signal, c, 'R9.52', await observed(k, f, w, message(error), lim.limit));
+        await recordFixtureFailure(ctx.signal, c, f, error, (cause) => observed(k, f, w, cause, lim.limit));
         await k.pauseOpen(exec, [f.n]);
       }
     } finally {
@@ -1424,7 +1525,8 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
     // the file is put nor the Issue filed, when the budget leaves no time to wait for its record.
     throwIfAborted(ctx.signal);
     const startC = waitBudget(15 * MIN, ctx.workEndsAt, Date.now(), by);
-    if (startC.ms <= 0) c.fail('R9.52', notReached('invalid-config', undefined, startC.leftMs, by));
+    if (startC.ms <= 0)
+      notStarted(15 * MIN, startC.ms, 'the invalid-config fixture', notReached('invalid-config', undefined, startC.leftMs, by));
     else {
       // Set before the write: an add whose response is lost, or that fails part way, is still removed,
       // and removing a file main does not have writes nothing.
@@ -1449,38 +1551,38 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
       const lim = limits(15 * MIN);
       try {
         const n = cf.n;
-        const pendingMs = lim.bound(15 * MIN);
+        const pendingWhat = `#${n} to get pending and a comment after its Job was refused`;
+        const pending = lim.bound(15 * MIN, pendingWhat);
+        const pendingMs = pending.deadlineMs;
         await waitFor(
           async () => ({
             labels: (await issueHistory(k.gh, exec, n)).labels,
             comments: await k.gh.list<Comment>(`/repos/${exec}/issues/${n}/comments`),
           }),
           (s) => s.labels.includes('pending') && s.comments.length > 0,
-          {
-            what: `#${n} to get pending and a comment after its Job was refused`,
-            deadlineMs: pendingMs,
-            intervalMs: 20_000,
-            signal: ctx.signal,
-          },
+          { what: pendingWhat, ...pending, intervalMs: 20_000, signal: ctx.signal },
         ).catch((error: unknown) => {
           throwIfAborted(ctx.signal);
+          // A window lost to rate-limit waits is run state; it goes on whole, not cut or reworded.
+          const rateLimited = rateLimitedCause(error);
+          if (rateLimited) throw rateLimited;
           throw new Error(
             `#${n} got no pending with a comment within ${Math.round(pendingMs / MIN)} min: ${message(error).slice(0, 200)}`,
             { cause: error },
           );
         });
         cf.pendingAt = await pendingAddedAt(k.gh, exec, n);
+        const what = `a finished resolution record on #${n}`;
         const got = await awaitRecord(issueRead(k, n, cf.pendingAt), n, cf.pendingAt, {
-          what: `a finished resolution record on #${n}`,
-          deadlineMs: lim.bound(15 * MIN),
+          what,
+          ...lim.bound(15 * MIN, what),
           intervalMs: 20_000,
           signal: ctx.signal,
         });
         cf.record = got.record;
         cf.comments = got.comments;
       } catch (error) {
-        throwIfAborted(ctx.signal);
-        failUnlessAborted(ctx.signal, c, 'R9.52', await observed(k, cf, wC, message(error), lim.limit));
+        await recordFixtureFailure(ctx.signal, c, cf, error, (cause) => observed(k, cf, wC, cause, lim.limit));
       } finally {
         await wC.stop();
       }
