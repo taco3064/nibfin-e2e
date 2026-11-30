@@ -8,6 +8,7 @@ import {
   commitOnMain,
   createTree,
   describeRulesets,
+  ISSUE_GONE_WAIT_MS,
   requiredChecks,
   planHasNoRulesets,
   readTemplate,
@@ -199,6 +200,93 @@ test('a deleteIssue that loses its response without applying is sent again on th
   equal(count(fake.writes, 'POST /graphql'), 2);
   equal(logs.length, 1);
   match(logs[0] as string, /POST \/graphql got no response: UND_ERR_SOCKET.*\(pass 2 of 3\)/);
+});
+
+test('an Issue listing that still shows a deleted Issue reads back clean once its node is gone', async () => {
+  const { fake, repo, deps, logs, clock } = setup();
+  repo.issues.push({ number: 1140, node_id: 'I1140' }, { number: 1130, node_id: 'I1130' });
+  fake.issueListLag.set('o/exec', undefined);
+  deepEqual(await resetSandbox(deps, 'o/exec', 'public'), []);
+  deepEqual(repo.issues, []);
+  equal(count(fake.writes, 'POST /graphql'), 2);
+  // Each deleted Issue's node is read once; it is gone on the first read, so nothing waits.
+  equal(count(fake.reads, 'POST /graphql'), 2);
+  equal(clock.sleeps, 0);
+  deepEqual(logs, []);
+});
+
+test('a lagging listing in a later pass gets no second deleteIssue, and its confirmed Issue is not counted', async () => {
+  const { fake, repo, deps, logs } = setup();
+  repo.issues.push({ number: 1, node_id: 'I1' });
+  repo.labels.push('scope');
+  fake.issueListLag.set('o/exec', undefined);
+  // The label delete loses its response after the Issue was deleted, so pass 2 reads a listing that still shows it.
+  fake.lost.set('DELETE /repos/o/exec/labels/scope', { applied: true, times: 1 });
+  deepEqual(await resetSandbox(deps, 'o/exec', 'public'), []);
+  equal(count(fake.writes, 'POST /graphql'), 1);
+  equal(count(fake.reads, 'POST /graphql'), 1);
+  equal(logs.length, 1);
+  match(logs[0] as string, /labels\/scope got no response: UND_ERR_SOCKET.*\(pass 2 of 3\)/);
+});
+
+test('a deleted Issue whose node reads back gone only after a while is waited on and logged', async () => {
+  const { fake, repo, deps, logs, clock } = setup();
+  repo.issues.push({ number: 1, node_id: 'I1' });
+  // deleteIssue reports success but has not applied yet; the Issue is gone 6s later.
+  fake.failures.set('POST /graphql', 200);
+  fake.failureTimes.set('POST /graphql', 1);
+  const sleep = deps.sleep;
+  deps.sleep = async (ms: number) => {
+    await sleep(ms);
+    if (clock.t >= 6000) repo.issues = [];
+  };
+  deepEqual(await resetSandbox(deps, 'o/exec', 'public'), []);
+  deepEqual(logs, ['o/exec: deleted Issues read back gone by their nodes after waiting 6s']);
+});
+
+test('a deleteIssue that reports success but does not apply fails, naming the Issue, its node, what was read and the wait', async () => {
+  const { fake, repo, deps, clock } = setup();
+  repo.issues.push({ number: 7, node_id: 'I7' });
+  fake.failures.set('POST /graphql', 200);
+  fake.failureTimes.set('POST /graphql', 1);
+  deepEqual(await resetSandbox(deps, 'o/exec', 'public'), [
+    `o/exec: Issue #7 (node I7) was deleted by the reset (deleteIssue reported success), but node(id:) still returned it after 60s of ${ISSUE_GONE_WAIT_MS / 1000}s, and the Issue listing did return it`,
+  ]);
+  equal(clock.t, ISSUE_GONE_WAIT_MS);
+  equal(count(fake.writes, 'POST /graphql'), 1);
+});
+
+test('an Issue the reset never deleted still counts, next to a deleted one the lagging listing shows', async () => {
+  const { fake, repo, deps } = setup();
+  repo.issues.push({ number: 1, node_id: 'I1' });
+  fake.issueListLag.set('o/exec', undefined);
+  // An Issue that appears after the reset's first read, as a late Nibfin run would create it.
+  const inner = deps.github;
+  deps.github = {
+    ...inner,
+    rest: async (...args: Parameters<typeof inner.rest>) => {
+      if (args[0] === 'POST' && args[1] === '/graphql' && !repo.issues.some((i) => i.number === 2))
+        repo.issues.push({ number: 2, node_id: 'I2' });
+      return inner.rest(...args);
+    },
+  } as typeof inner;
+  deepEqual(await resetSandbox(deps, 'o/exec', 'public'), ['o/exec: Issue #2 exists']);
+});
+
+test('a node read with an unexpected GraphQL error fails the reset, naming the node and the error', async () => {
+  const { fake, repo, deps } = setup();
+  repo.issues.push({ number: 1, node_id: 'I1' });
+  const route = fake.fetch;
+  fake.fetch = async (input, init) => {
+    if (String(init?.body ?? '').includes('node(id:'))
+      return new Response(JSON.stringify({ data: null, errors: [{ type: 'FORBIDDEN', message: 'no access' }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    return route(input, init);
+  };
+  deps.github = createGitHub(() => 'tok', (i, o) => fake.fetch(i, o));
+  await rejects(resetSandbox(deps, 'o/exec', 'public'), /node\(id: "I1"\) returned an unexpected answer: FORBIDDEN: no access/);
 });
 
 for (const applied of [true, false]) {

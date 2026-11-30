@@ -268,8 +268,30 @@ function settingsDiff(state: State, visibility: Visibility): Record<string, stri
   return diff;
 }
 
-/** Everything that differs from the known state; an empty list means clean. */
-export function differences(repo: string, state: State, visibility: Visibility, tree: string): string[] {
+/**
+ * What the reset knows of the Issues it deleted: the node ids whose node read confirmed them
+ * gone, and the deleted Issues whose node still resolved when the wait ended.
+ */
+export interface IssueCheck {
+  confirmed: ReadonlySet<string>;
+  resolving: { number: number; node_id: string }[];
+  /** Milliseconds the confirmation waited. */
+  waited: number;
+}
+
+/**
+ * Everything that differs from the known state; an empty list means clean. With `issues`, a
+ * listed Issue whose deletion the reset confirmed by its node is not counted, since the
+ * Issue listing can still show it for a while; a deleted Issue whose node still resolves is
+ * reported with what was read and how long the reset waited.
+ */
+export function differences(
+  repo: string,
+  state: State,
+  visibility: Visibility,
+  tree: string,
+  issues?: IssueCheck,
+): string[] {
   const out: string[] = [];
   for (const [k, v] of Object.entries(settingsDiff(state, visibility))) {
     out.push(`${repo}: ${k} is ${JSON.stringify(state.settings[k])}, expected ${JSON.stringify(v)}`);
@@ -279,7 +301,17 @@ export function differences(repo: string, state: State, visibility: Visibility, 
     out.push(`${repo}: main's tree is ${state.mainTree}, expected the template tree ${tree}`);
   for (const p of state.pulls) out.push(`${repo}: pull request #${p.number} is open`);
   for (const b of state.branches) if (b !== 'main') out.push(`${repo}: branch ${b} exists`);
-  for (const i of state.issues) out.push(`${repo}: Issue #${i.number} exists`);
+  const resolving = new Set(issues?.resolving.map((i) => i.node_id));
+  for (const i of state.issues) {
+    if (issues?.confirmed.has(i.node_id) || resolving.has(i.node_id)) continue;
+    out.push(`${repo}: Issue #${i.number} exists`);
+  }
+  for (const i of issues?.resolving ?? []) {
+    const listed = state.issues.some((x) => x.node_id === i.node_id);
+    out.push(
+      `${repo}: Issue #${i.number} (node ${i.node_id}) was deleted by the reset (deleteIssue reported success), but node(id:) still returned it after ${Math.round((issues?.waited ?? 0) / 1000)}s of ${ISSUE_GONE_WAIT_MS / 1000}s, and the Issue listing ${listed ? 'did' : 'did not'} return it`,
+    );
+  }
   for (const l of state.labels) out.push(`${repo}: label ${l} exists`);
   for (const s of state.secrets) out.push(`${repo}: Actions secret ${s} exists`);
   for (const v of state.variables) out.push(`${repo}: Actions variable ${v} exists`);
@@ -600,6 +632,20 @@ const VISIBILITY_POLL_MS = 3_000;
 /** The pause before the pass that follows a 403 after a visibility change, so the passes do not all fall in one settling window. */
 export const REFUSED_PAUSE_MS = 5_000;
 
+/** How long a pass waits in all, after its Issue deletes, for each deleted Issue's node to read back gone. */
+export const ISSUE_GONE_WAIT_MS = 60_000;
+/** How often the pass reads the deleted Issues' nodes again while it waits. */
+const ISSUE_GONE_POLL_MS = 3_000;
+
+/**
+ * The Issues one reset deleted, kept across its passes: `deleted` holds every Issue whose
+ * deleteIssue returned success (node id → number), `confirmed` those whose node read back gone.
+ */
+interface DeletedIssues {
+  deleted: Map<string, number>;
+  confirmed: Set<string>;
+}
+
 /** A visibility change a pass sent: the value the sandbox had and the value it was set to. */
 interface VisibilityChange {
   from: string;
@@ -633,10 +679,13 @@ export async function resetSandbox(deps: SandboxDeps, repo: string, visibility: 
   let changed: VisibilityChange | undefined;
   // Passes that ended with a 403 after the change.
   let refused = 0;
+  // Kept across passes, so a later pass whose listing still shows a deleted Issue neither
+  // deletes it again nor counts it once its node read back gone.
+  const issues: DeletedIssues = { deleted: new Map(), confirmed: new Set() };
   for (let pass = 1; ; pass++) {
     try {
       const s = await read(deps.github, repo);
-      return await convergePass(deps, repo, visibility, tree, s, pass, (c) => void (changed ??= c));
+      return await convergePass(deps, repo, visibility, tree, s, pass, (c) => void (changed ??= c), issues);
     } catch (err) {
       if (changed && err instanceof GitHubError && err.status === 403) {
         refused++;
@@ -673,7 +722,9 @@ export async function resetSandbox(deps: SandboxDeps, repo: string, visibility: 
 /**
  * One pass of the reset: converges from the state `s` just read, then reads every item back.
  * When it changes the visibility, it tells `onVisibility` and waits for GitHub to report the
- * new value before it sends any other write.
+ * new value before it sends any other write. An Issue whose delete already succeeded in this
+ * reset is not deleted again; before the read-back, every deleted Issue not yet confirmed is
+ * read by its node until it is gone or ISSUE_GONE_WAIT_MS has passed.
  */
 async function convergePass(
   deps: SandboxDeps,
@@ -683,6 +734,7 @@ async function convergePass(
   s: State,
   pass: number,
   onVisibility: (change: VisibilityChange) => void,
+  issues: DeletedIssues,
 ): Promise<string[]> {
   const { github: gh, log } = deps;
   const r = `/repos/${repo}`;
@@ -705,9 +757,11 @@ async function convergePass(
   for (const p of s.pulls) await gh.rest('PATCH', `${r}/pulls/${p.number}`, { state: 'closed' });
   for (const b of s.branches) if (b !== 'main') await gh.rest('DELETE', `${r}/git/refs/heads/${ref(b)}`);
   for (const i of s.issues) {
+    if (issues.deleted.has(i.node_id)) continue;
     await gh.graphql('mutation($id: ID!) { deleteIssue(input: {issueId: $id}) { clientMutationId } }', {
       id: i.node_id,
     });
+    issues.deleted.set(i.node_id, i.number);
   }
   for (const l of s.labels) await gh.rest('DELETE', `${r}/labels/${encodeURIComponent(l)}`);
   for (const name of s.secrets) await gh.rest('DELETE', `${r}/actions/secrets/${encodeURIComponent(name)}`);
@@ -729,7 +783,67 @@ async function convergePass(
     await commitOnMain(gh, repo, tree, s.mainCommit, 'Reset the sandbox to the nibfin-e2e template');
   }
 
-  return differences(repo, await read(gh, repo), visibility, tree);
+  const check = await issuesGone(deps, repo, issues);
+  return differences(repo, await read(gh, repo), visibility, tree, check);
+}
+
+const ISSUE_NODE = 'query($id: ID!) { node(id: $id) { id } }';
+
+/**
+ * Reads the Issue's node by its id: `gone` when GitHub answers `node: null` with no error
+ * other than NOT_FOUND, `resolves` when it returns the node. Any other answer throws naming
+ * the node id and GitHub's messages. It goes through `rest`, not `graphql`, because GitHub
+ * can answer a deleted node with a NOT_FOUND error, which `graphql` would throw.
+ */
+async function issueNode(gh: GitHub, nodeId: string): Promise<'gone' | 'resolves'> {
+  const { data } = await gh.rest<{ data?: { node?: unknown } | null; errors?: { type?: string; message?: string }[] }>(
+    'POST',
+    '/graphql',
+    { query: ISSUE_NODE, variables: { id: nodeId } },
+    [],
+    // A read: sending it again has no effect.
+    { repeatable: true },
+  );
+  const errors = Array.isArray(data?.errors) ? data.errors : [];
+  const node = data?.data?.node;
+  if (errors.every((e) => e?.type === 'NOT_FOUND')) {
+    if (node === null) return 'gone';
+    if (node !== undefined && typeof node === 'object' && !errors.length) return 'resolves';
+  }
+  const messages = errors.map((e) => `${String(e?.type ?? 'no type')}: ${String(e?.message ?? '')}`).join('; ');
+  throw new Error(
+    `GitHub POST /graphql node(id: "${nodeId}") returned an unexpected answer: ${messages || `no errors, node ${JSON.stringify(node)}`}`,
+  );
+}
+
+/**
+ * Reads the node of each Issue this reset deleted and has not yet confirmed gone, every
+ * ISSUE_GONE_POLL_MS for up to ISSUE_GONE_WAIT_MS, until all are gone. Each Issue that reads
+ * gone joins `confirmed`; those still resolving when the wait ends are returned. With nothing
+ * to confirm, it reads nothing and does not wait.
+ */
+async function issuesGone(deps: SandboxDeps, repo: string, issues: DeletedIssues): Promise<IssueCheck> {
+  const now = deps.now ?? Date.now;
+  const sleep = sleeper(deps);
+  const start = now();
+  // Only a read that follows a poll sleep counts as a wait; the first read's own round trip does not.
+  let slept = false;
+  for (;;) {
+    for (const id of issues.deleted.keys()) {
+      if (!issues.confirmed.has(id) && (await issueNode(deps.github, id)) === 'gone') issues.confirmed.add(id);
+    }
+    const resolving = [...issues.deleted]
+      .filter(([id]) => !issues.confirmed.has(id))
+      .map(([node_id, number]) => ({ number, node_id }));
+    const waited = now() - start;
+    if (!resolving.length) {
+      if (slept) deps.log(`${repo}: deleted Issues read back gone by their nodes after waiting ${Math.round(waited / 1000)}s`);
+      return { confirmed: issues.confirmed, resolving, waited };
+    }
+    if (waited >= ISSUE_GONE_WAIT_MS) return { confirmed: issues.confirmed, resolving, waited };
+    await sleep(Math.min(ISSUE_GONE_POLL_MS, ISSUE_GONE_WAIT_MS - waited));
+    slept = true;
+  }
 }
 
 /** Names of the runner registrations GitHub reports online. */
