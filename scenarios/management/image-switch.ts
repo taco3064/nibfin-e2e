@@ -7,8 +7,17 @@ import { readContainer, watchJobContainers } from '../lib/containers.ts';
 import type { ContainerEvent, Watch } from '../lib/containers.ts';
 import { TASK_BODY } from '../lib/files.ts';
 import { withScript } from '../lib/script.ts';
-import { addLabel, close, issueState, labels, openFixture, prepareFixture } from '../lib/fixture.ts';
-import { nibfinFacts, openPulls, putFile, readFile, registrations, removeLabel } from '../lib/github.ts';
+import {
+  addLabel,
+  close,
+  issueState,
+  labels,
+  openFixture,
+  prepareFixture,
+  quiesceContainers,
+  writeMainFiles,
+} from '../lib/fixture.ts';
+import { nibfinFacts, openPulls, readFile, registrations, removeLabel } from '../lib/github.ts';
 import { oldCandidates, requireCurrentImage, tagDigest } from '../lib/image.ts';
 import type { CommitImage } from '../lib/image.ts';
 import { buildOutput, imageLine, jobLog, stageRunsAround } from '../lib/joblog.ts';
@@ -177,14 +186,20 @@ export function imageSwitch(kitFor: KitFor): Scenario {
           dOld = found.dOld;
           const old = dOld;
 
-          // 3. Pin the old image on main: the state before an upgrade.
+          // 3. Pin the old image on main: the state before an upgrade. No fixture Issue is open
+          // yet and prepareFixture quiesced the repository, so no Nibfin stage can merge while
+          // the write passes main's ruleset.
           originals = await nibfinWorkflows(kit, repo);
           const pinned = [...originals].filter(([, text]) => pins(text).includes(ref(dNew)));
           if (!pinned.length) return precondition(`${RULE}: no nibfin-*.yml on ${repo} main pins ${ref(dNew)}`);
           const odd = otherPins(originals, ref(dNew));
           if (odd.length) return precondition(`${RULE}: ${repo} main pins other images: ${odd.join(', ')}`);
-          for (const [path, text] of pinned)
-            await putFile(gh, repo, path, repin(text, dNew, old).text, `nibfin-e2e: pin the previous image (${RULE})`);
+          await writeMainFiles(
+            gh,
+            repo,
+            pinned.map(([path, text]) => ({ path, content: repin(text, dNew, old).text })),
+            `nibfin-e2e: pin the previous image (${RULE})`,
+          );
           const readBack = await nibfinWorkflows(kit, repo);
           const notOld = otherPins(readBack, ref(old));
           if (notOld.length)
@@ -509,20 +524,32 @@ export function imageSwitch(kitFor: KitFor): Scenario {
             throw new Error(`${RULE}: gh nibfin upgrade --yes ${upEnded ?? 'did not end'}${r ? `: ${tail(r)}` : ''}`);
         });
       }
+      // Closing the fixture does not stop a stage already running (Proposal R4.12, R4.13), so the
+      // repository's runs are cancelled and its Job containers awaited before the restore passes
+      // main's ruleset; this runs before the PRs are closed so a PR a finishing stage opened is closed too.
+      let quiesced = false;
+      if (dOld !== undefined)
+        await step(`waiting for every Job container of ${repo} to end`, async () => {
+          await quiesceContainers(kit, repo);
+          quiesced = true;
+        });
       await step('closing the PRs this scenario opened', async () => {
         for (const p of await openPulls(gh, repo))
           if (!startPulls.includes(p.number))
             await gh.rest('PATCH', `/repos/${repo}/pulls/${p.number}`, { state: 'closed' });
       });
-      if (dOld !== undefined) {
+      if (dOld !== undefined && !quiesced)
+        down.push(
+          `teardown: restoring ${ref(dNew)} on ${repo} main was skipped because a Job may still be in flight; the next prepareFixture resets main (Proposal R8.19)`,
+        );
+      if (dOld !== undefined && quiesced) {
         const old = dOld;
         await step(`restoring ${ref(dNew)} on ${repo} main`, async () => {
-          const now = await nibfinWorkflows(kit, repo);
-          for (const [path, text] of now) {
+          const restore = [...(await nibfinWorkflows(kit, repo))].flatMap(([path, text]) => {
             const original = originals.get(path);
-            if (pins(text).includes(ref(old)) && original !== undefined)
-              await putFile(gh, repo, path, original, `nibfin-e2e: restore the current image (${RULE})`);
-          }
+            return pins(text).includes(ref(old)) && original !== undefined ? [{ path, content: original }] : [];
+          });
+          await writeMainFiles(gh, repo, restore, `nibfin-e2e: restore the current image (${RULE})`);
           const odd = otherPins(await nibfinWorkflows(kit, repo), ref(dNew));
           if (odd.length) throw new Error(`main still pins ${odd.join(', ')}`);
         });
