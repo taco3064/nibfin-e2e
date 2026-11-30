@@ -20,10 +20,15 @@ import {
   ownWordsIndex,
   PENDING_SKEW_MS,
   pendingCause,
+  postDecisionVerdict,
+  repairControlMissing,
+  resolutionCleared,
+  resolutionShown,
+  shownResolution,
   shownState,
   stateOfRecord,
 } from '../../scenarios/dashboard/checks.ts';
-import type { LabelEvent } from '../../scenarios/dashboard/checks.ts';
+import type { ElementRead, LabelEvent } from '../../scenarios/dashboard/checks.ts';
 import {
   awaitRecord,
   cutBy,
@@ -753,4 +758,107 @@ test('replyConfirmMissing names the dialog state when no confirm step appears af
   const c = new Checks();
   c.fail('R9.54', m);
   match(c.outcome('ok').reason, /^R9\.54: expected a submit or confirm control/);
+});
+
+// ---- The post-decision R9.54 check: shown state and pending marker, and where a removal was lost ----
+
+const READ_AT = Date.parse('2026-11-30T10:00:00Z');
+const shownRead = (text: string, linkTexts: string[] = []): ElementRead => ({ present: true, text, linkTexts });
+const RECORD_LINK = 'pending comment of #1207';
+const clearedText = `Fix the storage format #1207 Shape Deliver Done paused Resume 排除 ${RECORD_LINK}`;
+const stillWaiting = `Fix the storage format #1207 pending Waiting for your choice: the Issue leaves the storage format open 排除 ${RECORD_LINK}`;
+const late = (read: ElementRead) => ({ marker: 'repo view, update marker live, so it was not refreshed', read, at: READ_AT + 5000 });
+
+test("the record link's wording with no pending marker counts as cleared (R9.54)", () => {
+  const r = shownRead(clearedText, ['#1207', RECORD_LINK]);
+  equal(resolutionCleared(r), true);
+  const s = shownResolution(r);
+  equal(s.pendingMarker, false);
+  equal(s.anyState, false);
+  doesNotMatch(s.judged, /pending/i);
+});
+
+test('a 等你選擇 state still shown is not cleared, nor is a missing or empty element (R9.52, R9.54)', () => {
+  equal(resolutionCleared(shownRead(stillWaiting, ['#1207', RECORD_LINK])), false);
+  equal(resolutionCleared(shownRead('Fix the storage format 等你選擇 排除', [])), false);
+  equal(shownResolution(shownRead('Fix it 等你選擇', [])).state, 'choose');
+  equal(resolutionCleared({ present: false, text: '', linkTexts: [] }), false);
+  equal(resolutionCleared(shownRead('   ', [])), false);
+  match(resolutionShown(shownRead(stillWaiting, [RECORD_LINK])), /state 等你選擇 and the pending marker/);
+  equal(resolutionShown({ present: false, text: '', linkTexts: [] }), 'no element drawn');
+});
+
+test('the post-decision verdict names GitHub when it still had pending, with its runs (R1.14)', () => {
+  const v = postDecisionVerdict({
+    github: { labels: ['pending', 'pause'], runs: 'no run of the fixture; case: no repair Job was dispatched' },
+    server: { ...shownRead(stillWaiting, [RECORD_LINK]), at: READ_AT },
+    late: late(shownRead(stillWaiting, [RECORD_LINK])),
+  });
+  match(v, /^verdict: GitHub still had pending; GitHub labels after the window: pending, pause; runs: no run of the fixture/);
+  match(v, /original page \(repo view, update marker live/);
+  doesNotMatch(v, /late:/);
+});
+
+test('the post-decision verdict names the server data when a fresh page still shows pending (R1.14)', () => {
+  const v = postDecisionVerdict({
+    github: { labels: ['pause'] },
+    server: { ...shownRead(stillWaiting, [RECORD_LINK]), at: READ_AT },
+    late: late(shownRead(stillWaiting, [RECORD_LINK])),
+  });
+  match(v, /^verdict: server data still shows pending; GitHub labels after the window: pause; server data \(a fresh page on the same Dashboard at 2026-11-30T10:00:00\.000Z\): state 等你選擇 and the pending marker: "/);
+});
+
+test('the post-decision verdict names the original page when the server data cleared it (R1.14)', () => {
+  const v = postDecisionVerdict({
+    github: { labels: ['pause'] },
+    server: { ...shownRead(clearedText, [RECORD_LINK]), at: READ_AT },
+    late: late(shownRead(stillWaiting, [RECORD_LINK])),
+  });
+  match(v, /^verdict: server data cleared it but the original page did not redraw; /);
+  match(v, /server data .*: no state and no pending marker/);
+});
+
+test('the post-decision verdict is unreadable when GitHub or the server data cannot be read (R1.14)', () => {
+  const page = late(shownRead(stillWaiting, [RECORD_LINK]));
+  match(
+    postDecisionVerdict({ github: { unreadable: 'HTTP 502' }, server: { ...shownRead(clearedText), at: READ_AT }, late: page }),
+    /^verdict: unreadable: GitHub read failed: HTTP 502; GitHub labels unreadable: HTTP 502/,
+  );
+  match(
+    postDecisionVerdict({
+      github: { labels: ['pause'] },
+      server: { unreadable: 'a fresh page on http://127.0.0.1:1/ offered no repo view within 20 s: "Sign in"' },
+      late: page,
+    }),
+    /^verdict: unreadable: a fresh page on http:\/\/127\.0\.0\.1:1\/ offered no repo view within 20 s: "Sign in"; /,
+  );
+});
+
+test('a change the original page shows only on its extra read is still a failure, named as late (R9.54, R9.24)', () => {
+  const v = postDecisionVerdict({
+    github: { labels: ['pause'] },
+    server: { ...shownRead(clearedText, [RECORD_LINK]), at: READ_AT },
+    late: late(shownRead(clearedText, [RECORD_LINK])),
+  });
+  match(v, /^verdict: server data cleared it but the original page did not redraw; /);
+  match(v, /; late: the original page showed the change only at 2026-11-30T10:00:05\.000Z, after the 90 s window$/);
+});
+
+test('a missing 「排除」 names the collapsed row, how opening it went, the buttons and the state (R9.53)', () => {
+  const m = repairControlMissing({
+    where: 'the own-words fixture #1208',
+    drawn: true,
+    collapsed: true,
+    opened: 'click failed',
+    buttons: [],
+    state: 'state 等你選擇 and the pending marker',
+  });
+  equal(
+    m,
+    'expected a 「排除」 button in the own-words fixture #1208; observed none; the element was a collapsed row; opening it: click failed; no buttons shown; state shown: state 等你選擇 and the pending marker',
+  );
+  match(
+    repairControlMissing({ where: 'x', drawn: false, collapsed: false, opened: 'not tried', buttons: undefined, state: 'no element drawn' }),
+    /the element was not drawn; opening it: not tried; the buttons shown could not be read; state shown: no element drawn$/,
+  );
 });
