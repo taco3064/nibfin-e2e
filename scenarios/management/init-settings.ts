@@ -474,14 +474,92 @@ export function snapshotProblems(snapshot: RulesetDetail[], now: RulesetDetail[]
   return problems;
 }
 
-/** Deletes every ruleset covering main and fails when one still covers it. */
+/**
+ * The option for a seed or restore write that sets or deletes a whole resource: sending it
+ * again has no further effect, so a client with retry resends it after a transient GitHub
+ * 5xx instead of failing the scenario. A write that creates something on each send (a
+ * ruleset or label `POST`) never takes it.
+ */
+const REPEATABLE = { repeatable: true } as const;
+
+/**
+ * Deletes every ruleset covering main and fails when one still covers it. Each delete is
+ * repeat-safe and treats 404 as deleted, so a resent delete GitHub had already applied passes.
+ */
 async function deleteCovering(gh: GitHub, repo: string, why: string): Promise<void> {
   const r = `/repos/${repo}`;
   for (const id of new Set((await branchRules(gh, repo)).map((x) => x.ruleset_id)))
-    await gh.rest('DELETE', `${r}/rulesets/${id}`, undefined, [404]);
+    await gh.rest('DELETE', `${r}/rulesets/${id}`, undefined, [404], REPEATABLE);
   const left = await covering(gh, repo);
   if (left.rules.length)
     throw new Error(`${repo}: deleting the rulesets covering main ${why} did not stick; ${describeRead(left)}`);
+}
+
+/**
+ * The drift step's seeding writes on `repo`, in order: merge settings and PR creation drifted
+ * from init's, no `request` label, no ruleset covering main, then exactly one default-branch
+ * ruleset (the Proposal leaves several open) that lacks most of R5.76 and requires branches to
+ * be up to date, and classic protection that also requires it, each with one rule R5.76 and
+ * R5.68 do not name. Returns the seeded ruleset's id. The settings `PATCH`, the deletes and the
+ * protection `PUT` are resent after a transient 5xx; the ruleset `POST` creates a new ruleset
+ * on each send, so it is sent once.
+ */
+export async function seedDrift(gh: GitHub, repo: string): Promise<number> {
+  const r = `/repos/${repo}`;
+  await gh.rest(
+    'PATCH',
+    r,
+    {
+      delete_branch_on_merge: true,
+      pull_request_creation_policy: 'all',
+      allow_squash_merge: true,
+      allow_merge_commit: true,
+    },
+    [],
+    REPEATABLE,
+  );
+  await gh.rest('DELETE', `${r}/labels/request`, undefined, [404], REPEATABLE);
+  await deleteCovering(gh, repo, 'before seeding');
+  const seededId = (
+    await gh.rest<{ id: number }>('POST', `${r}/rulesets`, {
+      name: SEED,
+      target: 'branch',
+      enforcement: 'active',
+      conditions: { ref_name: { include: ['~DEFAULT_BRANCH'], exclude: [] } },
+      bypass_actors: [],
+      rules: [
+        {
+          type: 'pull_request',
+          parameters: {
+            required_approving_review_count: 0,
+            dismiss_stale_reviews_on_push: false,
+            require_code_owner_review: false,
+            require_last_push_approval: false,
+            required_review_thread_resolution: false,
+          },
+        },
+        {
+          type: 'required_status_checks',
+          parameters: { strict_required_status_checks_policy: true, required_status_checks: [{ context: SEED }] },
+        },
+        { type: 'required_linear_history' },
+      ],
+    })
+  ).data.id;
+  await gh.rest(
+    'PUT',
+    `${r}/branches/main/protection`,
+    {
+      required_status_checks: { strict: true, contexts: [SEED] },
+      enforce_admins: null,
+      required_pull_request_reviews: null,
+      restrictions: null,
+      required_linear_history: true,
+    },
+    [],
+    REPEATABLE,
+  );
+  return seededId;
 }
 
 export function initSettings(kitFor: KitFor): Scenario {
@@ -649,51 +727,7 @@ async function run(ctx: RunContext, kit: Kit) {
   let seededId: number | undefined;
   let failure: unknown;
   try {
-    await gh.rest('PATCH', r, {
-      delete_branch_on_merge: true,
-      pull_request_creation_policy: 'all',
-      allow_squash_merge: true,
-      allow_merge_commit: true,
-    });
-    await gh.rest('DELETE', `${r}/labels/request`, undefined, [404]);
-    await deleteCovering(gh, execution, 'before seeding');
-
-    // Exactly one default-branch ruleset (the Proposal leaves several open) that lacks most of
-    // R5.76 and requires branches to be up to date, and classic protection that also requires it,
-    // each with one rule R5.76 and R5.68 do not name.
-    seededId = (
-      await gh.rest<{ id: number }>('POST', `${r}/rulesets`, {
-        name: SEED,
-        target: 'branch',
-        enforcement: 'active',
-        conditions: { ref_name: { include: ['~DEFAULT_BRANCH'], exclude: [] } },
-        bypass_actors: [],
-        rules: [
-          {
-            type: 'pull_request',
-            parameters: {
-              required_approving_review_count: 0,
-              dismiss_stale_reviews_on_push: false,
-              require_code_owner_review: false,
-              require_last_push_approval: false,
-              required_review_thread_resolution: false,
-            },
-          },
-          {
-            type: 'required_status_checks',
-            parameters: { strict_required_status_checks_policy: true, required_status_checks: [{ context: SEED }] },
-          },
-          { type: 'required_linear_history' },
-        ],
-      })
-    ).data.id;
-    await gh.rest('PUT', `${r}/branches/main/protection`, {
-      required_status_checks: { strict: true, contexts: [SEED] },
-      enforce_admins: null,
-      required_pull_request_reviews: null,
-      restrictions: null,
-      required_linear_history: true,
-    });
+    seededId = await seedDrift(gh, execution);
     const drifted = await mergeSettings(gh, execution);
     if (drifted.allow_squash_merge !== true || drifted.allow_merge_commit !== true)
       throw new Error(`seeding squash and merge commit on ${execution} did not take: ${show(drifted)}`);
@@ -812,9 +846,12 @@ async function run(ctx: RunContext, kit: Kit) {
     if (rewrite) await writeFixtureContent(kit, execution, []);
     const ids = new Set((await rulesets(gh, execution)).filter((x) => x.name === SEED).map((x) => x.id));
     if (seededId !== undefined) ids.add(seededId);
-    for (const id of ids) await gh.rest('DELETE', `${r}/rulesets/${id}`, undefined, [404]);
+    for (const id of ids) await gh.rest('DELETE', `${r}/rulesets/${id}`, undefined, [404], REPEATABLE);
     await deleteCovering(gh, execution, 'during the restore');
-    if ((await branchProtection(gh, execution)) !== undefined) await gh.rest('DELETE', `${r}/branches/main/protection`);
+    // A resent delete GitHub had already applied answers 404; the read-back below still
+    // reports protection that is left.
+    if ((await branchProtection(gh, execution)) !== undefined)
+      await gh.rest('DELETE', `${r}/branches/main/protection`, undefined, [404], REPEATABLE);
     const { data } = await gh.rest<
       { delete_branch_on_merge?: boolean; pull_request_creation_policy?: string } & MergeSettings
     >('GET', r);
@@ -823,11 +860,13 @@ async function run(ctx: RunContext, kit: Kit) {
       data.pull_request_creation_policy !== 'collaborators_only' ||
       !isRebaseOnly(data)
     ) {
-      await gh.rest('PATCH', r, {
-        delete_branch_on_merge: false,
-        pull_request_creation_policy: 'collaborators_only',
-        ...REBASE_ONLY,
-      });
+      await gh.rest(
+        'PATCH',
+        r,
+        { delete_branch_on_merge: false, pull_request_creation_policy: 'collaborators_only', ...REBASE_ONLY },
+        [],
+        REPEATABLE,
+      );
     }
     if (!(await labels(gh, execution)).includes('request')) await gh.rest('POST', `${r}/labels`, { name: 'request' });
     for (const d of initRulesets) await gh.rest('POST', `${r}/rulesets`, rulesetBody(d, undefined));
