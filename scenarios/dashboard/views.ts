@@ -706,16 +706,25 @@ const EDGE_PAIRS = [
   ['F', 'A'],
 ] as const;
 
-/** A fixture as the graph read knows it: its number, title, blockers' numbers and whether it is closed. */
+/**
+ * A fixture as the graph read knows it: its number, title, repository, blockers' numbers and
+ * whether it is closed.
+ */
 export interface GraphFixture extends GraphIssue {
+  /** Its repository as `owner/name`; absent means the viewed repository (`GraphArg.repo`). */
+  repo?: string;
   /** The numbers of the Issues it is blocked by, as the fixtures set them up. */
   blockedBy: number[];
   closed?: boolean;
 }
 
-/** What the graph read is given: the fixtures and the two nodes whose common ancestor is the graph. */
+/**
+ * What the graph read is given: the fixtures, the viewed repository (`owner/name`) and the two
+ * nodes whose common ancestor is the graph.
+ */
 export interface GraphArg {
   fixtures: GraphFixture[];
+  repo: string;
   ends: [number, number];
   /** When set, the read only answers whether a fresh read's signature differs from it. */
   sig?: string;
@@ -779,25 +788,48 @@ interface GraphElement extends ReadElement {
  * elements even when hidden.
  *
  * Container rule: an element that names one edge must not hold a node. A node is an element whose
- * own rendered text shows exactly one fixture's `#number` or title. A candidate that is a node, or
+ * own rendered text shows exactly one fixture (see fixture identity below). A candidate that is a node, or
  * contains one outside `<title>`/`<desc>`, is dropped, so the graph container and node cards never
  * count as an edge even when their label holds both Issues; edge paths, their `<g>` wrappers and an
  * edge label drawn as text holding both numbers stay.
  *
- * Node boxes (Proposal R9.3 with R9.2: a dependent's card names its unclosed blockers, so a
- * blocker named inside it is a mention, never the blocker's own card):
+ * Fixture identity: a fixture in the viewed repository (`arg.repo`) is shown by `#number` not
+ * directly after a repository-name character (letter, digit, `.`, `_`, `-`, `/`), by
+ * `<viewed repo>#number`, or by its title. A fixture from another repository is shown only by
+ * `<its repo>#number` or its title, never by a bare `#number`, so a same-numbered Issue of the
+ * viewed repository is never taken for it. Repository names match case-insensitively.
+ *
+ * Node boxes (Proposal R9.3 with R9.2: a dependent's card names its unclosed blockers and a
+ * blocker's card may name its dependents, so such a name inside another card is a mention, never
+ * that fixture's own card):
  * - A fixture's marks are its outermost nodes: nodes of that fixture whose parent is not one.
- * - Each mark grows up through its ancestors and stops below the first ancestor that holds a
- *   mark of a fixture that is neither its own nor one of its blockers, or two marks of one of its
- *   blockers (the mention inside its card and that blocker's own card or another mention). So a
- *   card that names its blockers still grows to the whole card, and a layer or graph container
- *   holding unrelated cards is never reached. The rule depends on no order.
+ * - A mark is drawn when its element is shown (`read.shown`) and its `getBoundingClientRect()`
+ *   is at least `MIN_DRAWN_PX` on both sides; a visually hidden label (1×1, clipped) is not.
+ *   An undrawn mark never grows, never stops growth, is never a box and never hosts a mention;
+ *   it is only reported, so the result is the same with or without such labels.
+ * - A drawn mark's drawn text is the text of its text nodes whose element is drawn; it is a
+ *   title mark when that text shows its fixture's title.
+ * - Two fixtures are related when one is blocked by the other. A drawn mark outranks a drawn
+ *   mark of a related fixture when it is a title mark and the other is not, or, when both or
+ *   neither are, when the other fixture is its blocker and not the reverse. Of two marks at most
+ *   one outranks the other.
+ * - Each drawn mark grows up through its ancestors and stops below the first ancestor that holds,
+ *   among drawn marks, a mark of a fixture unrelated to its own, two marks of one related fixture
+ *   (that fixture's own card and a mention, or two mentions), or a single mark of a related
+ *   fixture it does not outrank. So a card naming its blockers or dependents grows to the whole
+ *   card, the name inside it does not grow over the card, no two fixtures' marks reach the same
+ *   element, and a layer or graph container holding unrelated cards is never reached. The rule
+ *   depends on no order and no markup.
  * - A grown element inside, or equal to, the grown element of another fixture's mark is a
  *   mention: it never becomes a box nor decides the root.
  * - A fixture's box is its non-mention grown element inside the graph root, else its largest
  *   (ties to document order); its `getBoundingClientRect()` is the box, in viewport pixels, and
- *   `how` says how it was chosen. A closed fixture is a collapsed marker (R9.3) and gets no box;
- *   its marks still stop growth. A fixture without a box gets its reason in `missing`.
+ *   `how` names the element, the mark it grew from and how that mark was found (title,
+ *   repo-qualified number or number), the counts of marks, mentions and hidden marks, and where
+ *   growth stopped. A closed fixture is a collapsed marker (R9.3) and gets no box; its marks
+ *   still stop growth. A fixture without a box gets its reason in `missing`: no mark shown, or
+ *   what was found instead (hidden text with each element's tag and size, mentions inside named
+ *   cards).
  *
  * The graph root (the node root) is the nearest common ancestor of the two `ends` fixtures'
  * largest non-mention grown elements (ties to document order), else the first `svg`. It decides
@@ -856,10 +888,18 @@ export const graphRead = inPage((arg: GraphArg, _unused: unknown, read): GraphRe
     return norm(parts.join(' '));
   };
   const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const marks = arg.fixtures.map((fx) => ({
-    number: fx.number,
-    re: new RegExp(`#${fx.number}(?!\\d)${fx.title ? `|${escape(fx.title)}(?!\\w)` : ''}`, 'i'),
-  }));
+  // A number is never read after a repository-name character, so `other/repo#12` is not `#12`.
+  const unqualified = '(?<![\\w./-])';
+  const viewed = arg.repo.toLowerCase();
+  const repoOf = (fx: GraphFixture) => (fx.repo ?? arg.repo).toLowerCase();
+  const qualifiedRe = (fx: GraphFixture) => new RegExp(`${unqualified}${escape(repoOf(fx))}#${fx.number}(?!\\d)`, 'i');
+  const titleRe = (fx: GraphFixture) => (fx.title ? new RegExp(`${escape(fx.title)}(?!\\w)`, 'i') : null);
+  const marks = arg.fixtures.map((fx) => {
+    const ways = [qualifiedRe(fx).source];
+    if (repoOf(fx) === viewed) ways.push(`${unqualified}#${fx.number}(?!\\d)`);
+    if (fx.title) ways.push(`${escape(fx.title)}(?!\\w)`);
+    return { number: fx.number, re: new RegExp(ways.join('|'), 'i') };
+  });
   const shownIn = (text: string) => marks.filter((m) => m.re.test(text)).map((m) => m.number);
 
   // Nodes, and every element holding one (the node itself and its ancestors).
@@ -900,7 +940,7 @@ export const graphRead = inPage((arg: GraphArg, _unused: unknown, read): GraphRe
   const fixtureOf = new Map(arg.fixtures.map((fx) => [fx.number, fx]));
 
   // Marks: each fixture's outermost nodes, in document order; and how many marks of each fixture
-  // every element holding a mark holds.
+  // every element holding a mark holds (all marks, for the edge region below).
   const outerMarks = [...nodeOf].filter(([el, n]) => !el.parentElement || nodeOf.get(el.parentElement) !== n);
   const held = new Map<GraphElement, Map<number, number>>();
   for (const [el, n] of outerMarks)
@@ -910,18 +950,86 @@ export const graphRead = inPage((arg: GraphArg, _unused: unknown, read): GraphRe
       held.set(x, counts);
     }
 
-  // Growth: each mark rises through its ancestors and stops below the first that holds a mark of a
-  // fixture that is neither its own nor one of its blockers, or two marks of one of its blockers.
-  const grown = outerMarks.map(([mark, n]) => {
-    const blockers = new Set(fixtureOf.get(n)?.blockedBy ?? []);
+  // Drawn elements: shown and at least MIN_DRAWN_PX on both sides, so a visually hidden label
+  // (1×1 and clipped) is not one. A mark's drawn text is the text of its drawn elements; an
+  // element shown below that size, such as a hidden label, hides what it holds.
+  const MIN_DRAWN_PX = 4;
+  const drawn = (el: GraphElement) => {
+    if (!read.shown(el)) return false;
+    const r = el.getBoundingClientRect();
+    return r.width >= MIN_DRAWN_PX && r.height >= MIN_DRAWN_PX;
+  };
+  const drawnText = (el: GraphElement): string => {
+    const parts: string[] = [];
+    const walk = (e: GraphElement) => {
+      const own = drawn(e);
+      if (!own && e.getClientRects().length) return;
+      for (const c of Array.from(e.childNodes)) {
+        if (c.nodeType === 3) {
+          if (own) parts.push(c.data ?? '');
+        } else if (c.nodeType === 1 && !/^(script|style|noscript|template|title|desc)$/i.test(c.nodeName)) {
+          parts.push(' ');
+          walk(c as GraphElement);
+          parts.push(' ');
+        }
+      }
+    };
+    walk(el);
+    return norm(parts.join(''));
+  };
+  const sizeOf = (el: GraphElement) => {
+    const r = el.getBoundingClientRect();
+    return `${tagOf(el)} ${r1(r.width)}×${r1(r.height)}`;
+  };
+
+  // Drawn marks, each with whether it is a title mark; hidden marks are only reported.
+  type Mark = { mark: GraphElement; n: number; title: boolean; text: string };
+  const shownMarks: Mark[] = [];
+  const hidden: { mark: GraphElement; n: number }[] = [];
+  for (const [mark, n] of outerMarks) {
+    if (!drawn(mark)) {
+      hidden.push({ mark, n });
+      continue;
+    }
+    const text = drawnText(mark);
+    const t = fixtureOf.get(n);
+    shownMarks.push({ mark, n, title: !!t && !!titleRe(t)?.test(text), text });
+  }
+  const heldDrawn = new Map<GraphElement, Map<number, Mark[]>>();
+  for (const m of shownMarks)
+    for (let x: GraphElement | null = m.mark; x; x = x.parentElement) {
+      const byFixture = heldDrawn.get(x) ?? new Map<number, Mark[]>();
+      byFixture.set(m.n, [...(byFixture.get(m.n) ?? []), m]);
+      heldDrawn.set(x, byFixture);
+    }
+
+  // Rank: `k` blocks `n`; fixtures are related when either blocks the other; a mark outranks a
+  // related fixture's mark when only it shows its title, or, when both or neither do, when the
+  // other is its blocker and not the reverse. Of two marks at most one outranks the other.
+  const blocks = (k: number, n: number) => !!fixtureOf.get(n)?.blockedBy.includes(k);
+  const related = (n: number, k: number) => blocks(k, n) || blocks(n, k);
+  const outranks = (m: Mark, x: Mark) => (m.title !== x.title ? m.title : blocks(x.n, m.n) && !blocks(m.n, x.n));
+
+  // Growth: each drawn mark rises through its ancestors and stops below the first that holds,
+  // among drawn marks, a mark of an unrelated fixture, two marks of one related fixture, or a
+  // single mark of a related fixture it does not outrank.
+  const grown = shownMarks.map((m) => {
+    const { mark, n } = m;
     let el = mark;
     let stop = 'reached the top of the page';
     for (let up = mark.parentElement; up; up = up.parentElement) {
       let why = '';
-      for (const [k, count] of held.get(up) ?? []) {
+      for (const [k, ms] of heldDrawn.get(up) ?? []) {
         if (k === n) continue;
-        if (!blockers.has(k)) why = `holding #${k} (not a blocker)`;
-        else if (count >= 2) why = `holding a second mark of blocker #${k}`;
+        const x = ms[0] as Mark;
+        if (!related(n, k)) why = `holding #${k} (unrelated)`;
+        else if (ms.length >= 2) why = `holding a second mark of ${blocks(k, n) ? 'blocker' : 'related'} #${k}`;
+        else if (!outranks(m, x))
+          why =
+            `holding a mark of #${k} it does not outrank (` +
+            (x.title && !m.title
+              ? `#${k}'s title is drawn, this mark shows none)`
+              : `both show ${m.title ? 'the title' : 'no title'} and #${k} ${blocks(k, n) ? 'also waits on it' : 'is not its blocker'})`);
         if (why) break;
       }
       if (why) {
@@ -930,7 +1038,7 @@ export const graphRead = inPage((arg: GraphArg, _unused: unknown, read): GraphRe
       }
       el = up;
     }
-    return { mark, n, el, stop };
+    return { ...m, el, stop };
   });
   // A grown element inside, or equal to, another fixture's grown element is a mention there.
   const hostsOf = (g: (typeof grown)[number]) => grown.filter((h) => h.n !== g.n && within(g.el, h.el));
@@ -986,23 +1094,35 @@ export const graphRead = inPage((arg: GraphArg, _unused: unknown, read): GraphRe
       missing.push([fx.number, 'closed: collapsed marker, no box']);
       continue;
     }
-    if (!all.length) {
+    const unseen = hidden.filter((h) => h.n === fx.number);
+    if (!all.length && !unseen.length) {
       missing.push([fx.number, 'no mark shown']);
       continue;
     }
     if (!el) {
+      // What was found instead of a drawn node: hidden text with each element's size, and the
+      // cards its drawn marks are mentioned in.
       const hosts = new Set(all.flatMap((g) => hostsOf(g).filter((h) => !mention.has(h)).map((h) => h.n)));
       const names = [...hosts].map((n) => `#${n}'s card`).join(' and ');
-      missing.push([fx.number, `only mentioned${names ? ` inside ${names}` : ''}`]);
+      const mentioned = `mentioned${names ? ` inside ${names}` : ''}`;
+      const hiddenText = `hidden text (${unseen.map((h) => sizeOf(h.mark)).join(', ')})`;
+      missing.push([
+        fx.number,
+        !unseen.length ? `only ${mentioned}` : all.length ? `only ${hiddenText} and ${mentioned}` : `only ${hiddenText}`,
+      ]);
       continue;
     }
-    const from = all.find((g) => g.el === el && !mention.has(g)) ?? (all[0] as (typeof grown)[number]);
-    const title = fx.title ? new RegExp(`${escape(fx.title)}(?!\\w)`, 'i').test(read.text(from.mark)) : false;
+    const from =
+      all.find((g) => g.el === el && !mention.has(g) && g.title) ??
+      all.find((g) => g.el === el && !mention.has(g)) ??
+      (all[0] as (typeof grown)[number]);
+    const way = from.title ? 'title' : qualifiedRe(fx).test(from.text) ? 'repo-qualified number' : 'number';
     const mentions = all.filter((g) => mention.has(g)).length;
     const how =
-      `${tagOf(el)}, grown from its ${tagOf(from.mark)} mark by ${title ? 'title' : 'number'}, ` +
+      `${tagOf(el)}, grown from its ${tagOf(from.mark)} mark by ${way}, ` +
       `${all.length} ${all.length === 1 ? 'mark' : 'marks'} of which ${mentions} ${mentions === 1 ? 'mention' : 'mentions'}, ` +
-      `${inRoot(el) ? 'in the graph' : 'outside the graph root'}; ${from.stop}`;
+      `${inRoot(el) ? 'in the graph' : 'outside the graph root'}; ${from.stop}` +
+      (unseen.length ? `; ${unseen.length} hidden ${unseen.length === 1 ? 'mark' : 'marks'}` : '');
     const r = el.getBoundingClientRect();
     boxes.push([fx.number, { x: r1(r.x), y: r1(r.y), width: r1(r.width), height: r1(r.height), how }]);
   }
@@ -1065,6 +1185,50 @@ export function edgeFound(read: GraphRead, pair: [GraphIssue, GraphIssue], fixtu
   const boxes = new Map(read.boxes);
   const ends: [number, number] = [pair[0].number, pair[1].number];
   return read.segments.some((s) => segmentJoins(s, ends, boxes));
+}
+
+/** One end of an R9.3 edge as its failure names it: the fixture's key, number and repository. */
+export interface GraphEnd {
+  key: string;
+  number: number;
+  repo: string;
+}
+
+/** How an R9.3 failure names `end`: `#n` in the viewed repository `viewed`, else `owner/repo#n`. */
+export function graphRef(end: GraphEnd, viewed: string): string {
+  return sameRepo(end.repo, viewed) ? `#${end.number}` : `${end.repo}#${end.number}`;
+}
+
+/**
+ * What the repo view's R9.3 check expects and reports when the edge from `from` to its blocker
+ * `to` is not found (Proposal R1.14: a failure names its own cause). A failed read reports only
+ * its error. When either end has no node box, the failure is that missing node with what was
+ * found instead (the read's `missing` reason), not a missing edge, since no edge can join a node
+ * that is not drawn. Otherwise it is the edge failure: the element the edges were read from, both
+ * boxes with how each was chosen, the segments and the ends that missed, and the edge-like names.
+ */
+export function graphEdgeFailure(graph: GraphRead, from: GraphEnd, to: GraphEnd, viewed: string): { expected: string; detail: string } {
+  const label = (e: GraphEnd) => `${e.key} (${graphRef(e, viewed)})`;
+  const edge = `an edge from ${label(from)} to its blocker ${label(to)} that can be told apart`;
+  if (graph.error !== undefined) return { expected: edge, detail: edgeLikeDetail([], graph.error) };
+  const boxes = new Map(graph.boxes);
+  const missing = new Map(graph.missing);
+  const absent = [from, to].filter((e) => !boxes.has(e.number));
+  if (absent.length) {
+    const expected =
+      absent.length === 2
+        ? `fixtures ${label(from)} and ${label(to)} as full nodes in the repo view's graph, so the edge between them can be found`
+        : absent[0] === to
+          ? `fixture ${label(to)} as a full node in the repo view's graph, so its edge from ${from.key} can be found`
+          : `fixture ${label(from)} as a full node in the repo view's graph, so its edge to ${to.key} can be found`;
+    const detail = absent.map((e) => `${e.key}: no node (${missing.get(e.number) ?? 'no reason read'})`).join('; ');
+    return { expected, detail };
+  }
+  const pairBoxes: [NodeBox | undefined, NodeBox | undefined] = [boxes.get(from.number), boxes.get(to.number)];
+  const detail =
+    `read in ${graph.region || 'no element'}; ` +
+    `${edgeEndsDetail(pairBoxes, graph.segments, EDGE_END_TOLERANCE_PX)}; ${edgeLikeDetail(graph.edgeLike)}`;
+  return { expected: edge, detail };
 }
 
 /**
@@ -1191,33 +1355,24 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
   }
   // Each fixture with its blockers' numbers and whether it is closed, as FIXTURES sets them up, so
   // the graph read can tell a dependent's card, which names its blockers, from a container.
+  // Each fixture's repository lets the read tell the peer blocker P (`owner/peer#n`) from a
+  // same-numbered Issue of the viewed repository.
   const fixtures: GraphFixture[] = FIXTURES.map((spec) => ({
     number: f[spec.key as keyof Fixtures].number,
     title: f[spec.key as keyof Fixtures].title,
+    repo: f[spec.key as keyof Fixtures].repo,
     blockedBy: spec.blockedBy.map((k) => f[k as keyof Fixtures].number),
     closed: !!spec.closed,
   }));
   const pairs = EDGE_PAIRS.map(([from, to]): [GraphIssue, GraphIssue] => [f[from], f[to]]);
-  const graph = await graphEdges(page, { fixtures, ends: [f.A.number, f.B.number] }, pairs);
-  // R1.14: a missing edge names the element the edges were read from, both node boxes with how
-  // each was chosen (or why it is missing), the segments read and the ends that missed, then the
-  // edge-like names; a failed read names only its error.
-  const graphBoxes = new Map(graph.boxes);
-  const graphMissing = new Map(graph.missing);
+  const graph = await graphEdges(page, { fixtures, repo: exec, ends: [f.A.number, f.B.number] }, pairs);
+  // R1.14: an edge not found names its own cause (see `graphEdgeFailure`): a missing node with
+  // what was found instead, else the edge read in full; a failed read names only its error.
   for (const [from, to] of EDGE_PAIRS) {
     const pair: [GraphIssue, GraphIssue] = [f[from], f[to]];
-    const ends = [f[from].number, f[to].number] as const;
-    const boxes: [NodeBox | undefined, NodeBox | undefined] = [graphBoxes.get(ends[0]), graphBoxes.get(ends[1])];
-    const why: [string | undefined, string | undefined] = [graphMissing.get(ends[0]), graphMissing.get(ends[1])];
-    check(
-      edgeFound(graph, pair, fixtures),
-      'R9.3',
-      `an edge from ${from} (${num(f[from])}) to its blocker ${to} (${num(f[to])}) that can be told apart`,
-      () =>
-        graph.error !== undefined
-          ? edgeLikeDetail([], graph.error)
-          : `read in ${graph.region || 'no element'}; ${edgeEndsDetail(boxes, graph.segments, EDGE_END_TOLERANCE_PX, why)}; ${edgeLikeDetail(graph.edgeLike)}`,
-    );
+    if (edgeFound(graph, pair, fixtures)) continue;
+    const failure = graphEdgeFailure(graph, { key: from, ...f[from] }, { key: to, ...f[to] }, exec);
+    fail('R9.3', failure.expected, failure.detail);
   }
   const bNode = page
     .locator('[role="group"], [role="treeitem"], [role="button"], article, li, g')
