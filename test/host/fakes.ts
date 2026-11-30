@@ -132,6 +132,14 @@ export class FakeGitHub {
   visibilityLag = new Map<string, number | undefined>();
   private lagging = new Map<string, { previous: unknown; reads?: number }>();
   /**
+   * Repository full name → how many list reads of `GET /repos/{repo}/issues` after a
+   * deleteIssue still list the deleted Issue, as while GitHub's listing lags behind the
+   * delete (`undefined`: every read). The delete itself applies at once, so a node read
+   * already finds it gone.
+   */
+  issueListLag = new Map<string, number | undefined>();
+  private deletedListed = new Map<string, { issue: { number: number; node_id: string }; reads?: number }[]>();
+  /**
    * "METHOD path" that loses its response: fetch rejects like Node does on a dropped
    * socket (`UND_ERR_SOCKET`). With `applied` the write takes effect on the fake first.
    * `times` limits how many calls lose their response (unset means every call).
@@ -139,7 +147,7 @@ export class FakeGitHub {
   lost = new Map<string, { applied: boolean; times?: number }>();
   /** Trees by sha: path → mode and content. Trees built with `base_tree` start from one of these. */
   trees = new Map<string, Map<string, { mode: string; content: string }>>();
-  /** Every GET path, decoded. */
+  /** Every GET path, decoded, and "POST /graphql" for each GraphQL query (not a mutation). */
   reads: string[] = [];
   /** Called on each accepted cancel or force-cancel, for example to finish the run and free its runner. */
   onCancel?: (repo: FakeRepo, runId: number, force: boolean) => void;
@@ -169,7 +177,9 @@ export class FakeGitHub {
     this.auth.push(new Headers(init?.headers).get('authorization') ?? '');
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     const path = decodeURIComponent(url.pathname);
-    if (method !== 'GET') this.writes.push(`${method} ${path}`);
+    const graphqlQuery = path === '/graphql' && !/^\s*mutation\b/.test(String(body?.query ?? ''));
+    if (graphqlQuery) this.reads.push(`${method} ${path}`);
+    else if (method !== 'GET') this.writes.push(`${method} ${path}`);
     else this.reads.push(path);
     const lose = this.lost.get(`${method} ${path}`);
     if (lose && (lose.times === undefined || lose.times > 0)) {
@@ -216,8 +226,30 @@ export class FakeGitHub {
   ): { status: number; data: unknown; key?: string } {
     if (path === '/graphql') {
       const id = (body?.variables as { id: string }).id;
-      for (const repo of this.repos.values()) repo.issues = repo.issues.filter((i) => i.node_id !== id);
-      return { status: 200, data: { data: { deleteIssue: { clientMutationId: null } } } };
+      if (/^\s*mutation\b/.test(String(body?.query ?? ''))) {
+        for (const [name, repo] of this.repos) {
+          const issue = repo.issues.find((i) => i.node_id === id);
+          if (!issue) continue;
+          repo.issues = repo.issues.filter((i) => i !== issue);
+          if (this.issueListLag.has(name)) {
+            const list = this.deletedListed.get(name) ?? [];
+            list.push({ issue: { number: issue.number, node_id: issue.node_id }, reads: this.issueListLag.get(name) });
+            this.deletedListed.set(name, list);
+          }
+        }
+        return { status: 200, data: { data: { deleteIssue: { clientMutationId: null } } } };
+      }
+      // `node(id:)`: the Issue's node, or GitHub's answer for an id that no longer resolves.
+      const found = [...this.repos.values()].some((r) => r.issues.some((i) => i.node_id === id));
+      return found
+        ? { status: 200, data: { data: { node: { id } } } }
+        : {
+            status: 200,
+            data: {
+              data: { node: null },
+              errors: [{ type: 'NOT_FOUND', path: ['node'], message: `Could not resolve to a node with the global id of '${id}'` }],
+            },
+          };
     }
     const m = /^\/repos\/([^/]+\/[^/]+)(\/.*)?$/.exec(path);
     const repo = m && this.repos.get(m[1] as string);
@@ -270,6 +302,12 @@ export class FakeGitHub {
       const issues = repo.issues
         .filter((i) => state === 'all' || (i.state ?? 'open') === state)
         .map(({ number, node_id }) => ({ number, node_id }));
+      // Deleted Issues the lagging listing still shows; each page-1 read counts as one list read.
+      const name = m[1] as string;
+      const ghosts = (this.deletedListed.get(name) ?? []).filter((g) => g.reads === undefined || g.reads > 0);
+      this.deletedListed.set(name, ghosts);
+      if (state === 'all' || state === 'closed') issues.push(...ghosts.map((g) => g.issue));
+      if ((q.get('page') ?? '1') === '1') for (const g of ghosts) if (g.reads !== undefined) g.reads--;
       return ok([...issues, ...prs]);
     }
     if ((x = /^\/issues\/(\d+)(\/labels|\/comments)?$/.exec(rest))) {
