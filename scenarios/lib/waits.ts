@@ -15,12 +15,17 @@ export const DEADLINE = {
   jobLog: 5 * MIN,
   /** A restarted Runner showing online again on GitHub. */
   runnerOnline: 5 * MIN,
+  /**
+   * The init PR's required checks: the sandbox CI job has a 30-minute timeout on a
+   * GitHub-hosted runner, plus room for queueing.
+   */
+  initChecks: 40 * MIN,
 } as const;
 
 /**
  * The only remote waits: GitHub state no local event reports (the finish Job on a
  * GitHub-hosted runner, a Job's log after its container ended, a restarted Runner's
- * registration). Re-reads every `intervalMs` until `check` returns a value or the
+ * registration, the required checks of the init PR before provisioning merges it). Re-reads every `intervalMs` until `check` returns a value or the
  * deadline passes, then throws naming `what`. They observe the system under test and
  * drive no Nibfin work. They end with the abort reason once `kit.signal` aborts.
  */

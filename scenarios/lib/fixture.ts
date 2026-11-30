@@ -1,13 +1,17 @@
+import { isDeepStrictEqual } from 'node:util';
 import {
   FORCE_AFTER_MS,
+  branchRules,
   cancelRun,
-  commitOnMain,
+  createCommit,
   createTree,
+  describeRulesets,
+  fastForwardMain,
   mainHead,
   rulesets,
   unfinishedRuns,
 } from '../../src/host/sandbox.ts';
-import type { TreeEntry } from '../../src/host/sandbox.ts';
+import type { BranchRule, TreeEntry } from '../../src/host/sandbox.ts';
 import { excerpt, redact } from './checks.ts';
 import { inspect, runningJobContainers, watchJobContainers } from './containers.ts';
 import type { Projection } from './containers.ts';
@@ -242,20 +246,133 @@ function entries(files: FixtureFile[]): TreeEntry[] {
   );
 }
 
+/** A repository ruleset as "Get a repository ruleset" returns it; `bypass_actors` only to a caller who may edit it. */
+interface RulesetDetail {
+  id: number;
+  name: string;
+  target?: string;
+  enforcement?: string;
+  conditions?: unknown;
+  rules?: unknown[];
+  bypass_actors?: unknown[];
+}
+
+/** The fields a restore writes back and its read-back compares. */
+const RULESET_FIELDS = ['enforcement', 'target', 'conditions', 'rules', 'bypass_actors'] as const;
+
+/** The update body that keeps every field of the ruleset as read, with `enforcement` set. */
+function rulesetBody(d: RulesetDetail, enforcement: string | undefined): Record<string, unknown> {
+  const body: Record<string, unknown> = { name: d.name };
+  for (const k of RULESET_FIELDS) if (d[k] !== undefined) body[k] = d[k];
+  if (enforcement !== undefined) body.enforcement = enforcement;
+  return body;
+}
+
+const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const label = (d: { id: number; name?: string }) => `ruleset "${d.name ?? 'name unread'}" (id ${d.id})`;
+
+/**
+ * Puts each disabled ruleset back as it was read and reads it back. Returns one problem per
+ * ruleset whose restore failed or that reads back different from the original.
+ */
+async function restoreRulesets(kit: Kit, repo: string, originals: RulesetDetail[]): Promise<string[]> {
+  const problems: string[] = [];
+  for (const o of originals) {
+    const path = `/repos/${repo}/rulesets/${o.id}`;
+    try {
+      await kit.github.rest('PUT', path, rulesetBody(o, o.enforcement));
+      const { data: got } = await kit.github.rest<RulesetDetail>('GET', path);
+      for (const k of RULESET_FIELDS) {
+        if (!isDeepStrictEqual(got?.[k], o[k]))
+          problems.push(
+            `${label(o)} reads back ${k} ${JSON.stringify(got?.[k] ?? null)} after the restore, expected ${JSON.stringify(o[k] ?? null)}; it may be left disabled`,
+          );
+      }
+    } catch (error) {
+      problems.push(
+        `restoring ${label(o)} to enforcement ${String(o.enforcement)} failed: ${errorText(error)}; it may be left disabled`,
+      );
+    }
+  }
+  return problems;
+}
+
+/**
+ * Fast-forwards main to the fixture commit. With no rule covering main (no ruleset, or the
+ * private peer whose plan has none, Proposal R3.55) the ref update is sent directly. Otherwise
+ * every repository ruleset covering main, init's default-branch ruleset (R5.76) among them, is
+ * set to `disabled` only for the one ref update, then put back as read and read back, whatever
+ * the update did. Nothing else waits inside that window, and no bypass actor is added, so
+ * Core's own merges stay held to the ruleset. The caller must hold no Nibfin stage that can
+ * merge while it runs.
+ */
+async function moveMain(kit: Kit, repo: string, sha: string): Promise<void> {
+  const gh = kit.github;
+  const what = `fast-forwarding main to the fixture commit ${sha}`;
+  const rules: BranchRule[] = await branchRules(gh, repo);
+  if (!rules.length) {
+    try {
+      await fastForwardMain(gh, repo, sha);
+    } catch (error) {
+      throw new Error(`${repo}: ${what} was refused: ${errorText(error)}; no ruleset covers main`, { cause: error });
+    }
+    return;
+  }
+  const foreign = rules.filter((r) => (r.ruleset_source_type ?? 'Repository') !== 'Repository');
+  if (foreign.length)
+    throw new Error(
+      `${repo}: main is covered by rules the harness cannot change: ${foreign.map((r) => `${r.type} of ruleset ${r.ruleset_id} from ${String(r.ruleset_source_type)} ${String(r.ruleset_source ?? '')}`.trim()).join('; ')}; ${what} was not attempted`,
+    );
+  const originals: RulesetDetail[] = [];
+  for (const id of [...new Set(rules.map((r) => r.ruleset_id))])
+    originals.push((await gh.rest<RulesetDetail>('GET', `/repos/${repo}/rulesets/${id}`)).data);
+  const covering = describeRulesets(rules, originals);
+
+  const disabled: RulesetDetail[] = [];
+  let failure: Error | undefined;
+  let allDisabled = false;
+  try {
+    for (const o of originals) {
+      // Listed before the PUT: a disable that gets no response may still have applied.
+      disabled.push(o);
+      await gh.rest('PUT', `/repos/${repo}/rulesets/${o.id}`, rulesetBody(o, 'disabled'));
+    }
+    allDisabled = true;
+    await fastForwardMain(gh, repo, sha);
+  } catch (error) {
+    failure = new Error(
+      allDisabled
+        ? `${repo}: ${what} was refused: ${errorText(error)}; covering main: ${covering}; the harness had disabled them for this write`
+        : `${repo}: disabling ${label(disabled.at(-1) as RulesetDetail)} for ${what} failed: ${errorText(error)}; main was not written; covering main: ${covering}`,
+      { cause: error },
+    );
+  }
+  const problems = await restoreRulesets(kit, repo, disabled);
+  if (problems.length)
+    throw new Error(
+      `${repo}: after ${what}, ${problems.join('; ')}${failure ? `; the write itself also failed: ${failure.message}` : ''}`,
+      { cause: failure },
+    );
+  if (failure) throw failure;
+}
+
 /** Makes main's tree the baseline plus exactly `files`; returns main's tree and commit as read back. */
 async function writeContent(kit: Kit, repo: string, files: FixtureFile[]): Promise<{ tree: string; commit: string }> {
   const base = baselineOf(kit, repo);
   const head = await mainHead(kit.github, repo);
   if (!head) throw new Error(`${repo}: branch main does not exist`);
   const tree = files.length ? await createTree(kit.github, repo, entries(files), base.tree) : base.tree;
-  if (head.tree !== tree)
-    await commitOnMain(
+  if (head.tree !== tree) {
+    // The commit object exists before any ruleset is touched, so only the ref update is inside the window.
+    const commit = await createCommit(
       kit.github,
       repo,
       tree,
       head.commit,
       `nibfin-e2e fixture: ${files.map((f) => f.path).join(', ') || 'baseline'}`,
     );
+    await moveMain(kit, repo, commit);
+  }
   const after = await mainHead(kit.github, repo);
   if (after?.tree !== tree)
     throw new Error(`${repo}: main's tree reads back ${String(after?.tree)}, expected the fixture tree ${tree}`);
@@ -266,7 +383,9 @@ async function writeContent(kit: Kit, repo: string, files: FixtureFile[]): Promi
  * Only the content phase of prepareFixture: makes main the baseline plus exactly `files` and
  * returns main's tree and commit as read back. It is for a scenario that already ran
  * prepareFixture in the same run and keeps that state (closed Issues, idle Runners, cleared
- * settings), and only changes the content between its own cases.
+ * settings), and only changes the content between its own cases. While it writes, the caller
+ * must hold no Nibfin stage that can merge: a ruleset covering main is disabled for the one
+ * ref update (see `moveMain`), and its Jobs still in flight must open no pull request.
  */
 export async function writeFixtureContent(
   kit: Kit,
@@ -282,7 +401,8 @@ export async function writeFixtureContent(
  * cancelled, no running Job container,
  * then a wait of up to DEADLINE.quiesce for every Runner the `nibfin` step added to be online and idle,
  * and every Runner's `.env` on the expected provider), clear settings (library variables and `e2e-` rulesets),
- * content (main = baseline + `files`), then the fixture ruleset. Every fixture runs it first.
+ * content (main = baseline + `files`, written past any ruleset covering main, such as init's,
+ * which stays as init configured it; see `moveMain`), then the fixture ruleset. Every fixture runs it first.
  * It returns main's tree and commit as read back after the content write.
  */
 export async function prepareFixture(kit: Kit, repo: string, state: FixtureState): Promise<{ tree: string; commit: string }> {
@@ -303,7 +423,8 @@ export async function prepareFixture(kit: Kit, repo: string, state: FixtureState
     await waitForIdleRunners(kit);
     await requireProvider(kit, state.provider ?? 'scripted');
   });
-  // 2. Clear settings: nothing may refuse or change the content write.
+  // 2. Clear settings: only the library variables and `e2e-` rulesets; any other ruleset, such
+  // as init's, stays and the content write passes it for the one ref update.
   await setVariables(kit, repo, state.variables ?? {});
   await clearE2eRulesets(kit, repo);
   // 3. Content.
