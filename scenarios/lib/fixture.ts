@@ -402,6 +402,7 @@ export async function writeFixtureContent(
   return writeContent(kit, repo, files);
 }
 
+/** A file to change or add on main by `writeMainFiles`. */
 export interface MainFile {
   path: string;
   content: string;
