@@ -368,11 +368,13 @@ async function releaseRunners(deps: SandboxDeps, repo: string, initial: Runner[]
   let forceSent = false;
   const elapsed = () => (start === undefined ? 0 : now() - start);
   // Sleeps one poll step, never past the shared bound, then reads the registrations again.
-  const poll = async () => {
+  // `holding` tells, after the re-read, whether a registration is still busy or refused.
+  const poll = async (holding: () => boolean) => {
     await sleep(Math.min(POLL_MS, WAIT_MS - elapsed()));
     runners = await listRunners(gh, repo);
-    // Force-cancel once, only runs that ignored a plain cancel (GitHub reserves it for those).
-    if (!forceSent && elapsed() >= FORCE_AFTER_MS) {
+    // Force-cancel once, only runs that ignored a plain cancel (GitHub reserves it for
+    // those), and only while a registration is still held.
+    if (!forceSent && holding() && elapsed() >= FORCE_AFTER_MS) {
       forceSent = true;
       for (const run of await unfinishedRuns(gh, repo)) {
         if (!cancelled.includes(run.id)) continue;
@@ -385,7 +387,7 @@ async function releaseRunners(deps: SandboxDeps, repo: string, initial: Runner[]
   if (runners.some((rn) => rn.busy)) {
     start = now();
     const waitedFor = runners.filter((rn) => rn.busy).map((rn) => rn.name);
-    while (runners.some((rn) => rn.busy) && elapsed() < WAIT_MS) await poll();
+    while (runners.some((rn) => rn.busy) && elapsed() < WAIT_MS) await poll(() => runners.some((rn) => rn.busy));
     const busy = runners.filter((rn) => rn.busy).map((rn) => rn.name);
     log(
       `${repo}: waited ${Math.round(elapsed() / 1000)}s for runner(s) ${waitedFor.join(', ')} to be released; ${busy.length ? `still busy: ${busy.join(', ')}` : 'released'}`,
@@ -424,7 +426,8 @@ async function releaseRunners(deps: SandboxDeps, repo: string, initial: Runner[]
   if (refusals.size && !hardRefusal()) start ??= now();
   let round = 0;
   while (refusals.size && !hardRefusal() && elapsed() < WAIT_MS) {
-    await poll();
+    // A refusal is still pending here: refusals are cleared only after the re-read below.
+    await poll(() => refusals.size > 0);
     for (const f of [...refusals.values()]) {
       const listed = runners.find((rn) => rn.id === f.runner.id);
       if (listed) {
