@@ -28,10 +28,12 @@ import {
 } from './checks.ts';
 import type {
   ContainerStart,
+  ElementRead,
   FormField,
   IssueRead,
   LabelEvent,
   RepoShown,
+  RowOpening,
   Reply,
   ResolutionState,
   RunnerRow,
@@ -283,7 +285,7 @@ export async function viewControl(page: Page, view: View): Promise<Locator> {
 }
 
 /** Any one control for `view`, of whichever kind; the locator to wait on until the view is offered. */
-function anyViewControl(page: Page, view: View): Locator {
+export function anyViewControl(page: Page, view: View): Locator {
   return viewCandidates(page, view)
     .reduce((all, c) => all.or(c))
     .first();
@@ -561,8 +563,7 @@ export async function readRepoIssues(
   const each = titles.map((t) => issueElement(page, t));
   const union = each.reduce((a, b) => a.or(b));
   const toggles = union.getByRole('button', { name: PAUSE_RESUME });
-  const groups = page.getByRole('button', { expanded: false, name: ISSUE_GROUP });
-  const counted = async (l: Locator) => (await bounded(l.count(), SHOWN_READ_MS)) ?? 0;
+  const groups = issueGroups(page);
   const none = { toggles, reads: [], unread: 0 };
 
   const drawEnd = Date.now() + opts.drawMs;
@@ -572,12 +573,7 @@ export async function readRepoIssues(
     opts.drawMs,
     DRAW_POLL_MS,
   );
-  let groupsOpened = 0;
-  if (shown.groups > 0) {
-    const n = Math.min(await counted(groups), GROUPS_OPEN_MAX);
-    // An opened group no longer matches, so the next collapsed one is always the first.
-    for (let i = 0; i < n; i++) if (await clicked(groups.first())) groupsOpened++;
-  }
+  const groupsOpened = shown.groups > 0 ? await openIssueGroups(page) : 0;
   if (!(await reaches(union.first(), 'attached', left(drawEnd))))
     return { drawn: [], ...none, groupsOpened, rowsOpened: 0 };
 
@@ -593,7 +589,7 @@ export async function readRepoIssues(
   let rowsOpened = 0;
   if (!found) {
     for (const d of drawn.slice(0, opts.maxRead)) {
-      const row = d.el.getByRole('button', { expanded: false, name: literal(d.title) });
+      const row = collapsedRow(d.el, d.title);
       if ((await counted(row)) > 0 && (await clicked(row.first()))) rowsOpened++;
     }
     found = await reaches(toggles.first(), 'attached', left(toggleEnd));
@@ -607,6 +603,76 @@ export async function readRepoIssues(
       buttons: await d.el.ariaSnapshot({ timeout: SHOWN_READ_MS }).then(buttonsFromAriaSnapshot, () => undefined),
     });
   return { drawn, toggles, reads, unread: drawn.length - reads.length, groupsOpened, rowsOpened };
+}
+
+/** How many elements `l` matches, read within the short read bound; 0 when unreadable. */
+const counted = async (l: Locator) => (await bounded(l.count(), SHOWN_READ_MS)) ?? 0;
+
+/** The collapsed Issue groups of the page (see {@link ISSUE_GROUP}). */
+const issueGroups = (page: Page) => page.getByRole('button', { expanded: false, name: ISSUE_GROUP });
+
+/**
+ * Clicks open the page's collapsed Issue groups, at most 12, and returns how many opened. Only
+ * these UI disclosures are clicked; a click that fails counts as not opened. Never throws.
+ */
+export async function openIssueGroups(page: Page): Promise<number> {
+  const groups = issueGroups(page);
+  const n = Math.min(await counted(groups), GROUPS_OPEN_MAX);
+  let opened = 0;
+  // An opened group no longer matches, so the next collapsed one is always the first.
+  for (let i = 0; i < n; i++) if (await clicked(groups.first())) opened++;
+  return opened;
+}
+
+/** The collapsed compact row inside an Issue's element: the closed disclosure named by its title. */
+export const collapsedRow = (el: Locator, title: string) =>
+  el.getByRole('button', { expanded: false, name: literal(title) });
+
+/** How `openIssue` found an Issue's element and what it did to open it. */
+export interface IssueOpening {
+  /** Whether the Issue's own element is drawn. */
+  drawn: boolean;
+  /** Whether the element was a collapsed compact row. */
+  collapsed: boolean;
+  /** Whether opening the row was tried and worked. */
+  opened: RowOpening;
+}
+
+/**
+ * Makes an Issue's element draw its controls, the way `readRepoIssues` does: when the element is
+ * not drawn, opens the collapsed Issue groups and waits up to `ms` for it; when it is a collapsed
+ * compact row, clicks that row open. An element already drawn and not collapsed is left as it is,
+ * with nothing clicked and no wait. Only UI disclosures are clicked. Never throws.
+ */
+export async function openIssue(page: Page, title: string, ms: number): Promise<IssueOpening> {
+  const el = issueElement(page, title).first();
+  let drawn = (await counted(el)) > 0;
+  if (!drawn) {
+    await openIssueGroups(page);
+    drawn = await reaches(el, 'attached', ms);
+  }
+  if (!drawn) return { drawn, collapsed: false, opened: 'not tried' };
+  const row = collapsedRow(el, title);
+  const collapsed = (await counted(row)) > 0;
+  if (!collapsed) return { drawn, collapsed, opened: 'not tried' };
+  return { drawn, collapsed, opened: (await clicked(row.first())) ? 'opened' : 'click failed' };
+}
+
+/** Bound on one `elementRead`, so a vanished page returns an absent read instead of hanging. */
+const ELEMENT_READ_MS = 5_000;
+
+/**
+ * One read of an Issue's own element: its visible text and the visible text of each link in it.
+ * An element that is absent or cannot be read within 5 s reads as not present. Never throws.
+ */
+export async function elementRead(page: Page, title: string): Promise<ElementRead> {
+  const el = issueElement(page, title).first();
+  const read = async (): Promise<ElementRead | undefined> => {
+    if (!(await el.count())) return undefined;
+    const [text, linkTexts] = await Promise.all([visibleText(el), visibleTexts(el.locator('a'))]);
+    return { present: true, text, linkTexts };
+  };
+  return (await bounded(read(), ELEMENT_READ_MS)) ?? { present: false, text: '', linkTexts: [] };
 }
 
 /** How many link texts, headings and disclosure names `readRepoShown` returns at most. */
@@ -826,7 +892,7 @@ const SHOWN_READ_MS = 2_000;
  * followed by the buttons the scope shows.
  */
 export async function mustButton(scope: Page | Locator, name: RegExp, rule: string, where: string): Promise<Locator> {
-  const r = await awaitButton(scope, name);
+  const r = await findButton(scope, name);
   if ('found' in r) return r.found;
   throw new Error(missingButtonMessage(rule, name, where, r.shown));
 }
@@ -835,7 +901,7 @@ export async function mustButton(scope: Page | Locator, name: RegExp, rule: stri
  * Waits up to 15 s for a button in `scope` whose name matches. Returns it, or the names of
  * the buttons the scope shows (undefined when they cannot be read) when none appears.
  */
-async function awaitButton(
+export async function findButton(
   scope: Page | Locator,
   name: RegExp,
 ): Promise<{ found: Locator } | { shown: string[] | undefined }> {
@@ -856,7 +922,7 @@ export const repoViewOf = (repo: string) => `the repo view of ${repo}`;
  * repository is thereby told apart from one that misreads `repo`.
  */
 export async function mustRepoButton(page: Page, name: RegExp, rule: string, repo: string): Promise<Locator> {
-  const r = await awaitButton(page, name);
+  const r = await findButton(page, name);
   if ('found' in r) return r.found;
   const open = await openRepo(page);
   const notInNibfin = notInNibfinMarker([...(r.shown ?? []), (await bounded(bodyText(page), OPEN_READ_MS)) ?? '']);
