@@ -99,6 +99,8 @@ export interface RemainingContainer {
   projection: Projection | undefined;
   /** The workflow run's name and status as GitHub reports them, or why they could not be read. */
   run: { name: string; status: string } | { error: string };
+  /** Why the harness's `podman rm --force` did not end the container, when it tried and the container stayed. */
+  removal?: string;
 }
 
 const pad = (n: number) => String(n).padStart(2, '0');
@@ -124,7 +126,8 @@ export function describeRemaining(c: RemainingContainer, nowMs: number): string 
   const stage = 'error' in c.run ? `run name and status unread: ${c.run.error}` : `"${c.run.name}" (${c.run.status})`;
   const started = p.startedAt ? Date.parse(p.startedAt) : Number.NaN;
   const running = Number.isFinite(started) ? `running ${duration(nowMs - started)}` : 'running time unread';
-  return `${id}: ${issue}, ${run}, ${stage}, ${running}`;
+  const removal = c.removal === undefined ? '' : `, podman rm --force failed: ${c.removal}`;
+  return `${id}: ${issue}, ${run}, ${stage}, ${running}${removal}`;
 }
 
 /** The full quiesce timeout message; the prefix is the one the quiesce wait always used. */
@@ -161,13 +164,67 @@ async function readRun(kit: Kit, p: Projection | undefined): Promise<RemainingCo
 }
 
 /**
+ * Removes, with `podman rm --force`, each of `ids` whose workflow run GitHub reports as
+ * `completed`: neither a cancel nor a force-cancel can end such a container, as GitHub has nothing
+ * left to cancel. Only ids `runningJobContainers` listed for the repository's Job label are ever
+ * passed in. A container whose inspect gives no projection (gone, or output that does not parse)
+ * or whose run is unfinished or unreadable is kept for the wait unchanged. Whether a removal ended
+ * a container is decided by listing the running Job containers again, not by the exit code, so a
+ * container that exited on its own while it was removed ("no such container") counts as ended.
+ * Each container ended is logged; each one still running gets its removal error in `failures`.
+ * Returns the ids still to be waited for.
+ */
+async function endCompleted(kit: Kit, repo: string, ids: string[], failures: Map<string, string>): Promise<string[]> {
+  const candidates: RemainingContainer[] = [];
+  for (const id of ids) {
+    const projection = await inspect(kit.exec, id);
+    if (!projection) continue;
+    const run = await readRun(kit, projection);
+    if ('error' in run || run.status !== 'completed') continue;
+    candidates.push({ id, projection, run });
+  }
+  if (!candidates.length) return ids;
+  const results = new Map<string, { code: number; stderr: string }>();
+  for (const c of candidates) results.set(c.id, await kit.exec(['podman', 'rm', '--force', c.id]));
+  let still: string[];
+  try {
+    still = await runningJobContainers(kit.exec, repo);
+  } catch (error) {
+    const reason = `the read-back failed: ${error instanceof Error ? error.message : String(error)}`;
+    for (const c of candidates) failures.set(c.id, reason);
+    return ids;
+  }
+  const ended = new Set<string>();
+  for (const c of candidates) {
+    const r = results.get(c.id);
+    if (still.includes(c.id)) {
+      failures.set(
+        c.id,
+        !r || r.code === 0 ? 'exited 0 but the container is still running' : `exited ${r.code}: ${r.stderr.trim().slice(-2000)}`,
+      );
+      continue;
+    }
+    ended.add(c.id);
+    failures.delete(c.id);
+    kit.log(
+      redact(
+        `${repo}: ended Job container ${describeRemaining(c, kit.now())} with podman rm --force, its run being completed`,
+        kit.secrets(),
+      ),
+    );
+  }
+  return ids.filter((id) => !ended.has(id));
+}
+
+/**
  * Ends the work the closed Issues left behind, then waits for it. Closing an Issue does not stop
  * a stage that is already running (Proposal R4.12, R4.13), so first every unfinished workflow run
  * of the repository gets a cancel (a 409, the run already finished, is accepted), whether or not a
  * Job container runs. Then, on a `podman events` stream opened before the list, it waits up to
  * `deadlineMs` for every running Job container of the repository to end; once `forceAfterMs` has
- * passed with containers left, the runs that ignored the plain cancel get one force-cancel. At
- * the deadline it fails naming each remaining container's Issue, run, run name and status (the
+ * passed with containers left, the runs that ignored the plain cancel get one force-cancel. Right
+ * after the list, and again before the force-cancel, a container whose run GitHub already reports
+ * as completed is removed by the harness itself (see `endCompleted`). At the deadline it fails naming each remaining container's Issue, run, run name and status (the
  * stage), and running time, and the runs it cancelled.
  */
 export async function quiesceContainers(
@@ -185,12 +242,18 @@ export async function quiesceContainers(
   const what = `the earlier Job containers of ${repo} to end`;
   const watch = watchJobContainers(kit, repo);
   try {
-    const running = await runningJobContainers(kit.exec, repo);
+    const failures = new Map<string, string>();
+    let running = await runningJobContainers(kit.exec, repo);
+    if (!running.length) return;
+    running = await endCompleted(kit, repo, running, failures);
     if (!running.length) return;
     kit.log(`${repo}: waiting for ${running.length} Job container(s) to end`);
     const first = Math.min(forceAfterMs, deadlineMs);
     let left = await watch.diedBy(running, first, what);
     if (left.length && deadlineMs > first) {
+      // A run cancelled above may now be completed while its container outlived it.
+      left = await endCompleted(kit, repo, left, failures);
+      if (!left.length) return;
       // Force-cancel once, only runs that ignored a plain cancel (GitHub reserves it for those).
       for (const run of await unfinishedRuns(kit.github, repo)) {
         if (!cancelled.includes(run.id)) continue;
@@ -203,7 +266,8 @@ export async function quiesceContainers(
     const remaining: RemainingContainer[] = [];
     for (const id of left) {
       const projection = await inspect(kit.exec, id);
-      remaining.push({ id, projection, run: await readRun(kit, projection) });
+      const removal = failures.get(id);
+      remaining.push({ id, projection, run: await readRun(kit, projection), ...(removal === undefined ? {} : { removal }) });
     }
     throw new Error(redact(quiesceTimeout(repo, deadlineMs, remaining, cancelled, forced, kit.now()), kit.secrets()));
   } finally {
