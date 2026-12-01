@@ -12,6 +12,7 @@ import {
   intervalMatches,
   issueNotListed,
   issueRef,
+  liveMissDiagnosis,
   MANUAL_PAUSE_POLL_MS,
   MANUAL_PAUSE_REFRESHES,
   MANUAL_PAUSE_WAIT_MS,
@@ -46,9 +47,12 @@ import type {
   IdleWait,
   JudgeRead,
   ManualRefresh,
+  LiveMissReads,
   PauseView,
+  Read,
   RunnerRead,
   ShownIssue,
+  StatusIssueRead,
 } from './checks.ts';
 import {
   assertQuietSandboxes,
@@ -62,7 +66,8 @@ import {
   sleep,
   until,
 } from './github.ts';
-import { runnerCount } from '../lib/github.ts';
+import { tail } from '../lib/check.ts';
+import { json, runnerCount } from '../lib/github.ts';
 import { requireProvider } from '../lib/runner-env.ts';
 import { describeRegistrations, runnerHostOf, slotServiceStates, slotsOf, withRunnerHistory } from '../lib/runners.ts';
 import type { SlotRegistration } from '../lib/runners.ts';
@@ -184,14 +189,39 @@ async function shownIssues(page: Page): Promise<ShownIssue[] | undefined> {
     .catch(() => undefined);
 }
 
+/**
+ * A new server and page opened on a view, with `stop` closing the page and stopping the server;
+ * `stop` never throws. When opening fails, whatever was started is stopped and the error is rethrown.
+ */
+async function openFreshView(
+  ctx: RunContext,
+  secrets: Secrets,
+  view: View,
+  repo?: string,
+): Promise<{ page: Page; stop: () => Promise<void> }> {
+  const dash = await startDashboard(ctx, secrets);
+  let close = async () => {};
+  const stop = async () => {
+    await close().catch(() => {});
+    await dash.stop().catch(() => {});
+  };
+  try {
+    const opened = await openPage(ctx);
+    close = opened.close;
+    await openDashboard(opened.page, dash);
+    await gotoView(opened.page, view);
+    if (repo) await selectRepo(opened.page, repo);
+    return { page: opened.page, stop };
+  } catch (e) {
+    await stop();
+    throw e;
+  }
+}
+
 /** A new server and page opened on a view; both are stopped when the scenario ends. */
 async function freshView(ctx: RunContext, secrets: Secrets, view: View, repo?: string): Promise<Page> {
-  const dash = await startDashboard(ctx, secrets);
-  ctx.defer(() => dash.stop());
-  const { page } = await openPage(ctx);
-  await openDashboard(page, dash);
-  await gotoView(page, view);
-  if (repo) await selectRepo(page, repo);
+  const { page, stop } = await openFreshView(ctx, secrets, view, repo);
+  ctx.defer(stop);
   return page;
 }
 
@@ -312,6 +342,77 @@ async function unpauseD(ctx: RunContext, exec: string, number: number): Promise<
     throw new Error(`harness: fixture D (#${number}) still has [${D.labels.join(', ')}] after removing pause`);
 }
 
+/** How long the diagnosis of a missed Live pause waits for a fresh page to show D's pause. */
+const FRESH_READ_MS = DRAW_MS;
+
+/** Runs `read`, turning a thrown error into an unreadable read. */
+async function attempt<T>(read: () => Promise<T>): Promise<Read<T>> {
+  try {
+    return { ok: true, value: await read() };
+  } catch (e) {
+    return { ok: false, error: (e as Error).message };
+  }
+}
+
+/**
+ * Issue `number` as `gh nibfin status --json` lists it: in the person view under the execution
+ * repository's entry, in the repo view (`-R exec`) at the top level. A non-zero exit or output
+ * that is not JSON is an unreadable read. Never throws.
+ */
+async function statusIssue(ctx: RunContext, view: View, exec: string, number: number): Promise<Read<StatusIssueRead>> {
+  type Listed = { number: number; labels: string[] | null; pause: boolean; pending: boolean };
+  return attempt(async () => {
+    const args = view === 'repo' ? ['status', '-R', exec, '--json'] : ['status', '--json'];
+    const r = await ctx.ghNibfin(args);
+    if (r.code !== 0) throw new Error(`gh nibfin ${args.join(' ')} exited ${r.code}: ${tail(r)}`);
+    const out = json<{ issues?: Listed[] | null; repos?: { repo: string; issues: Listed[] | null }[] | null }>(
+      r.stdout,
+      'status --json',
+    );
+    const issues = view === 'repo' ? out.issues : (out.repos ?? []).find((x) => x.repo === exec)?.issues;
+    const i = (issues ?? []).find((x) => x.number === number);
+    return i ? { listed: true, labels: i.labels ?? [], pause: i.pause, pending: i.pending } : { listed: false };
+  });
+}
+
+/**
+ * After a view marked Live missed D's pause (R9.24), gathers the reads that name the stage that
+ * lost it (R1.14): D's labels on GitHub and in `gh nibfin status --json`; D in a new server and
+ * page on the same view, read for a short bounded wait and then stopped (a page load reads status
+ * afresh, and the Live page's own server cannot be opened again, R9.26); then the Live page's
+ * update marker, whether its document was kept, and D there as the last read. Runs only after
+ * the window failed, so it never extends or loosens that check. Never throws.
+ */
+async function diagnoseLiveMiss(
+  ctx: RunContext,
+  secrets: Secrets,
+  name: View,
+  page: Page,
+  before: PauseView,
+  D: { number: number; title: string },
+): Promise<LiveMissReads> {
+  const exec = ctx.sandbox.execution;
+  const github = await attempt(async () => ({ labels: (await readIssue(ctx.github, exec, D.number)).labels }));
+  const status = await statusIssue(ctx, name, exec, D.number);
+  const fresh = await attempt(async () => {
+    const opened = await openFreshView(ctx, secrets, name, name === 'repo' ? exec : undefined);
+    try {
+      return await until(
+        () => pauseView(opened.page, D.title),
+        (v) => pauseAppeared(before, v),
+        FRESH_READ_MS,
+        2000,
+      );
+    } finally {
+      await opened.stop();
+    }
+  });
+  const liveMarker = await attempt(() => readUpdateMarker(page));
+  const liveSameDocument = await attempt(() => sameDocument(page));
+  const live = await attempt(() => pauseView(page, D.title));
+  return { github, status, fresh, liveMarker, liveSameDocument, live, before };
+}
+
 async function remoteChange(ctx: RunContext, secrets: Secrets, markers: Record<string, string>, notes: string[]) {
   const gh = ctx.github;
   const exec = ctx.sandbox.execution;
@@ -379,11 +480,15 @@ async function remoteChange(ctx: RunContext, secrets: Secrets, markers: Record<s
             Math.max(0, POLL_MS + TOLERANCE_MS - (Date.now() - changedAt)),
           );
           if (ms === undefined) {
-            const after = await pauseView(page, D.title);
+            // The window has already failed; these reads only name where the pause was lost.
+            const reads = await diagnoseLiveMiss(ctx, secrets, name, page, before[name] as PauseView, D);
+            const after = reads.live.ok
+              ? shown(reads.live.value)
+              : `before the edit: ${describePauseView(before[name] as PauseView)}; after: unreadable (${reads.live.error})`;
             fail(
               'R9.24',
               `the ${name} view (marked Live) to show D's pause (added on GitHub) within ${(POLL_MS + TOLERANCE_MS) / 1000} s of the edit, without navigation`,
-              `not shown; ${shown(after)}`,
+              `not shown; ${after}; diagnosis: ${liveMissDiagnosis(reads).text}`,
             );
           }
           check(await sameDocument(page), 'R9.24', `no reload of the ${name} view`, 'the document was reloaded');
