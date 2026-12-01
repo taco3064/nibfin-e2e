@@ -652,6 +652,171 @@ test('at the deadline the quiesce force-cancels once the runs that ignored the c
   equal(h.events.open, 0);
 });
 
+/**
+ * A podman whose `ps` lists `ids` until each one's `podman rm` was called (a removal in `stays`
+ * leaves its container listed), with `inspect` giving each id's document from `docs`.
+ */
+function removalPodman(
+  ids: string[],
+  docs: Record<string, Partial<{ stdout: string; code: number; stderr: string }>>,
+  rm: (id: string) => Partial<{ stdout: string; code: number; stderr: string }> = () => ({ stdout: '' }),
+  stays: string[] = [],
+) {
+  const removed = new Set<string>();
+  return (argv: string[]) => {
+    if (argv[1] === 'ps') return { stdout: ids.filter((id) => !removed.has(id)).map((id) => `${id}\n`).join('') };
+    if (argv[1] === 'rm') {
+      const id = argv.at(-1) as string;
+      if (!stays.includes(id)) removed.add(id);
+      return rm(id);
+    }
+    if (argv[1] === 'container') return docs[argv.at(-1) as string] ?? { code: 125, stderr: 'no such container' };
+    return undefined;
+  };
+}
+
+const rmCalls = (h: ReturnType<typeof setup>) => h.calls.filter((c) => c.argv[1] === 'rm').map((c) => c.argv.join(' '));
+
+test('a Job container whose run is completed is removed, logged with its Issue, run, stage and running time, and the quiesce returns', async () => {
+  const started = Date.parse('2026-11-29T10:00:00Z');
+  const h = setup({
+    respond: removalPodman(['abc123abc123abc123'], {
+      abc123abc123abc123: {
+        stdout: inspectDoc({ issue: '1296', runId: '46', runRepo: EXEC, startedAt: '2026-11-29T10:00:00Z' }),
+      },
+    }),
+  });
+  h.repo(EXEC).runs.push({ id: 46, name: 'Nibfin · o/exec#1296 · shape sandbox-token-value', status: 'completed' });
+  const kit = { ...h.kit, now: () => started + (30 * 60 + 44) * 1000 };
+  // No `died` event is emitted: the read-back alone decides that the container ended.
+  await quiesceContainers(kit, EXEC, 60_000, 20_000);
+  deepEqual(rmCalls(h), ['podman rm --force abc123abc123abc123']);
+  equal(h.calls.filter((c) => c.argv[1] === 'ps').length, 2);
+  ok(
+    h.logs.includes(
+      `${EXEC}: ended Job container abc123abc123: Issue #1296, run 46 of ${EXEC}, "Nibfin · o/exec#1296 · shape [secret value removed by nibfin-e2e]" (completed), running 30 min 44 s with podman rm --force, its run being completed`,
+    ),
+    h.logs.join('\n'),
+  );
+  ok(!h.logs.some((l) => l.includes('waiting for')), h.logs.join('\n'));
+  ok(!h.logs.join('\n').includes('sandbox-token-value'));
+  equal(h.events.open, 0);
+});
+
+test('only the completed run\'s container is removed; the unfinished one is still waited for', async () => {
+  const h = setup({
+    respond: removalPodman(['aaa111', 'bbb222'], {
+      aaa111: { stdout: inspectDoc({ issue: '3', runId: '31', runRepo: EXEC }) },
+      bbb222: { stdout: inspectDoc({ issue: '4', runId: '32', runRepo: EXEC }) },
+    }),
+  });
+  h.repo(EXEC).runs.push(
+    { id: 31, name: 'Nibfin · o/exec#3 · deliver', status: 'completed' },
+    { id: 32, name: 'Nibfin · o/exec#4 · shape', status: 'in_progress' },
+  );
+  const done = quiesceContainers(h.kit, EXEC, 5_000, 2_000);
+  for (let i = 0; i < 200 && !h.logs.some((l) => l.includes('waiting for')); i++) await new Promise((r) => setImmediate(r));
+  h.events.emit(JSON.stringify({ Status: 'died', ID: 'bbb222', Type: 'container' }));
+  await done;
+  deepEqual(rmCalls(h), ['podman rm --force aaa111']);
+  ok(h.logs.includes(`${EXEC}: waiting for 1 Job container(s) to end`), h.logs.join('\n'));
+});
+
+test('an unfinished run\'s container is not removed and still times out with the existing message', async () => {
+  const h = setup({
+    respond: removalPodman(['abc123'], { abc123: { stdout: inspectDoc({ issue: '7', runId: '11', runRepo: EXEC }) } }),
+  });
+  h.repo(EXEC).runs.push({ id: 11, name: 'Nibfin · o/exec#7 · shape', status: 'in_progress' });
+  const err = await quiesceContainers(h.kit, EXEC, 60, 20).catch((e: Error) => e.message);
+  deepEqual(rmCalls(h), []);
+  const msg = String(err);
+  ok(msg.startsWith(`timed out after 0 s waiting for the earlier Job containers of ${EXEC} to end (1 container(s)): abc123: Issue #7, run 11 of ${EXEC}, "Nibfin · o/exec#7 · shape" (in_progress), running time unread; `), msg);
+  ok(msg.endsWith('; cancel requested for runs 11; force-cancel for 11'), msg);
+  ok(!msg.includes('podman rm'), msg);
+});
+
+test('a container whose run cannot be read, or whose inspect gives no projection, is not removed and is still waited for', async () => {
+  const h = setup({
+    respond: removalPodman(['fff789', 'eee000', 'ddd111'], {
+      fff789: { stdout: inspectDoc({ issue: '5', runId: '99', runRepo: EXEC }) },
+      eee000: { stdout: inspectDoc({ issue: '6' }) },
+      ddd111: { stdout: 'not json' },
+    }),
+  });
+  const err = await quiesceContainers(h.kit, EXEC, 60, 20).catch((e: Error) => e.message);
+  deepEqual(rmCalls(h), []);
+  const msg = String(err);
+  ok(msg.includes('(3 container(s))'), msg);
+  match(msg, /fff789: Issue #5, run 99 of o\/exec, run name and status unread: .*404/);
+  ok(msg.includes('eee000: Issue #6, run unread, run name and status unread: the container names no run'), msg);
+  ok(msg.includes('ddd111: already gone when inspected'), msg);
+});
+
+test('a removal that leaves the container running is named in the timeout with the podman error', async () => {
+  const h = setup({
+    respond: removalPodman(
+      ['abc123', 'bcd234'],
+      {
+        abc123: { stdout: inspectDoc({ issue: '7', runId: '11', runRepo: EXEC }) },
+        bcd234: { stdout: inspectDoc({ issue: '8', runId: '12', runRepo: EXEC }) },
+      },
+      (id) => (id === 'abc123' ? { code: 2, stderr: 'Error: cannot remove container abc123: device busy\n' } : { stdout: '' }),
+      ['abc123', 'bcd234'],
+    ),
+  });
+  h.repo(EXEC).runs.push(
+    { id: 11, name: 'Nibfin · o/exec#7 · shape', status: 'completed' },
+    { id: 12, name: 'Nibfin · o/exec#8 · route', status: 'completed' },
+  );
+  const err = await quiesceContainers(h.kit, EXEC, 60, 20).catch((e: Error) => e.message);
+  // Removed once after the list and once more before the force-cancel.
+  deepEqual(rmCalls(h), [
+    'podman rm --force abc123',
+    'podman rm --force bcd234',
+    'podman rm --force abc123',
+    'podman rm --force bcd234',
+  ]);
+  const msg = String(err);
+  ok(msg.startsWith(`timed out after 0 s waiting for the earlier Job containers of ${EXEC} to end (2 container(s)): `), msg);
+  ok(
+    msg.includes(
+      `abc123: Issue #7, run 11 of ${EXEC}, "Nibfin · o/exec#7 · shape" (completed), running time unread, podman rm --force failed: exited 2: Error: cannot remove container abc123: device busy`,
+    ),
+    msg,
+  );
+  ok(msg.includes('bcd234: Issue #8, run 12 of o/exec, "Nibfin · o/exec#8 · route" (completed), running time unread, podman rm --force failed: exited 0 but the container is still running'), msg);
+  ok(msg.endsWith('; cancel requested for runs none; force-cancel for none'), msg);
+  ok(!h.logs.some((l) => l.includes('ended Job container')), h.logs.join('\n'));
+});
+
+test('a container already gone at removal ("no such container") counts as ended and gives no error', async () => {
+  const h = setup({
+    respond: removalPodman(['abc123'], { abc123: { stdout: inspectDoc({ issue: '7', runId: '11', runRepo: EXEC }) } }, () => ({
+      code: 1,
+      stderr: 'Error: no such container abc123\n',
+    })),
+  });
+  h.repo(EXEC).runs.push({ id: 11, name: 'Nibfin · o/exec#7 · shape', status: 'completed' });
+  await quiesceContainers(h.kit, EXEC, 60, 20);
+  deepEqual(rmCalls(h), ['podman rm --force abc123']);
+  ok(h.logs.some((l) => l.startsWith(`${EXEC}: ended Job container abc123: Issue #7, run 11 of ${EXEC}`)), h.logs.join('\n'));
+});
+
+test('a failed read-back after the removal keeps the container and names the podman ps error at the deadline', async () => {
+  let ps = 0;
+  const h = setup({
+    respond: (argv) => {
+      if (argv[1] === 'ps') return ++ps === 1 ? { stdout: 'abc123\n' } : { code: 125, stderr: 'cannot connect to Podman' };
+      if (argv[1] === 'container') return { stdout: inspectDoc({ issue: '7', runId: '11', runRepo: EXEC }) };
+      return undefined;
+    },
+  });
+  h.repo(EXEC).runs.push({ id: 11, name: 'Nibfin · o/exec#7 · shape', status: 'completed' });
+  const msg = String(await quiesceContainers(h.kit, EXEC, 60, 20).catch((e: Error) => e.message));
+  ok(msg.includes('(1 container(s))'), msg);
+  ok(msg.includes('podman rm --force failed: the read-back failed: podman ps exited 125: cannot connect to Podman'), msg);
+});
+
 test('describeRemaining marks every field it cannot read as unread', () => {
   equal(
     describeRemaining({ id: '0123456789abcdef', projection: project([{}]), run: { error: 'the container names no run' } }, 0),
