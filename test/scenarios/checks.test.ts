@@ -1,6 +1,7 @@
 import { deepEqual, equal, ok, throws } from 'node:assert/strict';
 import { test } from 'node:test';
 import { schemaHasField } from '../../scenarios/lib/schema.ts';
+import type { LiveMissReads } from '../../scenarios/dashboard/checks.ts';
 import {
   ALREADY_LOGGED_IN,
   CONFIRM,
@@ -29,6 +30,7 @@ import {
   lightProblem,
   afterManualRefresh,
   issueNotListed,
+  liveMissDiagnosis,
   manualPauseMissed,
   pauseAfterManualRefresh,
   pauseAppeared,
@@ -816,6 +818,83 @@ test('pauseAppeared: a Resume control D already had does not count, a new pause 
   equal(pauseAppeared(worded, worded), false);
   const P = { present: true, text: 'D Shape Deliver Done pending Pause', pauseControls: 1, resumeControls: 0 };
   equal(pauseAppeared(P, { ...P, text: 'D Shape Pause Deliver Done pending' }), false);
+});
+
+// The reads after a Live view missed D's pause: GitHub, status --json and a fresh page have it, the Live page does not.
+const PAUSED_VIEW = { ...ACT, text: ACT.text.replace('Repair Resume', 'Paused Repair Resume') };
+const MISS: LiveMissReads = {
+  github: { ok: true, value: { labels: ['scope', 'pending', 'pause'] } },
+  status: { ok: true, value: { listed: true, labels: ['scope', 'pending', 'pause'], pause: true, pending: true } },
+  fresh: { ok: true, value: PAUSED_VIEW },
+  liveMarker: { ok: true, value: 'live' },
+  liveSameDocument: { ok: true, value: true },
+  live: { ok: true, value: ACT },
+  before: ACT,
+};
+
+test('liveMissDiagnosis: a fresh read with the pause and a Live page without it name the Live path', () => {
+  const d = liveMissDiagnosis(MISS);
+  equal(d.verdict, 'live-lost');
+  ok(d.text.startsWith('a fresh read has the pause but the Live page did not show it'), d.text);
+  ok(d.text.includes('GitHub labels: [scope, pending, pause]'), d.text);
+  ok(d.text.includes('status --json: labels [scope, pending, pause], pause true, pending true'), d.text);
+  ok(d.text.includes(`fresh page: ${describePauseView(PAUSED_VIEW)}`), d.text);
+  ok(d.text.includes('Live page marker: live'), d.text);
+  ok(d.text.includes('Live page document: kept'), d.text);
+  ok(d.text.includes(`Live page last read: ${describePauseView(ACT)}`), d.text);
+});
+
+test('liveMissDiagnosis: GitHub without pause is run state, not an R9.24 verdict', () => {
+  const d = liveMissDiagnosis({ ...MISS, github: { ok: true, value: { labels: ['scope', 'pending'] } } });
+  equal(d.verdict, 'github-lacks');
+  ok(d.text.startsWith('GitHub had no pause yet (run state, not an R9.24 verdict)'), d.text);
+  ok(d.text.includes('GitHub labels: [scope, pending]'), d.text);
+});
+
+test("liveMissDiagnosis: a fresh page without the pause names gh-nibfin's read", () => {
+  const d = liveMissDiagnosis({ ...MISS, fresh: { ok: true, value: ACT }, status: { ok: true, value: { listed: false } } });
+  equal(d.verdict, 'read-lacks');
+  ok(d.text.startsWith("gh-nibfin's read lacks the pause"), d.text);
+  ok(d.text.includes('status --json: D not listed'), d.text);
+  const missing = { present: false, text: '', pauseControls: 0, resumeControls: 0 };
+  equal(liveMissDiagnosis({ ...MISS, fresh: { ok: true, value: missing } }).verdict, 'read-lacks');
+});
+
+test('liveMissDiagnosis: an unreadable GitHub or fresh read is named with its reason', () => {
+  const g = liveMissDiagnosis({ ...MISS, github: { ok: false, error: 'HTTP 502' } });
+  equal(g.verdict, 'unreadable');
+  ok(g.text.startsWith('unreadable: GitHub labels not read (HTTP 502)'), g.text);
+  ok(g.text.includes('GitHub labels: unreadable (HTTP 502)'), g.text);
+  const f = liveMissDiagnosis({ ...MISS, fresh: { ok: false, error: 'gh nibfin dashboard did not start' } });
+  equal(f.verdict, 'unreadable');
+  ok(f.text.startsWith('unreadable: fresh read failed (gh nibfin dashboard did not start)'), f.text);
+  const s = liveMissDiagnosis({
+    ...MISS,
+    status: { ok: false, error: 'gh nibfin status --json exited 1: boom' },
+    liveMarker: { ok: false, error: 'no marker' },
+    liveSameDocument: { ok: true, value: false },
+  });
+  // The status read and the Live page's marker and document are evidence, not inputs to the verdict.
+  equal(s.verdict, 'live-lost');
+  ok(s.text.includes('status --json: unreadable (gh nibfin status --json exited 1: boom)'), s.text);
+  ok(s.text.includes('Live page marker: unreadable (no marker)'), s.text);
+  ok(s.text.includes('Live page document: reloaded'), s.text);
+});
+
+test('liveMissDiagnosis: a pause the Live page shows only on the last read is a late update', () => {
+  const late = liveMissDiagnosis({ ...MISS, live: { ok: true, value: PAUSED_VIEW } });
+  equal(late.verdict, 'late-live');
+  ok(late.text.startsWith('the Live page showed the pause only after the window (late update of the Live page)'), late.text);
+  const P = { present: true, text: 'D Shape Deliver Done pending Pause', pauseControls: 1, resumeControls: 0 };
+  const resumed = { present: true, text: 'D Shape Deliver Done pending Resume', pauseControls: 0, resumeControls: 1 };
+  const byControl = liveMissDiagnosis({
+    ...MISS,
+    before: P,
+    fresh: { ok: false, error: 'x' },
+    live: { ok: true, value: resumed },
+  });
+  equal(byControl.verdict, 'late-live');
+  equal(liveMissDiagnosis({ ...MISS, live: { ok: false, error: 'page closed' } }).verdict, 'live-lost');
 });
 
 test('pauseMarkers and pausePreconditionProblem: Pause control labels are not markers', () => {

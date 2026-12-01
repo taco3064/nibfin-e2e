@@ -1965,6 +1965,70 @@ export function describePauseView(v: PauseView): string {
   return `${v.pauseControls} Pause and ${v.resumeControls} Resume control(s), text "${t.length > 200 ? `${t.slice(0, 200)}…` : t}"`;
 }
 
+/** One read made to diagnose a failed check: its value, or why it could not be read. */
+export type Read<T> = { ok: true; value: T } | { ok: false; error: string };
+
+/** D as `gh nibfin status --json` lists it for a view, or that it is not listed there. */
+export type StatusIssueRead = { listed: false } | { listed: true; labels: string[]; pause: boolean; pending: boolean };
+
+/**
+ * What was read after a view marked Live missed D's pause within its window (R9.24): D's labels
+ * on GitHub, D in `gh nibfin status --json`, D in a new server and page on the same view (a
+ * fresh status read), and the Live page's update marker, whether its document was kept, and D
+ * there; `before` is that view's read before the edit.
+ */
+export interface LiveMissReads {
+  github: Read<{ labels: string[] }>;
+  status: Read<StatusIssueRead>;
+  fresh: Read<PauseView>;
+  liveMarker: Read<'live' | 'manual'>;
+  liveSameDocument: Read<boolean>;
+  live: Read<PauseView>;
+  before: PauseView;
+}
+
+export type LiveMissVerdict = 'unreadable' | 'github-lacks' | 'late-live' | 'read-lacks' | 'live-lost';
+
+const readOf = <T>(r: Read<T>, show: (v: T) => string): string =>
+  r.ok ? show(r.value) : `unreadable (${r.error})`;
+
+/**
+ * Which stage lost a pause added on GitHub that a Live view did not show in time (R9.24, R1.14),
+ * and a text naming that verdict followed by every read it rests on. In order: GitHub's labels
+ * unreadable, or without `pause` (run state, not an R9.24 verdict); the Live page showing the
+ * pause on its last read (a late update, still a miss of the window); the fresh read unreadable,
+ * or without the pause (gh-nibfin's read path); otherwise the fresh read has it and the Live page
+ * does not (the Live server's poll, its push or the page's redraw). The status `--json` read is
+ * listed as evidence only; it does not decide the verdict.
+ */
+export function liveMissDiagnosis(r: LiveMissReads): { verdict: LiveMissVerdict; text: string } {
+  const pick = (): [LiveMissVerdict, string] => {
+    if (!r.github.ok) return ['unreadable', `unreadable: GitHub labels not read (${r.github.error})`];
+    if (!r.github.value.labels.includes('pause'))
+      return ['github-lacks', 'GitHub had no pause yet (run state, not an R9.24 verdict)'];
+    if (r.live.ok && pauseAppeared(r.before, r.live.value))
+      return ['late-live', 'the Live page showed the pause only after the window (late update of the Live page)'];
+    if (!r.fresh.ok) return ['unreadable', `unreadable: fresh read failed (${r.fresh.error})`];
+    if (!pauseAppeared(r.before, r.fresh.value)) return ['read-lacks', "gh-nibfin's read lacks the pause"];
+    return [
+      'live-lost',
+      "a fresh read has the pause but the Live page did not show it (the Live server's poll, its push or the page's redraw)",
+    ];
+  };
+  const [verdict, line] = pick();
+  const reads = [
+    `GitHub labels: ${readOf(r.github, (v) => `[${v.labels.join(', ')}]`)}`,
+    `status --json: ${readOf(r.status, (v) =>
+      v.listed ? `labels [${v.labels.join(', ')}], pause ${v.pause}, pending ${v.pending}` : 'D not listed',
+    )}`,
+    `fresh page: ${readOf(r.fresh, describePauseView)}`,
+    `Live page marker: ${readOf(r.liveMarker, String)}`,
+    `Live page document: ${readOf(r.liveSameDocument, (same) => (same ? 'kept' : 'reloaded'))}`,
+    `Live page last read: ${readOf(r.live, describePauseView)}`,
+  ];
+  return { verdict, text: `${line} — ${reads.join('; ')}` };
+}
+
 /** How long a manual view may take to show a change after each manual refresh (R9.8), and how often it is read. */
 export const MANUAL_REFRESH_WAIT_MS = 60_000;
 export const MANUAL_REFRESH_POLL_MS = 2_000;
