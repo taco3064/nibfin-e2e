@@ -457,6 +457,43 @@ test('R5.42: a change fails at once, is measured again while a sandbox job overl
   equal(settings.includes('9g'), false);
 });
 
+test('R5.42: a held job of a deleted sandbox Issue is no overlap, and one that is not confirmed still is', async () => {
+  const held = { id: jobId(6), repo: PEER, issue: 99, stage: 'shape', provider: 'scripted', state: 'held', code: 'GITHUB_READ_FAILED', startedAt: iso(1) };
+  const measured = async (answer: object) => {
+    const t = harness();
+    let reads = 0;
+    t.table[`GET /repos/${EXEC}/labels`] = () => ({ data: [{ name: `l${++reads}` }] });
+    t.table[`GET /repos/${PEER}/issues/99`] = answer;
+    // Only the views list it, so the wait for idle slots before each measurement passes.
+    t.hooks.view = (v, r) => {
+      if (r === EXEC) v.host.nibfinHost.jobs = [held];
+    };
+    const { reason } = await t.run();
+    return { reason, notCounted: t.logs.filter((l) => l.startsWith('not counted, ')) };
+  };
+  const gone = { status: 410, data: { message: 'This issue was deleted' } };
+  const leftover = await measured(gone);
+  match(leftover.reason, /R5\.42: status changed the sandboxes on GitHub .* with no Nibfin job overlapping: o\/exec labels: added \[l2\]; removed \[l1\]/);
+  equal(leftover.notCounted.length, 1);
+  match(leftover.notCounted[0] ?? '', /: shape of o\/peer#99 \(job [^)]*\)$/);
+
+  const unconfirmed = await measured({ status: 404, data: { message: 'Not Found' } });
+  match(unconfirmed.reason, /R5\.42: .* while Nibfin jobs overlapped .*l6.*; overlapping jobs: shape of o\/peer#99 .*not confirmed as deleted: GitHub GET \/repos\/o\/peer\/issues\/99 returned 404/);
+  deepEqual(unconfirmed.notCounted, []);
+});
+
+test('R5.42: a held job of a deleted Issue that stays listed is logged once per measurement', async () => {
+  const t = harness();
+  let reads = 0;
+  t.table[`GET /repos/${EXEC}/labels`] = () => ({ data: [{ name: `l${++reads}` }] });
+  t.table[`GET /repos/${PEER}/issues/99`] = { status: 410, data: { message: 'This issue was deleted' } };
+  t.n.jobs = [{ id: jobId(6), repo: PEER, issue: 99, stage: 'shape', provider: 'scripted', state: 'held', code: 'GITHUB_READ_FAILED', startedAt: iso(1) }];
+  match((await t.run()).reason, /R5\.42: .* with no Nibfin job overlapping: o\/exec labels/);
+  // One line of the wait for idle slots and one of the only measurement, each with the job once.
+  const lines = t.logs.filter((l) => l.startsWith('not counted, '));
+  deepEqual(lines.map((l) => l.split(jobId(6)).length - 1), [1, 1]);
+});
+
 test('overlap: a new record, a running job and a commit job count; a known record and another repository do not; an unread list throws', () => {
   const { n } = harness();
   const read = () => sandboxJobs(parseHostStatus(JSON.stringify(n.status())), [EXEC, PEER]);

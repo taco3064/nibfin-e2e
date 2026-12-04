@@ -18,6 +18,7 @@ import {
   recordRunnerEvent,
   runnerSlot,
   slotsOf,
+  waitForIdleRunners,
   withRunnerHistory,
 } from '../../scenarios/lib/runners.ts';
 import type { RunnerEvent } from '../../scenarios/lib/runners.ts';
@@ -111,6 +112,86 @@ test('slots still not idle when the quiesce deadline ends fail before any write,
     equal(h.kit.now(), DEADLINE.quiesce);
     deepEqual(h.fake.writes, []);
   }
+});
+
+const LEFTOVER = { ...JOB, state: 'held', code: 'GITHUB_READ_FAILED' };
+const notCounted = (logs: string[]) => logs.filter((l) => l.startsWith('not counted, '));
+
+test('a held job of a deleted sandbox Issue does not keep the slots from being idle, and is logged once', async () => {
+  const h = setup();
+  h.repo(EXEC).deletedIssues = [7];
+  h.nibfin.jobs = [LEFTOVER];
+  await waitForIdleRunners(h.kit);
+  equal(h.kit.now(), 0);
+  deepEqual(h.logs, [
+    'not counted, because GitHub answers 410 (deleted) for the Issue of each held job: shape of o/exec#7 (job j-1, scripted, held with GITHUB_READ_FAILED, started 2026-11-30T03:00:00Z)',
+  ]);
+  await prepareFixture(h.kit, EXEC, { files: [{ path: 'a.txt', content: 'a\n' }] });
+  ok(h.fake.writes.length > 0);
+});
+
+test('a job of a deleted Issue blocks while it runs and no longer once it is held', async () => {
+  const h = setup();
+  h.repo(EXEC).deletedIssues = [7];
+  h.nibfin.jobs = [JOB];
+  let sleeps = 0;
+  const sleep = async (ms: number) => {
+    await h.kit.sleep(ms);
+    if (++sleeps === 3) h.nibfin.jobs = [LEFTOVER];
+  };
+  await waitForIdleRunners({ ...h.kit, sleep });
+  equal(sleeps, 3);
+  equal(notCounted(h.logs).length, 1);
+});
+
+test('beside a held job of a deleted Issue everything else still blocks, and the failure quotes the whole host', async () => {
+  const cases: [(n: Host) => void, RegExp][] = [
+    [(n) => (n.busy = { scripted: 1 }), /: busy: 1 of 2 scripted; last read/],
+    [(n) => n.install({ scripted: 1 }), /: it has 1 slot\(s\), expected 2; last read/],
+    [(n) => (n.error = { code: 'podman_failed', message: 'x' }), /: it reports podman_failed: x; last read/],
+    [(n) => (n.link = { state: 'connecting' }), /: its link to the Worker is connecting; last read/],
+    [(n) => n.jobs.push({ ...JOB, id: 'j-2', issue: 8 }), /: jobs: shape of o\/exec#8 \(job j-2, scripted, running, started [^)]*\); last read/],
+    [(n) => n.jobs.push({ ...LEFTOVER, id: 'j-3', repo: 'o/else' }), /: jobs: shape of o\/else#7 \(job j-3, [^)]*\); last read/],
+  ];
+  for (const [change, says] of cases) {
+    const h = setup();
+    h.repo(EXEC).deletedIssues = [7];
+    h.nibfin.jobs = [LEFTOVER];
+    change(h.nibfin);
+    const err = String(await waitForIdleRunners(h.kit).catch((e: Error) => e.message));
+    match(err, says);
+    match(err, /last read: .*jobs shape of o\/exec#7 \(job j-1, /);
+    equal(h.kit.now(), DEADLINE.quiesce);
+    equal(notCounted(h.logs).length, 1);
+  }
+});
+
+test('a held job whose Issue is not confirmed as deleted blocks until the deadline, and the failure and the first log line say why', async () => {
+  for (const [state, says] of [['open', /returned 200, the Issue is open/], ['closed', /returned 200, the Issue is closed/], [undefined, /returned 404, which does not confirm a deletion/]] as const) {
+    const h = setup();
+    if (state) h.repo(EXEC).issues.push({ number: 7, node_id: 'I7', state });
+    h.nibfin.jobs = [LEFTOVER];
+    const err = String(await waitForIdleRunners(h.kit).catch((e: Error) => e.message));
+    match(err, /^the 2 Runner slots are not idle \(after waiting 900 s\): jobs: shape of o\/exec#7 .*, its Issue is not confirmed as deleted: .*; last read: nibfin-host .*jobs shape of o\/exec#7/);
+    match(err, says);
+    match(h.logs.find((l) => l.startsWith('waiting for')) ?? '', says);
+    deepEqual(notCounted(h.logs), []);
+  }
+});
+
+test('a failed read of the Issue does not end the wait; the next poll reads it again', async () => {
+  const h = setup();
+  h.repo(EXEC).deletedIssues = [7];
+  h.nibfin.jobs = [LEFTOVER];
+  let reads = 0;
+  const github = createGitHub(() => 'tok', async (input, init) => {
+    if (++reads === 1) throw new Error('socket hang up');
+    return h.fake.fetch(input, init);
+  });
+  await waitForIdleRunners({ ...h.kit, github });
+  equal(reads, 2);
+  match(h.logs[0] ?? '', /^waiting for the Runner slots to be idle: .*not confirmed as deleted: .*socket hang up/);
+  equal(notCounted(h.logs).length, 1);
 });
 
 test('a machine without nibfin-host, or a failed status command, fails prepareFixture at once', async () => {

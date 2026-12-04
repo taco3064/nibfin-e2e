@@ -26,6 +26,8 @@ export interface FakeRepo {
     labels?: string[];
     comments?: string[];
   }[];
+  /** Numbers of deleted Issues, which GitHub answers with 410. */
+  deletedIssues?: number[];
   labels: string[];
   secrets: string[];
   variables: string[];
@@ -313,6 +315,7 @@ export class FakeGitHub {
     }
     if ((x = /^\/issues\/(\d+)(\/labels|\/comments)?$/.exec(rest))) {
       const issue = repo.issues.find((i) => i.number === Number(x?.[1]));
+      if (repo.deletedIssues?.includes(Number(x[1]))) return { status: 410, data: { message: 'This issue was deleted' } };
       if (!issue) return { status: 404, data: { message: 'Not Found' } };
       if (x[2] === '/labels') {
         if (method === 'POST')

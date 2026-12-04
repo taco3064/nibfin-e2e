@@ -74,10 +74,11 @@ function harness(opts: { exec?: Exec; env?: Record<string, string>; fetch?: type
   };
   const steps = new Map(createProvisioning(services).map((s) => [s.id, s]));
   const facts = new Map<string, Record<string, unknown> | undefined>();
+  const logs: string[] = [];
   const ctx: RunContext = {
     ...createHostContext(services),
     target: { ghNibfinCommit: COMMIT, platform: opts.platform ?? 'linux', realAi: false },
-    log: () => {},
+    log: (m) => void logs.push(m),
     facts: (id) => facts.get(id),
     defer: () => {},
     upcoming: () => [],
@@ -92,6 +93,7 @@ function harness(opts: { exec?: Exec; env?: Record<string, string>; fetch?: type
     fake,
     nibfin,
     facts,
+    logs,
     calls: recorded.calls,
     runStep,
     teardown,
@@ -790,6 +792,43 @@ test('sandboxes: the teardown resets only once this host is at rest, and otherwi
       deepEqual(h.fake.writes, []);
     }
   }
+});
+
+/** A job an earlier leg left in the Worker, as a new host holds it after the reset deleted its Issue. */
+const LEFTOVER = { id: 'j-1', repo: EXEC, issue: 1306, stage: 'shape', provider: 'scripted', state: 'held', code: 'GITHUB_READ_FAILED', startedAt: '2026-12-01T10:00:00Z' };
+
+test('nibfin: a held job of a deleted sandbox Issue does not keep the slots from moving to scripted; one that is not confirmed does', async () => {
+  for (const deleted of [true, false]) {
+    const h = harness();
+    if (deleted) h.repo(EXEC).deletedIssues = [1306];
+    h.nibfin.jobs = [LEFTOVER];
+    const out = await h.runStep('nibfin').catch((e: Error) => ({ status: 'failed', reason: e.message }));
+    equal(out.status, deleted ? 'passed' : 'failed', out.reason);
+    if (deleted) equal(h.logs.some((l) => /^not counted, .*nibfin-e2e-sandbox#1306 \(job j-1, /.test(l)), true);
+    else match(out.reason, /Runner slots are not idle .*issues\/1306 returned 404, which does not confirm a deletion; last read: .*#1306/);
+  }
+});
+
+test('sandboxes: the teardown resets beside a held job of a deleted Issue, also without a slot, and not beside one that is not confirmed', async () => {
+  for (const slots of [4, 0])
+    for (const deleted of [true, false]) {
+      const h = harness();
+      h.facts.set('sandboxes', { guard: 'passed' });
+      h.facts.set('nibfin', { runnerAdd: true });
+      h.nibfin.install({ scripted: slots });
+      h.nibfin.jobs = [LEFTOVER];
+      if (deleted) h.repo(EXEC).deletedIssues = [1306];
+      h.repo(EXEC).labels.push('scope');
+      const out = await h.teardown('sandboxes').catch((e: Error) => e.message);
+      if (deleted) {
+        equal((out as StepOutcome).status, 'passed');
+        deepEqual(h.repo(EXEC).labels, []);
+        equal(h.logs.filter((l) => l.startsWith('not counted, ')).length, 1);
+      } else {
+        match(String(out), /the sandboxes were not reset: .*issues\/1306 returned 404, which does not confirm a deletion; last read: .*#1306/);
+        deepEqual(h.fake.writes, []);
+      }
+    }
 });
 
 test('nibfin: the host state before runner add is a fact', async () => {

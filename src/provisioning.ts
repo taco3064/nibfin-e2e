@@ -31,13 +31,15 @@ import {
   errorLine,
   hostText,
   listsRepo,
+  logDeletedIssueJobs,
   otherHostsOnline,
   readHostStatus,
   restProblem,
+  withoutDeletedIssueJobs,
   workerAt,
   workerOfOwner,
 } from '../scenarios/lib/host-status.ts';
-import type { HostStatus } from '../scenarios/lib/host-status.ts';
+import type { HostJob, HostStatus } from '../scenarios/lib/host-status.ts';
 import { redact, redactDeep } from '../scenarios/lib/checks.ts';
 import { openPulls } from '../scenarios/lib/github.ts';
 import { readMain } from '../scenarios/lib/image.ts';
@@ -180,9 +182,15 @@ async function guardProblem(host: HostServices, wait: Pick<Kit, 'now' | 'sleep' 
   );
 }
 
-/** Waits until this host can run no more Nibfin work on the sandboxes (`restProblem`); a timeout names the last state read. */
+/**
+ * Waits until this host can run no more Nibfin work on the sandboxes (`restProblem`); a timeout
+ * names the last state read. A held job whose sandbox Issue GitHub confirms as deleted does not
+ * count and is logged.
+ */
 async function waitForRest(kit: Kit): Promise<void> {
   let last: HostStatus | undefined;
+  let problem: string | undefined;
+  let deleted: HostJob[] = [];
   let fatal: unknown;
   try {
     await remoteWait(kit, "this host's Runner slots to be idle", REST_WAIT_MS, STATUS_POLL_MS, async () => {
@@ -192,11 +200,18 @@ async function waitForRest(kit: Kit): Promise<void> {
         fatal = error;
         throw error;
       }
-      return restProblem(last) === undefined ? true : undefined;
+      const counted = await withoutDeletedIssueJobs(kit.github, kit.sandbox, last, kit.signal);
+      deleted = counted.deleted;
+      problem = restProblem(counted.status);
+      if (problem === undefined) return true;
+      problem = [problem, ...counted.unconfirmed.values()].join('; ');
+      return undefined;
     });
+    logDeletedIssueJobs(kit.log, deleted);
   } catch (error) {
     if (error === fatal || last === undefined) throw error;
-    throw new Error(`${message(error)}; the sandboxes were not reset: ${restProblem(last) ?? 'idle'}; last read: ${hostText(last)}`, {
+    logDeletedIssueJobs(kit.log, deleted);
+    throw new Error(`${message(error)}; the sandboxes were not reset: ${problem ?? 'idle'}; last read: ${hostText(last)}`, {
       cause: error,
     });
   }

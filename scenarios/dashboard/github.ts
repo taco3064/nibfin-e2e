@@ -1,7 +1,16 @@
 // GitHub-side support for the Dashboard scenarios: fixtures, the quiet-sandbox check and reads.
 import type { GitHub } from '../../src/host/github.ts';
 import { runningJobContainers } from '../lib/containers.ts';
-import { errorLine, jobListProblem, jobText, readHostStatus, workerOfOwner } from '../lib/host-status.ts';
+import {
+  errorLine,
+  jobListProblem,
+  jobText,
+  logDeletedIssueJobs,
+  readHostStatus,
+  withoutDeletedIssueJobs,
+  workerOfOwner,
+} from '../lib/host-status.ts';
+import type { HostJob } from '../lib/host-status.ts';
 import type { RunnerHost } from '../lib/runners.ts';
 import { ALL_FIXTURE_TITLES, FIXTURES, fixtureTitle, labelMismatch, quietProblems } from './checks.ts';
 import type { FixtureKey, FixtureSpec, IssueState, QuietInput } from './checks.ts';
@@ -156,24 +165,36 @@ export async function ensureFixtures(
 export interface QuietDeps {
   github: GitHub;
   sandboxes: Sandboxes;
-  host: Pick<RunnerHost, 'exec' | 'ghNibfin'>;
+  host: Pick<RunnerHost, 'exec' | 'ghNibfin' | 'log'>;
   /** How long to wait for running, held and queued jobs to finish (the fixtures' own route jobs). */
   jobsTimeoutMs?: number;
 }
 
-/** The running Job containers of both sandboxes, nibfin-host's jobs and the Worker's queue, as `quietProblems` takes them. */
-async function activeJobs({ sandboxes, host }: QuietDeps): Promise<Pick<QuietInput, 'containers' | 'jobs' | 'queued'>> {
+/**
+ * The running Job containers of both sandboxes, nibfin-host's jobs and the Worker's queue, as
+ * `quietProblems` takes them. The held jobs whose sandbox Issue GitHub confirms as deleted are not
+ * in `jobs` but in `deleted`.
+ */
+async function activeJobs({
+  github,
+  sandboxes,
+  host,
+}: QuietDeps): Promise<Pick<QuietInput, 'containers' | 'jobs' | 'queued'> & { deleted: HostJob[] }> {
   const containers = [];
   for (const repo of [sandboxes.execution, sandboxes.peer])
     containers.push({ repo, ids: await runningJobContainers(host.exec, repo) });
   const status = await readHostStatus(host.ghNibfin);
   const unread = jobListProblem(status);
+  const counted = unread === undefined ? await withoutDeletedIssueJobs(github, sandboxes, status) : undefined;
   const owner = sandboxes.execution.split('/')[0] as string;
   const w = workerOfOwner(status, owner);
   const error = w ? w.queueError : (status.error ?? status.hostError);
   return {
     containers,
-    jobs: unread === undefined ? { list: (status.nibfinHost?.jobs ?? []).map(jobText) } : { unread },
+    jobs: counted
+      ? { list: (counted.status.nibfinHost?.jobs ?? []).map((j) => counted.unconfirmed.get(j) ?? jobText(j)) }
+      : { unread: String(unread) },
+    deleted: counted?.deleted ?? [],
     queued: w?.queue?.queued ?? {
       unread: error ? errorLine(error) : w ? 'status reports none and no error' : `status lists no Nibfin Worker of ${owner}`,
     },
@@ -193,6 +214,7 @@ export async function assertQuietSandboxes(deps: QuietDeps): Promise<void> {
     deps.jobsTimeoutMs ?? 300_000,
     10_000,
   );
+  logDeletedIssueJobs(deps.host.log, active.deleted);
   const problems = quietProblems({
     ...active,
     issues: [

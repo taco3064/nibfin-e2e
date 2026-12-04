@@ -36,7 +36,7 @@ function eHost(slots: Record<string, number> = { scripted: 2 }, onSleep: (h: Fak
       },
       list: async <T>() => labels.map((name) => ({ name })) as T[],
     },
-    sandbox: { execution: 'o/exec' },
+    sandbox: { execution: 'o/exec', peer: 'o/peer' },
     platform: 'linux',
     facts: () => ({ runnerCount: 2 }),
     log: () => {},
