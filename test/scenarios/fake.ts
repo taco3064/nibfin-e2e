@@ -47,6 +47,8 @@ export interface HostShows {
   queued?: number;
   /** Extra or replaced fields of the Worker's status. */
   worker?: Record<string, unknown>;
+  /** Extra or replaced fields of nibfin-host's status. */
+  host?: Record<string, unknown>;
 }
 
 /** The `ghNibfin` and `exec` of a host that answers the jobs reads with what `shows` gives at that moment. */
@@ -63,7 +65,7 @@ export function jobsHost(shows: () => HostShows): Pick<RunContext, 'ghNibfin' | 
         repos: [],
         ...s.worker,
       };
-      const nibfinHost = { installed: true, service: 'active', name: 'desk-1', link: { state: 'connected' }, slots: [], jobs: s.jobs ?? [] };
+      const nibfinHost = { installed: true, service: 'active', name: 'desk-1', link: { state: 'connected' }, slots: [], jobs: s.jobs ?? [], ...s.host };
       const stdout = JSON.stringify({ host: { nibfinHost }, nibfin: { path: 'worker', source: 'host', host: 'present', workers: [worker] } });
       return { code: 0, stdout, stderr: '' };
     },

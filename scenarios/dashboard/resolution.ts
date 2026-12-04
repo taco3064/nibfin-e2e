@@ -600,9 +600,9 @@ function jobText(j: JobEntry): string {
 
 /**
  * The text of the jobs after pending: each with its stage, id, state, host, times and result, then
- * the repair case. When the record carries a reason code and no repair job succeeded, it adds the
- * next step: R4.40 has the repair stage judge by that code, so the unfinished record is a defect of
- * Core's repair stage.
+ * the repair case. When the record carries a reason code, the case is known and no repair job
+ * succeeded, it adds the next step: R4.40 has the repair stage judge by that code, so the unfinished
+ * record is a defect of Core's repair stage.
  */
 export function repairJobsText(r: JobsAfterPending & { recordCodes: string[] }): string {
   const jobs =
@@ -614,7 +614,7 @@ export function repairJobsText(r: JobsAfterPending & { recordCodes: string[] }):
   if (r.omitted > 0) jobs.push(`${r.omitted} older jobs left out`);
   const parts = [jobs.join(' | '), `case: ${CASE_TEXT[repairCase(r)]}`];
   const succeeded = r.entries.some((e) => e.job.stage === 'repair' && e.job.result === 'success');
-  if (r.recordCodes.length > 0 && !succeeded)
+  if (r.recordCodes.length > 0 && !succeeded && repairCase(r) !== 'unknown')
     parts.push(
       `next step: R4.40 has the repair stage judge by the reason code ${r.recordCodes.join(', ')} first, so the unfinished record is a Core repair-stage defect for ${CORE_REPO}`,
     );

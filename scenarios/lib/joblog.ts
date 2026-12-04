@@ -3,9 +3,9 @@ import { join } from 'node:path';
 import { AGENT_STAGES } from './analysis.ts';
 import { freeOfSecrets, redact } from './checks.ts';
 import type { ContainerEvent } from './containers.ts';
-import { errorLine, hostText, readHostStatus } from './host-status.ts';
+import { hostText, jobListProblem, readHostStatus } from './host-status.ts';
 import type { HostStatus } from './host-status.ts';
-import { readHostLog, readIssueJobs } from './issue-jobs.ts';
+import { readFinishedJobs, readHostLog } from './issue-jobs.ts';
 import type { IssueJob } from './issue-jobs.ts';
 import { message } from './kit.ts';
 import type { Kit } from './kit.ts';
@@ -39,11 +39,10 @@ const RECORD_AGE = 24 * 60 * 60_000;
 
 /** Why nibfin-host may still have the job, or undefined when it is readable and no longer lists it. */
 function stillListed(status: HostStatus, id: string): string | undefined {
-  const h = status.nibfinHost;
-  // An error means jobs may be missing from the list, so the job is not known to be gone.
-  if (!h || h.installed !== true || h.service !== 'active') return 'its jobs could not be read';
-  if (h.error) return `it reports ${errorLine(h.error)}`;
-  const job = h.jobs.find((j) => j.id === id);
+  // A list that is not complete may lack the job, so the job is not known to be gone.
+  const problem = jobListProblem(status);
+  if (problem !== undefined) return `its jobs could not be read: ${problem}`;
+  const job = status.nibfinHost?.jobs.find((j) => j.id === id);
   return job && `the job is ${job.state}${job.code ? ` with ${job.code}` : ''}`;
 }
 
@@ -85,7 +84,7 @@ export async function jobLog(kit: Kit, ref: JobRef, file: string): Promise<JobLo
     // Status reads the Worker and nibfin-host at the same time, so the output that first lacks the job
     // can hold records from before the job's own was written. nibfin-host drops a job only after the
     // Worker has its record, so a new read has it.
-    const { jobs } = await readIssueJobs(kit, [ref.repo], kit.now() - RECORD_AGE);
+    const jobs = await readFinishedJobs(kit, [ref.repo], kit.now() - RECORD_AGE);
     const job = jobs.find((x) => x.id === ref.id);
     if (job) out.job = { ...job, id: ref.id };
     else out.resultError = `no job record of the Worker belongs to the ${what}`;

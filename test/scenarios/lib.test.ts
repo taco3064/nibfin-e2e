@@ -267,6 +267,19 @@ test('jobLog: the log is returned also when the status read for the record fails
   equal(got.resultError, 'gh nibfin status --json exited 1: stderr: no network; stdout: no output');
 });
 
+test('jobLog: the record is read also while nibfin-host restarts after it finished the job', async () => {
+  const { h, kit, ref } = finishedJob();
+  let reads = 0;
+  const status = kit.ghNibfin;
+  kit.ghNibfin = (args) => {
+    if (++reads === 2) h.nibfin.service = 'activating';
+    return status(args);
+  };
+  const got = await jobLog(kit, ref, 'x');
+  equal(reads, 2);
+  deepEqual([got.job.result, got.resultError], ['success', undefined]);
+});
+
 test('jobLog: a job nibfin-host holds times out naming its code', async () => {
   const { h, kit, ref } = finishedJob();
   h.nibfin.jobs = [{ ...ref, state: 'held', code: 'RESULT_NOT_SENT', startedAt: '1970-01-01T00:00:01Z' }];
@@ -279,7 +292,7 @@ test('jobLog: a job nibfin-host holds times out naming its code', async () => {
 test('jobLog: a job list that could not be read is not taken for an ended job', async () => {
   const { h, kit, ref } = finishedJob();
   h.nibfin.error = { code: 'jobs_malformed', message: '1 job left out' };
-  await rejects(jobLog(kit, ref, 'x'), /last read: it reports jobs_malformed: 1 job left out; /);
+  await rejects(jobLog(kit, ref, 'x'), /last read: its jobs could not be read: it reports jobs_malformed: 1 job left out; /);
 });
 
 test('jobLog: the log is returned also when the record cannot be read, with why', async () => {
