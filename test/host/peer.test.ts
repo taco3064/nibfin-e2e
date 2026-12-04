@@ -240,6 +240,7 @@ function services(
     sandboxToken: () => 's',
     peerGithub: peer.gh,
     peerToken: () => 'peer-secret',
+    cloudflareEnv: () => ({}),
     start: () => fakeRunning(),
     log: () => {},
   };

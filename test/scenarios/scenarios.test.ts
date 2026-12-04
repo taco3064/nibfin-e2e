@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { deepEqual, equal, match, ok, rejects } from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { CASES, configRejections, names } from '../../scenarios/config-rejections.ts';
 import { hostMemoryCheck } from '../../scenarios/host-memory-check.ts';
@@ -11,7 +11,7 @@ import { OVERRIDE_MARKER } from '../../scenarios/lib/files.ts';
 import { runFirstJob } from '../../scenarios/lib/single.ts';
 import { modelChoice } from '../../scenarios/model-choice.ts';
 import { createGitHub } from '../../src/host/github.ts';
-import { EXEC, PEER, testDataHome } from './kit.ts';
+import { EXEC, PEER } from './kit.ts';
 import { ctxFor, iso, simulate } from './sim.ts';
 
 const init = (model: string) =>
@@ -266,17 +266,11 @@ function modelSim(
     later?: (repo: string) => void;
   } = {},
 ) {
-  const data = testDataHome();
-  const envOf = (slot: string) => join(data, 'nibfin', 'runners', slot, '.env');
-  for (let i = 1; i <= (opts.runners ?? 2); i++) {
-    mkdirSync(join(data, 'nibfin', 'runners', `claude-${i}`), { recursive: true });
-    writeFileSync(envOf(`claude-${i}`), SCRIPTED_ENV);
-  }
+  const envOf = (slot: string) => join(sim.kit.env.XDG_DATA_HOME ?? '', 'nibfin', 'runners', slot, '.env');
   let restarts = 0;
   const units = new Map<string, string>();
-  /** claude-1's and claude-2's .env at each of their restarts. */
-  const envAtStart: string[] = [];
-  const env2AtStart: string[] = [];
+  /** claude-1's .env and nibfin-host's slots at each restart. */
+  const atRestart: { env: string; slots: Record<string, number> }[] = [];
   /** Each fixture's labels while its Shape Job runs, before it publishes. */
   const labelsDuringShape = new Map<string, string[]>();
   const during = (repo: string) => () => labelsDuringShape.set(repo, [...(sim.repo(repo).issues[0]?.labels ?? [])]);
@@ -299,8 +293,7 @@ function modelSim(
     {
       runners: opts.runners,
       respond: (argv) => {
-        // The unit-state reads of the settle after a restart keep the fakes' default (every unit active).
-        if (argv[0] !== 'systemctl' || argv[2] === 'show') return undefined;
+        if (argv[0] !== 'systemctl') return undefined;
         const unit = argv.at(-1) ?? '';
         if (argv[2] === 'stop' || argv[2] === 'start') {
           if (argv[2] === 'start' && opts.failStart) return { code: 1, stderr: 'Unit failed to start' };
@@ -308,14 +301,16 @@ function modelSim(
           return {};
         }
         if (argv[2] === 'is-active') return { stdout: `${units.get(unit) ?? 'active'}\n` };
-        if (unit === 'nibfin-runner-claude-1.service') envAtStart.push(readFileSync(envOf('claude-1'), 'utf8'));
-        if (unit === 'nibfin-runner-claude-2.service') env2AtStart.push(readFileSync(envOf('claude-2'), 'utf8'));
-        // The first two restarts put claude-1 and claude-2 on Claude; the third is the restore's.
-        return ++restarts === 3 && opts.failRestore ? { code: 1, stderr: 'Unit not found' } : {};
+        atRestart.push({ env: readFileSync(envOf('claude-1'), 'utf8'), slots: sim.nibfin.slots() });
+        // The first restart puts the slots on Claude; the second is the restore's.
+        return ++restarts === 2 && opts.failRestore ? { code: 1, stderr: 'Unit not found' } : undefined;
       },
     },
   );
-  sim.kit.env = { XDG_DATA_HOME: data };
+  for (let i = 1; i <= (opts.runners ?? 2); i++) {
+    mkdirSync(dirname(envOf(`claude-${i}`)), { recursive: true });
+    writeFileSync(envOf(`claude-${i}`), SCRIPTED_ENV);
+  }
   if (opts.later) {
     const later = opts.later;
     const inner = sim.kit.fetch;
@@ -332,27 +327,27 @@ function modelSim(
     sim.kit.fetch = wrapped;
     sim.kit.github = createGitHub(() => 'tok', wrapped);
   }
-  return { sim, envFile: envOf('claude-1'), env2File: envOf('claude-2'), envAtStart, env2AtStart, labelsDuringShape };
+  return { sim, envFile: envOf('claude-1'), atRestart, labelsDuringShape };
 }
 
 test('model-choice: the Runner .env model applies to that Runner only, the default is Opus, and the Runner is restored', async () => {
-  const { sim, envFile, env2File, envAtStart, env2AtStart, labelsDuringShape } = modelSim();
+  const { sim, envFile, atRestart, labelsDuringShape } = modelSim();
   const out = await modelChoice(() => sim.kit).run(ctxFor());
   equal(out.status, 'passed', out.reason);
   // No pause while the Shape can still read it; pause only after the Shape was published.
   deepEqual([labelsDuringShape.get(EXEC), labelsDuringShape.get(PEER)], [['scope'], ['scope']]);
-  // The compared Runners run their Jobs on Claude (R8.27), claude-1 with its model, and go back to scripted.
-  deepEqual(envAtStart, ['LANG=C.UTF-8\nNIBFIN_MODEL=sonnet\nNIBFIN_PROVIDER=claude\n', SCRIPTED_ENV]);
-  deepEqual(env2AtStart, ['LANG=C.UTF-8\nNIBFIN_PROVIDER=claude\n', SCRIPTED_ENV]);
+  // The slots run the Jobs on Claude (R8.27), claude-1 with its model, and go back to scripted.
+  deepEqual(atRestart, [
+    { env: `${SCRIPTED_ENV}NIBFIN_MODEL=sonnet\n`, slots: { scripted: 0, claude: 2 } },
+    { env: SCRIPTED_ENV, slots: { scripted: 2, claude: 0 } },
+  ]);
   equal(readFileSync(envFile, 'utf8'), SCRIPTED_ENV);
-  equal(readFileSync(env2File, 'utf8'), SCRIPTED_ENV);
   equal(sim.repo(EXEC).variableValues.get('NIBFIN_MODEL'), 'haiku');
   equal(sim.repo(PEER).variableValues.get('NIBFIN_MODEL'), 'haiku');
   for (const r of [EXEC, PEER]) {
     const issue = sim.repo(r).issues[0];
     deepEqual([issue?.state, issue?.labels?.includes('pause')], ['closed', true]);
   }
-  ok(sim.calls.some((c) => c.argv.join(' ') === 'systemctl --user restart nibfin-runner-claude-1.service'));
 });
 
 test('model-choice: with no marked Shape comment, R7.6 falls back to the latest probe comment and says so', async () => {
@@ -492,10 +487,8 @@ test('model-choice: on a host with four Runners, slots 3 and 4 are stopped while
     'stop nibfin-runner-claude-4.service',
     'is-active nibfin-runner-claude-3.service',
     'is-active nibfin-runner-claude-4.service',
-    'restart nibfin-runner-claude-1.service',
-    'restart nibfin-runner-claude-2.service',
-    'restart nibfin-runner-claude-1.service',
-    'restart nibfin-runner-claude-2.service',
+    'restart nibfin-host-1.service',
+    'restart nibfin-host-1.service',
     'start nibfin-runner-claude-3.service',
     'start nibfin-runner-claude-4.service',
     'is-active nibfin-runner-claude-3.service',
@@ -528,7 +521,7 @@ test('model-choice: a failed restore fails the scenario', async () => {
   equal(out.status, 'failed');
   match(
     out.reason,
-    /restoring Runners claude-1, claude-2 \(no NIBFIN_MODEL, NIBFIN_PROVIDER=scripted\) failed: restarting nibfin-runner-claude-1\.service exited 1: Unit not found/,
+    /restoring Runners claude-1, claude-2 \(no NIBFIN_MODEL, NIBFIN_PROVIDER=scripted\) failed: systemctl --user restart nibfin-host-1\.service exited 1: Unit not found/,
   );
 });
 

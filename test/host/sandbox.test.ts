@@ -9,7 +9,6 @@ import {
   createTree,
   describeRulesets,
   ISSUE_GONE_WAIT_MS,
-  requiredChecks,
   planHasNoRulesets,
   readTemplate,
   REFUSED_PAUSE_MS,
@@ -82,7 +81,6 @@ test('a dirty sandbox is converged: everything deleted, settings fixed, main fas
   repo.secrets.push('NIBFIN_GITHUB_TOKEN');
   repo.variables.push('NIBFIN_X');
   repo.keys.push({ id: 7, title: 'hook' });
-  repo.runners.push({ id: 9, name: 'old', status: 'offline' });
   repo.rulesets = [{ id: 3, name: 'main' }];
   repo.tags.push('r1-a-cd', 'nested/tag');
 
@@ -95,8 +93,8 @@ test('a dirty sandbox is converged: everything deleted, settings fixed, main fas
   const head = repo.branches.get('main') as string;
   deepEqual(repo.commits.get(head), { tree, parents: ['c0'] });
   deepEqual(
-    [repo.issues, repo.labels, repo.secrets, repo.variables, repo.keys, repo.runners, repo.rulesets],
-    [[], [], [], [], [], [], []],
+    [repo.issues, repo.labels, repo.secrets, repo.variables, repo.keys, repo.rulesets],
+    [[], [], [], [], [], []],
   );
   equal(repo.pulls[0]?.state, 'closed');
   equal(fake.writes.includes('PATCH /repos/o/exec/git/refs/heads/main'), true);
@@ -501,200 +499,24 @@ test('a leftover tag that does not delete is reported by the read-back', async (
   deepEqual(await resetSandbox(deps, 'o/exec', 'public'), ['o/exec: tag r1-a-ci2 exists']);
 });
 
-const GITHUB_BUSY = 'Bad request - Runner host-claude-1 is currently running a job and cannot be deleted.';
-
-test('an in-progress run is cancelled before its busy runner is deleted, and the sandbox reads back clean', async () => {
+test('unfinished workflow runs get one plain cancel and no wait; completed runs get none', async () => {
   const { fake, repo, deps, clock, logs } = setup();
-  repo.runs.push({ id: 41, name: 'Nibfin', status: 'in_progress' });
-  repo.runners.push({ id: 61, name: 'host-claude-1', status: 'offline', busy: true });
-  fake.onCancel = (r, id) => {
-    const run = r.runs.find((x) => x.id === id);
-    if (run) run.status = 'completed';
-    for (const rn of r.runners) rn.busy = false;
-  };
+  repo.runs.push({ id: 40, name: 'CI', status: 'completed' }, { id: 41, name: 'CI', status: 'in_progress' });
   deepEqual(await resetSandbox(deps, 'o/exec', 'public'), []);
-  deepEqual(repo.runners, []);
-  const cancel = fake.writes.indexOf('POST /repos/o/exec/actions/runs/41/cancel');
-  const del = fake.writes.indexOf('DELETE /repos/o/exec/actions/runners/61');
-  equal(cancel >= 0 && del > cancel, true, fake.writes.join(', '));
-  equal(
-    fake.writes.some((w) => w.includes('force-cancel')),
-    false,
-  );
-  equal(clock.sleeps, 1);
-  deepEqual(logs, [
-    'o/exec: cancel requested for workflow run 41 (Nibfin, in_progress)',
-    'o/exec: waited 10s for runner(s) host-claude-1 to be released; released',
-  ]);
-});
-
-test('a runner that stays busy fails within the wait limit, naming the runner, its job, the cancels and the next step', async () => {
-  const { fake, repo, deps, clock, logs } = setup();
-  repo.runs.push({
-    id: 41,
-    name: 'Nibfin',
-    status: 'in_progress',
-    jobs: [
-      {
-        name: 'route',
-        status: 'completed',
-        runner_name: 'other',
-        html_url: 'https://github.com/o/exec/actions/runs/41/job/1',
-      },
-      {
-        name: 'review',
-        status: 'in_progress',
-        runner_name: 'host-claude-1',
-        html_url: 'https://github.com/o/exec/actions/runs/41/job/2',
-      },
-    ],
-  });
-  repo.runners.push(
-    { id: 61, name: 'host-claude-1', status: 'offline', busy: true },
-    { id: 62, name: 'idle', status: 'offline', busy: false },
-  );
-  const err = (await resetSandbox(deps, 'o/exec', 'public').catch((e: unknown) => e)) as Error;
-  equal(err instanceof Error, true);
-  const m = err.message;
-  match(m, /o\/exec: runner registration host-claude-1 \(id 61\) could not be deleted/);
-  equal(m.includes(`GitHub DELETE /repos/o/exec/actions/runners/61 returned 422: ${GITHUB_BUSY}`), true, m);
-  match(
-    m,
-    /held by job "review" \(https:\/\/github\.com\/o\/exec\/actions\/runs\/41\/job\/2\) of workflow run 41 \(Nibfin\)/,
-  );
-  match(m, /last listed status offline, busy true; 1 delete attempt\(s\), first at 360s, last at 360s; cancel/);
-  match(m, /cancel requested for runs 41; force-cancel for 41/);
-  match(m, /waited 360s of 360s/);
-  match(
-    m,
-    /the runner must finish its job, or its job must be cancelled or the runner released on GitHub, before the sandboxes can be reset; then rerun the sandboxes step/,
-  );
-  match(String((err.cause as Error).message), /returned 422: Bad request - Runner host-claude-1/);
-  equal((err.cause as { status?: number }).status, 422);
-  // The idle registration is still deleted; the busy one is kept.
-  deepEqual(
-    repo.runners.map((r) => r.id),
-    [61],
-  );
-  equal(clock.t <= 360_000 + 10_000, true);
-  equal(fake.writes.filter((w) => w === 'POST /repos/o/exec/actions/runs/41/force-cancel').length, 1);
-  deepEqual(logs, [
-    'o/exec: cancel requested for workflow run 41 (Nibfin, in_progress)',
-    'o/exec: force-cancel requested for workflow run 41 (Nibfin, in_progress)',
-    'o/exec: waited 360s for runner(s) host-claude-1 to be released; still busy: host-claude-1',
-  ]);
-});
-
-test('a busy runner released at 60s gets no force-cancel for a cancelled run still completing', async () => {
-  const { fake, repo, deps, clock, logs } = setup();
-  repo.runs.push({ id: 41, name: 'Nibfin', status: 'in_progress' });
-  repo.runners.push({ id: 61, name: 'host-claude-1', status: 'offline', busy: true });
-  // The run stays unfinished throughout; the runner is released once 60s have passed.
-  const sleep = deps.sleep;
-  deps.sleep = async (ms: number) => {
-    await sleep?.(ms);
-    if (clock.t >= 60_000) for (const rn of repo.runners) rn.busy = false;
-  };
-  deepEqual(await resetSandbox(deps, 'o/exec', 'public'), []);
-  deepEqual(repo.runners, []);
-  equal(clock.t, 60_000);
-  equal(
-    fake.writes.some((w) => w.includes('force-cancel')),
-    false,
-    fake.writes.join(', '),
-  );
-  deepEqual(logs.slice(0, 2), [
-    'o/exec: cancel requested for workflow run 41 (Nibfin, in_progress)',
-    'o/exec: waited 60s for runner(s) host-claude-1 to be released; released',
-  ]);
-});
-
-test('a runner refused with no in-progress job of the repository says so', async () => {
-  const { repo, deps } = setup();
-  repo.runners.push({ id: 61, name: 'host-claude-1', status: 'offline', busy: true });
-  await rejects(
-    resetSandbox(deps, 'o/exec', 'public'),
-    /no in-progress job of this repository names it; last listed status offline, busy true; 1 delete attempt\(s\), first at 360s, last at 360s; cancel requested for runs none; force-cancel for none; waited 360s/,
-  );
-});
-
-test('an idle runner whose delete GitHub refuses as running a job is retried until GitHub accepts it', async () => {
-  const { fake, repo, deps, clock, logs } = setup();
-  repo.runners.push({ id: 61, name: 'host-claude-1', status: 'offline', busy: false });
-  let refusals = 3;
-  fake.refuseRunnerDelete = () => refusals-- > 0;
-  deepEqual(await resetSandbox(deps, 'o/exec', 'public'), []);
-  deepEqual(repo.runners, []);
-  equal(fake.writes.filter((w) => w === 'DELETE /repos/o/exec/actions/runners/61').length, 4);
-  equal(clock.sleeps, 3);
-  equal(clock.t <= 360_000, true);
-  deepEqual(logs, [
-    'o/exec: delete of runner(s) host-claude-1 still refused as running a job; retry 1 after 10s of 360s',
-    'o/exec: delete of runner(s) host-claude-1 still refused as running a job; retry 2 after 20s of 360s',
-    'o/exec: delete of runner(s) host-claude-1 still refused as running a job; retry 3 after 30s of 360s',
-    'o/exec: runner registration host-claude-1 (id 61) deleted after 4 attempts (30s)',
-  ]);
-});
-
-test('an idle runner GitHub refuses as running a job for the whole wait fails within it, naming its listed state and attempts', async () => {
-  const { fake, repo, deps, clock } = setup();
-  repo.runners.push({ id: 61, name: 'host-claude-1', status: 'offline', busy: false });
-  fake.refuseRunnerDelete = () => true;
-  const err = (await resetSandbox(deps, 'o/exec', 'public').catch((e: unknown) => e)) as Error;
-  equal(err instanceof Error, true);
-  const m = err.message;
-  equal(clock.t <= 360_000, true, String(clock.t));
-  equal(
-    m.includes(
-      `o/exec: runner registration host-claude-1 (id 61) could not be deleted: GitHub DELETE /repos/o/exec/actions/runners/61 returned 422: ${GITHUB_BUSY}; no in-progress job of this repository names it; last listed status offline, busy false; 37 delete attempt(s), first at 0s, last at 360s; cancel requested for runs none; force-cancel for none; waited 360s of 360s; the runner must finish its job`,
-    ),
-    true,
-    m,
-  );
-  match(m, /then rerun the sandboxes step$/);
-  equal((err.cause as { status?: number }).status, 422);
-  equal(fake.writes.filter((w) => w === 'DELETE /repos/o/exec/actions/runners/61').length, 37);
-});
-
-test('the busy wait and the refusal wait share one bound', async () => {
-  const { fake, repo, deps, clock } = setup();
-  repo.runners.push({ id: 61, name: 'host-claude-1', status: 'online', busy: true });
-  let polls = 0;
-  const sleep = deps.sleep;
-  deps.sleep = async (ms: number) => {
-    await sleep(ms);
-    // GitHub lists the runner idle after 100s but keeps refusing its delete.
-    if (++polls === 10) for (const rn of repo.runners) rn.busy = false;
-  };
-  fake.refuseRunnerDelete = () => true;
-  const err = (await resetSandbox(deps, 'o/exec', 'public').catch((e: unknown) => e)) as Error;
-  equal(clock.t, 360_000);
-  match(err.message, /last listed status online, busy false; 27 delete attempt\(s\), first at 100s, last at 360s/);
-  match(err.message, /waited 360s of 360s/);
-});
-
-test('a runner delete refused with another 422 fails at once, without waiting or retrying', async () => {
-  const { fake, repo, deps, clock, logs } = setup();
-  repo.runners.push({ id: 61, name: 'host-claude-1', status: 'offline', busy: false });
-  fake.failures.set('DELETE /repos/o/exec/actions/runners/61', 422);
-  const err = (await resetSandbox(deps, 'o/exec', 'public').catch((e: unknown) => e)) as Error;
-  equal(
-    err.message,
-    'o/exec: runner registration host-claude-1 (id 61) could not be deleted: GitHub DELETE /repos/o/exec/actions/runners/61 returned 422: refused by fake; no in-progress job of this repository names it; cancel requested for runs none; force-cancel for none; waited 0s of 360s; the runner must finish its job, or its job must be cancelled or the runner released on GitHub, before the sandboxes can be reset; then rerun the sandboxes step',
-  );
-  equal((err.cause as { status?: number }).status, 422);
+  deepEqual(fake.writes, ['POST /repos/o/exec/actions/runs/41/cancel']);
   equal(clock.sleeps, 0);
-  equal(fake.writes.filter((w) => w === 'DELETE /repos/o/exec/actions/runners/61').length, 1);
-  deepEqual(logs, []);
+  deepEqual(logs, ['o/exec: cancel requested for workflow run 41 (CI, in_progress)']);
 });
 
-test('completed runs are not cancelled and an idle runner is deleted without waiting', async () => {
-  const { fake, repo, deps, clock } = setup();
-  repo.runs.push({ id: 40, name: 'Nibfin', status: 'completed' });
-  repo.runners.push({ id: 9, name: 'idle', status: 'offline', busy: false });
+test('the reset calls only the repository APIs: no runner registration, App installation or Worker', async () => {
+  const { fake, repo, deps } = setup();
+  repo.runners.push({ id: 9, name: 'left-behind', status: 'offline' });
+  repo.labels.push('scope');
+  repo.issues.push({ number: 1, node_id: 'I1' });
   deepEqual(await resetSandbox(deps, 'o/exec', 'public'), []);
-  deepEqual(fake.writes, ['DELETE /repos/o/exec/actions/runners/9']);
-  equal(clock.sleeps, 0);
+  equal(repo.runners.length, 1);
+  equal([...fake.reads, ...fake.writes].some((x) => x.includes('/actions/runners')), false);
+  deepEqual(fake.urls.filter((u) => !/^https:\/\/api\.github\.com\/(repos\/o\/exec(\/|$|\?)|graphql$)/.test(u)), []);
 });
 
 test('a run that finished before its cancel arrives (409) is accepted and logged', async () => {
@@ -786,7 +608,7 @@ test('branchRules returns none on the "Upgrade to GitHub Pro" 403 (R3.55) and th
   await rejects(branchRules(odd, 'o/peer'), /rules\/branches\/main: expected a list/);
 });
 
-test('requiredChecks lists each required context once with its ruleset; describeRulesets names each ruleset', () => {
+test('describeRulesets names each ruleset', () => {
   const rules = [
     { type: 'pull_request', ruleset_id: 1 },
     {
@@ -796,11 +618,6 @@ test('requiredChecks lists each required context once with its ruleset; describe
     },
     { type: 'required_status_checks', ruleset_id: 2, parameters: { required_status_checks: [{ context: 'lint' }] } },
   ];
-  deepEqual(requiredChecks(rules), [
-    { context: 'test', integration_id: 15368, ruleset_id: 1 },
-    { context: 'lint', ruleset_id: 1 },
-  ]);
-  deepEqual(requiredChecks([{ type: 'deletion', ruleset_id: 1 }]), []);
   equal(
     describeRulesets(rules, [{ id: 1, name: 'init', enforcement: 'active' }]),
     'ruleset "init" (id 1, enforcement active): pull_request, required_status_checks; ruleset "name unread" (id 2, enforcement unread): required_status_checks',

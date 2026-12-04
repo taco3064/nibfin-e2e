@@ -1,6 +1,7 @@
 import type { GitHub } from '../../src/host/github.ts';
 import type { HostState, TaskDetail } from '../../src/host/hoststate.ts';
 import type { RunContext } from '../../src/types.ts';
+import type { NibfinHost } from './host-status.ts';
 import type { MainReading } from './image.ts';
 import type { ProviderRestart } from './runners.ts';
 
@@ -43,26 +44,37 @@ export interface StartTaskRecord {
 
 export interface NibfinFacts {
   commands: { args: string[]; code: number; stdout: string; stderr: string }[];
-  executionPr: number;
-  peerPr: number;
+  /** The digest of the image nibfin-host runs, which `runner add` chose. */
   imageDigest: string;
   /**
-   * GHCR `:main` read right before and right after `init --yes` on the execution sandbox,
-   * each as its digest or the read's error; `after` is absent when init itself failed.
-   * Never required.
+   * GHCR `:main` read right before and right after `runner add`, which chooses the image, each as
+   * its digest or the read's error; `after` is absent when runner add itself failed. Never required.
    */
   mainAtInit?: { before: MainReading; after?: MainReading };
   hostBefore: HostState;
-  /** How many Claude Runners the step added (`runner add claude --count <n>`). */
+  /** How many Runner slots the step added (`runner add claude --count <n>`). */
   runnerCount: number;
   /** Windows only; absent on Linux, and never required. */
   startTask?: StartTaskRecord;
-  /** The settled switch of every Runner to `scripted` before init; absent in older facts, and never required. */
+  /** The settled switch of every slot to `scripted` before init; never required. */
   providerRestart?: ProviderRestart;
+  /** nibfin-host as `status` reported it once the step was done; never required. */
+  nibfinHost?: Pick<NibfinHost, 'name' | 'worker' | 'image' | 'service' | 'slots'>;
+  /** The sandboxes nibfin-host's Worker lists as registered; never required. */
+  registered?: string[];
 }
 
 /**
- * The number of Claude Runners the `nibfin` step added, for callers that hold only the
+ * The numbers of the pull requests `init` opened on the two sandboxes. `init` registers the
+ * Repository with the Worker and writes no file (Proposal R5.35), so there are none and this always
+ * fails; the scenarios that judge those pull requests are rewritten in #1126, which removes it.
+ */
+export function initPullRequests(): { execution: number; peer: number } {
+  throw new Error('precondition not reached: init opens no pull request on the direct route (#1126)');
+}
+
+/**
+ * The number of Runner slots the `nibfin` step added, for callers that hold only the
  * facts reader (a kit). A missing or malformed count fails naming that cause, so no scenario
  * falls back to a guessed number.
  */
@@ -80,8 +92,6 @@ export function nibfinFacts(ctx: RunContext): NibfinFacts {
     !f ||
     !Array.isArray(f.commands) ||
     typeof f.imageDigest !== 'string' ||
-    typeof f.executionPr !== 'number' ||
-    typeof f.peerPr !== 'number' ||
     !f.hostBefore
   ) {
     throw new Error('the nibfin provisioning step left no complete facts');

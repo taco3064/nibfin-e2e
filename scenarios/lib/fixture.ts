@@ -1,6 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
 import {
-  FORCE_AFTER_MS,
   branchRules,
   cancelRun,
   createCommit,
@@ -47,7 +46,7 @@ export interface FixtureState {
   variables?: Partial<Record<LibraryVariable, string>>;
   ruleset?: FixtureRuleset;
   /**
-   * The provider every local Runner's `.env` must set before the fixture is written: `scripted`
+   * The provider every Runner slot must be on before the fixture is written: `scripted`
    * (the default, Proposal R8.27), or `claude` for a real-AI scenario whose Runners already run Claude.
    */
   provider?: SandboxProvider;
@@ -97,10 +96,8 @@ export interface RemainingContainer {
   id: string;
   /** The inspect projection; undefined when the container was already gone at inspect time. */
   projection: Projection | undefined;
-  /** The workflow run's name and status as GitHub reports them, or why they could not be read. */
-  run: { name: string; status: string } | { error: string };
-  /** Why the harness's `podman rm --force` did not end the container, when it tried and the container stayed. */
-  removal?: string;
+  /** Why the harness's `podman stop` failed, when it tried to stop the container. */
+  stop?: string;
 }
 
 const pad = (n: number) => String(n).padStart(2, '0');
@@ -116,18 +113,18 @@ function duration(ms: number): string {
   return `${sec} s`;
 }
 
-/** One container's part of the quiesce timeout: id, Issue, run, the run's name and status, and running time. */
+/** One container's part of the quiesce timeout: id, Issue, Nibfin job, stage and running time. */
 export function describeRemaining(c: RemainingContainer, nowMs: number): string {
   const id = c.id.slice(0, 12);
   const p = c.projection;
-  if (!p) return `${id}: already gone when inspected`;
+  const stop = c.stop === undefined ? '' : `, podman stop failed: ${c.stop}`;
+  if (!p) return `${id}: already gone when inspected${stop}`;
   const issue = p.issue ? `Issue #${p.issue}` : 'Issue unread';
-  const run = p.runId && p.runRepo ? `run ${p.runId} of ${p.runRepo}` : 'run unread';
-  const stage = 'error' in c.run ? `run name and status unread: ${c.run.error}` : `"${c.run.name}" (${c.run.status})`;
+  const job = p.job ? `job ${p.job}` : 'job unread';
+  const stage = p.stage ? `stage ${p.stage}` : 'stage unread';
   const started = p.startedAt ? Date.parse(p.startedAt) : Number.NaN;
   const running = Number.isFinite(started) ? `running ${duration(nowMs - started)}` : 'running time unread';
-  const removal = c.removal === undefined ? '' : `, podman rm --force failed: ${c.removal}`;
-  return `${id}: ${issue}, ${run}, ${stage}, ${running}${removal}`;
+  return `${id}: ${issue}, ${job}, ${stage}, ${running}${stop}`;
 }
 
 /** The full quiesce timeout message; the prefix is the one the quiesce wait always used. */
@@ -136,143 +133,71 @@ export function quiesceTimeout(
   deadlineMs: number,
   remaining: RemainingContainer[],
   cancelled: number[],
-  forced: number[],
   nowMs: number,
 ): string {
-  const ids = (list: number[]) => (list.length ? list.join(', ') : 'none');
   return [
     `timed out after ${Math.round(deadlineMs / 1000)} s waiting for the earlier Job containers of ${repo} to end (${remaining.length} container(s)): ${remaining.map((c) => describeRemaining(c, nowMs)).join('; ')}`,
-    `cancel requested for runs ${ids(cancelled)}`,
-    `force-cancel for ${ids(forced)}`,
+    `cancel requested for runs ${cancelled.length ? cancelled.join(', ') : 'none'}`,
   ].join('; ');
 }
 
-/** Reads the name and status of the workflow run a container names; ids that cannot form an API path are not read. */
-async function readRun(kit: Kit, p: Projection | undefined): Promise<RemainingContainer['run']> {
-  if (!p?.runId || !p.runRepo) return { error: 'the container names no run' };
-  if (!/^\d+$/.test(p.runId) || !/^[\w.-]+\/[\w.-]+$/.test(p.runRepo))
-    return { error: 'the container names no valid run id and repository' };
-  try {
-    const { data } = await kit.github.rest<{ name?: unknown; status?: unknown }>(
-      'GET',
-      `/repos/${p.runRepo}/actions/runs/${p.runId}`,
-    );
-    return { name: String(data?.name ?? ''), status: String(data?.status ?? '') };
-  } catch (error) {
-    return { error: error instanceof Error ? error.message : String(error) };
-  }
-}
-
 /**
- * Removes, with `podman rm --force`, each of `ids` whose workflow run GitHub reports as
- * `completed`: neither a cancel nor a force-cancel can end such a container, as GitHub has nothing
- * left to cancel. Only ids `runningJobContainers` listed for the repository's Job label are ever
- * passed in. A container whose inspect gives no projection (gone, or output that does not parse)
- * or whose run is unfinished or unreadable is kept for the wait unchanged. Whether a removal ended
- * a container is decided by listing the running Job containers again, not by the exit code, so a
- * container that exited on its own while it was removed ("no such container") counts as ended.
- * Each container ended is logged; each one still running gets its removal error in `failures`.
- * Returns the ids still to be waited for.
+ * Stops, with `podman stop`, each of `ids` that runs an agent stage (its container carries a
+ * provider label). nibfin-host then reports the exit, acknowledges the job to the Worker and
+ * removes the container itself; removing the container under it could leave the job held instead.
+ * `route` and `finish` end by themselves within moments, and a container that is gone or cannot be
+ * inspected is left alone. Each container stopped is logged. Returns why a stop failed, by id.
  */
-async function endCompleted(kit: Kit, repo: string, ids: string[], failures: Map<string, string>): Promise<string[]> {
-  const candidates: RemainingContainer[] = [];
+async function stopAgentStages(kit: Kit, repo: string, ids: string[]): Promise<Map<string, string>> {
+  const failures = new Map<string, string>();
   for (const id of ids) {
     const projection = await inspect(kit.exec, id);
-    if (!projection) continue;
-    const run = await readRun(kit, projection);
-    if ('error' in run || run.status !== 'completed') continue;
-    candidates.push({ id, projection, run });
-  }
-  if (!candidates.length) return ids;
-  const results = new Map<string, { code: number; stderr: string }>();
-  for (const c of candidates) results.set(c.id, await kit.exec(['podman', 'rm', '--force', c.id]));
-  let still: string[];
-  try {
-    still = await runningJobContainers(kit.exec, repo);
-  } catch (error) {
-    const reason = `the read-back failed: ${error instanceof Error ? error.message : String(error)}`;
-    for (const c of candidates) failures.set(c.id, reason);
-    return ids;
-  }
-  const ended = new Set<string>();
-  for (const c of candidates) {
-    const r = results.get(c.id);
-    if (still.includes(c.id)) {
-      failures.set(
-        c.id,
-        !r || r.code === 0 ? 'exited 0 but the container is still running' : `exited ${r.code}: ${r.stderr.trim().slice(-2000)}`,
+    if (!projection?.provider) continue;
+    const r = await kit.exec(['podman', 'stop', id]);
+    if (r.code !== 0) failures.set(id, `exited ${r.code}: ${r.stderr.trim().slice(-2000)}`);
+    else
+      kit.log(
+        redact(`${repo}: stopped Job container ${describeRemaining({ id, projection }, kit.now())} with podman stop`, kit.secrets()),
       );
-      continue;
-    }
-    ended.add(c.id);
-    failures.delete(c.id);
-    kit.log(
-      redact(
-        `${repo}: ended Job container ${describeRemaining(c, kit.now())} with podman rm --force, its run being completed`,
-        kit.secrets(),
-      ),
-    );
   }
-  return ids.filter((id) => !ended.has(id));
+  return failures;
 }
 
 /**
  * Ends the work the closed Issues left behind, then waits for it. Closing an Issue does not stop
- * a stage that is already running (Proposal R4.12, R4.13), so first every unfinished workflow run
- * of the repository gets a cancel (a 409, the run already finished, is accepted), whether or not a
- * Job container runs. Then, on a `podman events` stream opened before the list, it waits up to
- * `deadlineMs` for every running Job container of the repository to end; once `forceAfterMs` has
- * passed with containers left, the runs that ignored the plain cancel get one force-cancel. Right
- * after the list, and again before the force-cancel, a container whose run GitHub already reports
- * as completed is removed by the harness itself (see `endCompleted`). At the deadline it fails naming each remaining container's Issue, run, run name and status (the
- * stage), and running time, and the runs it cancelled.
+ * a stage that is already running (Proposal R4.12). First every unfinished workflow run of the
+ * repository, which is the sandbox's own CI and CD, gets one cancel (a 409, the run already
+ * finished, is accepted). Then, on a `podman events` stream opened before the list, the running
+ * agent stages are stopped (`stopAgentStages`; no workflow run stands behind them to cancel) and
+ * it waits up to `deadlineMs` for every listed Job container to end. At the deadline it fails
+ * naming each remaining container's Issue, job, stage, running time and failed stop.
  */
-export async function quiesceContainers(
-  kit: Kit,
-  repo: string,
-  deadlineMs: number = DEADLINE.quiesce,
-  forceAfterMs: number = FORCE_AFTER_MS,
-): Promise<void> {
+export async function quiesceContainers(kit: Kit, repo: string, deadlineMs: number = DEADLINE.quiesce): Promise<void> {
   const cancelled: number[] = [];
-  const forced: number[] = [];
   for (const run of await unfinishedRuns(kit.github, repo)) {
-    await cancelRun(kit, repo, run, false);
+    await cancelRun(kit, repo, run);
     cancelled.push(run.id);
   }
-  const what = `the earlier Job containers of ${repo} to end`;
   const watch = watchJobContainers(kit, repo);
   try {
-    const failures = new Map<string, string>();
-    let running = await runningJobContainers(kit.exec, repo);
+    const running = await runningJobContainers(kit.exec, repo);
     if (!running.length) return;
-    running = await endCompleted(kit, repo, running, failures);
-    if (!running.length) return;
+    const failures = await stopAgentStages(kit, repo, running);
     kit.log(`${repo}: waiting for ${running.length} Job container(s) to end`);
-    const first = Math.min(forceAfterMs, deadlineMs);
-    let left = await watch.diedBy(running, first, what);
-    if (left.length && deadlineMs > first) {
-      // A run cancelled above may now be completed while its container outlived it.
-      left = await endCompleted(kit, repo, left, failures);
-      if (!left.length) return;
-      // Force-cancel once, only runs that ignored a plain cancel (GitHub reserves it for those).
-      for (const run of await unfinishedRuns(kit.github, repo)) {
-        if (!cancelled.includes(run.id)) continue;
-        await cancelRun(kit, repo, run, true);
-        forced.push(run.id);
-      }
-      left = await watch.diedBy(left, deadlineMs - first, what);
-    }
+    const left = await watch.diedBy(running, deadlineMs, `the earlier Job containers of ${repo} to end`);
     if (!left.length) return;
     const remaining: RemainingContainer[] = [];
-    for (const id of left) {
-      const projection = await inspect(kit.exec, id);
-      const removal = failures.get(id);
-      remaining.push({ id, projection, run: await readRun(kit, projection), ...(removal === undefined ? {} : { removal }) });
-    }
-    throw new Error(redact(quiesceTimeout(repo, deadlineMs, remaining, cancelled, forced, kit.now()), kit.secrets()));
+    for (const id of left) remaining.push({ id, projection: await inspect(kit.exec, id), stop: failures.get(id) });
+    throw new Error(redact(quiesceTimeout(repo, deadlineMs, remaining, cancelled, kit.now()), kit.secrets()));
   } finally {
     watch.stop();
   }
+}
+
+/** Closes every open Issue of the repository, so no further stage starts, and ends the work already running (`quiesceContainers`). */
+export async function quiesceSandbox(kit: Kit, repo: string, deadlineMs?: number): Promise<void> {
+  await closeOpenIssues(kit, repo);
+  await quiesceContainers(kit, repo, deadlineMs);
 }
 
 interface Variable {
@@ -567,9 +492,10 @@ export async function writeMainFiles(
 /**
  * Puts the sandbox into a state that depends only on the arguments, in four phases that
  * each must succeed before the next: quiesce (no open Issue, the repository's unfinished workflow runs
- * cancelled, no running Job container,
- * then a wait of up to DEADLINE.quiesce for every Runner the `nibfin` step added to be online and idle,
- * and every Runner's `.env` on the expected provider), clear settings (library variables and `e2e-` rulesets),
+ * cancelled, its agent stages stopped, no running Job container, then a wait of up to
+ * DEADLINE.quiesce for every Runner slot the `nibfin` step added to be idle on a connected
+ * nibfin-host with no running or held job, and every slot on the expected provider), clear
+ * settings (library variables and `e2e-` rulesets),
  * content (main = baseline + `files`, written past any ruleset covering main, such as init's,
  * which stays as init configured it; see `moveMainPastRulesets`), then the fixture ruleset. Every fixture runs it first.
  * It returns main's tree and commit as read back after the content write.
@@ -583,10 +509,9 @@ export async function prepareFixture(kit: Kit, repo: string, state: FixtureState
     if (!state.ruleset.name.startsWith('e2e-'))
       throw new Error(`fixture ruleset ${state.ruleset.name}: the name must start with e2e-`);
   }
-  // 1. Quiesce. The Runners register only on the execution sandbox, whatever `repo` is.
-  await closeOpenIssues(kit, repo);
-  await quiesceContainers(kit, repo);
-  // A failure here names an earlier scenario's recorded loss of an Owner Runner, or a failed
+  // 1. Quiesce. The one nibfin-host serves both sandboxes, whatever `repo` is.
+  await quiesceSandbox(kit, repo);
+  // A failure here names an earlier scenario's recorded loss of an Owner slot, or a failed
   // restore, as run state (see `withRunnerHistory`).
   await withRunnerHistory(kit.github, async () => {
     await waitForIdleRunners(kit);

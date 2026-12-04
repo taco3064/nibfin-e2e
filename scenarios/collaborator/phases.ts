@@ -716,7 +716,7 @@ function restoreNotes(gaps: SlotGaps, made: Made[], owner: Registration[] | unde
     ...gaps.missing.map((slot) => `${slot} was missing: ${ownerSlotCause(slot, made, owner)}${first(slot)}`),
     ...gaps.offline.map(
       (o) =>
-        `${o.slot} was offline (registration ${o.name} is ${o.status}): ${ownerSlotCause(o.slot, made, owner)}${first(o.slot)}`,
+        `${o.slot} was offline (nibfin-host ${o.name} is ${o.status}): ${ownerSlotCause(o.slot, made, owner)}${first(o.slot)}`,
     ),
     ...gaps.foreign.map(
       (x) =>
@@ -728,8 +728,8 @@ function restoreNotes(gaps: SlotGaps, made: Made[], owner: Registration[] | unde
     const c = changes.find((x) => x.slot === slot);
     if (!named.has(slot) && c) notes.push(`${slot} had a recorded change: ${c.text}; restored`);
   }
-  if (!notes.length) notes.push(`registrations outside the Owner's slots were listed: ${gaps.extra.join(', ')}`);
-  return notes.map((n) => `${n} (listed before the restore: ${gaps.seen})`);
+  if (!notes.length) notes.push(`more Runner slots than the Owner's were there: ${gaps.extra.join(', ')}`);
+  return notes.map((n) => `${n} (read before the restore: ${gaps.seen})`);
 }
 
 /**
@@ -738,9 +738,8 @@ function restoreNotes(gaps: SlotGaps, made: Made[], owner: Registration[] | unde
  * counts as done) and deletes its registrations as the Owner would, so the later Dashboard
  * scenarios count only the Owner's Runners. It then checks the Owner's slots once more on a
  * fresh read (`checkOwner`, so a change by this clean-up is named at `retire`). Then, through
- * the Owner's own CLI, it restores the Owner's slots claude-1 … claude-<count> when one is
- * missing, offline or carries no Owner routing label, or a collaborator step recorded a change
- * of it (`restoreOwnerSlots`), even after a clean-up problem, so the later
+ * the Owner's own CLI, it restores the Owner's Runner slots when their number is wrong or
+ * nibfin-host does not serve them, or a collaborator step recorded a change of one (`restoreOwnerSlots`), even after a clean-up problem, so the later
  * scenarios start with exactly those Runners, and records whether the restore succeeded for
  * their Runner precondition (`withRunnerHistory`). Nothing to do when no phase started.
  * Returns the problems left (a failed restore is one) and a note naming each restored slot's
@@ -763,7 +762,7 @@ export async function retire(ctx: RunContext): Promise<{ problems: string[]; not
     // Every slot change a collaborator step recorded is restored, not only what a read right after
     // the collaborator's runner remove shows: GitHub can still list a lost Owner slot online then.
     const recorded = m.changes.map((c) => ({ slot: c.slot, text: c.text }));
-    const gaps = await restoreOwnerSlots(runnerHostOf(ctx), ctx.ghNibfin, runnerCount(ctx.facts), recorded);
+    const gaps = await restoreOwnerSlots(runnerHostOf(ctx), runnerCount(ctx.facts), recorded);
     recordRunnerEvent(ctx.github, {
       kind: 'restored',
       text: `the Owner's slots were restored after ${scenario}${gaps ? `: ${gapText(gaps)}` : ' (nothing was missing)'}`,

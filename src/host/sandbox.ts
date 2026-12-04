@@ -137,35 +137,6 @@ export async function branchRules(gh: GitHub, repo: string, branch = 'main'): Pr
   }
 }
 
-/** A status check a ruleset requires before merging. */
-export interface RequiredCheck {
-  context: string;
-  integration_id?: number;
-  ruleset_id: number;
-}
-
-/** The status checks the `required_status_checks` rules name, each context and integration once. */
-export function requiredChecks(rules: BranchRule[]): RequiredCheck[] {
-  const out: RequiredCheck[] = [];
-  for (const rule of rules) {
-    if (rule.type !== 'required_status_checks') continue;
-    const list = rule.parameters?.required_status_checks;
-    if (!Array.isArray(list)) continue;
-    for (const c of list as ({ context?: unknown; integration_id?: unknown } | null)[]) {
-      if (typeof c?.context !== 'string') continue;
-      const context = c.context;
-      const integration = typeof c.integration_id === 'number' ? c.integration_id : undefined;
-      if (out.some((o) => o.context === context && o.integration_id === integration)) continue;
-      out.push(
-        integration === undefined
-          ? { context, ruleset_id: rule.ruleset_id }
-          : { context, integration_id: integration, ruleset_id: rule.ruleset_id },
-      );
-    }
-  }
-  return out;
-}
-
 /**
  * Each ruleset the rules name, as `ruleset "<name>" (id <id>, enforcement <e>): <rule types>`,
  * with the name and enforcement taken from `known` (a listing or the rulesets' details).
@@ -206,13 +177,6 @@ export async function branchProtection(
   return r.data;
 }
 
-interface Runner {
-  id: number;
-  name: string;
-  status: string;
-  busy: boolean;
-}
-
 interface State {
   settings: Record<string, unknown>;
   pulls: { number: number }[];
@@ -222,18 +186,12 @@ interface State {
   secrets: string[];
   variables: string[];
   keys: { id: number; title: string }[];
-  runners: Runner[];
   rulesets: Ruleset[];
   /** main has classic branch protection. */
   protection: boolean;
   tags: string[];
   mainCommit?: string;
   mainTree?: string;
-}
-
-async function listRunners(gh: GitHub, repo: string): Promise<Runner[]> {
-  const runners = await gh.list<Runner>(`/repos/${repo}/actions/runners`, 'runners');
-  return runners.map(({ id, name, status, busy }) => ({ id, name, status, busy: busy === true }));
 }
 
 async function read(gh: GitHub, repo: string): Promise<State> {
@@ -250,7 +208,6 @@ async function read(gh: GitHub, repo: string): Promise<State> {
     secrets: (await gh.list<{ name: string }>(`${r}/actions/secrets`, 'secrets')).map((s) => s.name),
     variables: (await gh.list<{ name: string }>(`${r}/actions/variables`, 'variables')).map((v) => v.name),
     keys: await gh.list<{ id: number; title: string }>(`${r}/keys`),
-    runners: await listRunners(gh, repo),
     rulesets: await rulesets(gh, repo),
     protection: (await branchProtection(gh, repo)) !== undefined,
     mainCommit: main?.commit,
@@ -316,7 +273,6 @@ export function differences(
   for (const s of state.secrets) out.push(`${repo}: Actions secret ${s} exists`);
   for (const v of state.variables) out.push(`${repo}: Actions variable ${v} exists`);
   for (const k of state.keys) out.push(`${repo}: deploy key ${k.title} exists`);
-  for (const r of state.runners) out.push(`${repo}: runner registration ${r.name} (${r.status}) exists`);
   for (const r of state.rulesets) out.push(`${repo}: ruleset ${r.name} exists`);
   if (state.protection) out.push(`${repo}: branch main has branch protection`);
   for (const t of state.tags) out.push(`${repo}: tag ${t} exists`);
@@ -422,14 +378,7 @@ const sleeper = (deps: SandboxDeps) =>
 
 /** Workflow run statuses GitHub lists that have not completed. */
 const UNFINISHED = ['queued', 'in_progress', 'waiting', 'pending', 'requested'] as const;
-/** How long the reset waits in all for busy runner registrations to be released and refused deletes to be accepted. */
-const WAIT_MS = 360_000;
-/** How often the reset reads the runner registrations again while it waits. */
-const POLL_MS = 10_000;
-/** After this long with a registration still busy, runs that had a plain cancel get one force-cancel. */
-export const FORCE_AFTER_MS = 60_000;
-
-/** A workflow run as the harness keeps it: its id, its name (which names the Nibfin stage) and its status. */
+/** A workflow run as the harness keeps it: its id, its name and its status. */
 export interface Run {
   id: number;
   name: string;
@@ -447,180 +396,16 @@ export async function unfinishedRuns(gh: GitHub, repo: string): Promise<Run[]> {
   return [...runs.values()];
 }
 
-/** Sends a cancel (or force-cancel) for the run and logs it; a 409 (already finished) is accepted. */
-export async function cancelRun(
-  deps: Pick<SandboxDeps, 'github' | 'log'>,
-  repo: string,
-  run: Run,
-  force: boolean,
-): Promise<void> {
-  const kind = force ? 'force-cancel' : 'cancel';
+/** Sends a cancel for the run and logs it; a 409 (already finished) is accepted. */
+export async function cancelRun(deps: Pick<SandboxDeps, 'github' | 'log'>, repo: string, run: Run): Promise<void> {
   const r = await deps.github.rest<{ message?: string }>(
     'POST',
-    `/repos/${repo}/actions/runs/${run.id}/${kind}`,
+    `/repos/${repo}/actions/runs/${run.id}/cancel`,
     undefined,
     [409],
   );
   const answer = r.status === 409 ? `; GitHub answered 409: ${String(r.data?.message ?? '')}` : '';
-  deps.log(`${repo}: ${kind} requested for workflow run ${run.id} (${run.name}, ${run.status})${answer}`);
-}
-
-/** The in-progress job of the sandbox that GitHub reports on the runner, if any. */
-async function holder(gh: GitHub, repo: string, runner: Runner): Promise<string> {
-  for (const run of await unfinishedRuns(gh, repo)) {
-    if (run.status !== 'in_progress') continue;
-    const jobs = await gh.list<{ name: string; status: string; runner_name: string | null; html_url: string }>(
-      `/repos/${repo}/actions/runs/${run.id}/jobs`,
-      'jobs',
-    );
-    const job = jobs.find((j) => j.status === 'in_progress' && j.runner_name === runner.name);
-    if (job) return `held by job "${job.name}" (${job.html_url}) of workflow run ${run.id} (${run.name})`;
-  }
-  return 'no in-progress job of this repository names it';
-}
-
-const ids = (list: number[]) => (list.length ? list.join(', ') : 'none');
-
-/** GitHub's 422 wording for a registration it still counts as running a job; such a refusal is waited on. */
-const RUNNING_A_JOB = /is currently running a job/;
-
-/** One registration's delete attempts: GitHub's last refusal, its last listed state and when the attempts were sent. */
-interface Refusal {
-  runner: Runner;
-  error: GitHubError;
-  /** The refusal is GitHub's "running a job" answer, which the reset waits on; any other 422 fails it at once. */
-  running: boolean;
-  attempts: number;
-  first: number;
-  last: number;
-}
-
-/**
- * Cancels the sandbox's unfinished workflow runs, waits for no runner registration to be
- * busy, then deletes every registration. A delete GitHub refuses as "currently running a
- * job" is retried every POLL_MS, since GitHub can still count a job on a registration it
- * lists idle. The busy wait and the refusal wait share one WAIT_MS bound, measured from
- * the start of the first wait; runs that had a plain cancel get one force-cancel once
- * FORCE_AFTER_MS of it has passed. Any other 422 fails the reset at once. A registration
- * GitHub still refuses fails the reset with the runner, the job holding it, its last listed
- * state, its delete attempts, the real time waited and the next step.
- */
-async function releaseRunners(deps: SandboxDeps, repo: string, initial: Runner[]): Promise<void> {
-  const { github: gh, log } = deps;
-  const now = deps.now ?? Date.now;
-  const sleep = sleeper(deps);
-  const cancelled: number[] = [];
-  const forced: number[] = [];
-  for (const run of await unfinishedRuns(gh, repo)) {
-    await cancelRun(deps, repo, run, false);
-    cancelled.push(run.id);
-  }
-
-  let runners = initial;
-  // When the first wait began; every wait is bounded by WAIT_MS from here.
-  let start: number | undefined;
-  let forceSent = false;
-  const elapsed = () => (start === undefined ? 0 : now() - start);
-  // Sleeps one poll step, never past the shared bound, then reads the registrations again.
-  // `holding` tells, after the re-read, whether a registration is still busy or refused.
-  const poll = async (holding: () => boolean) => {
-    await sleep(Math.min(POLL_MS, WAIT_MS - elapsed()));
-    runners = await listRunners(gh, repo);
-    // Force-cancel once, only runs that ignored a plain cancel (GitHub reserves it for
-    // those), and only while a registration is still held.
-    if (!forceSent && holding() && elapsed() >= FORCE_AFTER_MS) {
-      forceSent = true;
-      for (const run of await unfinishedRuns(gh, repo)) {
-        if (!cancelled.includes(run.id)) continue;
-        await cancelRun(deps, repo, run, true);
-        forced.push(run.id);
-      }
-    }
-  };
-
-  if (runners.some((rn) => rn.busy)) {
-    start = now();
-    const waitedFor = runners.filter((rn) => rn.busy).map((rn) => rn.name);
-    while (runners.some((rn) => rn.busy) && elapsed() < WAIT_MS) await poll(() => runners.some((rn) => rn.busy));
-    const busy = runners.filter((rn) => rn.busy).map((rn) => rn.name);
-    log(
-      `${repo}: waited ${Math.round(elapsed() / 1000)}s for runner(s) ${waitedFor.join(', ')} to be released; ${busy.length ? `still busy: ${busy.join(', ')}` : 'released'}`,
-    );
-  }
-
-  // Seconds from the start of the first wait; an attempt before any wait is at 0s.
-  const at = (t: number) => (start === undefined ? 0 : Math.max(0, Math.round((t - start) / 1000)));
-  const refusals = new Map<number, Refusal>();
-  const hardRefusal = () => [...refusals.values()].some((f) => !f.running);
-  // Sends one DELETE for the registration and records the attempt.
-  const attempt = async (rn: Runner) => {
-    const path = `/repos/${repo}/actions/runners/${rn.id}`;
-    const t = now();
-    const r = await gh.rest<{ message?: string }>('DELETE', path, undefined, [422]);
-    const prior = refusals.get(rn.id);
-    if (r.status !== 422) {
-      if (prior)
-        log(`${repo}: runner registration ${rn.name} (id ${rn.id}) deleted after ${prior.attempts + 1} attempts (${at(t)}s)`);
-      refusals.delete(rn.id);
-      return;
-    }
-    const message = String(r.data?.message ?? '');
-    refusals.set(rn.id, {
-      runner: rn,
-      error: new GitHubError('DELETE', path, 422, message),
-      running: RUNNING_A_JOB.test(message),
-      attempts: (prior?.attempts ?? 0) + 1,
-      first: prior?.first ?? t,
-      last: t,
-    });
-  };
-
-  for (const rn of runners) await attempt(rn);
-
-  if (refusals.size && !hardRefusal()) start ??= now();
-  let round = 0;
-  while (refusals.size && !hardRefusal() && elapsed() < WAIT_MS) {
-    // A refusal is still pending here: refusals are cleared only after the re-read below.
-    await poll(() => refusals.size > 0);
-    for (const f of [...refusals.values()]) {
-      const listed = runners.find((rn) => rn.id === f.runner.id);
-      if (listed) {
-        f.runner = listed;
-        continue;
-      }
-      refusals.delete(f.runner.id);
-      log(`${repo}: runner registration ${f.runner.name} (id ${f.runner.id}) is no longer listed`);
-    }
-    if (!refusals.size) break;
-    round++;
-    const names = [...refusals.values()].map((f) => f.runner.name).join(', ');
-    log(
-      `${repo}: delete of runner(s) ${names} still refused as running a job; retry ${round} after ${Math.round(elapsed() / 1000)}s of ${WAIT_MS / 1000}s`,
-    );
-    for (const f of [...refusals.values()]) {
-      await attempt(f.runner);
-      if (hardRefusal()) break;
-    }
-  }
-  if (!refusals.size) return;
-
-  const refused = [...refusals.values()];
-  const parts: string[] = [];
-  for (const f of refused) {
-    const { runner, error } = f;
-    const observed = f.running
-      ? `; last listed status ${runner.status}, busy ${runner.busy}; ${f.attempts} delete attempt(s), first at ${at(f.first)}s, last at ${at(f.last)}s`
-      : '';
-    parts.push(
-      `${repo}: runner registration ${runner.name} (id ${runner.id}) could not be deleted: ${error.message}; ${await holder(gh, repo, runner)}${observed}`,
-    );
-  }
-  parts.push(`cancel requested for runs ${ids(cancelled)}; force-cancel for ${ids(forced)}`);
-  parts.push(`waited ${Math.round(elapsed() / 1000)}s of ${WAIT_MS / 1000}s`);
-  parts.push(
-    'the runner must finish its job, or its job must be cancelled or the runner released on GitHub, before the sandboxes can be reset; then rerun the sandboxes step',
-  );
-  throw new Error(parts.join('; '), { cause: refused[0]?.error });
+  deps.log(`${repo}: cancel requested for workflow run ${run.id} (${run.name}, ${run.status})${answer}`);
 }
 
 /** Read-and-converge passes a reset makes before a write or read that keeps getting no response fails it. */
@@ -657,7 +442,8 @@ interface VisibilityChange {
 /**
  * Converges a sandbox to the known state, writing only what differs, then reads every
  * item back. Returns the remaining differences; an empty list means clean.
- * Collaborators are never touched.
+ * Collaborators are never touched, and neither are the repository's registration with the Nibfin
+ * Worker and its App installation: the reset calls only GitHub's repository APIs.
  *
  * A call that gets no response (`GitHubNoResponse`: a lost connection or a timed-out
  * write) leaves its outcome on GitHub unknown, so it is never sent again blindly: the
@@ -767,7 +553,8 @@ async function convergePass(
   for (const name of s.secrets) await gh.rest('DELETE', `${r}/actions/secrets/${encodeURIComponent(name)}`);
   for (const name of s.variables) await gh.rest('DELETE', `${r}/actions/variables/${encodeURIComponent(name)}`);
   for (const k of s.keys) await gh.rest('DELETE', `${r}/keys/${k.id}`);
-  await releaseRunners(deps, repo, s.runners);
+  // The sandbox's own CI and CD; Nibfin's jobs run on nibfin-host and have no workflow run.
+  for (const run of await unfinishedRuns(gh, repo)) await cancelRun(deps, repo, run);
   for (const t of s.tags) await gh.rest('DELETE', `${r}/git/refs/tags/${ref(t)}`);
 
   if (s.mainTree !== tree) {
@@ -844,12 +631,6 @@ async function issuesGone(deps: SandboxDeps, repo: string, issues: DeletedIssues
     await sleep(Math.min(ISSUE_GONE_POLL_MS, ISSUE_GONE_WAIT_MS - waited));
     slept = true;
   }
-}
-
-/** Names of the runner registrations GitHub reports online. */
-export async function onlineRunners(gh: GitHub, repo: string): Promise<string[]> {
-  const runners = await gh.list<{ name: string; status: string }>(`/repos/${repo}/actions/runners`, 'runners');
-  return runners.filter((r) => r.status === 'online').map((r) => r.name);
 }
 
 /**

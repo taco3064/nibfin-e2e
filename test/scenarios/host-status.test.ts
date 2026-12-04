@@ -1,0 +1,169 @@
+// Reading `gh nibfin status --json`: the parsed fields and the decisions the harness takes from them.
+import { deepEqual, equal, match, rejects, throws } from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  hostText,
+  idleProblem,
+  otherHostsOnline,
+  parseHostStatus,
+  providerProblem,
+  readHostStatus,
+  restProblem,
+} from '../../scenarios/lib/host-status.ts';
+
+const URL = 'https://nibfin-1.x.workers.dev';
+const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+
+/** Shaped like gh-nibfin's schema/status.schema.json on a machine with nibfin-host (source `host`). */
+const HOST = {
+  schemaVersion: 2,
+  user: 'o',
+  host: {
+    host: { running: true },
+    runners: { runners: null },
+    nibfinHost: {
+      installed: true,
+      service: 'active',
+      image: 'ghcr.io/taco3064/nibfin@sha256:' + 'd'.repeat(64),
+      worker: URL,
+      name: 'desk-1',
+      link: { state: 'connected', since: '2026-11-30T03:00:01Z' },
+      slots: [
+        { provider: 'claude', total: 0, busy: 0 },
+        { provider: 'scripted', total: 2, busy: 0 },
+      ],
+      jobs: [] as unknown[],
+    } as Record<string, unknown>,
+  },
+  nibfin: {
+    path: 'worker',
+    source: 'host',
+    host: 'present',
+    workers: [
+      {
+        url: URL,
+        owner: 'O',
+        ownerType: 'User',
+        queue: { queued: 0, running: 0, hostsOnline: 1, hostsTotal: 2 },
+        hosts: [
+          { name: 'desk-1', online: true, slots: { scripted: 2 }, busy: 0 },
+          { name: 'old-2', online: false, slots: null, busy: 0 },
+        ],
+        repos: [{ repo: 'o/exec', worker: URL }],
+      } as Record<string, unknown>,
+    ],
+  },
+};
+
+/** A machine without nibfin-host, or whose podman machine is stopped: the Worker comes from the gist. */
+const gist = (hostsOnline: number, stopped = false) => {
+  const s = clone(HOST) as Record<string, unknown> & typeof HOST;
+  const error = { code: 'machine_stopped', message: 'the podman machine is stopped' };
+  s.host.nibfinHost = { installed: stopped ? null : false, slots: [], jobs: [], ...(stopped ? { error } : {}) };
+  Object.assign(s.nibfin, { source: 'gist', host: stopped ? 'unknown' : 'absent', ...(stopped ? { hostError: error } : {}) });
+  s.nibfin.workers = [
+    {
+      url: URL,
+      owner: 'o',
+      queue: { queued: 0, running: 0, hostsOnline, hostsTotal: 2 },
+      statusError: { code: 'host_missing', message: 'no nibfin-host' },
+      repos: null,
+    },
+  ];
+  return s;
+};
+const parse = (v: unknown) => parseHostStatus(JSON.stringify(v));
+const withHost = (change: Record<string, unknown>) => {
+  const s = clone(HOST);
+  Object.assign(s.host.nibfinHost, change);
+  return parse(s);
+};
+const withWorker = (s: ReturnType<typeof gist> | typeof HOST, change: Record<string, unknown>) => {
+  const c = clone(s);
+  Object.assign(c.nibfin.workers[0] as object, change);
+  return parse(c);
+};
+const HELD = { id: 'j-1', repo: 'o/exec', issue: 7, stage: 'shape', provider: 'scripted', state: 'held', code: 'HOST_OFFLINE', startedAt: '2026-11-30T03:00:00Z' };
+
+test('a connected host parses with its slots, link and Worker, and reads idle', () => {
+  const s = parse(HOST);
+  deepEqual([s.path, s.source, s.host, s.nibfinHost?.name, s.nibfinHost?.link?.since], ['worker', 'host', 'present', 'desk-1', '2026-11-30T03:00:01Z']);
+  deepEqual(s.workers[0]?.repos, ['o/exec']);
+  equal(idleProblem(s, 2), undefined);
+  equal(hostText(s), 'nibfin-host desk-1: service active, link connected since 2026-11-30T03:00:01Z, slots claude 0 (0 busy), scripted 2 (0 busy), jobs none');
+});
+
+test('a missing or malformed field throws naming it', () => {
+  const cases: [string, (s: typeof HOST) => void][] = [
+    ['host is', (s) => delete (s as Partial<typeof HOST>).host],
+    ['nibfin.path is', (s) => delete (s.nibfin as Partial<typeof HOST.nibfin>).path],
+    ['host.nibfinHost.installed is', (s) => delete s.host.nibfinHost.installed],
+    ['host.nibfinHost.slots is', (s) => delete s.host.nibfinHost.slots],
+    ['host.nibfinHost.slots[0].busy is', (s) => (s.host.nibfinHost.slots = [{ provider: 'x', total: 1 }])],
+    ['host.nibfinHost.jobs[0].stage is', (s) => (s.host.nibfinHost.jobs = [{ ...HELD, stage: undefined }])],
+    ['host.nibfinHost.link.state is', (s) => (s.host.nibfinHost.link = {})],
+    ['nibfin.workers[0].queue.hostsOnline is', (s) => ((s.nibfin.workers[0] as Record<string, unknown>).queue = { queued: 0, running: 0 })],
+    ['nibfin.workers[0].hosts[0].online is', (s) => ((s.nibfin.workers[0] as Record<string, unknown>).hosts = [{ name: 'x' }])],
+  ];
+  for (const [field, change] of cases) {
+    const s = clone(HOST);
+    change(s);
+    throws(() => parse(s), (e: Error) => e.message.startsWith(`gh nibfin status --json: ${field} missing or not `), field);
+  }
+  throws(() => parseHostStatus('oops'), /^Error: gh nibfin status --json did not print JSON: oops$/);
+});
+
+test('a failed status command keeps the end of both streams', async () => {
+  await rejects(
+    readHostStatus(async () => ({ code: 4, stdout: 'a'.repeat(3000) + 'OUT', stderr: 'b'.repeat(3000) + 'ERR' })),
+    /^Error: gh nibfin status --json exited 4: stderr: b{997}ERR; stdout: a{997}OUT$/,
+  );
+});
+
+test('the idle decision names each reason, held jobs with their code', () => {
+  match(idleProblem(withHost({ jobs: [HELD] }), 2) ?? '', /^jobs: shape of o\/exec#7 \(job j-1, scripted, held with HOST_OFFLINE, started /);
+  equal(idleProblem(withHost({ slots: [{ provider: 'scripted', total: 2, busy: 1 }] }), 2), 'busy: 1 of 2 scripted');
+  equal(idleProblem(parse(HOST), 4), 'it has 2 slot(s), expected 4');
+  equal(idleProblem(withHost({ service: 'inactive' }), 2), 'its service is inactive');
+  equal(idleProblem(withHost({ link: { state: 'key-refused' } }), 2), 'its link to the Worker is key-refused');
+  equal(idleProblem(withHost({ link: undefined }), 2), 'its link to the Worker is not reported');
+  // Jobs status could not check are only counted in the error, so an error is never idle.
+  equal(idleProblem(withHost({ error: { code: 'podman_failed', message: '1 job left out' } }), 2), 'it reports podman_failed: 1 job left out');
+  equal(idleProblem(parse(gist(0)), 0), 'nibfin-host is not installed');
+  equal(idleProblem(parse(gist(0, true)), 0), 'nibfin-host could not be read');
+});
+
+test('the provider decision wants every slot on the provider and none elsewhere', () => {
+  equal(providerProblem(parse(HOST), 'scripted', 2), undefined);
+  equal(providerProblem(parse(HOST), 'claude', 2), 'the Runner slots are 2 scripted, not 2 claude');
+  const split = withHost({ slots: [{ provider: 'claude', total: 1, busy: 0 }, { provider: 'scripted', total: 2, busy: 0 }] });
+  equal(providerProblem(split, 'scripted', 2), 'the Runner slots are 1 claude, 2 scripted, not 2 scripted');
+  equal(providerProblem(parse(gist(0)), 'scripted', 2), 'the Runner slots are none, not 2 scripted');
+});
+
+test('a host is at rest without nibfin-host, with its machine stopped, with no slot and no job, or with idle slots', () => {
+  const none = [{ provider: 'claude', total: 0, busy: 0 }];
+  equal(restProblem(parse(gist(0))), undefined);
+  equal(restProblem(parse(gist(0, true))), undefined);
+  equal(restProblem(parse(HOST)), undefined);
+  // What `runner remove` leaves: the settings with 0 slots and no service.
+  equal(restProblem(withHost({ service: 'inactive', link: undefined, slots: none })), undefined);
+  // At 0 slots a removal still waits for running jobs.
+  match(restProblem(withHost({ slots: none, jobs: [HELD] })) ?? '', /jobs: shape of/);
+  match(restProblem(withHost({ slots: none, error: { code: 'podman_failed', message: 'x' } })) ?? '', /podman_failed/);
+  match(restProblem(withHost({ slots: [{ provider: 'scripted', total: 2, busy: 2 }] })) ?? '', /^busy: 2 of 2 scripted$/);
+  match(restProblem(withHost({ installed: null, slots: [], error: { code: 'podman_failed', message: 'x' } })) ?? '', /could not be read/);
+});
+
+test('other hosts are named from this host\'s own read, counted from the gist read, and never guessed as none', () => {
+  equal(otherHostsOnline(parse(HOST), 'o'), undefined);
+  const two = withWorker(HOST, { hosts: [{ name: 'desk-1', online: true }, { name: 'other', online: true }] });
+  equal(otherHostsOnline(two, 'o'), `host(s) other online on ${URL}`);
+  equal(otherHostsOnline(parse(gist(0)), 'o'), undefined);
+  equal(otherHostsOnline(parse(gist(1)), 'o'), `1 host(s) online on ${URL}`);
+  const refused = { code: 'worker_error', message: '503' };
+  throws(() => otherHostsOnline(withWorker(HOST, { statusError: refused }), 'o'), /the hosts of the Nibfin Worker .* could not be read: worker_error: 503/);
+  throws(() => otherHostsOnline(withWorker(HOST, { hosts: undefined }), 'o'), /the hosts of .* could not be read/);
+  throws(() => otherHostsOnline(withWorker(gist(0), { queue: undefined, queueError: refused }), 'o'), /the queue of .* could not be read: worker_error: 503/);
+  throws(() => otherHostsOnline(parse(HOST), 'someone'), /lists no Nibfin Worker of someone/);
+});

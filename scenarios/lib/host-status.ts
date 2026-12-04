@@ -1,0 +1,312 @@
+import type { ExecResult } from '../../src/host/exec.ts';
+import { redact } from './check.ts';
+
+/** An error object of `gh nibfin status --json`. */
+export interface StatusError {
+  code: string;
+  message: string;
+}
+
+/** One provider's agent slots: `total` from nibfin-host's settings file, `busy` from the running nibfin-host. */
+export interface HostSlots {
+  provider: string;
+  total: number;
+  busy: number;
+}
+
+/** A job nibfin-host runs or holds; a held job carries the `code` that holds it. */
+export interface HostJob {
+  id: string;
+  repo: string;
+  issue?: number;
+  stage: string;
+  provider?: string;
+  state: string;
+  code?: string;
+  startedAt: string;
+}
+
+/** The gh user's nibfin-host on this machine (`host.nibfinHost`). */
+export interface NibfinHost {
+  /** Whether this machine has nibfin-host settings for the user, which stay after the last slot is removed; null when it could not be read. */
+  installed: boolean | null;
+  service?: string;
+  image?: string;
+  worker?: string;
+  name?: string;
+  link?: { state: string; since?: string };
+  slots: HostSlots[];
+  jobs: HostJob[];
+  error?: StatusError;
+}
+
+/** One Nibfin Worker status read (`nibfin.workers[]`). */
+export interface WorkerStatus {
+  url: string;
+  owner?: string;
+  queue?: { queued: number; running: number; hostsOnline: number; hostsTotal: number };
+  queueError?: StatusError;
+  hosts?: { name: string; online: boolean }[];
+  statusError?: StatusError;
+  /** The registered repositories, as `owner/name`. */
+  repos: string[];
+  reposError?: StatusError;
+}
+
+/** The part of `gh nibfin status --json` the harness reads. */
+export interface HostStatus {
+  /** Absent on the `earlier` path, where the account has no Nibfin Worker. */
+  nibfinHost?: NibfinHost;
+  path: string;
+  source?: string;
+  /** `present`, `absent` or `unknown`: whether this machine has nibfin-host for the user. */
+  host: string;
+  hostError?: StatusError;
+  error?: StatusError;
+  workers: WorkerStatus[];
+}
+
+type Json = Record<string, unknown>;
+
+const bad = (field: string, want: string) =>
+  new Error(`gh nibfin status --json: ${field} is missing or not ${want}`);
+
+function object(v: unknown, field: string): Json {
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) throw bad(field, 'an object');
+  return v as Json;
+}
+
+function list<T>(v: unknown, field: string, item: (v: Json, field: string) => T): T[] {
+  // Go prints an empty list as null in some places; the schema allows both.
+  if (v === null) return [];
+  if (!Array.isArray(v)) throw bad(field, 'a list');
+  return v.map((x, i) => item(object(x, `${field}[${i}]`), `${field}[${i}]`));
+}
+
+function text(o: Json, key: string, at: string): string {
+  const v = o[key];
+  if (typeof v !== 'string') throw bad(`${at}.${key}`, 'a string');
+  return v;
+}
+
+function count(o: Json, key: string, at: string): number {
+  const v = o[key];
+  if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) throw bad(`${at}.${key}`, 'a count');
+  return v;
+}
+
+/** An optional field: absent stays absent, a present one must have its type. */
+const optional = <T>(o: Json, key: string, read: () => T): T | undefined => (o[key] === undefined ? undefined : read());
+
+const optionalText = (o: Json, key: string, at: string) => optional(o, key, () => text(o, key, at));
+
+const optionalError = (o: Json, key: string, at: string): StatusError | undefined =>
+  optional(o, key, () => {
+    const e = object(o[key], `${at}.${key}`);
+    return { code: text(e, 'code', `${at}.${key}`), message: text(e, 'message', `${at}.${key}`) };
+  });
+
+function nibfinHostOf(v: unknown): NibfinHost {
+  const at = 'host.nibfinHost';
+  const h = object(v, at);
+  if (h.installed !== null && typeof h.installed !== 'boolean') throw bad(`${at}.installed`, 'a boolean or null');
+  return {
+    installed: h.installed,
+    service: optionalText(h, 'service', at),
+    image: optionalText(h, 'image', at),
+    worker: optionalText(h, 'worker', at),
+    name: optionalText(h, 'name', at),
+    link: optional(h, 'link', () => {
+      const l = object(h.link, `${at}.link`);
+      return { state: text(l, 'state', `${at}.link`), since: optionalText(l, 'since', `${at}.link`) };
+    }),
+    slots: list(h.slots, `${at}.slots`, (s, f) => ({
+      provider: text(s, 'provider', f),
+      total: count(s, 'total', f),
+      busy: count(s, 'busy', f),
+    })),
+    jobs: list(h.jobs, `${at}.jobs`, (j, f) => ({
+      id: text(j, 'id', f),
+      repo: text(j, 'repo', f),
+      issue: optional(j, 'issue', () => count(j, 'issue', f)),
+      stage: text(j, 'stage', f),
+      provider: optionalText(j, 'provider', f),
+      state: text(j, 'state', f),
+      code: optionalText(j, 'code', f),
+      startedAt: text(j, 'startedAt', f),
+    })),
+    error: optionalError(h, 'error', at),
+  };
+}
+
+function workerOf(w: Json, at: string): WorkerStatus {
+  return {
+    url: text(w, 'url', at),
+    owner: optionalText(w, 'owner', at),
+    queue: optional(w, 'queue', () => {
+      const f = `${at}.queue`;
+      const q = object(w.queue, f);
+      return {
+        queued: count(q, 'queued', f),
+        running: count(q, 'running', f),
+        hostsOnline: count(q, 'hostsOnline', f),
+        hostsTotal: count(q, 'hostsTotal', f),
+      };
+    }),
+    queueError: optionalError(w, 'queueError', at),
+    hosts: optional(w, 'hosts', () =>
+      list(w.hosts, `${at}.hosts`, (h, f) => {
+        if (typeof h.online !== 'boolean') throw bad(`${f}.online`, 'a boolean');
+        return { name: text(h, 'name', f), online: h.online };
+      }),
+    ),
+    statusError: optionalError(w, 'statusError', at),
+    repos: list(w.repos, `${at}.repos`, (r, f) => text(r, 'repo', f)),
+    reposError: optionalError(w, 'reposError', at),
+  };
+}
+
+/** Parses the output of `gh nibfin status --json`; a field the harness reads that is missing or malformed throws naming it. */
+export function parseHostStatus(stdout: string): HostStatus {
+  let v: unknown;
+  try {
+    v = JSON.parse(stdout);
+  } catch {
+    throw new Error(`gh nibfin status --json did not print JSON: ${redact(stdout.trim().slice(-600)) || 'no output'}`);
+  }
+  const root = object(v, 'the output');
+  const host = object(root.host, 'host');
+  const n = object(root.nibfin, 'nibfin');
+  return {
+    nibfinHost: optional(host, 'nibfinHost', () => nibfinHostOf(host.nibfinHost)),
+    path: text(n, 'path', 'nibfin'),
+    source: optionalText(n, 'source', 'nibfin'),
+    host: text(n, 'host', 'nibfin'),
+    hostError: optionalError(n, 'hostError', 'nibfin'),
+    error: optionalError(n, 'error', 'nibfin'),
+    workers: optional(n, 'workers', () => list(n.workers, 'nibfin.workers', workerOf)) ?? [],
+  };
+}
+
+/** The end of both streams of a failed `gh nibfin` command, for its failure message (Proposal R1.14). */
+export function commandOutput(r: ExecResult): string {
+  const end = (s: string) => redact(s.trim().slice(-1000)) || 'no output';
+  return `stderr: ${end(r.stderr)}; stdout: ${end(r.stdout)}`;
+}
+
+/** Runs `gh nibfin status --json` through `run` and parses it; a non-zero exit throws with the end of both streams. */
+export async function readHostStatus(run: (args: string[]) => Promise<ExecResult>): Promise<HostStatus> {
+  const r = await run(['status', '--json']);
+  if (r.code !== 0) throw new Error(`gh nibfin status --json exited ${r.code}: ${commandOutput(r)}`);
+  return parseHostStatus(r.stdout);
+}
+
+/** An error as text: `<code>: <message>`. */
+export const errorLine = (e: StatusError) => redact(`${e.code}: ${e.message}`);
+
+const jobText = (j: HostJob) =>
+  `${j.stage} of ${j.repo}${j.issue ? `#${j.issue}` : ''} (job ${j.id}, ${j.provider ?? 'no provider'}, ${j.state}${j.code ? ` with ${j.code}` : ''}, started ${j.startedAt})`;
+
+/** The nibfin-host part of a status in one line, as every Runner failure quotes it. */
+export function hostText(status: HostStatus): string {
+  const h = status.nibfinHost;
+  const why = [h?.error, status.hostError, status.error].filter((e) => e !== undefined).map(errorLine);
+  const errors = why.length ? `; errors: ${[...new Set(why)].join(', ')}` : '';
+  if (!h || h.installed === false) return `nibfin-host is not installed (path ${status.path}, host ${status.host})${errors}`;
+  if (h.installed === null) return `nibfin-host could not be read (host ${status.host})${errors}`;
+  const link = h.link ? `${h.link.state}${h.link.since ? ` since ${h.link.since}` : ''}` : 'none';
+  const slots = h.slots.map((s) => `${s.provider} ${s.total} (${s.busy} busy)`).join(', ') || 'none';
+  return `nibfin-host ${h.name ?? 'without a name'}: service ${h.service || 'unknown'}, link ${link}, slots ${slots}, jobs ${h.jobs.map(jobText).join(', ') || 'none'}${errors}`;
+}
+
+/** How many slots of all providers the settings give this host. */
+export const slotTotal = (status: HostStatus): number =>
+  (status.nibfinHost?.slots ?? []).reduce((n, s) => n + s.total, 0);
+
+/** Whether this machine has nibfin-host settings for the user; an unreadable host counts as not known to be missing. */
+export const isInstalled = (status: HostStatus): boolean =>
+  status.nibfinHost !== undefined && status.nibfinHost.installed !== false;
+
+/** Why nibfin-host does not serve its slots now: its service or its link to the Worker is down, or it could not be read. */
+export function downProblem(status: HostStatus): string | undefined {
+  const h = status.nibfinHost;
+  if (!h || h.installed === false) return 'nibfin-host is not installed';
+  if (h.installed === null) return 'nibfin-host could not be read';
+  if (h.service !== 'active') return `its service is ${h.service || 'unknown'}`;
+  if (h.link?.state !== 'connected') return `its link to the Worker is ${h.link?.state ?? 'not reported'}`;
+  return undefined;
+}
+
+/**
+ * Why this host's slots are not `count` idle ones, or undefined when they are. Jobs nibfin-host
+ * reports in a form status cannot check are left out of its list and only counted in its error,
+ * so any error means the slots are not known to be idle.
+ */
+export function idleProblem(status: HostStatus, count: number): string | undefined {
+  const down = downProblem(status);
+  if (down !== undefined) return down;
+  const h = status.nibfinHost as NibfinHost;
+  const problems: string[] = [];
+  if (h.error) problems.push(`it reports ${errorLine(h.error)}`);
+  const total = slotTotal(status);
+  if (total !== count) problems.push(`it has ${total} slot(s), expected ${count}`);
+  const busy = h.slots.filter((s) => s.busy > 0);
+  if (busy.length) problems.push(`busy: ${busy.map((s) => `${s.busy} of ${s.total} ${s.provider}`).join(', ')}`);
+  if (h.jobs.length) problems.push(`jobs: ${h.jobs.map(jobText).join(', ')}`);
+  return problems.length ? problems.join('; ') : undefined;
+}
+
+/** Why the slots are not all `count` on `provider`, or undefined when they are. */
+export function providerProblem(status: HostStatus, provider: string, count: number): string | undefined {
+  const slots = status.nibfinHost?.slots ?? [];
+  const mine = slots.filter((s) => s.provider === provider).reduce((n, s) => n + s.total, 0);
+  const others = slots.filter((s) => s.provider !== provider && s.total > 0);
+  if (mine === count && !others.length) return undefined;
+  const have = slots.filter((s) => s.total > 0).map((s) => `${s.total} ${s.provider}`).join(', ') || 'none';
+  return `the Runner slots are ${have}, not ${count} ${provider}`;
+}
+
+/**
+ * Why this machine may still run Nibfin work, or undefined when it cannot: it has no nibfin-host
+ * or its podman machine is stopped, it has no slot and no job, or every slot it has is idle.
+ */
+export function restProblem(status: HostStatus): string | undefined {
+  if (!isInstalled(status)) return undefined;
+  const h = status.nibfinHost as NibfinHost;
+  if (h.installed === null && h.error?.code === 'machine_stopped') return undefined;
+  const total = slotTotal(status);
+  if (h.installed && total === 0 && !h.jobs.length && !h.error) return undefined;
+  return idleProblem(status, total);
+}
+
+const same = (a: string | undefined, b: string) => a?.toLowerCase() === b.toLowerCase();
+
+/** The Worker of `owner` that status listed. */
+export const workerOfOwner = (status: HostStatus, owner: string): WorkerStatus | undefined =>
+  status.workers.find((w) => same(w.owner, owner));
+
+/** Whether the Worker lists the repository as registered; GitHub names ignore case. */
+export const listsRepo = (w: WorkerStatus, repo: string): boolean => w.repos.some((r) => same(r, repo));
+
+/**
+ * The hosts other than this one that the Worker of `owner` has online, as text, or undefined when
+ * there are none. With this machine's own nibfin-host status names each host; without one it
+ * only counts them, and each is another host. A list or count that could not be read throws, so
+ * it is never taken for none.
+ */
+export function otherHostsOnline(status: HostStatus, owner: string): string | undefined {
+  const w = workerOfOwner(status, owner);
+  if (!w) throw new Error(`gh nibfin status --json lists no Nibfin Worker of ${owner}`);
+  const unread = (what: string, e?: StatusError) =>
+    new Error(`${what} of the Nibfin Worker ${w.url} could not be read: ${e ? errorLine(e) : 'status reports none and no error'}`);
+  if (status.source === 'host') {
+    const name = status.nibfinHost?.name;
+    if (w.statusError || !w.hosts) throw unread('the hosts', w.statusError);
+    if (!name) throw new Error("gh nibfin status --json reports no name for this machine's nibfin-host");
+    const others = w.hosts.filter((h) => h.online && h.name !== name).map((h) => h.name);
+    return others.length ? `host(s) ${others.join(', ')} online on ${w.url}` : undefined;
+  }
+  if (w.queueError || !w.queue) throw unread('the queue', w.queueError);
+  const n = w.queue.hostsOnline;
+  return n ? `${n} host(s) online on ${w.url}` : undefined;
+}

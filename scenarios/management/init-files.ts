@@ -1,7 +1,7 @@
 import type { GitHub } from '../../src/host/github.ts';
 import type { Scenario } from '../../src/types.ts';
 import { Check, message } from '../lib/check.ts';
-import { nibfinFacts, readFile } from '../lib/github.ts';
+import { initPullRequests, nibfinFacts, readFile } from '../lib/github.ts';
 import { tagDigest } from '../lib/image.ts';
 import { readWorkflow, titleStartsWith, triggers, unpinnedImages } from '../lib/workflows.ts';
 
@@ -202,8 +202,9 @@ export const initFiles: Scenario = {
     const c = new Check();
     const facts = nibfinFacts(ctx);
     const { execution, peer } = ctx.sandbox;
-    const execFiles = await prFiles(ctx.github, execution, facts.executionPr);
-    const peerFiles = await prFiles(ctx.github, peer, facts.peerPr);
+    const prs = initPullRequests();
+    const execFiles = await prFiles(ctx.github, execution, prs.execution);
+    const peerFiles = await prFiles(ctx.github, peer, prs.peer);
     const tags = await actionTags([...execFiles, ...peerFiles]);
     checkInitFiles(c, execution, 'execution', execFiles, facts.imageDigest, tags);
     checkInitFiles(c, peer, 'peer', peerFiles, facts.imageDigest, tags);

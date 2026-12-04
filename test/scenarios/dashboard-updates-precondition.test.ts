@@ -35,7 +35,7 @@ function host(
     log: () => {},
     facts: (id) =>
       id === 'nibfin'
-        ? { commands: [], imageDigest: 'sha256:d', executionPr: 1, peerPr: 2, hostBefore: {}, runnerCount: 4 }
+        ? { commands: [], imageDigest: 'sha256:d', hostBefore: {}, runnerCount: 4 }
         : undefined,
     defer: () => {},
     upcoming: () => [],

@@ -9,8 +9,12 @@ import { parseEvent, project, watchJobContainers } from '../../scenarios/lib/con
 import { buildOutput, causeCodes, imageLine, initEvents, jobLog, stageJob } from '../../scenarios/lib/joblog.ts';
 import { PROBE_SCRIPT, parseProbe } from '../../scenarios/lib/probe.ts';
 import { editRunnerEnv, runnerDir, withEnvLine } from '../../scenarios/lib/runner-env.ts';
+import { createKit } from '../../scenarios/lib/kit.ts';
 import { loginFacts } from '../../scenarios/lib/volume.ts';
+import { initFiles } from '../../scenarios/management/init-files.ts';
+import type { HostServices } from '../../src/host/services.ts';
 import { EXEC, setup } from './kit.ts';
+import { ctxFor } from './sim.ts';
 
 const TOKEN = 'nibfin-token-value-123';
 
@@ -366,4 +370,24 @@ test('the projection keeps the Issue label and the start time, and leaves them o
   const bare = project([{ Config: { Labels: { 'io.github.taco3064.nibfin.issue': '' } }, State: {} }]);
   equal(bare !== undefined && 'issue' in bare, false);
   equal(bare !== undefined && 'startedAt' in bare, false);
+});
+
+test('a kit redacts the sandbox, Claude and both Cloudflare tokens, and leaves out what is not set', () => {
+  const env = {
+    E2E_SANDBOX_TOKEN: 's',
+    E2E_CLAUDE_TOKEN: ' ',
+    CLOUDFLARE_API_TOKEN: 'cf',
+    CLOUDFLARE_ACCOUNT_ID: 'account',
+    CLOUDFLARE_API_TOKEN_PEER: 'cf-peer',
+  };
+  const host = { env, workDir: () => '/tmp/none' } as unknown as HostServices;
+  deepEqual(createKit(host, ctxFor()).secrets(), ['s', 'cf', 'cf-peer']);
+});
+
+test('the scenarios that judge the init pull requests fail as a precondition, as init opens none', async () => {
+  const ctx = ctxFor({ nibfin: { commands: [], imageDigest: 'sha256:d', hostBefore: {}, runnerCount: 2 } });
+  await rejects(
+    async () => initFiles.run(ctx),
+    /^Error: precondition not reached: init opens no pull request on the direct route \(#1126\)$/,
+  );
 });

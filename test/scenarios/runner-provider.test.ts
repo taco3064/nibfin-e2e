@@ -1,15 +1,12 @@
-import { deepEqual, equal, match, rejects } from 'node:assert/strict';
-import { readFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+// Setting, checking and restoring the Runner slots of nibfin-host (Proposal R4.17, R5.79, R8.26, R8.27).
+import { deepEqual, equal, match, rejects, throws } from 'node:assert/strict';
+import { readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { test } from 'node:test';
 import { prepareFixture } from '../../scenarios/lib/fixture.ts';
-import { providerOf, readProviders, requireProvider, setRunnerProvider } from '../../scenarios/lib/runner-env.ts';
-import { restartSlots, slotUnits, unitText } from '../../scenarios/lib/runners.ts';
-import { ACTIVE_UNIT } from '../host/fakes.ts';
+import { providerOf, requireProvider, restoreOwnerSlots, setRunnerProvider, withProviderSlots } from '../../scenarios/lib/runner-env.ts';
+import { hostUnit, restartHost, slotUnits, unitText } from '../../scenarios/lib/runners.ts';
 import { EXEC, setup } from './kit.ts';
-
-const envOf = (dataHome: string, slot: string) =>
-  readFileSync(join(dataHome, 'nibfin', 'runners', slot, '.env'), 'utf8');
 
 test('providerOf reads the last NIBFIN_PROVIDER line and nothing else', () => {
   deepEqual(
@@ -22,206 +19,193 @@ test('providerOf reads the last NIBFIN_PROVIDER line and nothing else', () => {
   );
 });
 
-test('setRunnerProvider writes the provider line, keeps every other line, reads it back and restarts each slot', async () => {
-  const h = setup({ runners: 2, provider: 'claude' });
-  await setRunnerProvider(h.kit, 'scripted', ['claude-1', 'claude-2']);
-  equal(envOf(h.dataHome, 'claude-1'), 'RUNNER_NAME=claude-1\nNIBFIN_PROVIDER=scripted\n');
-  equal(envOf(h.dataHome, 'claude-2'), 'RUNNER_NAME=claude-2\nNIBFIN_PROVIDER=scripted\n');
-  const SHOW = 'systemctl --user show -p ActiveState -p SubState -p NRestarts -p ActiveEnterTimestamp';
-  // The restart lines are unchanged; the settle then reads each unit's state in two consecutive reads.
+test('withProviderSlots moves every slot to the provider and keeps the model, the limits, other fields and the order', () => {
+  const settings = {
+    worker: 'https://w',
+    providers: { codex: { slots: 1 }, claude: { slots: 2, model: 'haiku' } },
+    limits: { enabled: false },
+    later: { added: true },
+  };
+  const next = withProviderSlots(settings, 'scripted', 2);
+  equal(
+    JSON.stringify(next),
+    '{"worker":"https://w","providers":{"codex":{"slots":0},"claude":{"slots":0,"model":"haiku"},"scripted":{"slots":2}},"limits":{"enabled":false},"later":{"added":true}}',
+  );
+  equal(JSON.stringify(withProviderSlots(next, 'claude', 4).providers), '{"codex":{"slots":0},"claude":{"slots":4,"model":"haiku"},"scripted":{"slots":0}}');
+  equal(settings.providers.claude.slots, 2, 'the input is not changed');
+  throws(() => withProviderSlots({}, 'claude', 1), /settings\.json has no providers object/);
+});
+
+test('the user id must be a positive integer before it forms a unit name or a path', () => {
+  equal(hostUnit(7), 'nibfin-host-7.service');
+  for (const id of [0, -1, 1.5, Number.NaN, '1; rm' as unknown as number]) throws(() => hostUnit(id), /is not a positive integer/);
+});
+
+test('setRunnerProvider replaces the settings file whole, restarts nibfin-host once and returns when it settled', async () => {
+  const h = setup({ provider: 'claude' });
+  h.nibfin.install({ claude: 2 }, { limits: { enabled: false } });
+  const restart = await setRunnerProvider(h.kit, 'scripted');
+  deepEqual(h.nibfin.slots(), { claude: 0, scripted: 2 });
+  deepEqual(h.nibfin.settings().limits, { enabled: false });
+  deepEqual(h.nibfin.loaded, { claude: 0, scripted: 2 });
+  equal(statSync(h.nibfin.file).mode & 0o777, 0o600);
+  deepEqual(readdirSync(dirname(h.nibfin.file)), ['settings.json'], 'no temporary file is left');
   deepEqual(
     h.calls.filter((c) => c.argv[0] === 'systemctl').map((c) => c.argv.join(' ')),
-    [
-      'systemctl --user restart nibfin-runner-claude-1.service',
-      'systemctl --user restart nibfin-runner-claude-2.service',
-      `${SHOW} nibfin-runner-claude-1.service`,
-      `${SHOW} nibfin-runner-claude-2.service`,
-      `${SHOW} nibfin-runner-claude-1.service`,
-      `${SHOW} nibfin-runner-claude-2.service`,
-    ],
+    ['systemctl --user restart nibfin-host-1.service'],
   );
-  match(h.logs.join('\n'), /Runners claude-1, claude-2 run with NIBFIN_PROVIDER=scripted/);
-  // Idempotent: a second call leaves the same text.
-  await setRunnerProvider(h.kit, 'scripted', ['claude-1']);
-  equal(envOf(h.dataHome, 'claude-1'), 'RUNNER_NAME=claude-1\nNIBFIN_PROVIDER=scripted\n');
-});
-
-test('setRunnerProvider waits for the Runners it changes to be idle before writing', async () => {
-  const h = setup({ runners: 2, provider: 'claude' });
-  const r1 = h.repo(EXEC).runners[0] as { busy?: boolean };
-  r1.busy = true;
-  let reads = 0;
-  const sleep = h.kit.sleep;
-  h.kit.sleep = async (ms) => {
-    if (++reads === 2) r1.busy = false;
-    await sleep(ms);
-  };
-  await setRunnerProvider(h.kit, 'scripted', ['claude-1']);
-  equal(reads >= 2, true);
-  equal(envOf(h.dataHome, 'claude-1'), 'RUNNER_NAME=claude-1\nNIBFIN_PROVIDER=scripted\n');
-  // claude-2 was not asked for and keeps its line.
-  equal(envOf(h.dataHome, 'claude-2'), 'RUNNER_NAME=claude-2\nNIBFIN_PROVIDER=claude\n');
-});
-
-test('requireProvider names every Runner whose .env sets another provider or none', async () => {
-  const ok = setup({ runners: 2 });
-  await requireProvider(ok.kit, 'scripted');
-  const wrong = setup({ runners: 2, provider: 'claude' });
-  await rejects(
-    requireProvider(wrong.kit, 'scripted'),
-    new Error(
-      "run state: Runner claude-1's .env has NIBFIN_PROVIDER=claude, expected scripted; Runner claude-2's .env has NIBFIN_PROVIDER=claude, expected scripted (Proposal R8.27)",
-    ),
-  );
-  const none = setup({ runners: 1, provider: null });
-  await rejects(
-    requireProvider(none.kit, 'scripted'),
-    /^Error: run state: Runner claude-1's .env has NIBFIN_PROVIDER=none, expected scripted \(Proposal R8\.27\)$/,
-  );
-  const gone = setup({ runners: 1 });
-  rmSync(join(gone.dataHome, 'nibfin', 'runners', 'claude-1', '.env'));
-  await rejects(requireProvider(gone.kit, 'scripted'), /run state: Runner claude-1's \.env .* cannot be read/);
-});
-
-test('prepareFixture stops before any write when a Runner is not on the expected provider', async () => {
-  const h = setup({ runners: 2, provider: 'claude' });
-  await rejects(
-    prepareFixture(h.kit, EXEC, { files: [{ path: 'a.txt', content: 'a\n' }] }),
-    /run state: Runner claude-1's \.env has NIBFIN_PROVIDER=claude, expected scripted/,
-  );
-  deepEqual(h.fake.writes, []);
-  // A real-AI scenario whose Runners run Claude passes its provider.
-  await prepareFixture(h.kit, EXEC, { files: [], provider: 'claude' });
-});
-
-test('on Windows the provider is written, read back and restarted inside the podman machine VM, one script each', async () => {
-  const scripts: string[] = [];
-  let vmEnv = 'RUNNER_NAME=x\nNIBFIN_PROVIDER=claude\n';
-  const h = setup({
-    runners: 2,
-    respond: (argv) => {
-      if (argv.join(' ') === 'podman machine inspect')
-        return { stdout: JSON.stringify([{ Name: 'podman-machine-default', State: 'running' }]) };
-      if (argv[0] === 'podman' && argv[2] === 'ssh') {
-        const script = argv[4] as string;
-        scripts.push(script);
-        if (script.includes('sed -i')) vmEnv = 'RUNNER_NAME=x\nNIBFIN_PROVIDER=scripted\n';
-        if (script.includes('grep'))
-          return {
-            stdout: `banner\r\n${['claude-1', 'claude-2'].map((s) => `nibfin-e2e-provider ${s} ${providerOf(vmEnv) === undefined ? '' : `NIBFIN_PROVIDER=${providerOf(vmEnv)}`}`).join('\n')}\n`,
-          };
-      }
-      return undefined;
-    },
-  });
-  h.kit.platform = 'windows';
-  deepEqual(
-    [...(await readProviders(h.kit, ['claude-1', 'claude-2']))],
-    [
-      ['claude-1', 'claude'],
-      ['claude-2', 'claude'],
-    ],
-  );
-  await setRunnerProvider(h.kit, 'scripted', ['claude-1', 'claude-2']);
-  const [, write, , restart] = scripts;
-  match(write ?? '', /sed -i '\/\^NIBFIN_PROVIDER=\/d' "\$f"/);
-  match(write ?? '', /printf '%s\\n' 'NIBFIN_PROVIDER=scripted' >> "\$f"/);
-  match(write ?? '', /\/nibfin\/runners\/"'claude-2'\/\.env/);
-  match(restart ?? '', /systemctl --user restart 'nibfin-runner-claude-1\.service' 'nibfin-runner-claude-2\.service'$/);
-  equal(
-    h.calls.some((c) => c.argv[0] === 'systemctl'),
-    false,
-  );
-  await requireProvider(h.kit, 'scripted');
-});
-
-test('on Windows a slot without a provider line reads as none, and an unreadable .env fails naming the slot', async () => {
-  let out = '';
-  const h = setup({
-    runners: 2,
-    respond: (argv) => {
-      if (argv.join(' ') === 'podman machine inspect')
-        return { stdout: JSON.stringify([{ Name: 'podman-machine-default', State: 'running' }]) };
-      if (argv[0] === 'podman' && argv[2] === 'ssh') return { stdout: out };
-      return undefined;
-    },
-  });
-  h.kit.platform = 'windows';
-  // No trailing space after a slot without a provider line; claude-10 must not count for claude-1.
-  out = 'nibfin-e2e-provider claude-10 NIBFIN_PROVIDER=claude\nnibfin-e2e-provider claude-1\nnibfin-e2e-provider claude-2 NIBFIN_PROVIDER=scripted\n';
-  deepEqual(
-    [...(await readProviders(h.kit, ['claude-1', 'claude-2']))],
-    [
-      ['claude-1', undefined],
-      ['claude-2', 'scripted'],
-    ],
-  );
-  out = 'nibfin-e2e-provider claude-1 -\n';
-  await rejects(
-    readProviders(h.kit, ['claude-1']),
-    /^Error: run state: Runner claude-1's \.env cannot be read inside podman machine podman-machine-default$/,
-  );
-});
-
-test('a settled restart is two consecutive good reads one interval apart, and returns when it was issued and settled', async () => {
-  const h = setup({ runners: 2, provider: 'claude' });
-  const restart = await setRunnerProvider(h.kit, 'scripted', ['claude-1', 'claude-2']);
   deepEqual(restart, {
     provider: 'scripted',
     slots: ['claude-1', 'claude-2'],
     restartedAt: '1970-01-01T00:00:00.000Z',
-    settledAt: '1970-01-01T00:00:10.000Z',
+    settledAt: '1970-01-01T00:00:00.000Z',
   });
-  equal(Date.parse(restart.settledAt) - Date.parse(restart.restartedAt) >= 10_000, true);
-  match(h.logs.join('\n'), /restarted at 1970-01-01T00:00:00\.000Z, settled at 1970-01-01T00:00:10\.000Z/);
+  // The file already has the split, but an earlier write may not have been loaded: it restarts again.
+  h.nibfin.loaded = {};
+  await setRunnerProvider(h.kit, 'scripted');
+  deepEqual(h.nibfin.loaded, { claude: 0, scripted: 2 });
 });
 
-test('a restart whose registration reads online once and then offline is not settled, and the timeout names history and unit state', async () => {
-  const h = setup({ runners: 2 });
-  const r1 = h.repo(EXEC).runners[0] as { status: string };
+test('setRunnerProvider waits for the slots to be idle before it writes', async () => {
+  const h = setup({ provider: 'claude' });
+  h.nibfin.busy = { claude: 1 };
+  let sleeps = 0;
   const sleep = h.kit.sleep;
   h.kit.sleep = async (ms) => {
-    r1.status = 'offline';
+    deepEqual(h.nibfin.slots(), { claude: 2 });
+    if (++sleeps === 2) h.nibfin.busy = {};
     await sleep(ms);
   };
-  await rejects(restartSlots(h.kit, ['claude-1', 'claude-2']), (error: Error) => {
-    match(
-      error.message,
-      /^timed out after 300 s waiting for Runners claude-1, claude-2 to settle online after their restart: claude-1: history 00:00:00Z online, 00:00:10Z offline, 00:00:20Z offline, .*00:05:00Z offline; unit active\/running, NRestarts=0, active since Mon 2026-11-30 03:00:20 UTC; claude-2: history 00:00:00Z online, 00:00:10Z online, .*; unit active\/running, NRestarts=0, active since Mon 2026-11-30 03:00:20 UTC; restarted at 1970-01-01T00:00:00\.000Z$/,
-    );
-    return true;
-  });
+  await setRunnerProvider(h.kit, 'scripted');
+  equal(sleeps, 2);
+  deepEqual(h.nibfin.slots(), { claude: 0, scripted: 2 });
 });
 
-test('a restart whose unit enters active again between two online reads is not settled; an inactive unit is not good', async () => {
-  let reads = 0;
-  const flapping = setup({
-    runners: 1,
-    respond: (argv) =>
-      argv[2] === 'show'
-        ? { stdout: `ActiveState=active\nSubState=running\nNRestarts=${reads}\nActiveEnterTimestamp=Mon 2026-11-30 03:00:${10 + reads++} UTC\n` }
-        : undefined,
-  });
+test('a restart counts only once the link is connected since another time; the timeout names the last state', async () => {
+  const late = setup();
+  const { onRestart } = late.nibfin;
+  late.nibfin.onRestart = () => {};
+  let sleeps = 0;
+  const sleep = late.kit.sleep;
+  late.kit.sleep = async (ms) => {
+    if (++sleeps === 3) onRestart();
+    await sleep(ms);
+  };
+  // Until then status still shows the old connection as active and connected.
+  deepEqual(await restartHost(late.kit), { restartedAt: '1970-01-01T00:00:00.000Z', settledAt: '1970-01-01T00:00:30.000Z' });
+
+  const never = setup();
+  never.nibfin.onRestart = () => {};
   await rejects(
-    restartSlots(flapping.kit, ['claude-1']),
-    /settle online after their restart: claude-1: history 00:00:00Z online, 00:00:10Z online, .*; unit active\/running, NRestarts=30, active since Mon 2026-11-30 03:00:40 UTC; restarted at/,
+    setRunnerProvider(never.kit, 'claude'),
+    /^Error: timed out after 300 s waiting for nibfin-host-1\.service to connect to the Worker after its restart: nibfin-host desk-1a2b3c4d: service active, link connected since 2026-11-30T03:00:01\.000Z, slots .*; restarted at 1970-01-01T00:00:00\.000Z, connected before it since 2026-11-30T03:00:01\.000Z$/,
   );
-  const stopped = setup({
-    runners: 1,
-    respond: (argv) => (argv[2] === 'show' ? { stdout: ACTIVE_UNIT.replace('active\nSubState=running', 'activating\nSubState=auto-restart') } : undefined),
-  });
-  await rejects(restartSlots(stopped.kit, ['claude-1']), /unit activating\/auto-restart, NRestarts=0/);
-  const unreadable = setup({ runners: 1, respond: (argv) => (argv[2] === 'show' ? { code: 1, stdout: '' } : undefined) });
+
+  const failed = setup({ respond: (argv) => (argv[0] === 'systemctl' ? { code: 5, stderr: 'Unit not found' } : undefined) });
+  await rejects(restartHost(failed.kit), /^Error: systemctl --user restart nibfin-host-1\.service exited 5: Unit not found$/);
+});
+
+test('requireProvider names the slots found, the provider expected and the host state', async () => {
+  await requireProvider(setup().kit, 'scripted');
   await rejects(
-    restartSlots(unreadable.kit, ['claude-1']),
-    /unit unreadable: systemctl --user show nibfin-runner-claude-1\.service exited 1 with no ActiveState; restarted at/,
+    requireProvider(setup({ provider: 'claude' }).kit, 'scripted'),
+    /^Error: run state: the Runner slots are 2 claude, not 2 scripted; expected scripted \(Proposal R8\.27\); nibfin-host desk-1a2b3c4d: service active, /,
   );
 });
 
-test('a restart with a wrong set of registrations fails at once, as before', async () => {
-  const h = setup({ runners: 2 });
-  h.repo(EXEC).runners.pop();
-  await rejects(restartSlots(h.kit, ['claude-1']), /^Error: o\/exec: expected exactly 2 runner registrations/);
+test('prepareFixture stops before any write when the slots are not on the expected provider', async () => {
+  const h = setup({ provider: 'claude' });
+  await rejects(
+    prepareFixture(h.kit, EXEC, { files: [{ path: 'a.txt', content: 'a\n' }] }),
+    /^Error: run state: the Runner slots are 2 claude, not 2 scripted; expected scripted/,
+  );
+  deepEqual(h.fake.writes, []);
+  // A real-AI scenario whose slots run Claude passes its provider.
+  await prepareFixture(h.kit, EXEC, { files: [], provider: 'claude' });
+});
+
+/** A Windows kit whose VM scripts act on the fake host's settings file. */
+function windows() {
+  const scripts: string[] = [];
+  const h = setup({
+    provider: 'claude',
+    respond: (argv) => {
+      if (argv.join(' ') === 'podman machine inspect')
+        return { stdout: JSON.stringify([{ Name: 'podman-machine-default', State: 'running' }]) };
+      if (argv[2] !== 'ssh') return undefined;
+      const script = argv[4] as string;
+      scripts.push(script);
+      const written = /printf %s '([A-Za-z0-9+/=]+)' \| base64 -d > "\$t" && mv -f "\$t" "\$f"/.exec(script)?.[1];
+      if (written) writeFileSync(h.nibfin.file, Buffer.from(written, 'base64'));
+      else if (script.includes('systemctl')) h.nibfin.respond(['systemctl', '--user', 'restart', 'nibfin-host-1.service']);
+      else return { stdout: `banner\r\nnibfin-e2e-settings ${readFileSync(h.nibfin.file).toString('base64')}\r\n` };
+      return { stdout: '' };
+    },
+  });
+  h.kit.platform = 'windows';
+  return { h, scripts };
+}
+
+test('on Windows the settings are read, written and loaded inside the podman machine VM', async () => {
+  const { h, scripts } = windows();
+  await setRunnerProvider(h.kit, 'scripted');
+  deepEqual(h.nibfin.slots(), { claude: 0, scripted: 2 });
+  deepEqual(h.nibfin.loaded, { claude: 0, scripted: 2 });
+  equal(scripts.length, 4, 'read, write, read back, restart');
+  for (const s of scripts.slice(0, 3)) match(s, /f="\$\{XDG_DATA_HOME:-\$HOME\/\.local\/share\}\/nibfin\/host\/1\/settings\.json"/);
+  match(scripts[1] ?? '', /^umask 077; /);
+  match(scripts[3] ?? '', /^export XDG_RUNTIME_DIR=.*; systemctl --user restart 'nibfin-host-1\.service'$/);
+  equal(scripts.some((s) => s.includes('host-key')), false);
+  equal(h.calls.some((c) => c.argv[0] === 'systemctl'), false);
+});
+
+const cli = (h: ReturnType<typeof setup>) =>
+  h.calls.map((c) => c.argv.slice(2).join(' ')).filter((c) => c.startsWith('runner '));
+
+test('restoreOwnerSlots does nothing for served slots, busy or not, and whatever their provider', async () => {
+  for (const provider of ['scripted', 'claude']) {
+    const h = setup({ provider });
+    h.nibfin.busy = { [provider]: 2 };
+    equal(await restoreOwnerSlots(h.kit, 2), undefined);
+    deepEqual(cli(h), []);
+    deepEqual(h.nibfin.slots(), { [provider]: 2 });
+  }
+});
+
+test('restoreOwnerSlots ends nibfin-host and adds it again for each gap and for a recorded change', async () => {
+  const cases: [string, (n: ReturnType<typeof setup>['nibfin']) => void, { slot: string; text: string }[], RegExp][] = [
+    ['short', (n) => n.install({ scripted: 1 }), [], /^\[\["claude-2"\],\[\],\[\],\[\]\]$/],
+    ['surplus', (n) => n.install({ claude: 1, scripted: 2 }), [], /^\[\[\],\[\],\["claude-3"\],\[\]\]$/],
+    ['down', (n) => (n.service = 'failed'), [], /^\[\[\],\["claude-1","claude-2"\],\[\],\[\]\]$/],
+    ['not installed', (n) => rmSync(n.file), [], /^\[\["claude-1","claude-2"\],\[\],\[\],\[\]\]$/],
+    ['recorded', () => {}, [{ slot: 'claude-2', text: 'x' }, { slot: 'claude-9', text: 'not ours' }], /^\[\[\],\[\],\[\],\["claude-2"\]\]$/],
+  ];
+  for (const [what, make, recorded, want] of cases) {
+    const h = setup();
+    make(h.nibfin);
+    const gaps = await restoreOwnerSlots(h.kit, 2, recorded);
+    match(JSON.stringify([gaps?.missing, gaps?.offline.map((o) => o.slot), gaps?.extra, gaps?.recorded]), want, what);
+    deepEqual(gaps?.foreign, []);
+    deepEqual(cli(h), ['runner remove claude --yes', 'runner add claude --count 2 --yes'], what);
+    // Every old slot was found by the removal, so exactly the added ones are there, on scripted.
+    deepEqual([h.nibfin.slots().claude, h.nibfin.slots().scripted], [0, 2], what);
+    equal(h.nibfin.service, 'active');
+  }
+});
+
+test('a restore that fails, or still leaves a gap, throws as run state with the gaps and the cause', async () => {
+  const refused = setup({ respond: (argv) => (argv[3] === 'add' ? { code: 1, stderr: 'worker_missing: no record' } : undefined) });
+  refused.nibfin.install({ scripted: 1 });
+  await rejects(
+    restoreOwnerSlots(refused.kit, 2),
+    /^Error: run state: restoring the Owner's 2 Runner slots \(missing: claude-2; offline: none; read: nibfin-host desk-1a2b3c4d: .*\): gh nibfin runner add claude --count 2 --yes exited 1: stderr: worker_missing: no record; stdout: no output$/,
+  );
+  const short = setup({ respond: (argv) => (argv[3] === 'add' ? short.nibfin.ghNibfin(['runner', 'add', 'claude', '--count', '1']) : undefined) });
+  short.nibfin.install({ scripted: 1 });
+  await rejects(
+    restoreOwnerSlots(short.kit, 2),
+    /^Error: run state: restoring the Owner's 2 Runner slots \(.*\): the 2 Runner slots are not idle \(after waiting 900 s\): it has 1 slot\(s\), expected 2;/,
+  );
 });
 
 test('on Windows the unit states are read in one VM script, parsed by marker and kept to the four properties', async () => {

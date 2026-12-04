@@ -6,7 +6,7 @@ import type { RunContext, Scenario } from '../../src/types.ts';
 import { Check, message, tail } from '../lib/check.ts';
 import { RULESET_FIELDS, rulesetBody, writeFixtureContent } from '../lib/fixture.ts';
 import type { RulesetDetail } from '../lib/fixture.ts';
-import { nibfinFacts, openPulls, registrations, whoami } from '../lib/github.ts';
+import { initPullRequests, nibfinFacts, openPulls, registrations, whoami } from '../lib/github.ts';
 import type { Kit, KitFor } from '../lib/kit.ts';
 
 export const FLOW_LABELS = ['request', 'scope', 'shaped', 'delivered', 'pause', 'pending'];
@@ -616,9 +616,10 @@ async function run(ctx: RunContext, kit: Kit) {
   }
 
   const me = await whoami(gh);
+  const prs = initPullRequests();
   for (const [repo, n] of [
-    [execution, facts.executionPr],
-    [peer, facts.peerPr],
+    [execution, prs.execution],
+    [peer, prs.peer],
   ] as const) {
     const { data } = await gh.rest<{ user: { login: string } }>('GET', `/repos/${repo}/pulls/${n}`);
     c.that(

@@ -6,12 +6,12 @@ import type { GitHub } from '../../src/host/github.ts';
 import type { Outcome, RunContext, Scenario } from '../../src/types.ts';
 import { Check, tail } from '../lib/check.ts';
 import { parseHelp } from '../lib/gh.ts';
-import { nibfinFacts, openPulls, putFile, readFile, registrations, runnerCount, whoami } from '../lib/github.ts';
+import { nibfinFacts, openPulls, putFile, readFile, registrations, whoami } from '../lib/github.ts';
 import { HOLD_PATH, finishHold, removeHold, startHold } from '../lib/hold.ts';
 import type { Hold } from '../lib/hold.ts';
 import { requireCurrentImage } from '../lib/image.ts';
 import { setRunnerProvider } from '../lib/runner-env.ts';
-import { runnerHostOf, slotsOf } from '../lib/runners.ts';
+import { runnerHostOf } from '../lib/runners.ts';
 import { waitFor } from '../lib/wait.ts';
 
 const ISSUE_WF = '.github/workflows/nibfin-issue.yml';
@@ -52,7 +52,7 @@ export const upgrade: Scenario = {
   async run(ctx) {
     const outcome = await checks(ctx).catch((error: unknown): Outcome => ({ status: 'failed', reason: message(error) }));
     try {
-      await setRunnerProvider(runnerHostOf(ctx), 'scripted', slotsOf(runnerCount(ctx.facts)));
+      await setRunnerProvider(runnerHostOf(ctx), 'scripted');
     } catch (error) {
       const restore = `run state: putting the Runners back on scripted failed: ${message(error).replace(/^run state: /, '')}`;
       return {

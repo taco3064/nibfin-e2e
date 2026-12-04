@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,6 +6,7 @@ import { createGitHub } from '../../src/host/github.ts';
 import type { ExecOptions, ExecResult, Stream } from '../../src/host/exec.ts';
 import type { Kit } from '../../scenarios/lib/kit.ts';
 import { FakeGitHub, cleanRepo, fakeExec } from '../host/fakes.ts';
+import { FakeNibfinHost } from './nibfin-host.ts';
 
 export const EXEC = 'o/exec';
 export const PEER = 'o/peer';
@@ -48,46 +49,29 @@ export function fakeStream() {
   };
 }
 
-export const runner = (id: number, slot: string, extra: { status?: string; busy?: boolean } = {}) => ({
-  id,
-  name: `myhost-1a2b3c4d-${slot}`,
-  status: extra.status ?? 'online',
-  busy: extra.busy ?? false,
-});
-
-/** A fresh data home under the repository's ignored `.e2e-work/`, for Runner slot directories. */
+/** A fresh data home under the repository's ignored `.e2e-work/`, for nibfin-host's settings. */
 export function testDataHome(): string {
   const root = join(fileURLToPath(new URL('../..', import.meta.url)), '.e2e-work', 'test-data');
   mkdirSync(root, { recursive: true });
   return mkdtempSync(join(root, 'home-'));
 }
 
-/** Writes a slot's `.env` under `dataHome` with the given provider line (none when null) and another line. */
-export function writeSlotEnv(dataHome: string, slot: string, provider: string | null): string {
-  const dir = join(dataHome, 'nibfin', 'runners', slot);
-  mkdirSync(dir, { recursive: true });
-  const file = join(dir, '.env');
-  writeFileSync(file, `RUNNER_NAME=${slot}\n${provider === null ? '' : `NIBFIN_PROVIDER=${provider}\n`}`);
-  return file;
-}
-
 /**
- * Two clean sandboxes whose main is the baseline tree, `runners` idle Runners (two unless
- * given; the `nibfin` facts record the same count) whose `.env` files set `provider`
- * (`scripted` unless given), and a kit over them.
+ * Two clean sandboxes whose main is the baseline tree, a connected nibfin-host with `runners` idle
+ * slots (two unless given; the `nibfin` facts record the same count) on `provider` (`scripted`
+ * unless given), and a kit over them. A command `respond` does not answer goes to that nibfin-host.
  */
 export function setup(
   opts: {
     respond?: (argv: string[], o: ExecOptions) => Partial<ExecResult> | undefined;
     peerRulesets?: 'upgrade';
     runners?: number;
-    provider?: string | null;
+    provider?: string;
   } = {},
 ) {
   const runnerCount = opts.runners ?? 2;
   const dataHome = testDataHome();
-  for (let i = 1; i <= runnerCount; i++)
-    writeSlotEnv(dataHome, `claude-${i}`, opts.provider === undefined ? 'scripted' : opts.provider);
+  const nibfin = new FakeNibfinHost({ dataHome }).install({ [opts.provider ?? 'scripted']: runnerCount });
   const fake = new FakeGitHub();
   fake.trees.set(
     BASE_TREE,
@@ -103,7 +87,7 @@ export function setup(
   }
   const peer = fake.repos.get(PEER) as ReturnType<typeof cleanRepo>;
   if (opts.peerRulesets) peer.rulesets = opts.peerRulesets;
-  const exec = fakeExec(opts.respond ?? (() => undefined));
+  const exec = fakeExec((argv, o) => opts.respond?.(argv, o) ?? nibfin.respond(argv));
   const events = fakeStream();
   const logs: string[] = [];
   let clock = 0;
@@ -111,6 +95,7 @@ export function setup(
   const kit: Kit = {
     github: createGitHub(() => 'tok', fake.fetch),
     exec: exec.exec,
+    ghNibfin: (args) => exec.exec(['gh', 'nibfin', ...args]),
     stream: events.stream,
     fetch: fake.fetch,
     sandbox: { execution: EXEC, peer: PEER },
@@ -137,10 +122,12 @@ export function setup(
     signal: controller.signal,
   };
   const repo = (name: string) => fake.repos.get(name) as ReturnType<typeof cleanRepo>;
-  for (let i = 1; i <= runnerCount; i++) repo(EXEC).runners.push(runner(i, `claude-${i}`));
+  // nibfin-host registers no GitHub runner; the scenarios not yet rewritten for it still read these.
+  for (let id = 1; id <= runnerCount; id++)
+    repo(EXEC).runners.push({ id, name: `myhost-1a2b3c4d-claude-${id}`, status: 'online', busy: false });
   /** Aborts the kit's signal, as the harness budget does at its work limit. */
   const abort = (reason = 'harness budget of 190 min ran out') => controller.abort(new Error(reason));
-  return { fake, kit, calls: exec.calls, events, logs, repo, abort, dataHome };
+  return { fake, kit, calls: exec.calls, events, logs, repo, abort, nibfin };
 }
 
 /** main's files in the fake, by path. */

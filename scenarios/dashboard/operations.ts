@@ -4,7 +4,7 @@ import type { Locator, Page } from 'playwright-core';
 import type { RunContext } from '../../src/types.ts';
 import { nibfinFacts } from '../lib/github.ts';
 import { requireProvider, restoreOwnerSlots, setRunnerProvider } from '../lib/runner-env.ts';
-import { gapText, recordRunnerEvent, runnerHostOf, slotsOf } from '../lib/runners.ts';
+import { gapText, recordRunnerEvent, runnerHostOf } from '../lib/runners.ts';
 import {
   buttonNamesFromAriaSnapshot,
   buttonsFromAriaSnapshot,
@@ -935,8 +935,8 @@ export async function beforeRunnerCycle<T>(ctx: RunContext, count: number, early
 const text = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /**
- * Leaves the run's end state for the later scenarios: exactly the slots claude-1 … claude-<count>
- * registered, online and labelled for the Owner (re-added through the CLI when one is not, see
+ * Leaves the run's end state for the later scenarios: exactly `count` Runner slots on a nibfin-host
+ * that is running and connected to the Worker (re-added through the CLI when they are not, see
  * `restoreOwnerSlots`), all on the scripted provider (Proposal R8.27). After the runner cycle,
  * whose new slots get the provider of the command that created them, the provider is set on
  * every slot even when nothing was re-added; before it, no slot was created, so the provider is
@@ -958,12 +958,12 @@ async function leaveOwnerSlots(
   let failed: { error: unknown } | undefined;
   try {
     const host = runnerHostOf(ctx);
-    restored = await restoreOwnerSlots(host, ctx.ghNibfin, count);
+    restored = await restoreOwnerSlots(host, count);
     recordRunnerEvent(ctx.github, {
       kind: 'restored',
       text: `the Owner's slots were restored after ${when}${restored ? `: ${gapText(restored)}` : ' (nothing was missing)'}`,
     });
-    if (!restored && cycled) await setRunnerProvider(host, 'scripted', slotsOf(count), count);
+    if (!restored && cycled) await setRunnerProvider(host, 'scripted', count);
     await requireProvider(host, 'scripted', count);
   } catch (error) {
     failed = { error };

@@ -11,11 +11,11 @@ import { message } from './lib/kit.ts';
 import type { Kit } from './lib/kit.ts';
 import { first, parseProbe } from './lib/probe.ts';
 import { runnerCount } from './lib/github.ts';
-import { localRunners, setSlotServices, slotsOf } from './lib/runners.ts';
+import { setSlotServices, slotsOf, waitForIdleRunners } from './lib/runners.ts';
 import { editRunnerEnv, setRunnerProvider } from './lib/runner-env.ts';
 import { runFirstJob } from './lib/single.ts';
 import type { FirstJob } from './lib/single.ts';
-import { DEADLINE, remoteWait } from './lib/waits.ts';
+import { DEADLINE } from './lib/waits.ts';
 
 /** The slot whose `.env` gets NIBFIN_MODEL; a constant, never taken from GitHub output. */
 const SLOT = 'claude-1';
@@ -26,17 +26,10 @@ const SLOT = 'claude-1';
  */
 const COMPARED = ['claude-1', 'claude-2'];
 
-/** Starts the stopped slots again and waits until every Runner the host has reads online. */
+/** Starts the stopped slots again and waits until every Runner slot the host has is idle. */
 async function startStopped(kit: Kit, slots: string[], count: number): Promise<void> {
   await setSlotServices(kit.exec, kit.env, 'start', slots);
-  let last = '';
-  await remoteWait(kit, `all ${count} Runners to be online after starting ${slots.join(', ')}`, DEADLINE.runnerOnline, 10_000, async () => {
-    const rs = await localRunners(kit.github, kit.sandbox.execution, count);
-    last = rs.filter((r) => r.status !== 'online').map((r) => `${r.slot} is ${r.status}`).join('; ');
-    return last ? undefined : true;
-  }).catch((error: unknown) => {
-    throw new Error(last ? `${message(error)}: ${last}` : message(error), { cause: error });
-  });
+  await waitForIdleRunners(kit, count);
 }
 
 /** Maps each Job to its Runner slot from the jobs API `runner_name` (see runnerSlot). */
@@ -115,7 +108,7 @@ export function modelChoice(kitFor: KitFor): Scenario {
         // The compared Runners run their Jobs on real Claude (Proposal R8.27); setting the
         // provider restarts them, so claude-1 also picks up its NIBFIN_MODEL.
         editRunnerEnv(kit.env, SLOT, 'NIBFIN_MODEL', 'sonnet');
-        await setRunnerProvider(kit, 'claude', COMPARED, count);
+        await setRunnerProvider(kit, 'claude', count);
 
         const run = (repo: string) =>
           runFirstJob(kit, repo, {
@@ -192,7 +185,7 @@ export function modelChoice(kitFor: KitFor): Scenario {
       const restores: string[] = [];
       try {
         editRunnerEnv(kit.env, SLOT, 'NIBFIN_MODEL', undefined);
-        await setRunnerProvider(kit, 'scripted', COMPARED, count);
+        await setRunnerProvider(kit, 'scripted', count);
       } catch (error) {
         restores.push(`restoring Runners ${COMPARED.join(', ')} (no NIBFIN_MODEL, NIBFIN_PROVIDER=scripted) failed: ${message(error)}`);
       }

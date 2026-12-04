@@ -3,9 +3,13 @@ import type { Exec } from '../../src/host/exec.ts';
 import { tail } from './check.ts';
 import type { Kit } from './kit.ts';
 
-/** The Podman labels the generated workflow puts on every Job container (Proposal R9.23). */
+/** The Podman labels on every Job container (Proposal R9.23). */
 export const LABEL_REPO = 'io.github.taco3064.nibfin.repo';
 export const LABEL_ISSUE = 'io.github.taco3064.nibfin.issue';
+/** The Nibfin job's id and stage; the provider is set only on agent stages, not on `route` and `finish`. */
+export const LABEL_JOB = 'io.github.taco3064.nibfin.job';
+export const LABEL_STAGE = 'io.github.taco3064.nibfin.stage';
+export const LABEL_PROVIDER = 'io.github.taco3064.nibfin.provider';
 
 export interface ContainerEvent {
   kind: 'start' | 'died';
@@ -26,10 +30,15 @@ export interface Projection {
   mounts: { source: string; destination: string; name?: string; type?: string }[];
   /** Names (never values) of the model credential variables set in the container environment. */
   credentialEnv: string[];
+  /** The workflow run a GitHub Actions Job container names; nibfin-host's containers name none (see `job`). */
   runId?: string;
   runRepo?: string;
   /** The Issue number the container's `LABEL_ISSUE` label names, when the label is set. */
   issue?: string;
+  /** The Nibfin job id, stage and provider the container's labels name, when set. */
+  job?: string;
+  stage?: string;
+  provider?: string;
   /** Podman's `State.StartedAt`, when shown. */
   startedAt?: string;
 }
@@ -56,7 +65,7 @@ const text = (v: unknown) => (typeof v === 'string' && v !== '' ? v : undefined)
 
 /**
  * Projects one inspect document; every environment value except the two run ids is dropped
- * (credential variables keep their name only), and of the labels only the Issue label is kept.
+ * (credential variables keep their name only), and of the labels only the Issue, job, stage and provider are kept.
  */
 export function project(raw: unknown): Projection | undefined {
   const c = (Array.isArray(raw) ? raw[0] : raw) as Record<string, unknown> | undefined;
@@ -65,6 +74,9 @@ export function project(raw: unknown): Projection | undefined {
   const config = (c.Config ?? {}) as { Env?: unknown; Labels?: unknown };
   const labels = (config.Labels && typeof config.Labels === 'object' ? config.Labels : {}) as Record<string, unknown>;
   const issue = text(labels[LABEL_ISSUE]);
+  const job = text(labels[LABEL_JOB]);
+  const stage = text(labels[LABEL_STAGE]);
+  const provider = text(labels[LABEL_PROVIDER]);
   const startedAt = text(((c.State ?? {}) as Record<string, unknown>).StartedAt);
   const env = new Map<string, string>();
   const credentialEnv = new Set<string>();
@@ -96,6 +108,9 @@ export function project(raw: unknown): Projection | undefined {
     runId: env.get('NIBFIN_RUN_ID'),
     runRepo: env.get('NIBFIN_RUN_REPO'),
     ...(issue ? { issue } : {}),
+    ...(job ? { job } : {}),
+    ...(stage ? { stage } : {}),
+    ...(provider ? { provider } : {}),
     ...(startedAt ? { startedAt } : {}),
   };
 }

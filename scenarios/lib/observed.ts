@@ -30,10 +30,8 @@ import { parseProbe } from './probe.ts';
 import { CLAUDE_VOLUME, inspectVolume, readLoginFacts, removeLoginKey, statVolume } from './volume.ts';
 import type { LoginFacts, VolumeFile, VolumeInfo } from './volume.ts';
 import { DEADLINE, remoteWait } from './waits.ts';
-import { runnerCount } from './github.ts';
 import { setRunnerProvider } from './runner-env.ts';
 import type { SandboxProvider } from './runner-env.ts';
-import { slotsOf } from './runners.ts';
 import type { ProviderRestart } from './runners.ts';
 
 /** What the observed-job step saw; scenarios read it through `facts('observed-job')`. */
@@ -174,16 +172,15 @@ export function jobImagesOf(watch: Pick<Watch, 'events' | 'projections'>): strin
  */
 export async function runObservedJob(kit: Kit, opts: { realAi?: boolean } = {}): Promise<StepOutcome> {
   if (!opts.realAi) return observe(kit, 'scripted', async () => {});
-  const slots = slotsOf(runnerCount(kit.facts));
   let switched = false;
   const out = await observe(kit, 'claude', async () => {
     switched = true;
-    await setRunnerProvider(kit, 'claude', slots);
+    await setRunnerProvider(kit, 'claude');
   });
   if (!switched) return out;
   try {
     // Holds only slot names, a provider and times, so it is merged after the facts were redacted.
-    const providerRestart: ProviderRestart = await setRunnerProvider(kit, 'scripted', slots);
+    const providerRestart: ProviderRestart = await setRunnerProvider(kit, 'scripted');
     return { ...out, facts: { ...out.facts, providerRestart } };
   } catch (error) {
     const restore = redact(`putting the Runners back on scripted failed: ${message(error)}`, kit.secrets());

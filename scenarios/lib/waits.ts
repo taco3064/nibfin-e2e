@@ -13,19 +13,14 @@ export const DEADLINE = {
   finish: 20 * MIN,
   /** A Job's log after its container died: the Job's own post steps finish first. */
   jobLog: 5 * MIN,
-  /** A restarted Runner showing online again on GitHub. */
+  /** A restarted nibfin-host connecting to the Worker again. */
   runnerOnline: 5 * MIN,
-  /**
-   * The init PR's required checks: the sandbox CI job has a 30-minute timeout on a
-   * GitHub-hosted runner, plus room for queueing.
-   */
-  initChecks: 40 * MIN,
 } as const;
 
 /**
- * The only remote waits: GitHub state no local event reports (the finish Job on a
- * GitHub-hosted runner, a Job's log after its container ended, a restarted Runner's
- * registration, the required checks of the init PR before provisioning merges it). Re-reads every `intervalMs` until `check` returns a value or the
+ * The only remote waits: state no local event reports (the finish Job on a
+ * GitHub-hosted runner, a Job's log after its container ended, and nibfin-host's slots and its
+ * link to the Worker, which `gh nibfin status --json` reports). Re-reads every `intervalMs` until `check` returns a value or the
  * deadline passes, then throws naming `what`. They observe the system under test and
  * drive no Nibfin work. They end with the abort reason once `kit.signal` aborts.
  */
