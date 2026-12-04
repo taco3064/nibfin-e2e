@@ -53,6 +53,12 @@ export function withLimits(settings: HostSettings, fields: { enabled?: boolean; 
   return { ...settings, limits: { ...limits, ...fields } };
 }
 
+/** The settings with another image in place of the one they name; everything else and the order kept. */
+export function withImage(settings: HostSettings, image: string): HostSettings {
+  if (typeof settings.image !== 'string') throw new Error("nibfin-host's settings.json names no image to replace");
+  return { ...settings, image };
+}
+
 function providersOf(settings: HostSettings): Record<string, HostSettings> {
   const p = settings.providers;
   if (!isObject(p) || !Object.values(p).every(isObject))
@@ -206,16 +212,6 @@ export async function withRestoredSettings(host: RunnerHost, body: () => Promise
   if (problem === undefined) return result.outcome;
   const { status, reason } = result.outcome;
   return { status: 'failed', reason: status === 'failed' ? `${problem}; the scenario had also failed: ${reason}` : problem };
-}
-
-/**
- * Names another image in the settings file and keeps every other field and the order. The running
- * nibfin-host reads the file only at its start, so this alone does not switch it.
- */
-export async function setHostImage(host: RunnerHost, userId: number, image: string): Promise<void> {
-  const settings = await readSettings(host, userId);
-  if (typeof settings?.image !== 'string') throw new Error(`settings.json of nibfin-host-${userId} names no image to replace`);
-  await writeSettings(host, userId, { ...settings, image });
 }
 
 /**
