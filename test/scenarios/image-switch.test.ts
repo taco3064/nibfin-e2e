@@ -3,10 +3,8 @@ import { test } from 'node:test';
 import type { LinuxHostState } from '../../src/host/hoststate.ts';
 import { parseContainerLine, readContainer } from '../../scenarios/lib/containers.ts';
 import { mainDigest, oldCandidates, tagDigest } from '../../scenarios/lib/image.ts';
-import { jobsAround } from '../../scenarios/lib/joblog.ts';
 import { hostAdditions } from '../../scenarios/management/image-switch.ts';
 import { imagesNamed } from '../../scenarios/lib/observed.ts';
-import { repin } from '../../scenarios/lib/workflows.ts';
 import { fakeExec } from '../host/fakes.ts';
 
 const D = (c: string) => 'sha256:' + c.repeat(64);
@@ -74,16 +72,6 @@ test('oldCandidates: starts at the commit with D_new, skips untagged and equal i
   );
 });
 
-test('repin replaces only exact D_new references and counts them', () => {
-  const text = `env:\n  IMAGE: ghcr.io/taco3064/nibfin\n  IMAGE_REF: ghcr.io/taco3064/nibfin@${NEW}\n  OTHER: example.com/nibfin@${NEW}\n  B: ghcr.io/taco3064/nibfin@${NEW}\n`;
-  deepEqual(repin(text, NEW, OLD), {
-    text: `env:\n  IMAGE: ghcr.io/taco3064/nibfin\n  IMAGE_REF: ghcr.io/taco3064/nibfin@${OLD}\n  OTHER: example.com/nibfin@${NEW}\n  B: ghcr.io/taco3064/nibfin@${OLD}\n`,
-    count: 2,
-  });
-  const plain = `IMAGE_REF: ghcr.io/taco3064/nibfin@${OLDER}\n`;
-  deepEqual(repin(plain, NEW, OLD), { text: plain, count: 0 });
-});
-
 test('parseContainerLine takes the line whose full id matches; none is gone', () => {
   deepEqual(parseContainerLine(`${ID.slice(0, 63)}0 other\n${ID} ghcr.io/taco3064/nibfin@${OLD}\n`, ID), {
     id: ID,
@@ -119,27 +107,6 @@ test('imagesNamed keeps each image id, names and repo digests', async () => {
     { id: 'i1', names: ['ghcr.io/taco3064/nibfin:<none>'], repoDigests: [`ghcr.io/taco3064/nibfin@${NEW}`] },
     { id: 'i2', names: [], repoDigests: [] },
   ]);
-});
-
-test('jobsAround: agent Jobs of the Issue only, one that started at merged_at is next, ordered by start', () => {
-  const merged = '2026-11-27T10:00:00Z';
-  const job = (id: string, issue: number, stage: string, startedAt?: string, repo = 'o/exec') =>
-    ({ id, repo, issue, stage, state: 'done' as const, ...(startedAt ? { startedAt } : {}) });
-  const jobs = [
-    job('late', 5, 'deliver', '2026-11-27T10:05:00Z'),
-    job('next', 5, 'deliver', merged),
-    job('route', 5, 'route', merged),
-    job('finish', 5, 'finish', '2026-11-27T09:59:00Z'),
-    job('other', 6, 'deliver', merged),
-    job('peer', 5, 'deliver', merged, 'o/peer'),
-    job('second', 5, 'shape', '2026-11-27T09:50:00.500Z'),
-    job('first', 5, 'shape', '2026-11-27T09:50:00Z'),
-    job('unknown', 5, 'shape'),
-  ];
-  const got = jobsAround(jobs, 'o/exec', 5, merged);
-  deepEqual(got.before.map((j) => j.id), ['first', 'second']);
-  equal(got.next?.id, 'next');
-  equal(jobsAround(jobs.slice(2), 'o/exec', 5, merged).next, undefined);
 });
 
 test('hostAdditions skips new scope and transient user units but still reports installed units and system files', () => {

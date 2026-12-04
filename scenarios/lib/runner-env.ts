@@ -20,8 +20,8 @@ export type SandboxProvider = 'scripted' | 'claude';
 
 /**
  * nibfin-host's `settings.json`, which it reads once at its start. The harness changes only
- * `providers.<p>.slots`, `providers.<p>.model` (the Runner's NIBFIN_MODEL, Proposal R6.26) and
- * `limits` (R6.3).
+ * `providers.<p>.slots`, `providers.<p>.model` (the Runner's NIBFIN_MODEL, Proposal R6.26),
+ * `limits` (R6.3) and `image` (the state before an upgrade, R5.38).
  */
 export type HostSettings = Record<string, unknown>;
 
@@ -112,7 +112,7 @@ export async function readSettings(host: RunnerHost, userId: number): Promise<Ho
 }
 
 /** Replaces the settings file through a temporary file (mode 0600) and a rename, so it is whole at any moment, and reads it back. */
-async function writeSettings(host: RunnerHost, userId: number, settings: HostSettings): Promise<void> {
+export async function writeSettings(host: RunnerHost, userId: number, settings: HostSettings): Promise<void> {
   const text = JSON.stringify(settings, null, 2) + '\n';
   if (host.platform === 'windows') {
     const machine = await readMachine(host.exec);
@@ -206,6 +206,16 @@ export async function withRestoredSettings(host: RunnerHost, body: () => Promise
   if (problem === undefined) return result.outcome;
   const { status, reason } = result.outcome;
   return { status: 'failed', reason: status === 'failed' ? `${problem}; the scenario had also failed: ${reason}` : problem };
+}
+
+/**
+ * Names another image in the settings file and keeps every other field and the order. The running
+ * nibfin-host reads the file only at its start, so this alone does not switch it.
+ */
+export async function setHostImage(host: RunnerHost, userId: number, image: string): Promise<void> {
+  const settings = await readSettings(host, userId);
+  if (typeof settings?.image !== 'string') throw new Error(`settings.json of nibfin-host-${userId} names no image to replace`);
+  await writeSettings(host, userId, { ...settings, image });
 }
 
 /**

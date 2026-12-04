@@ -15,10 +15,10 @@ const runOrder = (list: Scenario[], id: string) =>
 
 test('every order declaration of the registry resolves, forms no cycle and holds in registry order', () => {
   deepEqual(validateRegistry(scenarios, provisioning), []);
-  // Only the management scenarios, which may move freely among themselves, declare nothing.
+  // Of the management scenarios only the two with a place after upgrade declare one; the others move freely.
   deepEqual(
     scenarios.filter((s) => !s.order).map((s) => s.id),
-    MANAGEMENT_IDS.filter((id) => id !== 'image-switch'),
+    MANAGEMENT_IDS.filter((id) => !['image-switch', 'image-digest'].includes(id)),
   );
 });
 
@@ -50,6 +50,7 @@ test('with any one scenario scored high, the fixed places hold on each leg', () 
       equal(i, first.length - 1, why);
       if (p === 'linux') {
         equal(order[order.indexOf('upgrade') + 1], 'image-switch', why);
+        for (const id of ['setup', 'upgrade', 'image-switch']) ok(order.indexOf(id) < order.indexOf('image-digest'), why);
         equal(order[order.indexOf('live-page') + 1], 'site-deploy-on-push', why);
         ok(order.indexOf('dashboard-resolution') > order.indexOf('dashboard-views'), why);
         ok(order.indexOf('dashboard-resolution') > order.indexOf('dashboard-operations'), why);

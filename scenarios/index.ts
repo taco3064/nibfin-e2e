@@ -17,7 +17,6 @@ import { modelChoice } from './model-choice.ts';
 export const MANAGEMENT_IDS = [
   'init-settings',
   'init-files',
-  'image-digest',
   'extension-releases',
   'wording',
   'dashboard',
@@ -27,6 +26,7 @@ export const MANAGEMENT_IDS = [
   'setup',
   'upgrade',
   'image-switch',
+  'image-digest',
 ];
 
 /**

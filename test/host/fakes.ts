@@ -282,7 +282,7 @@ export class FakeGitHub {
       if (method === 'DELETE') return (delete repo.protection, { status: 204, data: undefined });
       return ok(repo.protection);
     }
-    if (rest === '/branches') return ok([...repo.branches.keys()].map((name) => ({ name })));
+    if (rest === '/branches') return ok([...repo.branches].map(([name, sha]) => ({ name, commit: { sha } })));
     if (rest === '/issues' && method === 'POST') {
       const number = 1000 + ++this.n;
       repo.issues.push({

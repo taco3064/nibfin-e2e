@@ -1,6 +1,5 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { AGENT_STAGES } from './analysis.ts';
 import { freeOfSecrets, redact } from './checks.ts';
 import type { ContainerEvent } from './containers.ts';
 import { hostText, jobListProblem, readHostStatus } from './host-status.ts';
@@ -146,23 +145,4 @@ export function buildOutput(log: string): string | undefined {
 /** Upper-snake cause codes such as `TOOL_INSTALL_FAILED`. */
 export function causeCodes(text: string): string[] {
   return [...new Set(text.match(/\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/g) ?? [])];
-}
-
-/**
- * The agent Jobs of one Issue around a merge (Proposal R5.55): `before` lists those that started
- * before `mergedAt`, `next` is the first that started at or after it. Route and finish Jobs and
- * other Issues' Jobs are left out, and so is a Job whose start is not known.
- */
-export function jobsAround(
-  jobs: IssueJob[],
-  repo: string,
-  issue: number,
-  mergedAt: string,
-): { before: IssueJob[]; next?: IssueJob } {
-  const merged = Date.parse(mergedAt);
-  const start = (j: IssueJob) => Date.parse(j.startedAt ?? '');
-  const mine = jobs
-    .filter((j) => j.repo === repo && j.issue === issue && (AGENT_STAGES as readonly string[]).includes(j.stage))
-    .sort((a, b) => start(a) - start(b));
-  return { before: mine.filter((j) => start(j) < merged), next: mine.find((j) => start(j) >= merged) };
 }

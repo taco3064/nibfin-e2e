@@ -2,19 +2,20 @@ import type { Check } from './check.ts';
 import { isOwnWorkerUrl, secretFindings } from './worker-gist.ts';
 
 /*
- * Reads and judges what the Nibfin Worker's owner endpoint reports about the App (Proposal R5.88).
- * Only `GET /app/status` is called, which changes nothing. The endpoint that writes the webhook
- * settings is never called, because the App also serves the Owner's other repositories.
+ * Reads what the Nibfin Worker itself reports: what its owner endpoint says about the App, with its
+ * judgement (Proposal R5.88), and the commit it was built from (R5.93). Only `GET /app/status` and
+ * `GET /live` are called, which change nothing. The endpoint that writes the webhook settings is
+ * never called, because the App also serves the Owner's other repositories.
  */
 
 const TIMEOUT_MS = 60_000;
 
 /** The call as reasons name it. */
-const callTo = (workerUrl: string) => `GET ${new URL('/app/status', workerUrl).href}`;
+const callTo = (workerUrl: string, path = '/app/status') => `GET ${new URL(path, workerUrl).href}`;
 
 const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
 
-/** The endpoint's 200 answer: the text as received, and the same text parsed, with every field. */
+/** A 200 answer of the Worker: the text as received, and the same text parsed, with every field. */
 export interface AppStatusAnswer {
   text: string;
   data: Record<string, unknown>;
@@ -29,26 +30,30 @@ export function lowestCause(error: unknown): string {
 }
 
 /**
- * Calls the owner endpoint once with the owner's `gh` token. The token is sent only to the owner's
- * own Worker: any other URL is refused before the call, and redirects are not followed. There is no
- * retry, because the Worker retries its own GitHub reads. A failure names the call and the Worker's
+ * Sends one `GET` to the owner's own Worker, with the token only when one is given. Any other URL is
+ * refused before the call, and redirects are not followed. A failure names the call and the Worker's
  * own code and message, or the network cause; any other body is never quoted.
  */
-export async function readAppStatus(
+async function getJson(
   fetchFn: typeof fetch,
-  { workerUrl, ownerId, token }: { workerUrl: string; ownerId: number; token: string },
+  path: string,
+  { workerUrl, ownerId, token }: { workerUrl: string; ownerId: number; token?: string },
   signal?: AbortSignal,
 ): Promise<AppStatusAnswer> {
   if (!isOwnWorkerUrl(workerUrl, ownerId))
-    throw new Error(`"${workerUrl}" is not the Worker URL of the owner ${ownerId}; GET /app/status was not sent`);
-  const call = callTo(workerUrl);
+    throw new Error(`"${workerUrl}" is not the Worker URL of the owner ${ownerId}; GET ${path} was not sent`);
+  const call = callTo(workerUrl, path);
   const timeout = AbortSignal.timeout(TIMEOUT_MS);
   let status: number;
   let text: string;
   try {
-    const res = await fetchFn(new URL('/app/status', workerUrl), {
+    const res = await fetchFn(new URL(path, workerUrl), {
       method: 'GET',
-      headers: { Accept: 'application/json', Authorization: `Bearer ${token}`, 'User-Agent': 'nibfin-e2e' },
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'nibfin-e2e',
+        ...(token === undefined ? {} : { Authorization: `Bearer ${token}` }),
+      },
       redirect: 'manual',
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
@@ -71,6 +76,29 @@ export async function readAppStatus(
   }
   if (!isObject(data)) throw new Error(`${call} returned 200 without a JSON object (body not shown)`);
   return { text, data };
+}
+
+/**
+ * Calls the owner endpoint once with the owner's `gh` token, which goes only to the owner's own
+ * Worker. There is no retry, because the Worker retries its own GitHub reads.
+ */
+export const readAppStatus = (
+  fetchFn: typeof fetch,
+  worker: { workerUrl: string; ownerId: number; token: string },
+  signal?: AbortSignal,
+): Promise<AppStatusAnswer> => getJson(fetchFn, '/app/status', worker, signal);
+
+/**
+ * The nibfin-core commit the Worker says it was built from, read once from `GET /live` without any
+ * credential; null when the Worker does not name one.
+ */
+export async function readLiveBuild(
+  fetchFn: typeof fetch,
+  { workerUrl, ownerId }: { workerUrl: string; ownerId: number },
+  signal?: AbortSignal,
+): Promise<string | null> {
+  const { build } = (await getJson(fetchFn, '/live', { workerUrl, ownerId }, signal)).data;
+  return typeof build === 'string' && build !== '' ? build : null;
 }
 
 const KEY_STATES = ['usable', 'missing', 'invalid', 'rejected'];

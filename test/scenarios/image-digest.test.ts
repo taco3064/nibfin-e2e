@@ -1,100 +1,137 @@
-import { deepEqual, equal, match } from 'node:assert/strict';
+import { deepEqual, equal, match, ok } from 'node:assert/strict';
 import { test } from 'node:test';
-import type { MainReading } from '../../scenarios/lib/image.ts';
-import { imageDigest } from '../../scenarios/management/image-release.ts';
-import type { RunContext } from '../../src/types.ts';
-import { ctxFor } from './sim.ts';
+import type { ExecResult } from '../../src/host/exec.ts';
+import { createServices } from '../../src/host/services.ts';
+import type { GhNibfinOptions, RunContext } from '../../src/types.ts';
+import { imageDigest, takenDigests } from '../../scenarios/management/image-release.ts';
+import { context, routes } from './fake.ts';
 
 const PIN = 'sha256:' + '1'.repeat(64);
 const OTHER = 'sha256:' + '2'.repeat(64);
-const NOW = 'sha256:' + '3'.repeat(64);
+const TOKEN = 'cf-token-made-up-value';
+const ACCOUNT = '0123456789abcdef0123456789abcdef';
+const CF = `/client/v4/accounts/${ACCOUNT}/workers`;
+const ref = (d: string) => `ghcr.io/taco3064/nibfin@${d}`;
+const same = (d: string) => ({ before: { digest: d }, after: { digest: d } });
+const item = (d: string) => `  [confirmed] pull image ${ref(d)}: present\n`;
+const SETUP = `workerUrl: https://nibfin-1.sub.workers.dev\nitems:\n${item(PIN)}`;
+const UPGRADE = `image: ${ref(PIN)}\ncommit: ${'a'.repeat(40)}\nitems:\n${item(PIN)}`;
 
-/** image-digest over complete nibfin facts with these readings around init; `gh` answers attestation verify. */
-async function run(mainAtInit: unknown, opts: { pin?: string; gh?: RunContext['gh'] } = {}) {
-  const base = ctxFor({
-    nibfin: {
-      commands: [],
-      hostBefore: {},
-      runnerCount: 4,
-      imageDigest: opts.pin ?? PIN,
-      ...(mainAtInit === undefined ? {} : { mainAtInit }),
-    },
-  });
-  const gh: string[][] = [];
-  const ctx: RunContext = {
-    ...base,
-    gh: async (args, o) => {
-      gh.push(args);
-      return opts.gh ? opts.gh(args, o) : { code: 0, stdout: '', stderr: '' };
-    },
-  };
-  // GHCR :main now is another digest: the scenario must not read it.
-  const urls: string[] = [];
-  const real = globalThis.fetch;
-  globalThis.fetch = async (input) => {
-    urls.push(String(input));
-    return new Response(null, { status: 200, headers: { 'docker-content-digest': NOW } });
-  };
-  try {
-    return { out: await imageDigest.run(ctx), gh, urls };
-  } finally {
-    globalThis.fetch = real;
-  }
+interface Options {
+  mainAtInit?: unknown;
+  setup?: Partial<ExecResult>;
+  upgrade?: Partial<ExecResult>;
+  /** GHCR `:main` at each read of it; the last one stays. An error status is a number. */
+  main?: (string | number)[];
+  gh?: RunContext['gh'];
+  env?: Record<string, string>;
+  secrets?: { name: string }[];
 }
 
-const same = (d: string): { before: MainReading; after: MainReading } => ({ before: { digest: d }, after: { digest: d } });
+/** image-digest over a complete account; `commands` and `verified` record what it ran. */
+async function run(o: Options = {}) {
+  const main = [...(o.main ?? [PIN])];
+  const cf = (result: unknown) => ({ data: { success: true, result } });
+  const vars = { NIBFIN_OWNER: 'owner', NIBFIN_OWNER_ID: '1', NIBFIN_OWNER_TYPE: 'User', NIBFIN_APP_CLIENT_ID: 'Iv1', NIBFIN_APP_SLUG: 'app' };
+  const script = `${CF}/scripts/nibfin-1`;
+  const web = routes({
+    [`GET ${CF}/subdomain`]: cf({ subdomain: 'sub' }),
+    [`GET ${script}/settings`]: cf({ bindings: Object.entries(vars).map(([name, text]) => ({ type: 'plain_text', name, text })) }),
+    [`GET ${script}/secrets`]: cf(o.secrets ?? [{ name: 'NIBFIN_APP_PRIVATE_KEY' }, { name: 'NIBFIN_WEBHOOK_SECRET' }]),
+    [`GET ${script}/deployments`]: cf({ deployments: [{ id: 'd1', created_on: '2026-12-01T00:00:00Z' }] }),
+    'GET /token': { token: 'anon' },
+    'HEAD /v2/taco3064/nibfin/manifests/main': () => {
+      const now = main.length > 1 ? main.shift() : main[0];
+      return typeof now === 'number' ? { status: now } : { status: 200, headers: { 'docker-content-digest': now as string } };
+    },
+  });
+  const peer = routes({ 'GET /user': { login: 'peer', id: 2 }, 'GET /apps/app': { id: 7, slug: 'app', client_id: 'Iv1', owner: { id: 1 } } });
+  const env = o.env ?? { CLOUDFLARE_API_TOKEN: TOKEN, CLOUDFLARE_ACCOUNT_ID: ACCOUNT };
+  const { cloudflareEnv } = createServices('/none', () => {}, env);
+  const commands: { args: string[]; options?: GhNibfinOptions }[] = [];
+  const verified: string[] = [];
+  const mainAtInit = 'mainAtInit' in o ? o.mainAtInit : same(PIN);
+  const facts = { commands: [], hostBefore: {}, runnerCount: 4, imageDigest: PIN, ...(mainAtInit === undefined ? {} : { mainAtInit }) };
+  const ctx = context(peer.github, {
+    facts: () => facts,
+    secretValues: () => [TOKEN],
+    ghNibfin: async (args, options) => {
+      commands.push({ args, options });
+      return args[0] === 'setup' ? { code: 0, stdout: SETUP, stderr: '', ...o.setup } : { code: 0, stdout: UPGRADE, stderr: '', ...o.upgrade };
+    },
+    gh: async (args, options) => {
+      verified.push(args.join(' '));
+      return o.gh ? o.gh(args, options) : { code: 0, stdout: '', stderr: '' };
+    },
+  });
+  const out = await imageDigest({ cloudflareEnv, fetch: web.fetchFn, peerGithub: peer.github }).run(ctx);
+  ok(!out.reason.includes(TOKEN));
+  return { out, ran: commands.map((c) => c.args.join(' ')), commands, verified };
+}
 
-test('image-digest: readings around init equal to the pin pass, though GHCR :main moved later in the run', async () => {
-  const { out, gh, urls } = await run(same(PIN));
+const verify = (d: string) => `attestation verify oci://${ref(d)} --repo taco3064/nibfin-core`;
+
+test('image-digest: runner add, setup and upgrade that take the signed :main image pass, verified once', async () => {
+  const { out, ran, verified, commands } = await run();
   equal(out.status, 'passed', out.reason);
-  equal(
-    out.reason,
-    `init pinned ${PIN}, GHCR :main was ${PIN} right before and right after init, and its attestation verifies against nibfin-core`,
-  );
-  deepEqual(gh, [['attestation', 'verify', `oci://ghcr.io/taco3064/nibfin@${PIN}`, '--repo', 'taco3064/nibfin-core']]);
-  deepEqual(urls, []);
+  match(out.reason, new RegExp(`^runner add, setup --yes and upgrade --yes each took ${PIN}, which GHCR :main was`));
+  deepEqual(ran, ['setup --yes', 'upgrade --yes']);
+  deepEqual(verified, [verify(PIN)]);
+  for (const c of commands) {
+    equal(c.options?.env?.CLOUDFLARE_API_TOKEN, TOKEN);
+    equal(c.options?.env?.CLOUDFLARE_ACCOUNT_ID, '');
+  }
 });
 
-test('image-digest: equal readings with a different pin are an R8.7 failure naming both', async () => {
-  const { out } = await run(same(OTHER));
-  equal(out.status, 'failed');
-  equal(out.reason, `R8.7: init pinned ${PIN}, but GHCR :main was ${OTHER} right before and right after init`);
+test('image-digest: each command that takes another digest fails R8.7 naming it and both digests', async () => {
+  const wrong = (command: string) => `R8.7: ${command} took ${OTHER}, but GHCR :main was ${PIN} right before and right after it`;
+  const setup = await run({ setup: { stdout: SETUP.replace(PIN, OTHER) } });
+  equal(setup.out.reason, wrong('setup --yes'));
+  deepEqual(setup.verified, [verify(PIN), verify(OTHER)]);
+  equal((await run({ upgrade: { stdout: UPGRADE.replaceAll(PIN, OTHER) } })).out.reason, wrong('upgrade --yes'));
+  equal((await run({ mainAtInit: same(OTHER) })).out.reason, `R8.7: runner add took ${PIN}, but GHCR :main was ${OTHER} right before and right after it`);
+  const split = (await run({ upgrade: { stdout: UPGRADE.replace(PIN, OTHER) } })).out;
+  equal(split.reason, `R8.7: upgrade --yes names two images: ${PIN} in its "pull image" item and ${OTHER} in its image: line`);
 });
 
-test('image-digest: :main moving while init ran is a precondition naming both readings and the pin', async () => {
-  const { out, urls } = await run({ before: { digest: OTHER }, after: { digest: PIN } });
-  equal(out.status, 'failed');
-  match(out.reason, /^precondition not reached: GHCR :main moved while init ran: /);
-  match(out.reason, new RegExp(`${OTHER} right before, ${PIN} right after; init pinned ${PIN}`));
-  equal(out.reason.includes('R8.7:'), false, out.reason);
-  deepEqual(urls, []);
-});
-
-test('image-digest: a missing or failed reading is a precondition naming the cause', async () => {
-  const none = (await run(undefined)).out;
+test('image-digest: an output without a digest fails R8.7 and quotes it without any private value', async () => {
+  const none = (await run({ setup: { code: 1, stdout: '', stderr: `image_unverified for ${TOKEN} of ${ACCOUNT}` } })).out;
   equal(none.status, 'failed');
-  match(none.reason, /^precondition not reached: the nibfin provisioning step recorded no GHCR :main reading right before init/);
-  const noAfter = (await run({ before: { digest: PIN } })).out;
-  match(noAfter.reason, /^precondition not reached: .*no GHCR :main reading right after init/);
-  const malformed = (await run({ before: 'x', after: { digest: PIN } })).out;
-  match(malformed.reason, /^precondition not reached: .*no GHCR :main reading right before init/);
-  const failed = (await run({ before: { digest: PIN }, after: { error: 'GHCR HEAD taco3064/nibfin:main returned 500' } })).out;
-  equal(failed.status, 'failed');
-  match(
-    failed.reason,
-    /^precondition not reached: reading GHCR :main right after init failed: GHCR HEAD taco3064\/nibfin:main returned 500; init pinned sha256:1+;/,
-  );
-  const failedBefore = (await run({ before: { error: 'GHCR token request returned 503' }, after: { digest: PIN } })).out;
-  match(failedBefore.reason, /right before init failed: GHCR token request returned 503/);
+  match(none.reason, /^R8\.7: the output of setup --yes \(exit code 1\) has no "pull image" item with a digest: image_unverified for \[secret value removed by nibfin-e2e\] of /);
+  ok(!none.reason.includes(ACCOUNT));
+  match((await run({ upgrade: { stdout: item(PIN) } })).out.reason, /^R8\.7: the output of upgrade --yes \(exit code 0\) has no image: line with a digest: /);
+  deepEqual(takenDigests('image: ghcr.io/taco3064/nibfin:main\n'), {});
 });
 
-test('image-digest: a failed attestation verify is still reported, next to a pass or a precondition', async () => {
-  const refuse: RunContext['gh'] = async () => ({ code: 1, stdout: '', stderr: 'no attestations found' });
-  const held = (await run(same(PIN), { gh: refuse })).out;
-  equal(held.status, 'failed');
-  match(held.reason, /^R8\.7: gh attestation verify of ghcr\.io\/taco3064\/nibfin@sha256:1+ exited 1: no attestations found$/);
-  const moved = (await run({ before: { digest: OTHER }, after: { digest: PIN } }, { gh: refuse })).out;
-  match(moved.reason, /^precondition not reached: GHCR :main moved.*; R8\.7: gh attestation verify .* exited 1: no attestations found$/);
-  const mismatch = (await run(same(OTHER), { gh: refuse })).out;
-  match(mismatch.reason, /^R8\.7: gh attestation verify .*; R8\.7: init pinned sha256:1+, but GHCR :main was sha256:2+/);
+test('image-digest: :main moving during a command, or an unread one, is a precondition naming the command', async () => {
+  const setup = (await run({ main: [PIN, OTHER, PIN] })).out;
+  match(setup.reason, new RegExp(`^precondition not reached: GHCR :main moved while setup --yes ran: ${PIN} right before, ${OTHER} right after; setup --yes took ${PIN};`));
+  // The reads are: around setup, the check before upgrade, around upgrade.
+  match((await run({ main: [PIN, PIN, PIN, PIN, OTHER] })).out.reason, /^precondition not reached: GHCR :main moved while upgrade --yes ran: /);
+  match((await run({ main: [PIN, 500, PIN] })).out.reason, /^precondition not reached: reading GHCR :main right after setup --yes failed: .* returned 500;/);
+  match((await run({ mainAtInit: undefined })).out.reason, /^precondition not reached: no GHCR :main reading was recorded right before runner add; runner add took/);
+  const add = (await run({ mainAtInit: { before: { digest: OTHER }, after: { digest: PIN } } })).out;
+  match(add.reason, /^precondition not reached: GHCR :main moved while runner add ran: /);
+  ok(!add.reason.includes('R8.7'));
+});
+
+test('image-digest: upgrade is not run once :main moved past the image nibfin-host runs', async () => {
+  const { out, ran } = await run({ main: [PIN, PIN, OTHER] });
+  deepEqual(ran, ['setup --yes']);
+  match(out.reason, /^precondition not reached: GHCR :main is sha256:2+, runner add took sha256:1+; .*; upgrade was not run$/);
+});
+
+test('image-digest: setup is not run on an account that is not in place, and neither command without the variables', async () => {
+  const broken = await run({ secrets: [] });
+  deepEqual(broken.ran, ['upgrade --yes']);
+  match(broken.out.reason, /^precondition not reached: the Worker nibfin-1: the secrets .* are missing .* setup was not run/);
+  const none = await run({ env: {} });
+  deepEqual([none.ran, none.verified], [[], [verify(PIN)]]);
+  equal(none.out.reason, 'precondition not reached: missing environment variable CLOUDFLARE_API_TOKEN; setup and upgrade were not run');
+});
+
+test('image-digest: a failed attestation verify is reported, also next to a precondition', async () => {
+  const gh: RunContext['gh'] = async () => ({ code: 1, stdout: '', stderr: 'no attestations found' });
+  match((await run({ gh })).out.reason, /^R8\.7: gh attestation verify of ghcr\.io\/taco3064\/nibfin@sha256:1+ exited 1: no attestations found$/);
+  match((await run({ gh, env: {} })).out.reason, /^precondition not reached: .*; R8\.7: gh attestation verify .* exited 1: no attestations found$/);
 });

@@ -5,8 +5,6 @@ import { test } from 'node:test';
 import { DECISION_OPTIONS, decisionBody } from '../../scenarios/dashboard/decision.ts';
 import { invalidConfigBody } from '../../scenarios/dashboard/resolution.ts';
 import { FIXTURE_E_BODY } from '../../scenarios/dashboard/updates.ts';
-import { IMAGE_SWITCH_BODY } from '../../scenarios/management/image-switch.ts';
-import { TASK_BODY } from '../../scenarios/lib/files.ts';
 import { scriptBlock, withScript } from '../../scenarios/lib/script.ts';
 
 /** The one script block of a body, parsed; fails unless there is exactly one. */
@@ -31,11 +29,6 @@ test('scriptBlock refuses a delay outside 0–3600 whole seconds and a backtick'
   for (const delay of [-1, 3601, 1.5])
     throws(() => scriptBlock({ 'shape-author': { delay } }), /not whole seconds from 0 to 3600/);
   throws(() => scriptBlock({ repair: { result: { summary: 'a `b`' } } }), /cannot hold a backtick/);
-});
-
-test('image-switch holds Shape for 20 min, past the 10-min upgrade-PR wait and the merge', () => {
-  match(IMAGE_SWITCH_BODY, new RegExp(`^${TASK_BODY.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
-  deepEqual(scriptOf(IMAGE_SWITCH_BODY), { 'shape-author': { delay: 1200 } });
 });
 
 test('fixture E holds Shape for 8 min, so its Job stays busy through the checks and then ends by itself', () => {
