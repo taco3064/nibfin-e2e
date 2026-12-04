@@ -83,6 +83,21 @@ test('upgrade: a second run that restarts nibfin-host or deploys the Worker fail
   await fails(upgrade, { secondDeploys: true }, /^R5\.38: a second .* must not deploy the Worker, whose latest deployment was d2 .* and is d3/);
 });
 
+test('upgrade: a newer image before the second run stops it and keeps what the first run did wrong', async () => {
+  const moved = 'precondition not reached: GHCR :main is sha256:e{64}, runner add took sha256:\\w{64}; a newer main image appeared after it';
+  const alone = await fails(upgrade, { mainMoves: true }, new RegExp(`^${moved}$`));
+  equal(alone.upgrades.length, 1);
+  const slots: Deviations['settings'] = (s) => ({ ...s, providers: { scripted: { slots: 1 } } });
+  const wrong = await fails(
+    upgrade,
+    { mainMoves: true, changesLogin: true, settings: slots },
+    new RegExp(`${moved}; R5\\.40: gh nibfin upgrade --yes left providers in [^;]*; R6\\.22: gh nibfin upgrade --yes changed [^;]* keys env$`),
+    /as \{"scripted":\{"slots":1\}\}, expected \{"scripted":\{"slots":2\}\}/,
+  );
+  equal(wrong.upgrades.length, 1);
+  equal(wrong.out.reason.split('GHCR :main is').length, 2, 'the newer image is named once');
+});
+
 const APPROVE = 'approve the new permissions https://github.com/settings/installations: not approved: checks';
 
 test('upgrade: missing App permissions alone are accepted with their link; any other unconfirmed item is not', async () => {
