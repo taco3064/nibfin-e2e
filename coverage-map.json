@@ -372,7 +372,7 @@
   { "id": "R9.44", "platforms": ["linux"], "scenarios": ["live-page"] },
   { "id": "R9.45", "notE2e": "網站，由合約測試確保" },
   { "id": "R9.46", "notE2e": "網站" },
-  { "id": "R9.57", "notE2e": "資料來源是內部設計，Live 頁不含名稱由 R9.11 驗" },
+  { "id": "R9.57", "platforms": ["linux"], "scenarios": ["live-page"] },
   { "id": "R9.47", "notE2e": "網站部署" },
   { "id": "R9.48", "platforms": ["linux"], "scenarios": ["site-deploy-on-push"] },
   { "id": "R9.49", "notE2e": "網站文字" },

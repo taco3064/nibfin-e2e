@@ -22,6 +22,7 @@ import {
   hasCount,
   intervalMatches,
   liveLeaks,
+  liveWorkNames,
   localeProblems,
   parseSessionUrl,
   changingLightProblem,
@@ -252,6 +253,28 @@ test('Live checks find runner names, host-name keys and token patterns, and igno
   ok(TOKEN_PATTERN.test('x ghp_' + 'a'.repeat(36)));
   ok(TOKEN_PATTERN.test('github_pat_' + 'b'.repeat(40)));
   equal(TOKEN_PATTERN.test('ghost_writer'), false);
+});
+
+test('a Runner name inside an Issue title or a job Repository is no leak, but anywhere else it is', () => {
+  const name = 'runner-one';
+  const message = {
+    event: 'snapshot',
+    result: {
+      repos: [{ repo: 'github.com/taco3064/nibfin-e2e', issues: [{ number: 4, title: `Replace ${name}` }] }],
+      runners: { jobs: [{ repo: `o/${name}`, issue: 4, title: `Fix ${name}`, stage: name, provider: 'claude' }] },
+    },
+  };
+  deepEqual(liveLeaks(message, [name]), []);
+  deepEqual(liveWorkNames(message).sort(), [`Fix ${name}`, `Replace ${name}`, `o/${name}`]);
+  const job = message.result.runners.jobs[0];
+  deepEqual(liveLeaks({ result: { runners: { jobs: [{ ...job, host: 'box' }] } } }, [name]), ['key host has a value']);
+  for (const other of [
+    { result: { runners: { jobs: [{ ...job, note: name }] } } },
+    { result: { runners: { jobs: [{ ...job, repo: `github.com/o/${name}` }] } } },
+    { result: { title: name } },
+    { result: { repo: `o/${name}`, stage: name } },
+  ])
+    deepEqual(liveLeaks(other, [name]), [`Runner name ${name} appears`], JSON.stringify(other));
 });
 
 test('snapshot repositories and open Issue numbers are read from the message', () => {
