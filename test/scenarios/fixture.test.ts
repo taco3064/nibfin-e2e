@@ -28,6 +28,7 @@ import type { ExecResult } from '../../src/host/exec.ts';
 import { createGitHub } from '../../src/host/github.ts';
 import type { FakeRuleset } from '../host/fakes.ts';
 import { EXEC, PEER, BASE_TREE, mainFiles, setup } from './kit.ts';
+import { eventLine } from './nibfin-host.ts';
 
 test('runnerSlot reads the slot from the registration suffix only', () => {
   equal(runnerSlot('myhost-1a2b3c4d-claude-1'), 'claude-1');
@@ -370,7 +371,7 @@ test('open Issues are closed as not planned; running Job containers are waited f
   h.repo(EXEC).issues.push({ number: 4, node_id: 'I4', state: 'open' }, { number: 5, node_id: 'I5', state: 'closed' });
   const done = prepareFixture(h.kit, EXEC, { files: [] });
   for (let i = 0; i < 50 && !h.calls.some((c) => c.argv[1] === 'ps'); i++) await new Promise((r) => setImmediate(r));
-  h.events.emit(JSON.stringify({ Status: 'died', ID: 'abc123', Type: 'container' }));
+  ended(h, 'abc123');
   await done;
   deepEqual(
     h.repo(EXEC).issues.map((i) => [i.number, i.state, i.state_reason]),
@@ -522,7 +523,7 @@ test('the quiesce cancels the unfinished runs before it lists and waits for Job 
   };
   const done = prepareFixture(h.kit, EXEC, { files: [] });
   await tick(h);
-  h.events.emit(JSON.stringify({ Status: 'died', ID: 'abc123', Type: 'container' }));
+  ended(h, 'abc123');
   await done;
   const cancels = [
     `POST /repos/${EXEC}/actions/runs/11/cancel`,
@@ -570,9 +571,10 @@ const podman =
       if (argv[1] === 'container') return docs[id];
       return argv[1] === 'stop' ? stop(id) : undefined;
     };
-const ended = (h: ReturnType<typeof setup>, ...ids: string[]) => {
-  for (const ID of ids) h.events.emit(JSON.stringify({ Status: 'died', ID, Type: 'container' }));
-};
+/** The died events of these Job containers of the execution sandbox. */
+function ended(h: ReturnType<typeof setup>, ...ids: string[]) {
+  for (const id of ids) h.events.emit(eventLine('died', { id, repo: EXEC, issue: 7, job: 'j-7', stage: 'route', startedAt: 0, endedAt: 1 }));
+}
 const podmanWrites = (h: ReturnType<typeof setup>) =>
   h.calls.map((c) => c.argv.join(' ')).filter((c) => /^podman (stop|rm|kill)/.test(c));
 

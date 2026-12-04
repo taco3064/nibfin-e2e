@@ -1,46 +1,16 @@
-// Pure readings of GitHub state the Issue-fixture waits share: run titles, stage runs, comment
+// Pure readings of Nibfin's state the Issue-fixture waits share: stages, GitHub's shapes, comment
 // markers and per-rule checks. No I/O here.
 import type { Outcome, RuleId } from '../../src/types.ts';
 import { SHAPE_MARKER } from './marks.ts';
 
-export const STAGES = ['route', 'scope', 'shape', 'deliver', 'review', 'finish'] as const;
+export const STAGES = ['route', 'scope', 'shape', 'deliver', 'review', 'finish', 'repair'] as const;
 export type Stage = (typeof STAGES)[number];
-/** Stages whose Job runs an agent on the Assignee's self-hosted Runner; route and finish run hosted in a public execution repository (Proposal R5.70, R5.72). */
+/**
+ * The agent stages an Issue's delivery goes through. `route` and `finish` run no agent (Proposal
+ * R5.70). `repair` runs one but only follows a stage that failed, so it is no step forward and a
+ * wait on a stage does not count it as a later one.
+ */
 export const AGENT_STAGES: readonly Stage[] = ['scope', 'shape', 'deliver', 'review'];
-
-export interface Run {
-  id: number;
-  /** The repository the run belongs to (added by the observer). */
-  repo: string;
-  name: string;
-  display_title: string;
-  /** The workflow file, `.github/workflows/<file>.yml`, possibly with an `@<ref>` suffix. */
-  path?: string;
-  event: string;
-  status: string;
-  conclusion: string | null;
-  created_at: string;
-  run_started_at?: string;
-  run_attempt?: number;
-  head_sha: string;
-  updated_at?: string;
-}
-
-export interface Job {
-  id: number;
-  run_id: number;
-  run_attempt?: number;
-  name: string;
-  status: string;
-  conclusion: string | null;
-  labels: string[];
-  runner_name: string | null;
-  /** `GitHub Actions` for a GitHub-hosted runner; null while no runner took the job. */
-  runner_group_name?: string | null;
-  created_at?: string;
-  started_at: string | null;
-  completed_at: string | null;
-}
 
 export interface Issue {
   number: number;
@@ -83,41 +53,6 @@ export interface Comment {
 }
 
 export const time = (iso: string | null | undefined): number => (iso ? Date.parse(iso) : NaN);
-
-const STAGE_TITLE = /^Nibfin · (.+?)#(\d+) · (route|scope|shape|deliver|review|finish)$/;
-const WAKE_TITLE = /^Nibfin · (.+?)#(\d+) · wake$/;
-
-/** `Nibfin · <owner/repo>#<n> · <stage>`, the title of a stage run of `nibfin-shared-runner.yml`. */
-export function parseStageTitle(title: string): { repo: string; issue: number; stage: Stage } | undefined {
-  const m = STAGE_TITLE.exec(title);
-  return m ? { repo: m[1] as string, issue: Number(m[2]), stage: m[3] as Stage } : undefined;
-}
-
-export function parseWakeTitle(title: string): { repo: string; issue: number } | undefined {
-  const m = WAKE_TITLE.exec(title);
-  return m ? { repo: m[1] as string, issue: Number(m[2]) } : undefined;
-}
-
-/** Stage runs in the execution repository for one Issue, oldest first. */
-export function stageRuns(
-  runs: Run[],
-  executionRepo: string,
-  issueRepo: string,
-  issue: number,
-  stages: readonly Stage[] = STAGES,
-): (Run & { stage: Stage })[] {
-  const out: (Run & { stage: Stage })[] = [];
-  for (const r of runs) {
-    if (r.repo !== executionRepo) continue;
-    const t = parseStageTitle(r.display_title);
-    if (t && t.repo === issueRepo && t.issue === issue && stages.includes(t.stage)) out.push({ ...r, stage: t.stage });
-  }
-  return out.sort((a, b) => time(a.created_at) - time(b.created_at) || a.id - b.id);
-}
-
-/** Whether a job ran on a self-hosted Runner (the agent job of an agent stage). */
-export const selfHosted = (job: Job) =>
-  job.labels.includes('self-hosted') || job.labels.some((l) => /^nibfin-\d+$/.test(l));
 
 const MARKER = /<!--\s*nibfin:([\w.:-]+)/;
 

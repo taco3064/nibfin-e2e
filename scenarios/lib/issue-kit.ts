@@ -4,8 +4,10 @@
 import { randomBytes } from 'node:crypto';
 import type { GitHub } from '../../src/host/github.ts';
 import type { RunContext } from '../../src/types.ts';
-import { AGENT_STAGES, markerOf, parseStageTitle, parseWakeTitle, selfHosted, stageRuns, time } from './analysis.ts';
-import type { Issue, Job, Run, Stage } from './analysis.ts';
+import { AGENT_STAGES, STAGES, markerOf, time } from './analysis.ts';
+import type { Issue, Stage } from './analysis.ts';
+import { describeJob, readIssueJobs } from './issue-jobs.ts';
+import type { IssueJob } from './issue-jobs.ts';
 import { AUTO_CLEARED_CLASSES, briefRecord, pendingAddedAt, resolutionRecord } from './resolution.ts';
 import { Observer } from './observer.ts';
 import type { Expects, IssueRef, Snapshot } from './observer.ts';
@@ -14,7 +16,7 @@ const MIN = 60_000;
 
 /** How long each kind of wait may take. The fixtures share the host's Runners with other scenarios' Jobs. */
 export const DEADLINE = {
-  /** A wake or route run, a label or a comment after an event. */
+  /** A route job, a label or a comment after an event. */
   event: 30 * MIN,
   /** One agent stage, including its queue time behind other Issues. */
   stage: 150 * MIN,
@@ -93,9 +95,12 @@ export class Kit {
     this.exec = ctx.sandbox.execution;
     const now = opts.now ?? (() => Date.now());
     this.tag = opts.tag ?? `r${randomBytes(3).toString('hex')}`;
-    this.obs = new Observer(this.gh, [this.exec, ctx.sandbox.peer], {
-      // Runs created a minute before the start still count, so a clock skew loses nothing.
-      since: now() - MIN,
+    const repos = [this.exec, ctx.sandbox.peer];
+    // Jobs that started a minute before the kit still count, so a clock skew loses nothing.
+    const since = now() - MIN;
+    this.obs = new Observer(this.gh, repos, {
+      since,
+      jobs: () => readIssueJobs({ exec: (a) => ctx.exec(a), ghNibfin: (a) => ctx.ghNibfin(a) }, repos, since),
       now,
       sleep: opts.sleep,
       intervalMs: opts.intervalMs,
@@ -160,21 +165,9 @@ export class Kit {
     return this.issue(s, repo, n)?.labels.map((l) => l.name) ?? [];
   }
 
-  stages(s: Snapshot, repo: string, n: number, stages?: readonly Stage[]): (Run & { stage: Stage })[] {
-    return stageRuns(s.runs, this.exec, repo, n, stages);
-  }
-
-  /** Jobs of the Issue's runs of these stages, each with its stage. */
-  async stageJobs(
-    s: Snapshot,
-    repo: string,
-    n: number,
-    stages: readonly Stage[] = AGENT_STAGES,
-  ): Promise<(Job & { stage: Stage; run: Run })[]> {
-    const out: (Job & { stage: Stage; run: Run })[] = [];
-    for (const run of this.stages(s, repo, n, stages))
-      for (const j of await this.obs.jobs(this.exec, run.id)) out.push({ ...j, stage: run.stage, run });
-    return out;
+  /** The Issue's jobs of these stages, oldest first. */
+  stages(s: Snapshot, repo: string, n: number, stages: readonly Stage[] = STAGES): IssueJob[] {
+    return s.jobs.filter(this.jobsOf(repo, n)).filter((j) => (stages as readonly string[]).includes(j.stage));
   }
 
   /** The `issues` option of a wait on the progress of these Issues of `repo`, so the hold check judges each. */
@@ -183,22 +176,17 @@ export class Kit {
     return { issues: [{ repo, n: first }, ...rest.map((n) => ({ repo, n }))] };
   }
 
-  /** The agent job (self-hosted) of the Issue's runs of these stages. */
-  async agentJobs(
-    s: Snapshot,
-    repo: string,
-    n: number,
-    stages: readonly Stage[] = AGENT_STAGES,
-  ): Promise<(Job & { stage: Stage; run: Run })[]> {
-    return (await this.stageJobs(s, repo, n, stages)).filter((j) => AGENT_STAGES.includes(j.stage) && selfHosted(j));
+  /** The Issue's agent jobs, or those of them of these stages. */
+  agentJobs(s: Snapshot, repo: string, n: number, stages: readonly Stage[] = AGENT_STAGES): IssueJob[] {
+    return this.stages(s, repo, n, stages.filter((x) => AGENT_STAGES.includes(x)));
   }
 
   /**
    * A `gonePast` check for a wait on one stage of an Issue: the first reason the wait
    * can no longer succeed. The Issue is closed; it has `pending` (unless allowed) that the
    * repair stage is not clearing automatically (see `pendingReason`); or a job of the stage
-   * completed and a run of another agent stage was created after it. Only the stage's jobs
-   * created since a minute before the check was made count.
+   * ended and a job of another agent stage started after it. Only the stage's jobs
+   * started since a minute before the check was made count.
    */
   stageGone(
     repo: string,
@@ -218,11 +206,11 @@ export class Kit {
         const held = await this.hold(s, repo, n, expects);
         if (held !== undefined) return held;
         const later = this.stages(s, repo, n, AGENT_STAGES).filter((r) => r.stage !== stage);
-        for (const j of await this.agentJobs(s, repo, n, [stage])) {
-          if (j.status !== 'completed' || time(j.created_at ?? j.run.created_at) < since) continue;
-          const next = later.find((r) => time(r.created_at) > time(j.completed_at));
+        for (const j of this.agentJobs(s, repo, n, [stage])) {
+          if (j.state !== 'done' || time(j.startedAt) < since) continue;
+          const next = later.find((r) => time(r.startedAt) > time(j.endedAt));
           if (next)
-            return `${name}'s ${stage} job ${j.id} completed (run ${j.run.id}, ${String(j.conclusion)}) and a ${next.stage} run ${next.id} followed`;
+            return `${name}'s ${stage} job ${idOf(j)} ended (${j.result ?? 'no result'}) and a ${next.stage} job ${idOf(next)} followed`;
         }
         return undefined;
       })();
@@ -263,7 +251,8 @@ export class Kit {
    * Why a `pending` on the Issue ends a stage wait, or undefined while the repair stage may
    * still clear it (Proposal R4.42): its latest record after `pending` was last added names a
    * class it clears automatically and gives no options or next steps, until `REPAIR_GRACE`
-   * after the record was last written or while a run of the Issue is queued or in progress;
+   * after the record was last written, or while a job of the Issue runs or the Worker's queue is
+   * not empty (status does not say whose job is queued, so the wait's deadline bounds this);
    * or no record exists yet, for a fixed `REPAIR_GRACE` after `pending` was added. Any other
    * `pending` ends the wait with the record's class and why (R4.45–R4.47). A failed read
    * throws, so the observer logs it and judges the next snapshot.
@@ -281,9 +270,12 @@ export class Kit {
       return `${name} has pending; repair record class ${rec.class ?? 'not recognised'}, which Nibfin does not clear automatically${quote}`;
     if (rec.options.length > 0 || rec.nextSteps)
       return `${name} has pending; repair record class ${rec.class} gives options or next steps, so pending stays${quote}`;
-    const mine = this.runsOf(repo, n);
-    if (s.at - rec.at < REPAIR_GRACE || s.runs.some((r) => mine(r) && r.status !== 'completed')) return undefined;
-    return `${name} has pending ${min(s.at - rec.at)} min after its ${rec.class} repair record was last written at ${new Date(rec.at).toISOString()}, and no run of ${name} is queued or in progress${quote}`;
+    const mine = this.jobsOf(repo, n);
+    if (s.at - rec.at < REPAIR_GRACE || s.jobs.some((j) => mine(j) && j.state === 'running')) return undefined;
+    if (s.queued === undefined) throw new Error(s.queueError ?? "the Worker's queue was not read");
+    if (s.queued > 0) return undefined;
+    const held = s.jobs.find((j) => mine(j) && j.state === 'held');
+    return `${name} has pending ${min(s.at - rec.at)} min after its ${rec.class} repair record was last written at ${new Date(rec.at).toISOString()}, no job of ${name} is running${held ? ` (${describeJob(held)})` : ''} and the Worker's queue is empty${quote}`;
   }
 
   /**
@@ -307,29 +299,24 @@ export class Kit {
     }
   }
 
-  /** The runs that belong to one Issue: its stage runs in the execution repository and its wake runs. */
-  runsOf(repo: string, n: number): (r: Run) => boolean {
-    return (r) => {
-      const st = parseStageTitle(r.display_title);
-      if (st) return r.repo === this.exec && st.repo === repo && st.issue === n;
-      const w = parseWakeTitle(r.display_title);
-      return w !== undefined && w.repo === repo && w.issue === n;
-    };
+  /** Whether a job belongs to this Issue. */
+  jobsOf(repo: string, n: number): (j: IssueJob) => boolean {
+    return (j) => j.repo === repo && j.issue === n;
   }
 
   /**
-   * A one-line state of an Issue for failure messages: labels, state and its runs, and the last
-   * Nibfin comment's code and run link.
+   * A one-line state of an Issue for failure messages: labels, state and its jobs, and the last
+   * Nibfin comment's code and job id or run link.
    */
   async summary(s: Snapshot, repo: string, n: number): Promise<string> {
     const i = this.issue(s, repo, n);
     if (!i) return `${repo}#${n} not found`;
-    const runs = this.stages(s, repo, n)
+    const jobs = this.stages(s, repo, n)
       .slice(-8)
-      .map((r) => `${r.stage} ${r.status}${r.conclusion ? `/${r.conclusion}` : ''}`);
+      .map((j) => `${j.stage} ${j.state}${j.code ?? j.result ? `/${j.code ?? j.result}` : ''}`);
     const last = shortQuote(await this.lastComment(repo, n));
     return redact(
-      `${repo}#${n} ${i.state}${i.state_reason ? ` (${i.state_reason})` : ''} [${i.labels.map((l) => l.name).join(', ')}] runs: ${runs.join(', ') || 'none'}${last}`,
+      `${repo}#${n} ${i.state}${i.state_reason ? ` (${i.state_reason})` : ''} [${i.labels.map((l) => l.name).join(', ')}] jobs: ${jobs.join(', ') || 'none'}${last}`,
       this.ctx.secretValues(),
     );
   }
@@ -338,6 +325,8 @@ export class Kit {
     return async (s) => (await Promise.all(numbers.map((n) => this.summary(s, repo, n)))).join(' | ');
   }
 }
+
+const idOf = (j: IssueJob) => j.id ?? '(id not known)';
 
 interface LastComment {
   text: string;
@@ -353,12 +342,13 @@ function fullQuote(c: LastComment | undefined): string {
   return `; last Nibfin comment: ${kept} … (cut, ${c.text.length - kept.length} more characters; full comment: ${c.url || 'no URL'})`;
 }
 
-/** `; last Nibfin comment: Code: <CODE>, Run: <URL>` with the parts present, else the comment URL, else nothing. */
+/** `; last Nibfin comment: Code: <CODE>, Run: <job <id> or URL>` with the parts present, else the comment URL, else nothing. */
 function shortQuote(c: LastComment | undefined): string {
   if (!c) return '';
   const code = /\bCode:\s*`?([A-Z][A-Z0-9_]*)`?/.exec(c.text)?.[1];
-  const run = /\bRun:\s*<?(https?:\/\/[^\s>)]+)/.exec(c.text)?.[1];
-  const parts = [code && `Code: ${code}`, run && `Run: ${run}`].filter(Boolean);
+  const run = /\bRun:\s*(?:<?(https?:\/\/[^\s>)]+)|`?job\s+`?([0-9a-f-]{36})\b)/.exec(c.text);
+  const where = run?.[1] ?? (run ? `job ${run[2]}` : undefined);
+  const parts = [code && `Code: ${code}`, where && `Run: ${where}`].filter(Boolean);
   if (parts.length) return `; last Nibfin comment: ${parts.join(', ')}`;
   return c.url ? `; last Nibfin comment: ${c.url}` : '';
 }

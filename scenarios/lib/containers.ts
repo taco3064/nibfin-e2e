@@ -11,10 +11,27 @@ export const LABEL_JOB = 'io.github.taco3064.nibfin.job';
 export const LABEL_STAGE = 'io.github.taco3064.nibfin.stage';
 export const LABEL_PROVIDER = 'io.github.taco3064.nibfin.provider';
 
+/** What a Job container's labels name; the provider is set only on agent stages. */
+export interface JobLabels {
+  repo?: string;
+  issue?: number;
+  job?: string;
+  stage?: string;
+  provider?: string;
+}
+
 export interface ContainerEvent {
   kind: 'start' | 'died';
   id: string;
+  labels: JobLabels;
+  /** When Podman recorded it, in epoch milliseconds; absent when the line names no readable time. */
+  at?: number;
+  /** Only on `died`. */
+  exitCode?: number;
 }
+
+/** The stages that run no agent: nibfin-host runs them as containers of the Issue like any other stage (Proposal R5.70). */
+const LIGHT_STAGES = ['route', 'finish'];
 
 /**
  * What the harness keeps of `podman container inspect`: an allowlisted projection only.
@@ -30,9 +47,6 @@ export interface Projection {
   mounts: { source: string; destination: string; name?: string; type?: string }[];
   /** Names (never values) of the model credential variables set in the container environment. */
   credentialEnv: string[];
-  /** The workflow run a GitHub Actions Job container names; nibfin-host's containers name none (see `job`). */
-  runId?: string;
-  runRepo?: string;
   /** The Issue number the container's `LABEL_ISSUE` label names, when the label is set. */
   issue?: string;
   /** The Nibfin job id, stage and provider the container's labels name, when set. */
@@ -43,7 +57,42 @@ export interface Projection {
   startedAt?: string;
 }
 
-/** Parses one `podman events --format json` line; other event kinds give undefined. */
+const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+const text = (v: unknown) => (typeof v === 'string' && v !== '' ? v : undefined);
+const record = (v: unknown): Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+
+/** The Nibfin labels of a container; an Issue label that is not a whole number names no Issue. */
+function jobLabels(raw: unknown): JobLabels {
+  const l = record(raw);
+  const issue = text(l[LABEL_ISSUE]);
+  const out: JobLabels = {
+    repo: text(l[LABEL_REPO]),
+    issue: issue !== undefined && /^\d+$/.test(issue) ? Number(issue) : undefined,
+    job: text(l[LABEL_JOB]),
+    stage: text(l[LABEL_STAGE]),
+    provider: text(l[LABEL_PROVIDER]),
+  };
+  return Object.fromEntries(Object.entries(out).filter(([, v]) => v !== undefined));
+}
+
+/** The time of an event line: `timeNano`, `time` in seconds, or an ISO `Time`, whichever this Podman prints. */
+function eventTime(e: Record<string, unknown>): number | undefined {
+  const nano = e.timeNano ?? e.TimeNano;
+  const at =
+    typeof nano === 'number'
+      ? Math.floor(nano / 1e6)
+      : typeof e.time === 'number'
+        ? e.time * 1000
+        : Date.parse(String(e.Time ?? e.time ?? ''));
+  return Number.isFinite(at) ? at : undefined;
+}
+
+/**
+ * Parses one `podman events --format json` line; other event kinds give undefined. Podman 4.9
+ * leaves `ContainerExitCode` out of a `died` event exactly when it is 0, and later versions print
+ * the 0, so an absent key is 0; a value that is not an integer throws.
+ */
 export function parseEvent(line: string): ContainerEvent | undefined {
   let e: Record<string, unknown>;
   try {
@@ -54,17 +103,27 @@ export function parseEvent(line: string): ContainerEvent | undefined {
   const status = String(e.Status ?? e.status ?? '');
   const id = String(e.ID ?? e.id ?? '');
   if (!id || (status !== 'start' && status !== 'died')) return undefined;
-  return { kind: status, id };
+  const at = eventTime(e);
+  const out: ContainerEvent = {
+    kind: status,
+    id,
+    labels: jobLabels(e.Attributes ?? e.attributes),
+    ...(at === undefined ? {} : { at }),
+  };
+  if (status === 'died') {
+    const code = 'ContainerExitCode' in e ? e.ContainerExitCode : 0;
+    if (typeof code !== 'number' || !Number.isInteger(code))
+      throw new Error(`the died event of container ${id} has the exit code ${JSON.stringify(code)}, which is not an integer`);
+    out.exitCode = code;
+  }
+  return out;
 }
 
 /** Model credential variables whose presence in a Job environment would hand the CLI a login outside the login volume. */
 export const CREDENTIAL_ENV = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN'];
 
-const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
-const text = (v: unknown) => (typeof v === 'string' && v !== '' ? v : undefined);
-
 /**
- * Projects one inspect document; every environment value except the two run ids is dropped
+ * Projects one inspect document; every environment value is dropped
  * (credential variables keep their name only), and of the labels only the Issue, job, stage and provider are kept.
  */
 export function project(raw: unknown): Projection | undefined {
@@ -78,13 +137,11 @@ export function project(raw: unknown): Projection | undefined {
   const stage = text(labels[LABEL_STAGE]);
   const provider = text(labels[LABEL_PROVIDER]);
   const startedAt = text(((c.State ?? {}) as Record<string, unknown>).StartedAt);
-  const env = new Map<string, string>();
   const credentialEnv = new Set<string>();
   for (const kv of Array.isArray(config.Env) ? config.Env : []) {
     const s = String(kv);
     const i = s.indexOf('=');
     const k = i < 0 ? s : s.slice(0, i);
-    if (k === 'NIBFIN_RUN_ID' || k === 'NIBFIN_RUN_REPO') env.set(k, s.slice(i + 1));
     if (CREDENTIAL_ENV.includes(k)) credentialEnv.add(k);
   }
   const mounts = (Array.isArray(c.Mounts) ? c.Mounts : []) as Record<string, unknown>[];
@@ -105,8 +162,6 @@ export function project(raw: unknown): Projection | undefined {
       };
     }),
     credentialEnv: [...credentialEnv].sort(),
-    runId: env.get('NIBFIN_RUN_ID'),
-    runRepo: env.get('NIBFIN_RUN_REPO'),
     ...(issue ? { issue } : {}),
     ...(job ? { job } : {}),
     ...(stage ? { stage } : {}),
@@ -147,8 +202,10 @@ export interface Watch {
 }
 
 /**
- * Watches the Job containers of a repository (and Issue, when given) on a `podman events`
- * stream; nothing polls. Each `start` is inspected at once and only the projection is kept.
+ * Watches the Job containers of a repository on a `podman events` stream; nothing polls. With an
+ * Issue it counts only that Issue's agent stages, so its first container is the first agent Job and
+ * not `route`; without one it counts every Job container. Podman ORs repeated label filters, so it
+ * filters by repository only and each event's own labels decide here. Each `start` is inspected at once and only the projection is kept.
  * `onStart` runs for each start before waiters see it.
  */
 export function watchJobContainers(
@@ -163,15 +220,16 @@ export function watchJobContainers(
   const waiters = new Set<() => void>();
   let ended: string | undefined;
   const filters = ['--filter', 'type=container', '--filter', `label=${LABEL_REPO}=${repo}`];
-  if (issue !== undefined) filters.push('--filter', `label=${LABEL_ISSUE}=${issue}`);
+  const counts = ({ labels: l }: ContainerEvent) =>
+    l.repo === repo && (issue === undefined || (l.issue === issue && !LIGHT_STAGES.includes(l.stage ?? '')));
   let chain = Promise.resolve();
   // `--since` replays the last seconds, so an event between starting the stream and a later
   // `podman ps` is not missed; the stream then follows new events.
   const stream = kit.stream(['podman', 'events', '--format', 'json', '--since', '10s', ...filters], (line) => {
-    const e = parseEvent(line);
-    if (!e) return;
     chain = chain
       .then(async () => {
+        const e = parseEvent(line);
+        if (!e || !counts(e)) return;
         if (e.kind === 'start') {
           const p = inspect(kit.exec, e.id).then((x) => (projections.set(e.id, x), x));
           pending.set(e.id, p);
@@ -245,6 +303,42 @@ export function watchJobContainers(
       stream.stop();
     },
   };
+}
+
+/** One Job container as Podman's event log shows it; a container without a `died` event has no end and no exit code. */
+export interface JobContainer extends JobLabels {
+  container: string;
+  startedAt?: number;
+  endedAt?: number;
+  exitCode?: number;
+}
+
+/**
+ * Every Job container of a repository that started or ended since `since` (epoch milliseconds),
+ * from one read of Podman's event log. Finished Job containers are removed, so only their events
+ * still name their job id, times and exit code.
+ */
+export async function containerHistory(exec: Exec, repo: string, since: number): Promise<JobContainer[]> {
+  const argv = [
+    'podman', 'events', '--format', 'json', '--stream=false',
+    '--since', new Date(since).toISOString(),
+    '--filter', 'type=container', '--filter', `label=${LABEL_REPO}=${repo}`,
+  ];
+  const r = await exec(argv);
+  if (r.code !== 0) throw new Error(`${argv.join(' ')} exited ${r.code}: ${tail({ stdout: '', stderr: r.stderr })}`);
+  const out = new Map<string, JobContainer>();
+  for (const line of r.stdout.split('\n')) {
+    const e = parseEvent(line);
+    if (!e || e.labels.repo !== repo) continue;
+    const c: JobContainer = out.get(e.id) ?? { container: e.id, ...e.labels };
+    if (e.kind === 'start') c.startedAt ??= e.at;
+    else {
+      c.endedAt = e.at;
+      c.exitCode = e.exitCode;
+    }
+    out.set(e.id, c);
+  }
+  return [...out.values()];
 }
 
 /** Ids of the running Job containers of a repository. */

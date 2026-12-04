@@ -6,7 +6,7 @@ import { Checks, excerpt } from './lib/checks.ts';
 import { OVERRIDE_MARKER, OVERRIDE_TEXT, PROBE_FILE, json } from './lib/files.ts';
 import { close, comments, labels, prepareFixture } from './lib/fixture.ts';
 import type { Comment } from './lib/fixture.ts';
-import { initEvents, stageJob } from './lib/joblog.ts';
+import { initEvents } from './lib/joblog.ts';
 import { message } from './lib/kit.ts';
 import type { Kit } from './lib/kit.ts';
 import { first, parseProbe } from './lib/probe.ts';
@@ -30,14 +30,6 @@ const COMPARED = ['claude-1', 'claude-2'];
 async function startStopped(kit: Kit, slots: string[], count: number): Promise<void> {
   await setSlotServices(kit.exec, kit.env, 'start', slots);
   await waitForIdleRunners(kit, count);
-}
-
-/** Maps each Job to its Runner slot from the jobs API `runner_name` (see runnerSlot). */
-async function slotOf(kit: Kit, job: FirstJob): Promise<string> {
-  if (job.log) return job.log.job.slot;
-  const p = job.projection;
-  if (!p?.runId) throw new Error(`fixture #${job.issue}: ${job.logError ?? 'no run id'}`);
-  return (await stageJob(kit, p.runRepo ?? kit.sandbox.execution, p.runId)).slot;
 }
 
 /**
@@ -124,36 +116,19 @@ export function modelChoice(kitFor: KitFor): Scenario {
         const failedRuns = settled.flatMap((s) => (s.status === 'rejected' ? [message(s.reason)] : []));
         if (failedRuns.length) throw new Error(failedRuns.join('; '));
         const [ex, pe] = settled.map((s) => (s as PromiseFulfilledResult<FirstJob>).value) as [FirstJob, FirstJob];
-        const slots = { ex: await slotOf(kit, ex), pe: await slotOf(kit, pe) };
-        if (slots.ex === slots.pe)
-          return {
-            status: 'failed',
-            reason: `both Jobs landed on one Runner (${slots.ex}), so the per-Runner model cannot be told apart`,
-          };
         const model = (j: FirstJob) => initEvents(j.log?.text ?? '')[0]?.model;
-        const bySlot = new Map([
-          [slots.ex, ex],
-          [slots.pe, pe],
-        ]);
-        const m1 = model(bySlot.get('claude-1') as FirstJob);
-        const m2 = model(bySlot.get('claude-2') as FirstJob);
-        c.hold(
-          'R6.26',
-          'the Runner whose .env sets NIBFIN_MODEL=sonnet ran a Sonnet model',
-          /sonnet/i.test(m1 ?? ''),
-          m1 ?? 'no init event',
-        );
-        c.hold(
-          'R6.27',
-          'the Runner without NIBFIN_MODEL ran the Claude default, Opus',
-          /opus/i.test(m2 ?? ''),
-          m2 ?? 'no init event',
-        );
+        // nibfin-host only counts its slots: no job, record or log names the slot a Job ran on, and a
+        // model is never attributed to a guessed one. The comparison by slot waits for nibfin-host's
+        // own model settings (#1124); the checks that need no slot are still made.
+        const noSlot = 'not reachable: nibfin-host only counts its slots (#1124)';
+        c.hold('R6.26', 'the Runner whose .env sets NIBFIN_MODEL=sonnet ran a Sonnet model', false, noSlot);
+        c.hold('R6.27', 'the Runner without NIBFIN_MODEL ran the Claude default, Opus', false, noSlot);
+        const models = [model(ex), model(pe)];
         c.hold(
           'R6.28',
           'the repository variable NIBFIN_MODEL=haiku chose no model',
-          ![m1, m2].some((m) => /haiku/i.test(m ?? '')),
-          `${m1 ?? '-'}, ${m2 ?? '-'}`,
+          models.every((m) => m !== undefined && !/haiku/i.test(m)),
+          models.map((m) => m ?? 'no init event').join(', '),
         );
 
         // R7.6 reads the comments as they were when shaped was observed; later comments do not count.

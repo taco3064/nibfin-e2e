@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import type { LinuxHostState } from '../../src/host/hoststate.ts';
 import { parseContainerLine, readContainer } from '../../scenarios/lib/containers.ts';
 import { mainDigest, oldCandidates, tagDigest } from '../../scenarios/lib/image.ts';
-import { stageRunsAround } from '../../scenarios/lib/joblog.ts';
+import { jobsAround } from '../../scenarios/lib/joblog.ts';
 import { hostAdditions } from '../../scenarios/management/image-switch.ts';
 import { imagesNamed } from '../../scenarios/lib/observed.ts';
 import { repin } from '../../scenarios/lib/workflows.ts';
@@ -121,36 +121,25 @@ test('imagesNamed keeps each image id, names and repo digests', async () => {
   ]);
 });
 
-test('stageRunsAround: agent stage runs of the Issue only, created_at equal to merged_at is next, ordered by time then id', () => {
-  const run = (id: number, title: string, at: string) => ({ id, display_title: title, created_at: at });
+test('jobsAround: agent Jobs of the Issue only, one that started at merged_at is next, ordered by start', () => {
   const merged = '2026-11-27T10:00:00Z';
-  const runs = [
-    run(9, 'Nibfin · o/exec#5 · deliver', '2026-11-27T10:05:00Z'),
-    run(8, 'Nibfin · o/exec#5 · deliver', merged),
-    run(7, 'Nibfin · o/exec#5 · route', merged),
-    run(6, 'Nibfin · o/exec#5 · finish', '2026-11-27T09:59:00Z'),
-    run(5, 'Nibfin · o/exec#6 · deliver', merged),
-    run(4, 'Nibfin · o/peer#5 · deliver', merged),
-    run(3, 'Nibfin · o/exec#5 · shape', '2026-11-27T09:50:00Z'),
-    run(2, 'Nibfin · o/exec#5 · shape', '2026-11-27T09:50:00Z'),
-    run(1, 'Something else', merged),
+  const job = (id: string, issue: number, stage: string, startedAt?: string, repo = 'o/exec') =>
+    ({ id, repo, issue, stage, state: 'done' as const, ...(startedAt ? { startedAt } : {}) });
+  const jobs = [
+    job('late', 5, 'deliver', '2026-11-27T10:05:00Z'),
+    job('next', 5, 'deliver', merged),
+    job('route', 5, 'route', merged),
+    job('finish', 5, 'finish', '2026-11-27T09:59:00Z'),
+    job('other', 6, 'deliver', merged),
+    job('peer', 5, 'deliver', merged, 'o/peer'),
+    job('second', 5, 'shape', '2026-11-27T09:50:00.500Z'),
+    job('first', 5, 'shape', '2026-11-27T09:50:00Z'),
+    job('unknown', 5, 'shape'),
   ];
-  const got = stageRunsAround(runs, 'o/exec', 5, merged);
-  deepEqual(
-    got.before.map((r) => r.id),
-    [2, 3],
-  );
-  equal(got.next?.id, 8);
-  equal(stageRunsAround(runs.slice(6), 'o/exec', 5, merged).next, undefined);
-  equal(
-    stageRunsAround(
-      [run(10, 'Nibfin · o/exec#5 · review', merged), run(11, 'Nibfin · o/exec#5 · scope', merged)],
-      'o/exec',
-      5,
-      merged,
-    ).next?.id,
-    10,
-  );
+  const got = jobsAround(jobs, 'o/exec', 5, merged);
+  deepEqual(got.before.map((j) => j.id), ['first', 'second']);
+  equal(got.next?.id, 'next');
+  equal(jobsAround(jobs.slice(2), 'o/exec', 5, merged).next, undefined);
 });
 
 test('hostAdditions skips new scope and transient user units but still reports installed units and system files', () => {

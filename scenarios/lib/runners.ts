@@ -253,11 +253,17 @@ export async function waitForIdleRunners(host: RunnerHost, count: number = runne
   }
 }
 
-/** The user service of a GitHub user's nibfin-host; the id forms a unit name and a path, so it must be a positive integer. */
-export function hostUnit(userId: number): string {
+/**
+ * The container of a GitHub user's nibfin-host. The id forms a container name, a unit name and a
+ * path, so it must be a positive integer.
+ */
+export function hostContainer(userId: number): string {
   if (!Number.isSafeInteger(userId) || userId <= 0) throw new Error(`the GitHub user id ${String(userId)} is not a positive integer`);
-  return `nibfin-host-${userId}.service`;
+  return `nibfin-host-${userId}`;
 }
+
+/** The user service of a GitHub user's nibfin-host. */
+export const hostUnit = (userId: number): string => `${hostContainer(userId)}.service`;
 
 /**
  * Restarts the test owner's nibfin-host, so it reads its settings file again, and waits until the

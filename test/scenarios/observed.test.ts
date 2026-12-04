@@ -4,12 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { loginVolume } from '../../scenarios/login-volume.ts';
-import { missingApprovalLine, runObservedJob } from '../../scenarios/lib/observed.ts';
+import { missingApprovalLine, observedJobs, runObservedJob } from '../../scenarios/lib/observed.ts';
 import type { ObservedFacts } from '../../scenarios/lib/observed.ts';
 import { createGitHub } from '../../src/host/github.ts';
 import type { RunContext } from '../../src/types.ts';
 import { fakeHostContext } from '../host/fakes.ts';
 import { EXEC, setup } from './kit.ts';
+import { eventLine, jobId } from './nibfin-host.ts';
+import type { FakeContainer } from './nibfin-host.ts';
 
 const DIGEST = 'sha256:' + 'd'.repeat(64);
 const IMAGE = `ghcr.io/taco3064/nibfin@${DIGEST}`;
@@ -96,7 +98,7 @@ async function simulate(probe = PROBE, opts: SimOptions = {}) {
             {
               ImageName: IMAGE,
               HostConfig: { Memory: 3e9, NanoCpus: 2e9, PidsLimit: 2048 },
-              Config: { Env: [`NIBFIN_RUN_ID=${id.slice(1)}`, `NIBFIN_RUN_REPO=${EXEC}`] },
+              Config: { Env: [`GH_TOKEN=${TOKEN}`] },
               Mounts: mounts,
             },
           ]),
@@ -105,34 +107,6 @@ async function simulate(probe = PROBE, opts: SimOptions = {}) {
       return undefined;
     },
   });
-  const original = h.fake.fetch;
-  h.kit.github = createGitHub(
-    () => 'tok',
-    async (input, init) => {
-      const url = new URL(String(input));
-      let m = /\/actions\/runs\/(\d+)\/jobs$/.exec(url.pathname);
-      if (m)
-        return new Response(
-          JSON.stringify({
-            total_count: 2,
-            jobs: [
-              { id: Number(m[1]) * 10, name: 'route', runner_name: 'GitHub Actions 3', status: 'completed' },
-              { id: Number(m[1]), name: 'stage', runner_name: 'myhost-1a2b3c4d-claude-1', status: 'completed' },
-            ],
-          }),
-        );
-      m = /\/actions\/jobs\/(\d+)\/logs$/.exec(url.pathname);
-      if (m) {
-        return new Response(
-          [
-            `2026-11-26T00:00:00Z Nibfin image: ${IMAGE}`,
-            '2026-11-26T00:00:01Z {"type":"system","subtype":"init","model":"claude-opus-4-5","mcp_servers":[{"name":"e2e-probe","status":"connected"}]}',
-          ].join('\n'),
-        );
-      }
-      return original(input, init);
-    },
-  );
   h.kit.workDir = mkdtempSync(join(tmpdir(), 'e2e-observed-'));
   const repo = h.repo(EXEC);
   const done = runObservedJob(h.kit, { realAi: opts.realAi });
@@ -141,13 +115,41 @@ async function simulate(probe = PROBE, opts: SimOptions = {}) {
   const slotsAtOpen = { ...h.nibfin.loaded };
   const issue = repo.issues[0] as (typeof repo.issues)[number];
   equal(settings.enableAllProjectMcpServers, undefined);
-  h.events.emit('{"ID":"c1","Status":"start"}');
+  /** Emits a container's events; the ended ones also get a record and stay in the event log. */
+  const stage = (n: number, name: string): FakeContainer => ({
+    id: `c${n}`, repo: EXEC, issue: issue.number, job: jobId(n), stage: name, provider: 'scripted', startedAt: h.kit.now(),
+  });
+  const start = (c: FakeContainer) => (h.nibfin.containers.push(c), h.events.emit(eventLine('start', c)));
+  const end = (c: FakeContainer) => {
+    c.endedAt = h.kit.now();
+    h.nibfin.records?.push({
+      repo: EXEC, issue: issue.number, stage: c.stage, host: h.nibfin.name, result: 'success',
+      startedAt: new Date(c.startedAt).toISOString(), endedAt: new Date(c.endedAt).toISOString(),
+    });
+    h.events.emit(eventLine('died', c));
+  };
+  const run = (n: number, name: string) => {
+    const c = stage(n, name);
+    start(c);
+    end(c);
+  };
+  // nibfin-host runs a route job of the Issue before its Shape.
+  run(8, 'route');
+  const shape = stage(1, 'shape');
+  h.nibfin.logs.set(
+    shape.job,
+    [
+      `2026-11-26T00:00:00Z Nibfin image: ${IMAGE}`,
+      '2026-11-26T00:00:01Z {"type":"system","subtype":"init","model":"claude-opus-4-5","mcp_servers":[{"name":"e2e-probe","status":"connected"}]}',
+    ].join('\n'),
+  );
+  start(shape);
   await tick();
   issue.comments = [`## Shape\n\n${probe}\n`];
   settings = { ...settings, enableAllProjectMcpServers: true };
   files = AFTER_SHAPE;
   issue.labels = ['scope', 'shaped'];
-  h.events.emit('{"ID":"c1","Status":"died"}');
+  end(shape);
 
   // The login volume is listed again once Shape ended (before the Jobs, then after Shape).
   await until(() => h.calls.filter((c) => c.argv.join(' ').includes('cd /v')).length >= 2);
@@ -159,13 +161,11 @@ async function simulate(probe = PROBE, opts: SimOptions = {}) {
     state: 'open',
     comments: [
       'Shape review: the change matches the approved Shape.',
-      'Waiting for an approving review from a collaborator before merging.',
+      '<!-- nibfin:merge-blocked -->\nWaiting for an approving review from a collaborator before merging.',
     ],
   });
-  h.events.emit('{"ID":"c2","Status":"start"}');
-  h.events.emit('{"ID":"c2","Status":"died"}');
-  h.events.emit('{"ID":"c3","Status":"start"}');
-  h.events.emit('{"ID":"c3","Status":"died"}');
+  run(2, 'deliver');
+  run(3, 'review');
   return { h, out: await done, issue, slotsAtOpen };
 }
 
@@ -193,7 +193,13 @@ test('observed-job runs one fixture through Shape, Deliver and Review and record
   equal(f.projection?.imageName, IMAGE);
   deepEqual(f.jobImages, [IMAGE, IMAGE, IMAGE]);
   deepEqual(f.probe?.node, ['v22.15.0']);
-  deepEqual(f.shapeLog?.slot, 'claude-1');
+  deepEqual(f.shapeLog, {
+    imageRef: IMAGE,
+    buildOutput: undefined,
+    init: [{ model: 'claude-opus-4-5', mcpServers: [{ name: 'e2e-probe', status: 'connected' }] }],
+    job: jobId(1),
+    host: 'desk-1a2b3c4d',
+  });
   deepEqual(f.loginAfter?.enableAllProjectMcpServers, true);
   deepEqual(f.finish, {
     merged: false,
@@ -289,29 +295,26 @@ test('agent-written probe values reach the facts and the scenario reasons only r
   ok(!r.reason.includes(SANDBOX) && !r.reason.includes(TOKEN), `${loginVolume.id} printed a secret value`);
 });
 
-test('only a Nibfin comment saying an approving review is missing counts', () => {
-  const by = (login: string, body: string) => ({ body, user: { login } });
+test('only a Nibfin comment saying an approving review is missing counts, whoever its author is', () => {
+  const nibfin = (body: string) => ({ body: `<!-- nibfin:review -->\n${body}`, user: { login: 'nibfin-app[bot]' } });
+  // Without the marker it is not Nibfin's comment, also when the owner wrote it.
+  equal(missingApprovalLine([{ body: 'Waiting for approval before merging', user: { login: 'o' } }]), undefined);
+  equal(missingApprovalLine([nibfin('Review: looks good, merging next.')]), undefined);
+  equal(missingApprovalLine([nibfin('Deviation from the approved Shape: a test is required before merging.')]), undefined);
   equal(
-    missingApprovalLine(
-      [by('o', 'Review: looks good, merging next.'), by('someone', 'Waiting for approval before merging')],
-      'o',
-    ),
-    undefined,
-  );
-  equal(
-    missingApprovalLine([by('o', 'Deviation from the approved Shape: a test is required before merging.')], 'o'),
-    undefined,
-  );
-  equal(
-    missingApprovalLine([by('o', 'Shape review passed.\nMerge is blocked: waiting for 1 approving review.')], 'o'),
+    missingApprovalLine([nibfin('Shape review passed.\nMerge is blocked: waiting for 1 approving review.')]),
     'Merge is blocked: waiting for 1 approving review.',
   );
   equal(
-    missingApprovalLine([by('o', 'Merge is blocked: waiting for 1 approving review (sandbox-token-value).')], 'o', [
-      'sandbox-token-value',
-    ]),
+    missingApprovalLine([nibfin('Merge is blocked: waiting for 1 approving review (sandbox-token-value).')], ['sandbox-token-value']),
     'Merge is blocked: waiting for 1 approving review ([secret value removed by nibfin-e2e]).',
   );
+});
+
+test('observed containers are named by their stage label; a repeated or other stage is an extra', async () => {
+  const events = ['shape', 'shape', 'deliver', 'scope', 'review'].map((stage, i) => ({ kind: 'start' as const, id: `c${i}`, labels: { stage } }));
+  const jobs = await observedJobs({ events, projection: async () => undefined } as unknown as Parameters<typeof observedJobs>[0]);
+  deepEqual(jobs.map((j) => `${j.stage} ${j.id}`), ['Shape c0', 'extra-1 c1', 'Deliver c2', 'extra-2 c3', 'Review c4']);
 });
 
 test('observed-job runs on the scripted provider; with real AI it switches every slot to Claude for its Jobs and back after', async () => {

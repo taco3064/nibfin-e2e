@@ -20,8 +20,9 @@ import {
 import { nibfinFacts, openPulls, readFile, registrations, removeLabel } from '../lib/github.ts';
 import { oldCandidates, requireCurrentImage, tagDigest } from '../lib/image.ts';
 import type { CommitImage } from '../lib/image.ts';
-import { buildOutput, imageLine, jobLog, stageRunsAround } from '../lib/joblog.ts';
-import type { RunRef } from '../lib/joblog.ts';
+import { describeJob, readIssueJobs } from '../lib/issue-jobs.ts';
+import type { IssueJob } from '../lib/issue-jobs.ts';
+import { buildOutput, imageLine, jobLog, jobRefOf, jobsAround } from '../lib/joblog.ts';
 import type { Kit, KitFor } from '../lib/kit.ts';
 import { IMAGE } from '../lib/observed-facts.ts';
 import { imagesNamed } from '../lib/observed.ts';
@@ -206,7 +207,7 @@ export function imageSwitch(kitFor: KitFor): Scenario {
             return precondition(`${RULE}: after pinning ${ref(old)}, ${repo} main still pins ${notOld.join(', ')}`);
 
           // 4. The old Job.
-          const since = new Date(kit.now() - MIN).toISOString();
+          const since = kit.now() - MIN;
           const issue = await openFixture(kit, repo, 'e2e image switch: add double(n)', IMAGE_SWITCH_BODY);
           n = issue;
           const branch = `nibfin/issue-${issue}`;
@@ -231,9 +232,8 @@ export function imageSwitch(kitFor: KitFor): Scenario {
           ) {
             return c.outcome('');
           }
-          const oldRunId = oldP?.runId;
-          const runRepo = oldP?.runRepo ?? repo;
-          if (!oldRunId) return precondition(`${RULE}: container ${oldId} carries no NIBFIN_RUN_ID`);
+          const oldJob = jobRefOf(oldStart, repo, issue);
+          if (!oldJob) return precondition(`${RULE}: the labels of container ${oldId} name no job id`);
 
           // 5. Upgrade while it runs.
           const moved2 = await requireCurrentImage(dNew, kit.fetch);
@@ -258,7 +258,7 @@ export function imageSwitch(kitFor: KitFor): Scenario {
           const beforeMerge = await readContainer(kit.exec, oldId);
           if (beforeMerge === 'gone')
             return precondition(
-              `${RULE}: the D_old Job (container ${oldId}, run ${oldRunId}) ended before upgrade PR #${pr} merged`,
+              `${RULE}: the D_old Job (container ${oldId}, job ${oldJob.id}) ended before upgrade PR #${pr} merged`,
             );
           const { data: prData } = await gh.rest<{ head: { sha: string } }>('GET', `/repos/${repo}/pulls/${pr}`);
           await gh.rest('PUT', `/repos/${repo}/pulls/${pr}/merge`, { merge_method: 'rebase', sha: prData.head.sha });
@@ -292,7 +292,7 @@ export function imageSwitch(kitFor: KitFor): Scenario {
                 } catch {
                   c.fail(
                     RULE,
-                    `container ${oldId} (run ${oldRunId}) vanished without a died event after ${reads} read(s)`,
+                    `container ${oldId} (job ${oldJob.id}) vanished without a died event after ${reads} read(s)`,
                   );
                 }
               }
@@ -311,7 +311,7 @@ export function imageSwitch(kitFor: KitFor): Scenario {
             if (kit.now() >= loopEnd) {
               c.fail(
                 RULE,
-                `container ${oldId} (run ${oldRunId}) still runs ${Math.round(DEADLINE.shape / MIN)} min after the merge`,
+                `container ${oldId} (job ${oldJob.id}) still runs ${Math.round(DEADLINE.shape / MIN)} min after the merge`,
               );
               break;
             }
@@ -320,19 +320,19 @@ export function imageSwitch(kitFor: KitFor): Scenario {
           // Not one read after the merge saw the container: it was not observed across the merge.
           if (reads === 0 && !c.problems.length)
             return precondition(
-              `${RULE}: the D_old Job (container ${oldId}, run ${oldRunId}) ended before it was read after upgrade PR #${pr} merged`,
+              `${RULE}: the D_old Job (container ${oldId}, job ${oldJob.id}) ended before it was read after upgrade PR #${pr} merged`,
             );
-          const oldLog = await jobLog(kit, runRepo, oldRunId, `image-switch-${issue}-old`);
+          const oldLog = await jobLog(kit, oldJob, `image-switch-${issue}-old`);
           const oldLine = imageLine(oldLog.text);
           c.that(
             oldLine?.includes(old) === true,
             RULE,
-            `the Job log of run ${oldRunId} (Job ${oldLog.job.id}) says "Nibfin image: ${oldLine ?? 'none'}", expected ${ref(old)}`,
+            `the host log of job ${oldJob.id} says "Nibfin image: ${oldLine ?? 'none'}", expected ${ref(old)}`,
           );
           c.that(
-            oldLog.job.conclusion !== null && oldLog.job.conclusion !== 'cancelled',
+            oldLog.job.result !== undefined && !/cancel/i.test(oldLog.job.result),
             RULE,
-            `Job ${oldLog.job.id} of run ${oldRunId}, running when PR #${pr} merged, ended ${oldLog.job.conclusion ?? 'without a conclusion'}`,
+            `job ${oldJob.id}, running when PR #${pr} merged, ended ${oldLog.job.result ?? `without a result that could be read (${oldLog.resultError ?? 'no reason'})`}`,
           );
 
           // The upgrade: it exits 0 and opened exactly one PR.
@@ -348,17 +348,15 @@ export function imageSwitch(kitFor: KitFor): Scenario {
             .map((p) => `#${p.number}`);
           c.that(!extra.length, RULE, `besides PR #${pr}, gh nibfin upgrade --yes opened ${extra.join(', ')}`);
 
-          // 7. The next Job: the first stage run created at or after merged_at.
-          type ApiRun = RunRef & { status: string };
-          const runsSince = () =>
-            gh.list<ApiRun>(`/repos/${repo}/actions/runs?created=${encodeURIComponent('>=' + since)}`, 'workflow_runs');
-          const findNext = async () => stageRunsAround(await runsSince(), repo, issue, mergedAt).next;
+          // 7. The next Job: the first agent Job that started at or after merged_at.
+          const around = async () => jobsAround((await readIssueJobs(kit, [repo], since)).jobs, repo, issue, mergedAt);
+          const findNext = async () => (await around()).next;
           let wake: string | undefined;
-          let next: ApiRun | undefined;
+          let next: IssueJob | undefined;
           try {
             next = await remoteWait(
               kit,
-              `a stage run of ${repo}#${issue} created at or after ${mergedAt}`,
+              `an agent Job of ${repo}#${issue} that started at or after ${mergedAt}`,
               DEADLINE.finish,
               15 * SECOND,
               findNext,
@@ -374,11 +372,11 @@ export function imageSwitch(kitFor: KitFor): Scenario {
               await removeLabel(gh, repo, issue, 'scope');
               await addLabel(kit, repo, issue, 'scope');
             }
-            kit.log(`${repo}#${issue}: no stage run after the merge; woke it once: ${wake}`);
+            kit.log(`${repo}#${issue}: no agent Job after the merge; woke it once: ${wake}`);
             try {
               next = await remoteWait(
                 kit,
-                `a stage run of ${repo}#${issue} created at or after ${mergedAt} after the wake`,
+                `an agent Job of ${repo}#${issue} that started at or after ${mergedAt} after the wake`,
                 DEADLINE.shape,
                 15 * SECOND,
                 findNext,
@@ -387,28 +385,27 @@ export function imageSwitch(kitFor: KitFor): Scenario {
               if (kit.signal.aborted) throw again;
               c.fail(
                 RULE,
-                `no stage run of ${repo}#${issue} was created after upgrade PR #${pr} merged at ${mergedAt}, even after one wake (${wake}): ${message(again)}; ${await issueState(kit, repo, issue)}`,
+                `no agent Job of ${repo}#${issue} started after upgrade PR #${pr} merged at ${mergedAt}, even after one wake (${wake}): ${message(again)}; ${await issueState(kit, repo, issue)}`,
               );
             }
           }
-          const beforeRuns = stageRunsAround(await runsSince(), repo, issue, mergedAt).before.map(
-            (r) => `${r.id} (${r.display_title}, ${r.created_at})`,
-          );
+          const beforeJobs = (await around()).before.map(describeJob);
           let nextId: string | undefined;
           let nextNote = '';
           let runtimeNote = '';
-          if (next) {
-            const target = String(next.id);
-            const matches = async (e: ContainerEvent) =>
-              e.kind === 'start' && (await w.projection(e.id))?.runId === target;
+          if (next && next.id === undefined)
+            c.fail(RULE, `the next Job after PR #${pr} merged has no known id, so its container and host log are not reachable: ${describeJob(next)}`);
+          else if (next?.id !== undefined) {
+            const target = next.id;
+            const nextJob = { id: target, repo, issue, stage: next.stage };
             const waitEnd = kit.now() + DEADLINE.shape;
             for (let k = 1; ; k++) {
               const e = await w.started(
                 k,
                 Math.max(waitEnd - kit.now(), 0),
-                `the container of run ${target} (the next Job of ${repo}#${issue})`,
+                `the container of job ${target} (the next Job of ${repo}#${issue})`,
               );
-              if (await matches(e)) {
+              if (e.labels.job === target) {
                 nextId = e.id;
                 break;
               }
@@ -419,7 +416,7 @@ export function imageSwitch(kitFor: KitFor): Scenario {
             c.that(
               nextP?.imageName === ref(dNew),
               RULE,
-              `container ${nextId} of run ${target}, the next Job after PR #${pr} merged, runs ${nextP?.imageName ?? 'an image not read'}, expected ${ref(dNew)}`,
+              `container ${nextId} of job ${target}, the next Job after PR #${pr} merged, runs ${nextP?.imageName ?? 'an image not read'}, expected ${ref(dNew)}`,
             );
 
             // 8. No Core install: D_new reached the host only as a pulled, digest-named image.
@@ -438,7 +435,7 @@ export function imageSwitch(kitFor: KitFor): Scenario {
               c.that(
                 atNext.some((i) => i.repoDigests.includes(ref(dNew))),
                 RULE,
-                `when run ${target} started, no local image has the repo digest ${ref(dNew)}: ${show(atNext)}`,
+                `when job ${target} started, no local image has the repo digest ${ref(dNew)}: ${show(atNext)}`,
               );
               const oldIds = new Set(atOld.map((i) => i.id));
               const gained = atNext.filter((i) => !oldIds.has(i.id));
@@ -459,10 +456,10 @@ export function imageSwitch(kitFor: KitFor): Scenario {
             }
             const { added, skipped } = hostAdditions(hostBefore, hostAfter);
             if (skipped.length) runtimeNote = `; runtime-only user units not judged: ${skipped.join(', ')}`;
-            c.that(!added.length, RULE, `the host gained ${added.join(', ')} between the start and run ${target}`);
+            c.that(!added.length, RULE, `the host gained ${added.join(', ')} between the start and job ${target}`);
 
             const died = await w
-              .diedAll([nextId], DEADLINE.deliver, `container ${nextId} of run ${target} to end`)
+              .diedAll([nextId], DEADLINE.deliver, `container ${nextId} of job ${target} to end`)
               .then(
                 () => true,
                 async (error: unknown) => (
@@ -471,22 +468,22 @@ export function imageSwitch(kitFor: KitFor): Scenario {
                 ),
               );
             if (died) {
-              const nextLog = await jobLog(kit, nextP?.runRepo ?? repo, target, `image-switch-${issue}-next`);
+              const nextLog = await jobLog(kit, nextJob, `image-switch-${issue}-next`);
               const line = imageLine(nextLog.text);
               c.that(
                 line?.includes(dNew) === true,
                 RULE,
-                `the Job log of run ${target} (Job ${nextLog.job.id} on ${nextLog.job.runnerName}) says "Nibfin image: ${line ?? 'none'}", expected ${ref(dNew)}`,
+                `the host log of job ${target} says "Nibfin image: ${line ?? 'none'}", expected ${ref(dNew)}`,
               );
               const build = buildOutput(nextLog.text);
-              c.that(build === undefined, RULE, `the Job log of run ${target} shows an image build: ${build}`);
+              c.that(build === undefined, RULE, `the host log of job ${target} shows an image build: ${build}`);
             }
           }
           const parts = [
             `D_old ${old} (nibfin-core ${found.oldSha}) and D_new ${dNew} (nibfin-core ${found.newSha})`,
-            `old container ${oldId} of run ${oldRunId} kept ${ref(old)} over ${reads} read(s) after upgrade PR #${pr} merged at ${mergedAt}`,
-            next ? `next container ${nextId ?? 'none'} of run ${next.id} ran ${ref(dNew)}${nextNote}${runtimeNote}` : 'no next Job',
-            `stage runs created before the merge (not judged): ${beforeRuns.join(', ') || 'none'}`,
+            `old container ${oldId} of job ${oldJob.id} kept ${ref(old)} over ${reads} read(s) after upgrade PR #${pr} merged at ${mergedAt}`,
+            next ? `next container ${nextId ?? 'none'} of job ${next.id ?? '(id not known)'} ran ${ref(dNew)}${nextNote}${runtimeNote}` : 'no next Job',
+            `agent Jobs that started before the merge (not judged): ${beforeJobs.join(', ') || 'none'}`,
             `wake: ${wake ?? 'none'}`,
           ];
           return c.outcome(parts.join('; '));
@@ -525,7 +522,7 @@ export function imageSwitch(kitFor: KitFor): Scenario {
         });
       }
       // Closing the fixture does not stop a stage already running (Proposal R4.12, R4.13), so the
-      // repository's runs are cancelled and its Job containers awaited before the restore passes
+      // repository's agent stages are stopped and its Job containers awaited before the restore passes
       // main's ruleset; this runs before the PRs are closed so a PR a finishing stage opened is closed too.
       let quiesced = false;
       if (dOld !== undefined)

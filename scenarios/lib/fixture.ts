@@ -296,7 +296,7 @@ async function restoreRulesets(gh: GitHub, repo: string, originals: RulesetDetai
 
 /**
  * Fast-forwards main to `sha`, a fixture commit already created on main's current head (the
- * fixture content, or the hold workflow's add or remove). With no rule covering main (no ruleset, or the
+ * fixture content). With no rule covering main (no ruleset, or the
  * private peer whose plan has none, Proposal R3.55) the ref update is sent directly. Otherwise
  * every repository ruleset covering main, init's default-branch ruleset (R5.76) among them, is
  * set to `disabled` only for the one ref update, then put back as read and read back, whatever
@@ -570,7 +570,7 @@ export async function deleteE2eRulesets(kit: Kit, repo: string): Promise<void> {
 }
 
 /** Opens a fixture Issue with `scope`, assigned to the sandbox owner, and returns its number. */
-export async function openFixture(kit: Kit, repo: string, title: string, body: string): Promise<number> {
+export async function openFixture(kit: Pick<Kit, 'github' | 'log'>, repo: string, title: string, body: string): Promise<number> {
   const owner = repo.split('/')[0] as string;
   const { data } = await kit.github.rest<{ number: number }>('POST', `/repos/${repo}/issues`, {
     title,
@@ -594,11 +594,11 @@ export async function labels(kit: Kit, repo: string, n: number): Promise<string[
   return (await kit.github.list<{ name: string }>(`/repos/${repo}/issues/${n}/labels`)).map((l) => l.name);
 }
 
-export async function close(kit: Kit, repo: string, n: number): Promise<void> {
+export async function close(kit: Pick<Kit, 'github'>, repo: string, n: number): Promise<void> {
   await kit.github.rest('PATCH', `/repos/${repo}/issues/${n}`, { state: 'closed', state_reason: 'not_planned' });
 }
 
-export async function addLabel(kit: Kit, repo: string, n: number, label: string): Promise<void> {
+export async function addLabel(kit: Pick<Kit, 'github'>, repo: string, n: number, label: string): Promise<void> {
   await kit.github.rest('POST', `/repos/${repo}/issues/${n}/labels`, { labels: [label] });
 }
 

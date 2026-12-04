@@ -1,17 +1,18 @@
 // Waits of the issue-fixture kit that end early: a goal out of reach, a stall, an abort
 // (Issue #334).
-import { equal, match, rejects } from 'node:assert/strict';
+import { deepEqual, equal, match, rejects } from 'node:assert/strict';
 import { test } from 'node:test';
-import type { Job } from '../../scenarios/lib/analysis.ts';
 import { DEADLINE, Kit, QUOTE_LIMIT, STALL } from '../../scenarios/lib/issue-kit.ts';
 import { Observer } from '../../scenarios/lib/observer.ts';
-import { clock, context, routes } from './fake.ts';
+import { clock, context, jobsHost, routes } from './fake.ts';
+import type { HostShows } from './fake.ts';
+import { jobId } from './nibfin-host.ts';
+import type { FakeContainer, FakeJob, FakeRecord } from './nibfin-host.ts';
 
 const MIN = 60_000;
 /** Why a test wait names no Issue: it exercises the wait itself (stall, abort, deadline). */
 const NO_ISSUE = 'the test exercises the wait itself';
 const base = {
-  'GET /repos/o/peer/actions/runs': { workflow_runs: [] },
   'GET /repos/o/peer/issues': [],
   'GET /repos/o/peer/pulls': [],
   'GET /repos/o/exec/pulls': [],
@@ -26,28 +27,20 @@ const pendingEvents = {
 /** The part of a pending reason saying no repair record was written; `min` defaults to any count. */
 const noRecord = (min?: number) =>
   `; no repair record ${min ?? '\\d+'} min after pending was added at ${new Date(pendingAt).toISOString()}`;
-const run = (id: number, stage: string, status: string, created: string, n = 6) => ({
-  id,
-  display_title: `Nibfin · o/exec#${n} · ${stage}`,
-  status,
-  conclusion: status === 'completed' ? 'success' : null,
-  created_at: created,
-  name: 'Nibfin',
-  event: 'workflow_dispatch',
-  head_sha: 'h',
+const NO_JOBS = async () => ({ jobs: [], queued: 0 });
+/** A finished job of #6, as the Worker's record. */
+const record = (stage: string, startedAt: string, endedAt: string): FakeRecord => ({
+  repo: 'o/exec', issue: 6, stage, host: 'desk-1', startedAt, endedAt, result: 'success',
 });
-const job = (id: number, runId: number, extra: Partial<Job> = {}): Job => ({
-  id,
-  run_id: runId,
-  name: 'stage',
-  status: 'completed',
-  conclusion: 'success',
-  labels: ['self-hosted', 'nibfin-1'],
-  runner_name: 'claude-1',
-  created_at: '2026-11-26T10:01:00Z',
-  started_at: '2026-11-26T10:01:10Z',
-  completed_at: '2026-11-26T10:20:00Z',
-  ...extra,
+/** The container of a job of #6. */
+const container = (n: number, stage: string, startedAt: string, endedAt?: string): FakeContainer => ({
+  id: `c${n}`, repo: 'o/exec', issue: 6, job: jobId(n), stage, provider: 'scripted',
+  startedAt: Date.parse(startedAt),
+  ...(endedAt === undefined ? {} : { endedAt: Date.parse(endedAt), exitCode: 0 }),
+});
+/** A job nibfin-host lists for #6. */
+const listed = (n: number, stage: string, startedAt: string, state = 'running', code?: string): FakeJob => ({
+  id: jobId(n), repo: 'o/exec', issue: 6, stage, provider: 'scripted', state, startedAt, ...(code === undefined ? {} : { code }),
 });
 const issue = (n: number, extra: Record<string, unknown> = {}) => ({
   number: n,
@@ -57,60 +50,54 @@ const issue = (n: number, extra: Record<string, unknown> = {}) => ({
   ...extra,
 });
 
-test('a stage wait fails on the first snapshot showing the stage job completed and another stage followed, long before its deadline', async () => {
-  const f = routes({
-    ...base,
-    'GET /repos/o/exec/actions/runs': {
-      workflow_runs: [
-        run(5, 'shape', 'completed', '2026-11-26T10:00:30Z'),
-        run(7, 'deliver', 'in_progress', '2026-11-26T10:21:00Z'),
-      ],
-    },
-    'GET /repos/o/exec/actions/runs/5/jobs': { jobs: [job(11, 5)] },
-    'GET /repos/o/exec/actions/runs/7/jobs': { jobs: [] },
-    'GET /repos/o/exec/issues': [issue(6, { labels: [{ name: 'scope' }, { name: 'shaped' }] })],
-  });
+test('a stage wait fails on the first snapshot showing the stage job ended and another stage followed, long before its deadline', async () => {
+  const f = routes({ ...base, 'GET /repos/o/exec/issues': [issue(6, { labels: [{ name: 'scope' }, { name: 'shaped' }] })] });
   const c = clock();
-  const k = new Kit(context(f.github), { now: c.now, sleep: c.sleep });
+  const host = jobsHost(() => ({
+    records: [record('shape', '2026-11-26T10:00:30Z', '2026-11-26T10:20:00Z')],
+    containers: [container(11, 'shape', '2026-11-26T10:00:31Z', '2026-11-26T10:19:59Z')],
+    jobs: [listed(12, 'deliver', '2026-11-26T10:21:00Z')],
+  }));
+  const k = new Kit(context(f.github, host), { now: c.now, sleep: c.sleep });
   const started = c.now();
   await rejects(
     k.obs.until("I2's shape job to run", () => undefined, DEADLINE.stage, k.show('o/exec', 6), {
       ...k.about('o/exec', 6),
       gonePast: k.stageGone('o/exec', 6, 'shape'),
     }),
-    /^Error: gave up waiting for I2's shape job to run: #6's shape job 11 completed \(run 5, success\) and a deliver run 7 followed; observed: o\/exec#6 open \[scope, shaped\]/,
+    new RegExp(
+      `^Error: gave up waiting for I2's shape job to run: #6's shape job ${jobId(11)} ended \\(success\\) and a deliver job ${jobId(12)} followed; observed: o/exec#6 open \\[scope, shaped\\] jobs: shape done/success, deliver running$`,
+    ),
   );
   equal(c.now() - started < MIN, true, 'it ended on the first snapshot');
 });
 
-test('a completed stage job is not out of reach while no other stage followed, nor when it is older than the wait', async () => {
-  const runs = [
-    run(5, 'shape', 'completed', '2026-11-26T09:00:00Z'),
-    run(7, 'deliver', 'completed', '2026-11-26T09:30:00Z'),
-    run(9, 'shape', 'completed', '2026-11-26T10:00:30Z'),
-  ];
-  const f = routes({
-    ...base,
-    'GET /repos/o/exec/actions/runs': { workflow_runs: runs },
-    'GET /repos/o/exec/actions/runs/5/jobs': {
-      jobs: [job(11, 5, { created_at: '2026-11-26T09:00:10Z', completed_at: '2026-11-26T09:20:00Z' })],
-    },
-    'GET /repos/o/exec/actions/runs/7/jobs': { jobs: [] },
-    'GET /repos/o/exec/actions/runs/9/jobs': { jobs: [job(12, 9)] },
-    'GET /repos/o/exec/issues': [issue(6)],
-  });
+test('an ended stage job is not out of reach while no other agent stage followed, nor when it is older than the wait', async () => {
+  const f = routes({ ...base, 'GET /repos/o/exec/issues': [issue(6)] });
   const c = clock();
-  const k = new Kit(context(f.github), { now: c.now, sleep: c.sleep });
+  const host = jobsHost(() => ({
+    records: [
+      record('shape', '2026-11-26T09:00:10Z', '2026-11-26T09:20:00Z'),
+      record('deliver', '2026-11-26T09:30:00Z', '2026-11-26T09:40:00Z'),
+      record('shape', '2026-11-26T10:00:30Z', '2026-11-26T10:20:00Z'),
+      // Neither a light stage nor a repair is a step forward.
+      record('route', '2026-11-26T10:21:00Z', '2026-11-26T10:21:10Z'),
+      record('repair', '2026-11-26T10:22:00Z', '2026-11-26T10:23:00Z'),
+    ],
+  }));
+  const k = new Kit(context(f.github, host), { now: c.now, sleep: c.sleep });
   const s = await k.obs.next();
-  // Job 11 completed before the wait and was followed by deliver 7; job 12 completed with nothing after it.
   equal(await k.stageGone('o/exec', 6, 'shape')(s), undefined);
+  // The jobs from before the kit are not in the snapshot; light stages and the repair are.
+  deepEqual(k.stages(s, 'o/exec', 6).map((j) => j.stage), ['shape', 'route', 'repair']);
+  deepEqual(k.agentJobs(s, 'o/exec', 6).map((j) => j.stage), ['shape']);
+  equal(k.stages(s, 'o/peer', 6).length, 0);
 });
 
 test('a stage wait fails at once when the Issue is closed or has pending, unless pending is allowed', async () => {
   let issues: unknown[] = [];
   const f = routes({
     ...base,
-    'GET /repos/o/exec/actions/runs': { workflow_runs: [] },
     'GET /repos/o/exec/issues': () => issues,
     ...pendingEvents,
     'GET /repos/o/exec/issues/6/comments': [
@@ -156,20 +143,15 @@ test('a stage wait fails at once when the Issue is closed or has pending, unless
   equal(await k.stageGone('o/exec', 6, 'review')(await k.obs.fresh()), '#6 is closed (not_planned) without delivered');
 });
 
-test('a wait with no sandbox activity fails after the stall limit; one with a run in progress or marked quiet does not', async () => {
-  let runs: (ReturnType<typeof run> & { run_attempt?: number })[] = [run(5, 'shape', 'completed', '2026-11-26T10:00:30Z')];
-  const f = routes({
-    ...base,
-    'GET /repos/o/exec/actions/runs': () => ({ workflow_runs: runs }),
-    'GET /repos/o/exec/actions/runs/5/jobs': { jobs: [] },
-    'GET /repos/o/exec/issues': [issue(6)],
-  });
+test('a wait with no sandbox activity fails after the stall limit; one with a running job or marked quiet does not', async () => {
+  let shows: HostShows = { jobs: [listed(5, 'shape', '2026-11-26T10:00:30Z', 'held', 'LINK_DOWN')] };
+  const f = routes({ ...base, 'GET /repos/o/exec/issues': [issue(6)] });
   const c = clock();
-  const k = new Kit(context(f.github), { now: c.now, sleep: c.sleep });
+  const k = new Kit(context(f.github, jobsHost(() => shows)), { now: c.now, sleep: c.sleep });
   const started = c.now();
   await rejects(
     k.obs.until("I2's shape job to run", () => undefined, DEADLINE.stage, k.show('o/exec', 6), { noIssue: NO_ISSUE }),
-    /^Error: no sandbox activity for 20 min while waiting for I2's shape job to run; observed: o\/exec#6 open/,
+    /^Error: no sandbox activity for 20 min while waiting for I2's shape job to run; observed: o\/exec#6 open \[scope\] jobs: shape held\/LINK_DOWN$/,
   );
   equal(c.now() - started, 20 * MIN);
 
@@ -179,9 +161,8 @@ test('a wait with no sandbox activity fails after the stall limit; one with a ru
     /^Error: timed out after 30 min waiting for nothing to happen$/,
   );
 
-  // A run in progress is activity, even when no snapshot changes. It is a re-run: the
-  // observer keeps a completed attempt over an unfinished read of the same attempt.
-  runs = [{ ...run(5, 'shape', 'in_progress', '2026-11-26T10:00:30Z'), run_attempt: 2 }];
+  // A running job is activity, even when no snapshot changes.
+  shows = { jobs: [listed(5, 'shape', '2026-11-26T10:00:30Z')] };
   await rejects(
     k.obs.until("I2's shape job to complete", () => undefined, 45 * MIN, undefined, { noIssue: NO_ISSUE }),
     /^Error: timed out after 45 min waiting for I2's shape job to complete$/,
@@ -191,11 +172,10 @@ test('a wait with no sandbox activity fails after the stall limit; one with a ru
 test("a stall counts from the wait's own start, so a wait after a quiet one does not fail at once", async () => {
   const f = routes({
     ...base,
-    'GET /repos/o/exec/actions/runs': { workflow_runs: [] },
     'GET /repos/o/exec/issues': [],
   });
   const c = clock();
-  const obs = new Observer(f.github, ['o/exec'], { since: c.now(), now: c.now, sleep: c.sleep, stallMs: 20 * MIN });
+  const obs = new Observer(f.github, ['o/exec'], { since: c.now(), jobs: NO_JOBS, now: c.now, sleep: c.sleep, stallMs: 20 * MIN });
   await rejects(
     obs.until('quiet', () => undefined, 25 * MIN, undefined, { noIssue: NO_ISSUE, quiet: true }),
     /timed out after 25 min/,
@@ -207,12 +187,11 @@ test("a stall counts from the wait's own start, so a wait after a quiet one does
 test("an observer wait ends with the abort reason once the run's signal aborts", async () => {
   const f = routes({
     ...base,
-    'GET /repos/o/exec/actions/runs': { workflow_runs: [] },
     'GET /repos/o/exec/issues': [],
   });
   const c = clock();
   const ctl = new AbortController();
-  const obs = new Observer(f.github, ['o/exec'], { since: c.now(), now: c.now, sleep: c.sleep, signal: ctl.signal });
+  const obs = new Observer(f.github, ['o/exec'], { since: c.now(), jobs: NO_JOBS, now: c.now, sleep: c.sleep, signal: ctl.signal });
   let polls = 0;
   await rejects(
     obs.until(
@@ -229,6 +208,7 @@ test("an observer wait ends with the abort reason once the run's signal aborts",
   const ctl2 = new AbortController();
   const slow = new Observer(f.github, ['o/exec'], {
     since: c.now(),
+    jobs: NO_JOBS,
     now: c.now,
     sleep: () => new Promise(() => {}),
     signal: ctl2.signal,
@@ -244,7 +224,6 @@ test("a wait is not judged on a snapshot taken before it began, such as one stil
   let state = 'open';
   const f = routes({
     ...base,
-    'GET /repos/o/exec/actions/runs': { workflow_runs: [] },
     'GET /repos/o/exec/issues': () => [
       issue(6, { labels, state, closed_at: state === 'closed' ? '2026-11-26T10:01:00Z' : null }),
     ],
@@ -280,10 +259,9 @@ test('failed reads do not count as calm: the stall limit counts from the last fa
   const failing = () => c.now() - started >= MIN && c.now() - started < 15 * MIN;
   const f = routes({
     ...base,
-    'GET /repos/o/exec/actions/runs': { workflow_runs: [] },
     'GET /repos/o/exec/issues': () => (failing() ? { status: 502, data: { message: 'Bad Gateway' } } : { data: [] }),
   });
-  const obs = new Observer(f.github, ['o/exec'], { since: c.now(), now: c.now, sleep: c.sleep, stallMs: 20 * MIN });
+  const obs = new Observer(f.github, ['o/exec'], { since: c.now(), jobs: NO_JOBS, now: c.now, sleep: c.sleep, stallMs: 20 * MIN });
   await rejects(
     obs.until('A to close', () => undefined, DEADLINE.delivery, undefined, { noIssue: NO_ISSUE }),
     /^Error: no sandbox activity for 20 min while waiting for A to close/,
@@ -309,7 +287,6 @@ test('a wait whose first pass blocks past the stall limit while the Issue gets p
   let issues: unknown[] = [issue(6)];
   const f = routes({
     ...base,
-    'GET /repos/o/exec/actions/runs': { workflow_runs: [] },
     'GET /repos/o/exec/issues': () => issues,
     'GET /repos/o/exec/issues/6/comments': blockedComment,
     ...pendingEvents,
@@ -342,7 +319,6 @@ test("a refresh inside a blocked pass does not stand in for the stall decision's
   let issues: unknown[] = [issue(6)];
   const f = routes({
     ...base,
-    'GET /repos/o/exec/actions/runs': { workflow_runs: [] },
     'GET /repos/o/exec/issues': () => issues,
     'GET /repos/o/exec/issues/6/comments': blockedComment,
     ...pendingEvents,
@@ -377,7 +353,6 @@ test('an observer read blocked on a peer request does not count as recent for th
   const c = clock();
   const f = routes({
     ...base,
-    'GET /repos/o/exec/actions/runs': { workflow_runs: [] },
     'GET /repos/o/exec/issues': () => issues,
     'GET /repos/o/exec/issues/6/comments': blockedComment,
     ...pendingEvents,
@@ -407,7 +382,6 @@ test('an observer read blocked on a peer request does not count as recent for th
 test('a blocked pass with no gonePast reason and no activity still fails on the stall check', async () => {
   const f = routes({
     ...base,
-    'GET /repos/o/exec/actions/runs': { workflow_runs: [] },
     'GET /repos/o/exec/issues': [issue(6)],
   });
   const c = clock();
@@ -444,7 +418,6 @@ const escape = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 function stopKit(body: string, secrets: string[] = []) {
   const f = routes({
     ...base,
-    'GET /repos/o/exec/actions/runs': { workflow_runs: [] },
     'GET /repos/o/exec/issues': pendingIssue(),
     ...pendingEvents,
     'GET /repos/o/exec/issues/6/comments': [
@@ -528,6 +501,38 @@ test('a wait ended by pending holds the stop reason once: in the reason, not aga
   equal(err?.split('Writer returned blocked').length, 2, err);
   match(
     err ?? '',
-    /; observed: o\/exec#6 open \[scope, shaped, pending\] runs: none; last Nibfin comment: Code: STAGE_BLOCKED, Run: https:\/\/github\.com\/o\/exec\/actions\/runs\/46027033527$/,
+    /; observed: o\/exec#6 open \[scope, shaped, pending\] jobs: none; last Nibfin comment: Code: STAGE_BLOCKED, Run: https:\/\/github\.com\/o\/exec\/actions\/runs\/46027033527$/,
+  );
+});
+
+test('the short quote of a stop comment names the Nibfin job its Run line gives', async () => {
+  const k = stopKit(`<!-- nibfin:pending -->\nNibfin stopped.\n\n- Code: JOB_FAILED\n- Run: job ${jobId(7)}\n`);
+  match(await k.summary(await k.obs.next(), 'o/exec', 6), new RegExp(`; last Nibfin comment: Code: JOB_FAILED, Run: job ${jobId(7)}$`));
+});
+
+test('a pending whose automatic repair record is old ends a wait only when no job of the Issue runs and the queue is empty', async () => {
+  const at = '2026-11-26T09:46:00Z';
+  const body = '<!-- nibfin:repair -->\n## Pending resolution\n\n- Class: external-temporary\n- Cause: GitHub answered 502.\n';
+  const f = routes({
+    ...base,
+    'GET /repos/o/exec/issues': pendingIssue(),
+    ...pendingEvents,
+    'GET /repos/o/exec/issues/6/comments': [{ id: 9, body, created_at: at, updated_at: at, user: null, html_url: stopUrl }],
+  });
+  const c = clock();
+  let shows: HostShows = {};
+  const k = new Kit(context(f.github, jobsHost(() => shows)), { now: c.now, sleep: c.sleep });
+  const reason = async (s: HostShows) => {
+    shows = s;
+    return k.stageGone('o/exec', 6, 'shape')(await k.obs.fresh());
+  };
+  match((await reason({})) ?? '', /^#6 has pending 1\d min after its \S+ repair record was last written at .*, no job of #6 is running and the Worker's queue is empty; repair record /);
+  equal(await reason({ jobs: [listed(5, 'repair', '2026-11-26T09:50:00Z')] }), undefined);
+  match((await reason({ jobs: [listed(5, 'repair', '2026-11-26T09:50:00Z', 'held', 'LINK_DOWN')] })) ?? '', /no job of #6 is running \(repair job \S+ of o\/exec#6: held with LINK_DOWN on desk-1, /);
+  equal(await reason({ queued: 1 }), undefined);
+  // An unreadable queue is not an empty one: the check fails naming it and the next snapshot is judged.
+  await rejects(
+    reason({ worker: { queue: undefined, queueError: { code: 'worker_unreachable', message: 'timed out' } } }),
+    /^Error: the queue of the Nibfin Worker https:\/\/\S+ could not be read: worker_unreachable: timed out$/,
   );
 });

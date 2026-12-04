@@ -19,8 +19,6 @@ const iso = (t: number) => new Date(t).toISOString();
 function setup(o: { labels?: string[]; pendingAt?: number; state?: Record<string, unknown> } = {}) {
   const st = { labels: o.labels ?? ['scope'], extra: o.state ?? {} };
   const f = routes({
-    'GET /repos/o/exec/actions/runs': { workflow_runs: [] },
-    'GET /repos/o/peer/actions/runs': { workflow_runs: [] },
     'GET /repos/o/exec/issues': () => [
       { number: 6, title: 't', state: 'open', labels: st.labels.map((name) => ({ name })), ...st.extra },
     ],
@@ -95,8 +93,6 @@ test('a wait naming an Issue ends early on a pause the scenario did not add, nam
 
 test('a peer Issue is named with its repository', async () => {
   const f = routes({
-    'GET /repos/o/exec/actions/runs': { workflow_runs: [] },
-    'GET /repos/o/peer/actions/runs': { workflow_runs: [] },
     'GET /repos/o/exec/issues': [],
     'GET /repos/o/peer/issues': [{ number: 3, title: 't', state: 'open', labels: [{ name: 'pause' }] }],
     'GET /repos/o/exec/pulls': [],
@@ -190,7 +186,7 @@ test('a wait with noIssue gets no hold check', async () => {
 
 test('a wait naming Issues on an observer without a hold check throws at once', async () => {
   const c = clock(START);
-  const obs = new Observer(routes({}).github, ['o/exec'], { since: c.now(), now: c.now, sleep: c.sleep });
+  const obs = new Observer(routes({}).github, ['o/exec'], { since: c.now(), jobs: async () => ({ jobs: [], queued: 0 }), now: c.now, sleep: c.sleep });
   await rejects(
     obs.until('A to close', () => true, DEADLINE.stage, undefined, { issues: [{ repo: 'o/exec', n: 6 }] }),
     /^Error: waiting for A to close: no hold check installed for the Issues it names$/,

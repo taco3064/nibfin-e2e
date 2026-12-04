@@ -27,6 +27,60 @@ export interface FakeJob {
   startedAt: string;
 }
 
+/** A finished job as the Worker's records give it. */
+export interface FakeRecord {
+  repo: string;
+  issue?: number;
+  sha?: string;
+  stage: string;
+  host: string;
+  startedAt: string;
+  endedAt: string;
+  result: string;
+}
+
+/** A Job container; without `endedAt` it still runs. Times are epoch milliseconds. */
+export interface FakeContainer {
+  id: string;
+  repo: string;
+  issue?: number;
+  job: string;
+  stage: string;
+  provider?: string;
+  startedAt: number;
+  endedAt?: number;
+  exitCode?: number;
+}
+
+/** A UUID that ends in `n`, as Nibfin job ids look. */
+export const jobId = (n: number) => `0b5f7a52-3c1e-4d2a-9e41-${String(n).padStart(12, '0')}`;
+
+/**
+ * One `podman events --format json` line as Podman 4.9.3 prints it: an ISO `Time`, the labels in
+ * `Attributes`, and no `ContainerExitCode` when the exit code is 0. `extra` sets or replaces fields.
+ */
+export function eventLine(kind: 'start' | 'died', c: FakeContainer, extra: Record<string, unknown> = {}): string {
+  const label = 'io.github.taco3064.nibfin.';
+  const attributes = {
+    [`${label}repo`]: c.repo,
+    ...(c.issue === undefined ? {} : { [`${label}issue`]: String(c.issue) }),
+    [`${label}job`]: c.job,
+    [`${label}stage`]: c.stage,
+    ...(c.provider === undefined ? {} : { [`${label}provider`]: c.provider }),
+  };
+  return JSON.stringify({
+    ...(kind === 'died' && c.exitCode ? { ContainerExitCode: c.exitCode } : {}),
+    ID: c.id,
+    Image: IMAGE,
+    Name: `nibfin-job-${c.job}`,
+    Status: kind,
+    Time: new Date((kind === 'start' ? c.startedAt : c.endedAt) ?? 0).toISOString(),
+    Type: 'container',
+    Attributes: attributes,
+    ...extra,
+  });
+}
+
 /**
  * A nibfin-host and its Worker as `gh nibfin` and `systemctl` show them: the settings file is a real
  * file, status reads its slot totals from it, and each restart loads it and connects again. The
@@ -44,6 +98,14 @@ export class FakeNibfinHost {
   busy: Record<string, number> = {};
   jobs: FakeJob[] = [];
   error: { code: string; message: string } | undefined;
+  /** The Worker's job records; undefined when they cannot be read, with `statusError`. */
+  records: FakeRecord[] | undefined = [];
+  statusError: { code: string; message: string } | undefined;
+  queued = 0;
+  /** Every Job container Podman's event log still knows. */
+  containers: FakeContainer[] = [];
+  /** Host logs by job id. */
+  logs = new Map<string, string>();
   /** Repositories registered with the Worker. */
   repos: string[] = [];
   /** Other hosts the Worker has, beside this one. */
@@ -119,8 +181,10 @@ export class FakeNibfinHost {
       url: this.worker,
       owner: this.owner,
       ownerType: 'User',
-      queue: { queued: 0, running: 0, hostsOnline: hosts.filter((h) => h.online).length, hostsTotal: hosts.length },
-      ...(this.installed ? { hosts } : { statusError: { code: 'host_missing', message: 'this machine has no nibfin-host yet' } }),
+      queue: { queued: this.queued, running: 0, hostsOnline: hosts.filter((h) => h.online).length, hostsTotal: hosts.length },
+      ...(this.installed
+        ? { hosts, ...(this.records ? { records: this.records } : {}), ...(this.statusError ? { statusError: this.statusError } : {}) }
+        : { statusError: { code: 'host_missing', message: 'this machine has no nibfin-host yet' } }),
       repos: this.repos.map((repo) => ({ repo, worker: this.worker })),
     };
     return {
@@ -181,9 +245,32 @@ export class FakeNibfinHost {
   /** The execution sandbox `init` without `-R` registers. */
   execution = 'o/exec';
 
-  /** Answers a command of the host: `gh nibfin …` and the restart of this nibfin-host's service; undefined for others. */
+  /** Answers `podman events --stream=false`, `podman ps --quiet` and the host log command. */
+  private podman(argv: string[]): ExecResult | undefined {
+    const ok = (lines: string[]) => ({ code: 0, stdout: lines.map((l) => `${l}\n`).join(''), stderr: '' });
+    const mine = this.containers.filter((c) => argv.includes(`label=io.github.taco3064.nibfin.repo=${c.repo}`));
+    if (argv[1] === 'events') {
+      const since = Date.parse(argv[argv.indexOf('--since') + 1] as string);
+      const lines: string[] = [];
+      for (const c of mine) {
+        if (c.startedAt >= since) lines.push(eventLine('start', c));
+        if (c.endedAt !== undefined && c.endedAt >= since) lines.push(eventLine('died', c));
+      }
+      return ok(lines);
+    }
+    if (argv[1] === 'ps' && argv.includes('--quiet')) return ok(mine.filter((c) => c.endedAt === undefined).map((c) => c.id));
+    const log = `podman exec ${this.unit.replace('.service', '')} nibfin host log `;
+    if (!argv.join(' ').startsWith(log)) return undefined;
+    const text = this.logs.get(argv.at(-1) as string);
+    return text === undefined
+      ? { code: 1, stdout: '', stderr: `nibfin host log: no log of job ${argv.at(-1)}` }
+      : { code: 0, stdout: text, stderr: '' };
+  }
+
+  /** Answers a command of the host: `gh nibfin …`, the Job containers and logs, and the restart of this nibfin-host's service; undefined for others. */
   respond(argv: string[]): ExecResult | undefined {
     if (argv[0] === 'gh' && argv[1] === 'nibfin') return this.ghNibfin(argv.slice(2));
+    if (argv[0] === 'podman') return this.podman(argv);
     if (argv.join(' ') !== `systemctl --user restart ${this.unit}`) return undefined;
     this.loaded = this.slots();
     this.onRestart();
