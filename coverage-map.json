@@ -131,6 +131,8 @@
   { "id": "R4.59", "notE2e": "由 Nibfin 自我開發驗證（R8.15）" },
   { "id": "R4.60", "notE2e": "由 Nibfin 自我開發驗證（R8.15）" },
   { "id": "R4.61", "notE2e": "由 Nibfin 自我開發驗證（R8.15）" },
+  { "id": "R4.62", "notE2e": "由 Nibfin 自我開發驗證（R8.15）" },
+  { "id": "R4.63", "notE2e": "由 Nibfin 自我開發驗證（R8.15）" },
   {
     "id": "R4.37",
     "notE2e": "重試是內部行為，真實 GitHub 上看不到重試次數，由 nibfin-core 與 gh-nibfin 的單元測試確保"
@@ -319,6 +321,10 @@
   { "id": "R8.26", "notE2e": "e2e 自身使用的測試機制" },
   { "id": "R8.27", "notE2e": "e2e 自身" },
   { "id": "R8.28", "notE2e": "e2e 自身" },
+  { "id": "R8.29", "notE2e": "e2e 自身" },
+  { "id": "R8.30", "notE2e": "e2e 自身使用的測試機制" },
+  { "id": "R8.31", "notE2e": "e2e 自身使用的測試機制" },
+  { "id": "R8.32", "notE2e": "e2e 自身" },
   { "id": "R9.12", "platforms": ["linux"], "scenarios": ["dashboard-operations"] },
   { "id": "R9.13", "platforms": ["linux"], "scenarios": ["dashboard-operations"] },
   { "id": "R9.14", "platforms": ["linux"], "scenarios": ["dashboard-views"] },
