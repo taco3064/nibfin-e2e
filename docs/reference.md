@@ -99,11 +99,10 @@ It ends the work earlier scenarios left in both sandboxes before it switches the
 `claude`, so none of that work runs on real Claude.
 
 Scenarios that change a Runner's provider put it back on `scripted`, and a failed restore
-fails them as run state: upgrade (its R5.40 check leaves `claude`), model-choice (with its model),
+fails them as run state: upgrade (its R5.40 check leaves `claude`), model-choice (with its model) and
 dashboard-operations' runner cycle (it moves the slots to `claude` to remove them, and its new
 slots get `claude`; restored whether the cycle
-passed or failed, before its pause and resume part and the later Dashboard scenarios) and
-collaborator-register (the collaborator's new slot, through the peer user's own commands).
+passed or failed, before its pause and resume part and the later Dashboard scenarios).
 host-memory-check changes no provider, but a failed restore of its limits fails it the same way.
 
 `.github/workflows/e2e.yml` is a protected path, so the workflow input that turns real AI on
@@ -143,9 +142,8 @@ scenario on the platform still come from the whole rule selection. A scenario wh
 rules are all waiting is reported `waiting` and not run. A step or scenario held back by a required step
 names it in `blockedBy`, and `meta.runner` records `RUNNER_NAME`. A scenario that
 stops with a precondition not reached because another scenario's product in the
-same run is missing names that scenario in `causedBy` (for example
-collaborator-status, -hook and -remove name collaborator-register, whose shared
-registration they need); the gate accepts it only as a registry scenario id.
+same run is missing names that scenario in `causedBy`; the gate accepts it only as a
+registry scenario id.
 
 `--budget-minutes <n>` (default 220, below the 240-minute job timeout) bounds a
 run from the harness's start. Provisioning and scenarios stop 30 minutes before
@@ -343,11 +341,23 @@ through another step), in this order:
 | `observed-job` | Runs one fixture on the execution sandbox through Shape, Deliver and Review (on the `scripted` defaults; with `--real-ai` on Claude) and records what its Jobs ran with (container projection, probe output, log facts, login volume facts, how the PR ended) for the scenarios that read it                                                                                                                                                                                        |
 | `collaborator` | Linux only. Before any write, checks that `E2E_COLLABORATOR_TOKEN` belongs to `june-shoal` and that this account has write (not admin) access to both sandboxes. Creates the OS user `e2epeer` (subordinate ids, linger and its user manager); installs the built gh-nibfin for it; clones the execution sandbox into its home; writes its `nibfin-home-claude` volume; checks that its `gh` is signed in as `june-shoal`. Then, as the collaborator, `runner add claude --count 1` installs its own nibfin-host beside the Owner's and registers it with its own Worker (R5.57, R5.75), the slot goes to `scripted`, and `init` registers execution then peer with that Worker (R5.58). It reads back the collaborator's host, Worker and registered sandboxes, and that the Owner's nibfin-host is as before |
 
-The five collaborator scenarios still judge the earlier registration through a request
-Issue and an SSH key. Until #1132 rewrites them, each one reports `precondition not
-reached` before it runs any command, so the collaborator's nibfin-host stays as the step
-left it. The later Dashboard scenarios read only the Owner's host and Worker, where it
-does not appear (R5.60).
+Four scenarios judge the collaborator's side, in this order. Each can also run alone: it needs only
+the `collaborator` step.
+
+| Scenario                | What it does                                                                                                                                                                                                                                                                                                  |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `collaborator-register` | Deletes the label `request` of the execution sandbox, runs the collaborator's `init` again and checks that it changed no setting, opened no pull request and printed the install link of the collaborator's own App; checks both sandboxes' registration and both accounts' hosts; puts the label back       |
+| `collaborator-issue`    | Opens an Issue whose only Assignee is `june-shoal`, gives consent as that account when Nibfin asks for it, and follows it to `shaped`: which App wrote, which Worker and Podman ran the Shape, with which login volume and commit, and that the Owner's status shows none of it                               |
+| `collaborator-withdraw` | Removes the execution sandbox from the installation of the collaborator's App, checks for 5 minutes that an Issue assigned to `june-shoal` gets no comment, label, job or container, installs the App again and requires the same Issue to be picked up                                                       |
+| `collaborator-remove`   | Runs the collaborator's `runner remove claude` and checks that only its own nibfin-host ended. It is the last of the four and leaves that host removed                                                                                                                                                        |
+
+They do not show that no credential is shared anywhere, only who writes, which Worker and host are
+used, and that the collaborator's outputs and the Job's log hold no known secret. They look at one
+sandbox, not at every repository outside the installation, and the slot runs on `scripted`, so no
+real AI login of the collaborator is used. A label, an installation or a fixture Issue that could
+not be put back fails its scenario as run state. If a run is killed while the App is removed, the
+next `collaborator-issue` or `collaborator-withdraw` installs it again; without one, the Owner adds
+the sandbox on the installation's Configure page.
 
 After the scenarios, teardown runs for every step that ran, in reverse order:
 the collaborator's nibfin-host, then the Owner's
@@ -371,6 +381,15 @@ sandboxes are covered by each one's own App and Worker. The harness needs these 
   gist (Proposal R5.89), and without it the `sandboxes` step fails with `worker_missing`. The
   harness sends the token only in its own GitHub API calls, as `GH_TOKEN` to `gh`, and in the
   `setup` scenario's one `GET /app/status` call to the test owner's own Worker (Proposal R5.88).
+  For the collaborator scenarios it also needs the repository permission **GitHub App installation
+  repository access: write**, with which they remove the execution sandbox from the installation of
+  the collaborator's App and add it again (Proposal R5.61).
+- `E2E_COLLABORATOR_INSTALLATION_ID`: the id of that installation, the number at the end of the URL
+  of the App's Configure page (GitHub Settings of the test owner, Applications, Installed GitHub
+  Apps). It is not a secret, so an Actions variable is enough. The installation must select its
+  repositories ("Only select repositories") and have both sandboxes. Without the variable
+  `collaborator-withdraw` reports `precondition not reached` and writes nothing. Passing it to the
+  gate's run job changes `.github/workflows/`, which is a separate maintenance change.
 - `E2E_CLAUDE_TOKEN`: the output of `claude setup-token`. It reaches the login
   volumes (the Owner's and `e2epeer`'s) only through a helper container's stdin.
 - `E2E_COLLABORATOR_TOKEN`: classic token of the collaborator account `june-shoal` with the
@@ -404,9 +423,8 @@ separate maintenance change (see [the `setup` scenario](#the-setup-scenario)).
 Commands as `e2epeer` run through `sudo -u e2epeer -H` (passwordless on hosted
 Linux runners), so they get none of the harness's environment. In `e2epeer`'s home the
 harness reads and replaces only nibfin-host's `settings.json`, through fixed scripts that run as
-`e2epeer`; it otherwise reads only public key files and file modes, never the `host-key` or a
-private key. A failed command as `e2epeer` names the user, its `HOME`, the whole command and the
-end of its output.
+`e2epeer`; it never reads the `host-key` or a private key. A failed command as `e2epeer` names
+the user, its `HOME`, the whole command and the end of its output.
 
 No other child process gets any `E2E_*` variable, and none inherits the
 Cloudflare variables. Clones and builds go under
@@ -517,15 +535,14 @@ reused). A selected rule with no entry is a coverage gap that files a `request`
      manager the units are the globally enabled ones plus the user's own
      `.wants`/`.requires` entries; Windows: `.wslconfig` and the scheduled
      tasks), so a scenario can see what the setup changed;
-   - `withExecutionVisibility('private', fn)` for scenarios that need a
-     private execution repository; it restores public afterwards;
    - the host operations below (Linux only);
    - `upcoming()`, which lists the scenarios the run still starts after this
      one;
    - `peer()`, the collaborator (requires `collaborator`): its login and id,
-     `ghNibfin(args)` in its clone, `run`, `stat`, `list`, `readPublic`, `units`, its own
-     `github` client and `runnerHost(kit)`, its nibfin-host for the shared Runner helpers (pass
-     them `PEER_RUNNER_COUNT`). `facts('collaborator')` has the output of its `runner add` and
+     home and clone, `ghNibfin(args)` in that clone, its own `github` client, `runnerHost(kit)`,
+     its nibfin-host for the shared Runner helpers (pass them `PEER_RUNNER_COUNT`), and
+     `kit(kit)`, the scenario's kit with every command run as `e2epeer` while its GitHub client
+     stays the Owner's. `facts('collaborator')` has the output of its `runner add` and
      each `init` (`commands`), its `nibfinHost` and the sandboxes `registered` with its Worker;
    - `defer(fn)`, which registers a cleanup for the end of the scenario (each
      scenario has its own, also when it runs concurrently).
@@ -584,8 +601,8 @@ Scenarios that run fixture Issues use the shared library in `scenarios/lib/`:
   issues the restart before it waits for anything, so a scenario that was cut off restores them too.
 - `slotsToClaude(host, keepScripted)` (`runner-env.ts`) moves the slots in the settings file to
   `claude`, all but `keepScripted` of them, without a restart.
-- The helpers that read GitHub runner registrations, per-slot services or `.env` files serve only
-  scenarios not yet rewritten for nibfin-host.
+- The helpers that read GitHub runner registrations or per-slot services serve only scenarios not yet
+  rewritten for nibfin-host.
 - `readWorkerLive` (`worker-live.ts`) reads the Worker's public `GET /live` once and returns how many
   hosts are online and registered. It sends no credential, refuses any URL but the account's own
   Worker and follows no redirect. After `runner remove` has revoked the host key, status can no
@@ -608,7 +625,8 @@ Scenarios that run fixture Issues use the shared library in `scenarios/lib/`:
   holds the Nibfin token. `containerHistory` reads the past containers of a repository once,
   with the image each was created from, also those of `route` and `finish`.
 - `readIssueJobs` (`issue-jobs.ts`) lists the jobs of the fixture Issues with stage, state, start,
-  end and result. It joins the Worker's job records (kept 24 hours) and nibfin-host's running and
+  end and result. It reads the Worker of the repository's owner, or of the account given as its last
+  argument, such as the collaborator with the collaborator's kit. It joins the Worker's job records (kept 24 hours) and nibfin-host's running and
   held jobs, both from `gh nibfin status --json`, with `containerHistory`, which gives a finished
   job its id and exit code. Records that cannot be read throw with the
   reason, and so does nibfin-host's job list when status reports an error for it or its service is
@@ -762,7 +780,7 @@ The installation and management scenarios (`scenarios/management/`) run
 first, on the fresh host and the newly registered sandboxes; `upgrade` runs early so GHCR's main
 image has little time to move after `runner add`. `setup` comes before `upgrade`, which may redeploy the Worker; the two never overlap. `runner-always-on` follows `host-requirements`, `runner-location` and `runner-no-periodic` and adds a 5-minute idle
 wait with no command running (Proposal R5.11). Their fixture Issues are left paused or without `scope`. Then come the Issue #299 and site scenarios, then the
-Dashboard scenarios. `runner-add-login` runs alone after them: it starts a Codex
+four collaborator scenarios one after another (Linux), then the Dashboard scenarios. `runner-add-login` runs alone after them: it starts a Codex
 login through `runner add codex`, abandons it at the guide (Proposal R5.30),
 removes what the attempt created and waits until nibfin-host serves the slots it had.
 `runner-remove` comes last because it removes every slot, nibfin-host's host key and the login volume.
