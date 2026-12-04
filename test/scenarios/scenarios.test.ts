@@ -12,7 +12,9 @@ import { runFirstJob } from '../../scenarios/lib/single.ts';
 import type { JobPin } from '../../scenarios/lib/single.ts';
 import { firstSession, modelChoice, shapeProbeLine } from '../../scenarios/model-choice.ts';
 import { createGitHub } from '../../src/host/github.ts';
-import { EXEC, PEER } from './kit.ts';
+import { EXEC, PEER, mainFiles } from './kit.ts';
+import { eventLine, jobId } from './nibfin-host.ts';
+import type { FakeContainer } from './nibfin-host.ts';
 import { ctxFor, simulate } from './sim.ts';
 import type { JobPlan } from './sim.ts';
 
@@ -296,41 +298,85 @@ const DEFAULT_PROBE = probe('marker=e2e-override-299', 'first_instruction_line='
 
 const session = (model: string) => `cloning\n[agent] session started: 5d1c (${model})\n[agent] working\n`;
 
+/** The situations of model-choice in their order, as the failure text names each with what its sources name. */
+const SITUATIONS = {
+  repository: {
+    repo: EXEC,
+    model: 'claude-sonnet-5-5',
+    models: { claude: { shape: 'sonnet' } },
+    sources: `Runner's NIBFIN_MODEL not set, .nibfin.json models {"claude":{"shape":"sonnet"}}, Repository variable haiku, Core's default opus`,
+    name: 'Repository model used',
+    rules: ['R7.11'],
+  },
+  other: {
+    repo: EXEC,
+    model: 'claude-opus-5-5',
+    models: { claude: { deliver: 'sonnet' }, codex: { shape: 'fable' } },
+    sources: `Runner's NIBFIN_MODEL not set, .nibfin.json models {"claude":{"deliver":"sonnet"},"codex":{"shape":"fable"}}, Repository variable haiku, Core's default opus`,
+    name: 'default otherwise',
+    rules: ['R7.11', 'R6.27'],
+  },
+  noFile: {
+    repo: PEER,
+    model: 'claude-opus-5-5',
+    models: undefined,
+    sources: "Runner's NIBFIN_MODEL not set, no .nibfin.json, Repository variable haiku, Core's default opus",
+    name: 'no .nibfin.json',
+    rules: ['R6.27'],
+  },
+  runner: {
+    repo: EXEC,
+    model: 'claude-sonnet-5-5',
+    models: { claude: { shape: 'opus' } },
+    sources: `Runner's NIBFIN_MODEL sonnet, .nibfin.json models {"claude":{"shape":"opus"}}, Repository variable haiku, Core's default opus`,
+    name: 'Runner wins',
+    rules: ['R6.26'],
+  },
+} as const;
+type SituationKey = keyof typeof SITUATIONS;
+const KEYS = Object.keys(SITUATIONS) as SituationKey[];
+
 /**
- * `execComments`: the execution fixture's comments at publish time. `later`: runs on the first
- * job-log fetch of each repo, which comes after runFirstJob captured what it saw at shaped.
- * `failRestart`: the number of the nibfin-host restart that fails.
+ * `jobs`: what differs from a passing Job, by situation. `later`: runs on the first job-log fetch of
+ * each Job, which comes after runFirstJob captured what it saw at shaped. `failRestart`: the number
+ * of the nibfin-host restart that fails.
  */
 function modelSim(
   opts: {
     failRestart?: number;
     runners?: number;
-    execLog?: string;
-    peerLog?: string;
-    peerLabels?: string[];
-    execComments?: string[];
-    later?: (repo: string) => void;
+    jobs?: Partial<Record<SituationKey, JobPlan>>;
+    later?: (key: SituationKey, issue: number) => void;
   } = {},
 ) {
   let restarts = 0;
-  /** Each fixture's labels while its Shape Job runs, before it publishes. */
-  const labelsDuringShape = new Map<string, string[]>();
-  /** The claude setting nibfin-host had loaded, and the Repository variable, while each Job ran. */
-  const atJob = new Map<string, unknown>();
-  const during = (repo: string) => () => {
-    labelsDuringShape.set(repo, [...(sim.repo(repo).issues[0]?.labels ?? [])]);
-    atJob.set(repo, [sim.nibfin.restarts.at(-1)?.providers.claude, sim.repo(repo).variableValues.get('NIBFIN_MODEL')]);
-  };
+  /** The situation of each Issue, in the order their Jobs ran. */
+  const ran = new Map<number, SituationKey>();
+  /** While each Job ran: the claude setting nibfin-host had loaded, main's models, the Repository variable and the Issue's labels. */
+  const atJob: Partial<Record<SituationKey, unknown[]>> = {};
   const sim = simulate(
-    (repo) =>
-      repo === EXEC
-        ? {
-            log: opts.execLog ?? session('claude-sonnet-4-5'),
-            comments: opts.execComments ?? [DEFAULT_PROBE],
-            labels: ['shaped'],
-            during: during(repo),
-          }
-        : { log: opts.peerLog ?? session('claude-opus-4-5'), labels: opts.peerLabels ?? ['shaped'], during: during(repo) },
+    (repo, issue) => {
+      const key = KEYS.find((k) => SITUATIONS[k].repo === repo && ![...ran.values()].includes(k));
+      if (!key) throw new Error(`an unexpected Job of ${repo}#${issue}`);
+      ran.set(issue, key);
+      const plan = opts.jobs?.[key];
+      return {
+        log: session(SITUATIONS[key].model),
+        comments: repo === EXEC ? [DEFAULT_PROBE] : [],
+        labels: ['shaped'],
+        ...plan,
+        during: () => {
+          const config = mainFiles(sim, repo)?.get('.nibfin.json')?.content;
+          atJob[key] = [
+            sim.nibfin.restarts.at(-1)?.providers.claude,
+            config === undefined ? undefined : JSON.parse(config).models,
+            sim.repo(repo).variableValues.get('NIBFIN_MODEL'),
+            [...(sim.repo(repo).issues.find((i) => i.number === issue)?.labels ?? [])],
+          ];
+          plan?.during?.();
+        },
+      };
+    },
     {
       runners: opts.runners,
       respond: (argv) =>
@@ -341,44 +387,54 @@ function modelSim(
   if (opts.later) {
     const later = opts.later;
     const inner = sim.kit.exec;
-    const done = new Set<string>();
+    const done = new Set<number>();
     sim.kit.exec = async (argv, o) => {
-      const repo = argv.includes('log') ? [...sim.jobs.values()].find((j) => j.id === argv.at(-1))?.repo : undefined;
-      if (repo && !done.has(repo)) {
-        done.add(repo);
-        later(repo);
+      const issue = argv.includes('log') ? [...sim.jobs.values()].find((j) => j.id === argv.at(-1))?.issue : undefined;
+      if (issue !== undefined && !done.has(issue)) {
+        done.add(issue);
+        later(ran.get(issue) as SituationKey, issue);
       }
       return inner(argv, o);
     };
   }
-  /** Nothing of the scenario is left: the settings, the Issues and the library variable. */
+  /** The Issue of a situation, once its Job ran. */
+  const issueOf = (key: SituationKey) =>
+    sim.repo(SITUATIONS[key].repo).issues.find((i) => ran.get(i.number) === key);
+  /** Nothing of the scenario is left: the settings, also as loaded, the Issues and the library variable. */
   const restored = () => {
     deepEqual(sim.nibfin.settings(), before);
+    deepEqual(sim.nibfin.restarts.at(-1), before);
     for (const r of [EXEC, PEER]) {
       deepEqual(sim.repo(r).variables, []);
       equal(sim.repo(r).issues.every((i) => i.state === 'closed'), true);
     }
   };
-  return { sim, before, restored, atJob, labelsDuringShape };
+  return { sim, before, restored, atJob, ran, issueOf };
 }
 
 for (const runners of [2, 4])
-  test(`model-choice: passes with two Jobs under two settings one after the other, on a host with ${runners} slots`, async () => {
-    const { sim, before, restored, atJob, labelsDuringShape } = modelSim({ runners });
+  test(`model-choice: passes with four Jobs one after the other, three without a Runner model and one with it, on a host with ${runners} slots`, async () => {
+    const { sim, before, restored, atJob, ran, issueOf } = modelSim({ runners });
     const out = await modelChoice(() => sim.kit).run(ctxFor());
     equal(out.status, 'passed', out.reason);
-    match(out.reason, /R6\.26: [^;]*\(claude-sonnet-4-5\); R6\.27: [^;]*\(claude-opus-4-5\); R6\.28: [^;]*\(claude-sonnet-4-5, claude-opus-4-5\)/);
-    // No pause while the Shape can still read it; pause only after the Shape was published.
-    deepEqual([labelsDuringShape.get(EXEC), labelsDuringShape.get(PEER)], [['scope'], ['scope']]);
-    for (const r of [EXEC, PEER]) equal(sim.repo(r).issues[0]?.labels?.includes('pause'), true);
-    // Every slot runs on Claude (R8.27), first with the model, then without one, and then as before.
+    deepEqual([...ran.values()], KEYS);
+    for (const key of KEYS) {
+      const { name, model, sources, rules } = SITUATIONS[key];
+      for (const rule of rules) ok(out.reason.includes(`${rule}: ${name}: `), out.reason);
+      ok(out.reason.includes(`(${model}, sources: ${sources})`), out.reason);
+      // No pause while the Shape can still read it; pause only after the Shape was published.
+      const claude = { slots: runners, ...(key === 'runner' ? { model: 'sonnet' } : {}) };
+      deepEqual(atJob[key], [claude, SITUATIONS[key].models, 'haiku', ['scope']]);
+      equal(issueOf(key)?.labels?.includes('pause'), true);
+    }
+    // One Job at a time.
+    deepEqual(sim.openAtStart, [1, 1, 1, 1]);
+    // Every slot runs on Claude (R8.27), first without a model, then with one, and then as before.
     deepEqual(sim.nibfin.restarts.map((s) => s.providers), [
-      { scripted: { slots: 0 }, claude: { slots: runners, model: 'sonnet' } },
       { scripted: { slots: 0 }, claude: { slots: runners } },
+      { scripted: { slots: 0 }, claude: { slots: runners, model: 'sonnet' } },
       before.providers,
     ]);
-    deepEqual(atJob.get(EXEC), [{ slots: runners, model: 'sonnet' }, 'haiku']);
-    deepEqual(atJob.get(PEER), [{ slots: runners }, 'haiku']);
     deepEqual(
       sim.calls.filter((c) => c.argv[0] === 'systemctl').map((c) => c.argv.slice(2).join(' ')),
       Array(3).fill('restart nibfin-host-1.service'),
@@ -386,28 +442,108 @@ for (const runners of [2, 4])
     restored();
   });
 
-test('model-choice: a Haiku model fails R6.28 and the rule of its Job', async () => {
-  const { sim, restored } = modelSim({ peerLog: session('claude-haiku-4-5') });
+test('model-choice: a model the Runner had before is removed for the situations without one, and put back', async () => {
+  const { sim, atJob } = modelSim();
+  sim.nibfin.install({ scripted: 2, claude: 0 });
+  const before = sim.nibfin.settings();
+  before.providers.claude = { slots: 0, model: 'fable' };
+  writeFileSync(sim.nibfin.file, JSON.stringify(before));
   const out = await modelChoice(() => sim.kit).run(ctxFor());
-  equal(out.status, 'failed');
-  match(out.reason, /^R6\.27: [^;]*\(observed: claude-haiku-4-5\); R6\.28: [^;]*\(observed: claude-sonnet-4-5, claude-haiku-4-5\)$/);
+  equal(out.status, 'passed', out.reason);
+  deepEqual(atJob.repository?.[0], { slots: 2 });
+  deepEqual(sim.nibfin.settings(), before);
+});
+
+test('model-choice: Issues and stages an earlier scenario left in both sandboxes end before the slots switch to Claude', async () => {
+  const { sim, restored } = modelSim();
+  // Each stage ends only when it is stopped, and keeps a slot busy until then.
+  const left: FakeContainer[] = [EXEC, PEER].map((repo, i) => ({
+    id: `left${i}`, repo, issue: 7, job: jobId(i + 1), stage: 'deliver', provider: 'scripted', startedAt: 0,
+  }));
+  for (const c of left) {
+    sim.repo(c.repo).issues.push({ number: 7, node_id: 'I7', state: 'open', labels: ['shaped'], comments: [] });
+    sim.nibfin.containers.push(c);
+  }
+  sim.nibfin.busy = { scripted: 2 };
+  const stopped: string[] = [];
+  const inner = sim.kit.exec;
+  sim.kit.exec = async (argv, o) => {
+    const c = left.find((x) => x.id === argv.at(-1));
+    if (!c) return inner(argv, o);
+    if (argv[1] === 'stop') {
+      // Closed first, so no further stage follows the stopped one.
+      equal(sim.repo(c.repo).issues[0]?.state, 'closed');
+      stopped.push(c.repo);
+      c.endedAt = sim.kit.now();
+      sim.nibfin.busy.scripted = (sim.nibfin.busy.scripted ?? 0) - 1;
+      sim.events.emitFor(c.repo, eventLine('died', c));
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    const Labels = Object.fromEntries(
+      Object.entries({ repo: c.repo, issue: '7', job: c.job, stage: c.stage, provider: c.provider }).map(([k, v]) => [`io.github.taco3064.nibfin.${k}`, v]),
+    );
+    return { code: 0, stdout: JSON.stringify([{ ImageName: 'nibfin', HostConfig: {}, Config: { Env: [], Labels } }]), stderr: '' };
+  };
+  const atRestart: unknown[] = [];
+  const { onRestart } = sim.nibfin;
+  sim.nibfin.onRestart = () => {
+    atRestart.push([
+      [EXEC, PEER].flatMap((r) => sim.repo(r).issues.filter((i) => i.state === 'open')).length,
+      sim.nibfin.containers.filter((c) => c.endedAt === undefined).length,
+    ]);
+    onRestart();
+  };
+  const out = await modelChoice(() => sim.kit).run(ctxFor());
+  equal(out.status, 'passed', out.reason);
+  deepEqual(stopped, [PEER, EXEC]);
+  // The same holds at the second switch, after the Jobs without a Runner model, and at the restore.
+  deepEqual(atRestart, [[0, 0], [0, 0], [0, 0]]);
   restored();
 });
 
+for (const [key, model] of [
+  ['repository', 'claude-opus-5-5'],
+  ['repository', 'claude-haiku-5-5'],
+  ['other', 'claude-sonnet-5-5'],
+  ['other', 'claude-fable-5-2'],
+  ['other', 'claude-haiku-5-5'],
+  ['noFile', 'claude-sonnet-5-5'],
+  ['noFile', 'claude-haiku-5-5'],
+  ['runner', 'claude-opus-5-5'],
+  ['runner', 'claude-haiku-5-5'],
+] as const)
+  test(`model-choice: ${model} in the situation "${SITUATIONS[key].name}" fails its rules naming the situation, the model and each source`, async () => {
+    const { sim, restored, ran } = modelSim({ jobs: { [key]: { log: session(model) } } });
+    const out = await modelChoice(() => sim.kit).run(ctxFor());
+    equal(out.status, 'failed');
+    const { name, sources, rules } = SITUATIONS[key];
+    const failures = out.reason.split('; ');
+    deepEqual(failures.map((f) => f.split(':')[0]), [...rules, ...(model.includes('haiku') ? ['R6.28'] : [])]);
+    for (const f of failures) {
+      ok(f.includes(`${name}: `), f);
+      ok(f.includes(`${model}, sources: ${sources})`), f);
+    }
+    // A wrong model does not stop the later situations.
+    deepEqual([...ran.values()], KEYS);
+    restored();
+  });
+
 test('model-choice: a log without a session line, or without a model in it, fails naming which', async () => {
-  const { sim } = modelSim({ execLog: '[agent] session started: 5d1c\n', peerLog: 'no agent output\n' });
+  const { sim } = modelSim({
+    jobs: { runner: { log: '[agent] session started: 5d1c\n' }, noFile: { log: 'no agent output\n' } },
+  });
   const out = await modelChoice(() => sim.kit).run(ctxFor());
   equal(out.status, 'failed');
-  match(out.reason, /R6\.26: [^;]*\(observed: the session line names no model\)/);
-  match(out.reason, /R6\.27: [^;]*\(observed: the Job log has no session line\)/);
-  match(out.reason, /R6\.28: /);
+  match(out.reason, /R6\.26: [^;]*\(observed: the session line names no model, sources: Runner's NIBFIN_MODEL sonnet, /);
+  match(out.reason, /R6\.27: no \.nibfin\.json: [^;]*\(observed: the Job log has no session line, sources: /);
+  match(out.reason, /R6\.28: [^;]*\(observed: no \.nibfin\.json: the Job log has no session line, [^;|]* \| Runner wins: the session line names no model, [^;|]*$/);
   match(out.reason, /R7\.2: [^;]*\(observed: the Job log has no session line; labels when shaped was observed: scope, shaped/);
 });
 
 test('model-choice: a log that cannot be read fails naming its error', async () => {
   const { sim, restored } = modelSim({
-    later: (repo) => {
-      if (repo === PEER) sim.nibfin.logs.clear();
+    later: (key) => {
+      if (key === 'noFile') sim.nibfin.logs.clear();
     },
   });
   const out = await modelChoice(() => sim.kit).run(ctxFor());
@@ -437,38 +573,33 @@ test('model-choice: shapeProbeLine names where the override marker was read', ()
 });
 
 test('model-choice: R7.2 holds when the peer showed shaped at the wait and lost it before the check', async () => {
-  const { sim } = modelSim({
-    later: (repo) => {
-      const issue = sim.repo(repo).issues[0];
-      if (repo === PEER && issue) issue.labels = (issue.labels ?? []).filter((l) => l !== 'shaped');
+  const { sim, issueOf } = modelSim({
+    later: (key) => {
+      const issue = issueOf(key);
+      if (key === 'noFile' && issue) issue.labels = (issue.labels ?? []).filter((l) => l !== 'shaped');
     },
   });
   const out = await modelChoice(() => sim.kit).run(ctxFor());
   equal(out.status, 'passed', out.reason);
-  equal(sim.repo(PEER).issues[0]?.labels?.includes('shaped'), false);
+  equal(issueOf('noFile')?.labels?.includes('shaped'), false);
 });
 
 const SHAPE = (p: string) => `<!-- nibfin:shape -->\n## Goal\n\n${p}`;
 
 test('model-choice: R7.6 reads the Shape comment captured at shaped, not a later probe comment', async () => {
-  const { sim } = modelSim({
-    execComments: ['an earlier note', SHAPE(DEFAULT_PROBE)],
-    later: (repo) => {
-      if (repo === EXEC)
-        sim
-          .repo(repo)
-          .issues[0]?.comments?.push(
-            probe('first_instruction_line=other'),
-            SHAPE(probe('first_instruction_line=later')),
-          );
+  const { sim, issueOf } = modelSim({
+    jobs: { runner: { comments: ['an earlier note', SHAPE(DEFAULT_PROBE)] } },
+    later: (key) => {
+      if (key === 'runner')
+        issueOf(key)?.comments?.push(probe('first_instruction_line=other'), SHAPE(probe('first_instruction_line=later')));
     },
   });
   const out = await modelChoice(() => sim.kit).run(ctxFor());
   equal(out.status, 'passed', out.reason);
-  equal(sim.repo(EXEC).issues[0]?.comments?.length, 4);
+  equal(issueOf('runner')?.comments?.length, 4);
 });
 
-for (const [name, execComments, expected] of [
+for (const [name, shapeComments, expected] of [
   [
     'no Shape comment and no probe',
     ['just text'],
@@ -491,7 +622,7 @@ for (const [name, execComments, expected] of [
   ],
 ] as const) {
   test(`model-choice: R7.6 fails naming the case: ${name}`, async () => {
-    const { sim } = modelSim({ execComments: [...execComments] });
+    const { sim } = modelSim({ jobs: { runner: { comments: [...shapeComments] } } });
     const out = await modelChoice(() => sim.kit).run(ctxFor());
     equal(out.status, 'failed');
     match(out.reason, expected);
@@ -502,7 +633,7 @@ for (const [name, execComments, expected] of [
 test('model-choice: R7.6 quotes a wrong first line up to its bound, with secrets removed', async () => {
   const secret = 'sandbox-token-value';
   const long = `You are ${secret} ${'x'.repeat(300)}`;
-  const { sim } = modelSim({ execComments: [SHAPE(probe('first_instruction_line=' + long))] });
+  const { sim } = modelSim({ jobs: { runner: { comments: [SHAPE(probe('first_instruction_line=' + long))] } } });
   const out = await modelChoice(() => sim.kit).run(ctxFor());
   equal(out.status, 'failed');
   const m = /first_instruction_line in the Shape comment is "([^"]*)"/.exec(out.reason);
@@ -512,27 +643,48 @@ test('model-choice: R7.6 quotes a wrong first line up to its bound, with secrets
   match(m[1] ?? '', /^You are \[secret value removed by nibfin-e2e\] x+$/);
 });
 
-test('model-choice: a Shape Job that ends without shaped fails fast naming it, and the settings are still restored', async () => {
-  const { sim, restored } = modelSim({ peerLabels: [] });
+for (const key of KEYS)
+  for (const [what, shapeLabels, cause] of [
+    ['ends without shaped', [], /the Shape Job of o\/(exec|peer)#\d+ ended and no shaped followed within 300 s; o\/(exec|peer)#\d+ labels \[scope\]; latest comment: /],
+    ['ends with pending', ['pending'], /the Shape of o\/(exec|peer)#\d+ ended with pending; o\/(exec|peer)#\d+ labels \[scope, pending\]/],
+  ] as const)
+    test(`model-choice: a Shape that ${what} in the situation "${SITUATIONS[key].name}" stops the scenario naming both, and everything is restored`, async () => {
+      const { sim, restored, ran, issueOf } = modelSim({ jobs: { [key]: { labels: [...shapeLabels] } } });
+      const out = await modelChoice(() => sim.kit).run(ctxFor());
+      equal(out.status, 'failed');
+      const { name, sources } = SITUATIONS[key];
+      ok(out.reason.startsWith(`${name} (${sources}): the Shape `), out.reason);
+      match(out.reason, cause);
+      equal(/timed out/.test(out.reason), false);
+      deepEqual([...ran.values()], KEYS.slice(0, KEYS.indexOf(key) + 1));
+      equal(issueOf(key)?.labels?.includes('pause'), false);
+      restored();
+    });
+
+test('model-choice: a situation that throws keeps the checks that had failed before it', async () => {
+  const { sim, restored } = modelSim({
+    jobs: { repository: { log: session('claude-opus-5-5') }, runner: { labels: ['pending'] } },
+  });
   const out = await modelChoice(() => sim.kit).run(ctxFor());
   equal(out.status, 'failed');
   match(
     out.reason,
-    /the Shape Job of o\/peer#\d+ ended and no shaped followed within 300 s; o\/peer#\d+ labels \[scope\]; latest comment: none/,
+    /^R7\.11: Repository model used: [^;]*\(observed: claude-opus-5-5, sources: [^;]*\); Runner wins \([^;]*\): the Shape of o\/exec#\d+ ended with pending/,
   );
-  equal(/timed out/.test(out.reason), false);
   restored();
-  equal(sim.repo(PEER).issues[0]?.labels?.includes('pause'), false);
-  for (const r of [EXEC, PEER]) equal(sim.repo(r).issues[0]?.state, 'closed');
 });
 
-test('model-choice: a Shape that ends with pending fails at once naming it', async () => {
-  const { sim, restored } = modelSim({ peerLabels: ['pending'] });
+test('model-choice: a scenario cut off by its time limit still restores the settings and removes the variable', async () => {
+  const { sim, before, ran } = modelSim({ jobs: { runner: { during: () => sim.abort('time limit of 120 min ran out') } } });
   const out = await modelChoice(() => sim.kit).run(ctxFor());
   equal(out.status, 'failed');
-  match(out.reason, /the Shape of o\/peer#\d+ ended with pending; o\/peer#\d+ labels \[scope, pending\]/);
-  restored();
-  for (const r of [EXEC, PEER]) equal(sim.repo(r).issues[0]?.state, 'closed');
+  match(out.reason, /time limit of 120 min ran out/);
+  deepEqual([...ran.values()], KEYS);
+  deepEqual([sim.nibfin.settings(), sim.nibfin.restarts.at(-1)], [before, before]);
+  for (const r of [EXEC, PEER]) {
+    deepEqual(sim.repo(r).variables, []);
+    equal(sim.repo(r).issues.every((i) => i.state === 'closed'), true);
+  }
 });
 
 test('model-choice: a failed restore fails the scenario as run state, and the variable is still removed', async () => {
@@ -546,15 +698,15 @@ test('model-choice: a failed restore fails the scenario as run state, and the va
 });
 
 test('model-choice: a variable that cannot be removed fails the scenario beside its own failure', async () => {
-  for (const peerLabels of [['shaped'], ['pending']]) {
-    const { sim } = modelSim({ peerLabels });
+  for (const shapeLabels of [['shaped'], ['pending']]) {
+    const { sim } = modelSim({ jobs: { noFile: { labels: shapeLabels } } });
     intercept(sim, (path, method) =>
       method === 'DELETE' && path === `/repos/${EXEC}/actions/variables/NIBFIN_MODEL` ? new Response(null, { status: 204 }) : undefined,
     );
     const out = await modelChoice(() => sim.kit).run(ctxFor());
     equal(out.status, 'failed');
     match(out.reason, /removing the library variables failed: o\/exec: variables read back wrong: NIBFIN_MODEL is "haiku", expected null$/);
-    equal(out.reason.startsWith('the Shape of o/peer'), peerLabels[0] === 'pending', out.reason);
+    equal(out.reason.startsWith('no .nibfin.json ('), shapeLabels[0] === 'pending', out.reason);
     deepEqual(sim.repo(PEER).variables, []);
   }
 });
