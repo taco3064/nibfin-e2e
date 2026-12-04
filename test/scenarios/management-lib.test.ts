@@ -11,7 +11,7 @@ import {
 } from '../../src/host/hoststate.ts';
 import type { HostRun } from '../../src/host/hoststate.ts';
 import { Check, precondition, redact, tail } from '../../scenarios/lib/check.ts';
-import { isNibfinRunFor, leafCommands, parseHelp, parseRemaining } from '../../scenarios/lib/gh.ts';
+import { leafCommands, parseHelp, parseRemaining } from '../../scenarios/lib/gh.ts';
 import { judgeInitImage, mainDigest, readMain, requireCurrentImage } from '../../scenarios/lib/image.ts';
 import { schemaHasField, schemaValidator } from '../../scenarios/lib/schema.ts';
 import { waitFor } from '../../scenarios/lib/wait.ts';
@@ -136,13 +136,6 @@ test('the remaining read-back line: present, absent, malformed', () => {
   equal(error('remaining: map[claude:1]\nremaining: map[claude:0]\n'), '2 remaining: lines: "remaining: map[claude:1]", "remaining: map[claude:0]"');
   for (const line of ['remaining: 1', 'remaining: map[claude:x]', 'remaining: map[claude:-1]', 'remaining: map[claude:1 claude:2]', 'remaining: map[claude:1'])
     equal(error(`${line}\n`), `the malformed line "${line}"`);
-});
-
-test('a Nibfin run title must start with Nibfin and contain the Issue number as a whole number', () => {
-  equal(isNibfinRunFor('Nibfin · o/r#12 · shape', 12), true);
-  equal(isNibfinRunFor('Nibfin · o/r#123 · shape', 12), false);
-  equal(isNibfinRunFor('Nibfin · o/r#112', 12), false);
-  equal(isNibfinRunFor('CI · #12', 12), false);
 });
 
 test('Check collects every problem with its rule and hides secrets', async () => {

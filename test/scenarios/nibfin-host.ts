@@ -273,6 +273,31 @@ export class FakeNibfinHost {
     return Response.json({ build: 'abc', hosts: { online: hosts.filter((h) => h.online).length, total: hosts.length } });
   };
 
+  /** What `nibfin host status` prints: nibfin-host's own `status.json`. */
+  feed(): Record<string, unknown> {
+    return {
+      name: this.name,
+      user: 1,
+      worker: this.link,
+      slots: Object.fromEntries(Object.entries(this.loaded).map(([p, total]) => [p, { total, busy: this.busy[p] ?? 0 }])),
+      jobs: this.jobs,
+    };
+  }
+
+  /** The `jobs` status gives an Issue: this host's running and held ones, then its records, newest first. */
+  issueJobs(repo: string, issue: number): Record<string, unknown>[] {
+    const mine = <T extends { repo: string; issue?: number }>(xs: T[]) => xs.filter((x) => x.repo === repo && x.issue === issue);
+    return [
+      ...mine(this.jobs).map(({ id, stage, state, code, startedAt }) => ({ id, stage, state, startedAt, host: this.name, ...(code ? { code } : {}) })),
+      ...mine(this.records).map(({ stage, host, startedAt, endedAt, result }) => ({ stage, state: 'done', host, startedAt, endedAt, result })).reverse(),
+    ];
+  }
+
+  /** The `lastJob` of the repository view: the repository's record that ended last. */
+  lastJob(repo: string): FakeRecord | undefined {
+    return this.records.filter((r) => r.repo === repo).sort((a, b) => Date.parse(b.endedAt) - Date.parse(a.endedAt))[0];
+  }
+
   /** The registration part of the repository view (`status -R`); a test may replace it. */
   repoStatus = (repo: string): Record<string, unknown> => {
     const registered = this.repos.includes(repo);
@@ -393,8 +418,8 @@ export class FakeNibfinHost {
   }
 
   /**
-   * Answers `podman events --stream=false`, `podman ps --quiet`, the host log command, the podman
-   * machine commands and the reads of nibfin-host's own container.
+   * Answers `podman events --stream=false`, `podman ps --quiet`, the host status and log commands,
+   * the podman machine commands and the reads of nibfin-host's own container.
    */
   private podman(argv: string[]): ExecResult | undefined {
     const ok = (lines: string[]) => ({ code: 0, stdout: lines.map((l) => `${l}\n`).join(''), stderr: '' });
@@ -427,6 +452,7 @@ export class FakeNibfinHost {
       return ok(lines);
     }
     if (argv[1] === 'ps' && argv.includes('--quiet')) return ok(mine.filter((c) => c.endedAt === undefined).map((c) => c.id));
+    if (argv.join(' ') === `podman exec ${container} nibfin host status`) return ok([JSON.stringify(this.feed())]);
     const log = `podman exec ${container} nibfin host log `;
     if (!argv.join(' ').startsWith(log)) return undefined;
     const text = this.logs.get(argv.at(-1) as string);
@@ -435,12 +461,14 @@ export class FakeNibfinHost {
       : { code: 0, stdout: text, stderr: '' };
   }
 
-  /** Answers a command of the host: `gh nibfin …`, the Job containers and logs, the reads of its own service and container, and the restart of the service; undefined for others. */
+  /** Answers a command of the host: `gh nibfin …`, the Job containers and logs, the reads of its own service and container, and the state and the restart of the service; undefined for others. */
   respond(argv: string[]): ExecResult | undefined {
     if (argv[0] === 'gh' && argv[1] === 'nibfin') return this.ghNibfin(argv.slice(2));
     if (argv[0] === 'podman') return this.podman(argv);
     const read = this.machineRead(argv);
     if (read) return read;
+    if (argv.join(' ') === `systemctl --user is-active ${this.unit}`)
+      return { code: this.service === 'active' ? 0 : 3, stdout: `${this.service}\n`, stderr: '' };
     if (argv.join(' ') !== `systemctl --user restart ${this.unit}`) return undefined;
     this.loaded = this.slots();
     this.restarts.push(this.settings());
