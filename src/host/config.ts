@@ -40,8 +40,11 @@ export const SCRIPTED_VOLUME = 'nibfin-home-scripted';
 /** The OS user that holds the collaborator's Runners, apart from the Owner's (Issue #300). */
 export const PEER_USER = 'e2epeer';
 
-/** Title prefix of the per-run SSH key on the second account; cleanup deletes only keys with it. */
-export const PEER_KEY_TITLE_PREFIX = 'nibfin-e2e-peer-';
+/** The collaborator's GitHub account, which has its own Nibfin App and Worker (Proposal R5.57). */
+export const PEER_LOGIN = 'june-shoal';
+
+/** How many Runner slots the collaborator's own nibfin-host gets on the shared machine. */
+export const PEER_RUNNER_COUNT = 1;
 
 /** The title `runner add` gives its request Issue (Proposal R5.58). */
 export const RUNNER_REQUEST_TITLE = 'Nibfin runner request';
@@ -60,7 +63,7 @@ export type SecretName =
   | 'E2E_SANDBOX_TOKEN'
   | 'E2E_CLAUDE_TOKEN'
   | 'NIBFIN_GITHUB_TOKEN'
-  | 'E2E_PEER_GITHUB_TOKEN'
+  | 'E2E_COLLABORATOR_TOKEN'
   | (typeof CLOUDFLARE_VARIABLES)[number];
 
 /** Reads a required variable; the error names the variable, never a value. */

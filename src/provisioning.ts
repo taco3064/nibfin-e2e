@@ -33,10 +33,11 @@ import {
   otherHostsOnline,
   readHostStatus,
   restProblem,
-  sameUrl,
+  workerAt,
   workerOfOwner,
 } from '../scenarios/lib/host-status.ts';
 import type { HostStatus } from '../scenarios/lib/host-status.ts';
+import { redact, redactDeep } from '../scenarios/lib/checks.ts';
 import { openPulls } from '../scenarios/lib/github.ts';
 import { readMain } from '../scenarios/lib/image.ts';
 import type { MainReading } from '../scenarios/lib/image.ts';
@@ -196,7 +197,7 @@ async function waitForRest(kit: Kit): Promise<void> {
  */
 async function readInit(kit: Kit, status: HostStatus, heads: Map<string, string>): Promise<string[]> {
   const url = status.nibfinHost?.worker;
-  const worker = status.workers.find((w) => sameUrl(w.url, url));
+  const worker = workerAt(status, url);
   if (!worker) throw new Error(`after init, gh nibfin status --json does not list the Worker of nibfin-host (${url ?? 'none named'})`);
   if (worker.reposError) throw new Error(`after init, the repositories registered with ${worker.url} could not be read: ${errorLine(worker.reposError)}`);
   for (const [repo, head] of heads) {
@@ -396,22 +397,32 @@ export function createProvisioning(host: HostServices): ProvisioningStep[] {
       run: (ctx) => runObservedJob(createKit(host, ctx), { realAi: ctx.target.realAi }),
     },
     {
-      // The collaborator's side (Issue #300): its teardown runs before nibfin's and the sandbox reset.
+      // The collaborator's own login, nibfin-host and Worker registration beside the Owner's (Proposal
+      // R5.57, R5.75): its teardown runs before nibfin's and the sandbox reset.
       id: 'collaborator',
       requires: ['gh-nibfin', 'podman', 'nibfin'],
       async run(ctx): Promise<StepOutcome> {
         const facts: PeerFacts = {};
+        const kit = createKit(host, ctx);
+        const done = (status: 'passed' | 'failed', reason: string): StepOutcome => ({
+          status,
+          reason: redact(reason, kit.secrets()),
+          facts: redactDeep({ ...facts }, kit.secrets()),
+        });
         try {
-          const reason = await preparePeer(host, ctx.target.platform, facts);
-          return { status: 'passed', reason, facts: { ...facts } };
+          return done('passed', await preparePeer(host, kit, facts));
         } catch (error) {
-          return { status: 'failed', reason: message(error), facts: { ...facts } };
+          return done('failed', message(error));
         }
       },
       async teardown(ctx) {
-        const problems = await teardownPeer(host, ctx.facts('collaborator') as PeerFacts | undefined);
-        if (problems.length) return { status: 'failed', reason: problems.join('; ') };
-        return { status: 'passed', reason: "the collaborator's local Runners and this run's SSH key are removed" };
+        const facts = ctx.facts('collaborator') as PeerFacts | undefined;
+        if (facts?.runnerAdd !== true)
+          return { status: 'passed', reason: 'runner add did not run as the collaborator; nothing to remove' };
+        const kit = createKit(host, ctx);
+        const problems = await teardownPeer(host, kit, facts);
+        if (problems.length) return { status: 'failed', reason: redact(problems.join('; '), kit.secrets()) };
+        return { status: 'passed', reason: "the collaborator's Runners are removed and the Owner's nibfin-host is unchanged" };
       },
     },
   ];

@@ -12,6 +12,8 @@ export interface FakeHostOptions {
   dataHome: string;
   /** The Worker's owner. */
   owner?: string;
+  /** The Worker's address. */
+  worker?: string;
 }
 
 export interface FakeJob {
@@ -34,6 +36,7 @@ export class FakeNibfinHost {
   readonly file: string;
   readonly unit: string;
   owner: string;
+  worker: string;
   name = 'desk-1a2b3c4d';
   image = IMAGE;
   service = 'inactive';
@@ -57,6 +60,7 @@ export class FakeNibfinHost {
     this.file = join(opts.dataHome, 'nibfin', 'host', String(opts.userId ?? 1), 'settings.json');
     this.unit = `nibfin-host-${opts.userId ?? 1}.service`;
     this.owner = opts.owner ?? 'o';
+    this.worker = opts.worker ?? WORKER;
   }
 
   get installed(): boolean {
@@ -86,7 +90,7 @@ export class FakeNibfinHost {
   /** nibfin-host installed, running and connected with these slots. */
   install(slots: Record<string, number>, extra: Record<string, unknown> = {}): this {
     const providers = Object.fromEntries(Object.entries(slots).map(([p, n]) => [p, { slots: n }]));
-    this.save({ worker: WORKER, user: 1, name: this.name, image: this.image, providers, ...extra });
+    this.save({ worker: this.worker, user: 1, name: this.name, image: this.image, providers, ...extra });
     this.start();
     return this;
   }
@@ -105,19 +109,19 @@ export class FakeNibfinHost {
       installed: this.installed,
       slots,
       jobs: running ? this.jobs : [],
-      ...(this.installed ? { service: this.service, image: this.image, worker: WORKER, name: this.name } : {}),
+      ...(this.installed ? { service: this.service, image: this.image, worker: this.worker, name: this.name } : {}),
       ...(running && this.link ? { link: this.link } : {}),
       ...(this.error ? { error: this.error } : {}),
     };
     const own = this.installed ? [{ name: this.name, online: running }] : [];
     const hosts = [...own, ...this.others].map((h) => ({ ...h, slots: null, busy: 0 }));
     const worker = {
-      url: WORKER,
+      url: this.worker,
       owner: this.owner,
       ownerType: 'User',
       queue: { queued: 0, running: 0, hostsOnline: hosts.filter((h) => h.online).length, hostsTotal: hosts.length },
       ...(this.installed ? { hosts } : { statusError: { code: 'host_missing', message: 'this machine has no nibfin-host yet' } }),
-      repos: this.repos.map((repo) => ({ repo, worker: WORKER })),
+      repos: this.repos.map((repo) => ({ repo, worker: this.worker })),
     };
     return {
       schemaVersion: 2,
@@ -134,7 +138,7 @@ export class FakeNibfinHost {
   /** The registration part of the repository view (`status -R`); a test may replace it. */
   repoStatus = (repo: string): Record<string, unknown> => {
     const registered = this.repos.includes(repo);
-    return { schemaVersion: 2, repo, registered, ...(registered ? { registration: { repo, worker: WORKER } } : {}) };
+    return { schemaVersion: 2, repo, registered, ...(registered ? { registration: { repo, worker: this.worker } } : {}) };
   };
 
   /** Answers `gh nibfin <args>` for status, runner add, runner remove and init. */

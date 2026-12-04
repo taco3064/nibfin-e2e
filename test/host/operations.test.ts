@@ -33,8 +33,9 @@ test('secretValues returns the set tokens; ownerLogin and ownerId read GET /user
     calls++,
     new Response(JSON.stringify({ login: 'owner', id: 42 }), { status: 200 })
   );
-  const ops = createHostOperations(services(fakeExec().exec, { E2E_SANDBOX_TOKEN: 'a', E2E_CLAUDE_TOKEN: ' ' }, fetchFn));
-  deepEqual(ops.secretValues(), ['a']);
+  const env = { E2E_SANDBOX_TOKEN: 'a', E2E_CLAUDE_TOKEN: ' ', E2E_COLLABORATOR_TOKEN: 'c' };
+  const ops = createHostOperations(services(fakeExec().exec, env, fetchFn));
+  deepEqual(ops.secretValues(), ['a', 'c']);
   deepEqual([await ops.ownerLogin(), await ops.ownerId(), calls], ['owner', 42, 1]);
 });
 

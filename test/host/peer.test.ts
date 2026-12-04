@@ -1,51 +1,19 @@
 import { deepEqual, equal, match, rejects } from 'node:assert/strict';
-import { userInfo } from 'node:os';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { requireEnv } from '../../src/host/config.ts';
-import { createExec } from '../../src/host/exec.ts';
-import type { ExecResult } from '../../src/host/exec.ts';
-import type { GitHub } from '../../src/host/github.ts';
-import { deletePeerKeys, freeRange, peerArgv, preparePeer, teardownPeer } from '../../src/host/peer.ts';
+import { createExec, createStream } from '../../src/host/exec.ts';
+import type { Exec, ExecResult } from '../../src/host/exec.ts';
+import { createGitHub } from '../../src/host/github.ts';
+import { freeRange, peerArgv, peerFiles, peerStream, preparePeer, teardownPeer } from '../../src/host/peer.ts';
 import type { PeerFacts } from '../../src/host/peer.ts';
 import type { HostServices } from '../../src/host/services.ts';
-import { fakeExec, fakeRunning } from './fakes.ts';
-
-type Handler = (method: string, path: string, body: unknown) => { status: number; data?: unknown } | undefined;
-
-/** A GitHub stub that records every call; `list` unwraps `key`. */
-export function stubGitHub(handler: Handler) {
-  const calls: { method: string; path: string; body: unknown }[] = [];
-  const answer = (method: string, path: string, body?: unknown) => {
-    calls.push({ method, path, body });
-    const r = handler(method, path, body);
-    if (!r) throw new Error(`stub: no route ${method} ${path}`);
-    return r;
-  };
-  const gh: GitHub = {
-    async rest<T>(method: string, path: string, body?: unknown, allow: number[] = []) {
-      const r = answer(method, path, body);
-      if (r.status >= 400 && !allow.includes(r.status))
-        throw new Error(`GitHub ${method} ${path} returned ${r.status}`);
-      return { status: r.status, data: r.data as T };
-    },
-    async list<T>(path: string, key?: string) {
-      const r = answer('GET', path);
-      return (key ? (r.data as Record<string, T[]>)[key] : r.data) as T[];
-    },
-    async listByLink<T>(path: string) {
-      return answer('GET', path).data as T[];
-    },
-    graphql: async () => {
-      throw new Error('stub: no GraphQL');
-    },
-    download: async (path) => ({ status: 200, text: String(answer('GET', path).data) }),
-    downloadBytes: async () => {
-      throw new Error('stub: no binary download');
-    },
-  };
-  return { gh, calls };
-}
+import type { Kit } from '../../scenarios/lib/kit.ts';
+import { FakeNibfinHost } from '../scenarios/nibfin-host.ts';
+import { setup } from '../scenarios/kit.ts';
+import { cleanRepo, fakeExec, fakeRunning } from './fakes.ts';
 
 const INNER = 10;
 const inner = (argv: string[]) =>
@@ -65,7 +33,7 @@ test('peerArgv runs as e2epeer through sudo and passes the token only as the fir
 });
 
 test('the peer prelude exports GH_TOKEN from stdin, keeps the rest of stdin, and the child gets no E2E_* variable', async () => {
-  const exec = createExec({ ...process.env, E2E_PEER_GITHUB_TOKEN: 'peer-secret', E2E_SANDBOX_TOKEN: 'sbx' }, () => {});
+  const exec = createExec({ ...process.env, E2E_COLLABORATOR_TOKEN: 'peer-secret', E2E_SANDBOX_TOKEN: 'sbx' }, () => {});
   const script =
     'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.stringify({s,cwd:process.cwd(),gh:process.env.GH_TOKEN,e2e:Object.keys(process.env).filter(k=>/^E2E_/i.test(k)),rt:process.env.XDG_RUNTIME_DIR})))';
   const p = peerArgv([process.execPath, '-e', script], { cwd: '/tmp', token: 'peer-secret', input: 'more input' });
@@ -89,7 +57,7 @@ test('the peer prelude points the XDG folders at the peer home and unsets GH_CON
     {
       ...process.env,
       HOME: '/tmp/nibfin-runner-home',
-      E2E_PEER_GITHUB_TOKEN: 'peer-secret',
+      E2E_COLLABORATOR_TOKEN: 'peer-secret',
       XDG_CONFIG_HOME: '/home/runner/.config',
       XDG_DATA_HOME: '/home/runner/.local/share',
       XDG_CACHE_HOME: '/home/runner/.cache',
@@ -134,270 +102,443 @@ test('freeRange starts after every used range and at least at 100000', () => {
   deepEqual(freeRange('runner:100000:65536\nother:231072:65536\n'), { start: 296608, end: 362143 });
 });
 
-test('deletePeerKeys deletes only the harness prefix and reports what reads back', async () => {
-  let keys = [
-    { id: 1, title: 'nibfin-e2e-peer-old', key: 'ssh-ed25519 A' },
-    { id: 2, title: 'laptop', key: 'ssh-ed25519 B' },
-  ];
-  const stuck = new Set<number>();
-  const { gh, calls } = stubGitHub((method, path) => {
-    if (method === 'GET' && path === '/user/keys') return { status: 200, data: keys };
-    const id = Number(/^\/user\/keys\/(\d+)$/.exec(path)?.[1]);
-    if (method === 'DELETE' && id) {
-      if (!stuck.has(id)) keys = keys.filter((k) => k.id !== id);
-      return { status: 204 };
-    }
-    return undefined;
-  });
-  deepEqual(await deletePeerKeys(gh), []);
-  deepEqual(
-    calls.filter((c) => c.method === 'DELETE').map((c) => c.path),
-    ['/user/keys/1'],
-  );
-  deepEqual(
-    keys.map((k) => k.title),
-    ['laptop'],
-  );
-  keys.push({ id: 3, title: 'nibfin-e2e-peer-new', key: 'ssh-ed25519 C' });
-  stuck.add(3);
-  deepEqual(await deletePeerKeys(gh), ['nibfin-e2e-peer-new (3)']);
-});
+const EXEC = 'taco3064/nibfin-e2e-sandbox';
+const PRIVATE = 'taco3064/nibfin-e2e-sandbox-peer';
+const ID = 333159609;
+const PEER_WORKER = `https://nibfin-${ID}.june-shoal.workers.dev`;
+const TOKEN = 'collaborator-secret';
+const CLAUDE = 'claude-secret';
 
-interface World {
-  permission: string;
-  keys: { id: number; title: string; key: string }[];
+/** Runs a peer command's own script for real, as the test's user instead of e2epeer. */
+const realExec = createExec({ ...process.env }, () => {});
+const withoutSudo: Exec = (argv, options) => realExec(argv.slice(5), options);
+
+interface Options {
+  me?: { login: string; id: number };
+  /** june-shoal's permission by sandbox; `missing` answers 404. */
+  permission?: Record<string, string>;
+  env?: Record<string, string>;
+  /** Answers a peer command first; undefined falls through to the default answers. */
+  peerAnswer?: (cmd: string[]) => Partial<ExecResult> | undefined;
 }
 
-function services(
-  world: World,
-  env: Record<string, string> = {
-    E2E_SANDBOX_TOKEN: 's',
-    E2E_CLAUDE_TOKEN: 'claude-secret',
-    E2E_PEER_GITHUB_TOKEN: 'peer-secret',
-  },
-  /** Answers a peer command first; undefined falls through to the default answers. */
-  peerAnswer: (cmd: string[]) => Partial<ExecResult> | undefined = () => undefined,
-) {
+/**
+ * The shared machine: the Owner's nibfin-host and the collaborator's, each answering only its own
+ * user's commands, and both sandboxes on GitHub. The collaborator's home is a real directory, so the
+ * scripts that read and replace its settings file run for real.
+ */
+function world(options: Options = {}) {
+  const home = mkdtempSync(join(tmpdir(), 'e2epeer-'));
+  const me = options.me ?? { login: 'june-shoal', id: ID };
+  const s = setup({ runners: 4 });
+  const mine = new FakeNibfinHost({ dataHome: join(home, '.local', 'share'), userId: ID, owner: 'june-shoal', worker: PEER_WORKER });
+  mine.name = 'desk-peer';
+  mine.execution = EXEC;
+  s.fake.repos.set(EXEC, cleanRepo('public', 'base-tree'));
+  s.fake.repos.set(PRIVATE, cleanRepo('private', 'base-tree'));
+  const env = options.env ?? { E2E_SANDBOX_TOKEN: 'sandbox-secret', E2E_CLAUDE_TOKEN: CLAUDE, E2E_COLLABORATOR_TOKEN: TOKEN };
+  const requests: { as: string; method: string; path: string }[] = [];
+  const fetchAs =
+    (as: string): typeof fetch =>
+      async (input, init) => {
+        const path = new URL(String(input)).pathname;
+        requests.push({ as, method: init?.method ?? 'GET', path });
+        if (as === 'peer') return path === '/user' ? Response.json(me) : new Response('{}', { status: 404 });
+        const repo = /^\/repos\/(.+)\/collaborators\/june-shoal\/permission$/.exec(path)?.[1];
+        if (repo === undefined) return s.fake.fetch(input, init);
+        const permission = options.permission?.[repo] ?? 'write';
+        return permission === 'missing' ? new Response('{}', { status: 404 }) : Response.json({ permission });
+      };
   let userExists = false;
   let written = false;
-  const { exec, calls } = fakeExec((argv: string[]) => {
+  const { exec: recorded, calls } = fakeExec((argv) => {
     const cmd = inner(argv);
     if (cmd) {
-      const answer = peerAnswer(cmd);
+      const answer = options.peerAnswer?.(cmd);
       if (answer) return answer;
-      if (cmd[0] === 'cat' && cmd[2]?.endsWith('.pub')) return { stdout: 'ssh-ed25519 AAAAPUB nibfin-e2e-peer\n' };
+      const line = cmd.join(' ');
+      if (line === 'printenv HOME XDG_CONFIG_HOME') return { stdout: `${home}\n${home}/.config\n` };
+      if (line === 'gh api user') return { stdout: JSON.stringify(me) };
+      if (line === 'gh extension remove nibfin') return { code: 1 };
       if (cmd[0] === 'podman' && cmd.includes('-i')) {
         written = true;
         return {};
       }
-      if (cmd[0] === 'podman' && cmd[1] === 'run') {
+      if (cmd[0] === 'podman' && cmd[1] === 'run')
         return {
-          stdout: written
-            ? `0 700\n0 600\n${JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: 'claude-secret' } })}\n`
-            : '0 700\n-\n',
+          stdout: written ? `0 700\n0 600\n${JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: CLAUDE } })}\n` : '0 700\n-\n',
         };
-      }
-      if (cmd.join(' ') === 'gh extension remove nibfin') return { code: 1 };
-      return {};
+      return mine.respond(cmd) ?? {};
     }
     const line = argv.join(' ');
     if (line === 'id -u e2epeer') return userExists ? { stdout: '1001\n' } : { code: 1 };
     if (line.startsWith('sudo useradd')) userExists = true;
     if (line === 'cat /etc/subuid') return { stdout: 'runner:100000:65536\n' };
     if (line === 'cat /etc/subgid') return { stdout: 'runner:100000:65536\ne2epeer:165536:65536\n' };
-    if (line === 'getent passwd e2epeer') return { stdout: 'e2epeer:x:1001:1001::/home/e2epeer:/bin/bash\n' };
+    if (line === 'getent passwd e2epeer') return { stdout: `e2epeer:x:1001:1001::${home}:/bin/bash\n` };
     return {};
   });
-  const peer = stubGitHub((method, path, body) => {
-    if (path === '/user') return { status: 200, data: { login: 'peer-login', id: 4242 } };
-    if (method === 'GET' && path === '/user/keys') return { status: 200, data: world.keys };
-    if (method === 'POST' && path === '/user/keys') {
-      const k = { id: 77, ...(body as { title: string; key: string }) };
-      world.keys.push(k);
-      return { status: 201, data: k };
-    }
-    const id = Number(/^\/user\/keys\/(\d+)$/.exec(path)?.[1]);
-    if (method === 'GET' && id) return { status: 200, data: world.keys.find((k) => k.id === id) };
-    if (method === 'DELETE' && id) {
-      world.keys = world.keys.filter((k) => k.id !== id);
-      return { status: 204 };
-    }
-    return undefined;
-  });
-  const sandbox = stubGitHub((method, path) => {
-    if (path === '/repos/taco3064/nibfin-e2e-sandbox/collaborators/peer-login/permission') {
-      return world.permission === 'missing' ? { status: 404 } : { status: 200, data: { permission: world.permission } };
-    }
-    return undefined;
-  });
+  const exec: Exec = async (argv, o) => {
+    const r = await recorded(argv, o);
+    const cmd = inner(argv);
+    return cmd?.[0] === '/bin/sh' && !options.peerAnswer?.(cmd) ? withoutSudo(argv, o) : r;
+  };
+  const peerToken = () => requireEnv(env, 'E2E_COLLABORATOR_TOKEN');
+  const github = createGitHub(() => 'sandbox-secret', fetchAs('owner'));
   const host: HostServices = {
     env,
     exec,
     fetch,
-    github: sandbox.gh,
+    github,
     repoRoot: '/tmp/none',
     workDir: () => '/tmp/none/.e2e-work',
-    sandboxToken: () => 's',
-    peerGithub: peer.gh,
-    peerToken: () => 'peer-secret',
+    sandboxToken: () => 'sandbox-secret',
+    peerGithub: createGitHub(peerToken, fetchAs('peer')),
+    peerToken,
     cloudflareEnv: () => ({}),
     start: () => fakeRunning(),
     log: () => {},
   };
-  return { host, calls, peer, sandbox };
+  const kit: Kit = { ...s.kit, github, sandbox: { execution: EXEC, peer: PRIVATE } };
+  const lines = (from = 0) =>
+    calls.slice(from).map((c) => {
+      const cmd = inner(c.argv);
+      if (!cmd) return c.argv.join(' ');
+      return `peer: ${cmd[0] === '/bin/sh' ? `sh ${cmd.slice(4).join(' ')}` : cmd.join(' ')}`;
+    });
+  const facts: PeerFacts = {};
+  return {
+    home,
+    host,
+    kit,
+    facts,
+    mine,
+    owner: s.nibfin,
+    ownerCalls: s.calls,
+    calls,
+    requests,
+    lines,
+    repo: (name: string) => s.fake.repos.get(name) as ReturnType<typeof cleanRepo>,
+    prepare: () => preparePeer(host, kit, facts),
+    teardown: () => teardownPeer(host, kit, facts),
+  };
 }
 
-test('preparePeer: user, ids, user manager, gh-nibfin, clone, login volume and a fresh SSH key; tokens never in argv', async () => {
-  const world: World = {
-    permission: 'write',
-    keys: [
-      { id: 5, title: 'nibfin-e2e-peer-crashed', key: 'ssh-ed25519 OLD' },
-      { id: 6, title: 'laptop', key: 'ssh-ed25519 L' },
-    ],
-  };
-  const s = services(world);
-  const facts: PeerFacts = {};
-  const reason = await preparePeer(s.host, 'linux', facts, () => new Date('2026-11-26T10:00:00.000Z'));
-  match(reason, /peer-login \(write\) has SSH key nibfin-e2e-peer-2026-11-26T10-00-00-000Z/);
-  deepEqual(facts, {
-    login: 'peer-login',
-    id: 4242,
-    home: '/home/e2epeer',
-    userReady: true,
-    installed: true,
-    cloned: true,
-    keyId: 77,
+const failure = async (p: Promise<unknown>): Promise<string> => {
+  let reason = '';
+  await rejects(p, (e: Error) => {
+    reason = e.message;
+    return true;
   });
-  const lines = s.calls.map((c) =>
-    inner(c.argv) ? `peer: ${(inner(c.argv) as string[]).join(' ')}` : c.argv.join(' '),
-  );
-  const order = [
+  return reason;
+};
+
+test('preparePeer: the collaborator signs in, adds its own nibfin-host on scripted and registers both sandboxes with its own Worker', async () => {
+  const w = world();
+  match(await w.prepare(), /is signed in as june-shoal \(write\); its nibfin-host desk-peer has 1 Runner on scripted; /);
+  const lines = w.lines();
+  let at = -1;
+  for (const o of [
     'sudo useradd -m -s /bin/bash e2epeer',
     'sudo usermod --add-subuids 165536-231071 e2epeer',
     'sudo loginctl enable-linger e2epeer',
     'sudo systemctl start user@1001.service',
-    'sudo install -o e2epeer -g e2epeer -m 0755 /tmp/none/.e2e-work/gh-nibfin/gh-nibfin /home/e2epeer/gh-nibfin/gh-nibfin',
+    `sudo install -o e2epeer -g e2epeer -m 0755 /tmp/none/.e2e-work/gh-nibfin/gh-nibfin ${w.home}/gh-nibfin/gh-nibfin`,
     'peer: gh extension install .',
     'peer: gh nibfin --help',
-    'peer: git clone --quiet https://github.com/taco3064/nibfin-e2e-sandbox.git /home/e2epeer/sandbox',
-    'peer: ssh-keygen -q -t ed25519 -N  -C nibfin-e2e-peer -f /home/e2epeer/.ssh/id_ed25519',
-  ];
-  let at = -1;
-  for (const o of order) {
+    `peer: git clone --quiet https://github.com/${EXEC}.git ${w.home}/sandbox`,
+    'peer: podman volume create --ignore nibfin-home-claude',
+    'peer: gh api user',
+    'peer: gh nibfin runner add claude --count 1 --yes',
+    `peer: systemctl --user restart nibfin-host-${ID}.service`,
+    'peer: gh nibfin init --yes',
+    `peer: gh nibfin init -R ${PRIVATE} --yes`,
+  ]) {
     const i = lines.indexOf(o);
     equal(i > at, true, `${o} after the previous step (got ${i}): ${lines.join('\n')}`);
     at = i;
   }
-  equal(
-    lines.some((l) => l.includes('--add-subgids')),
-    false,
-    'an existing subgid range is kept',
-  );
-  for (const c of s.calls) {
-    equal(
-      c.argv.some((a) => /peer-secret|claude-secret/.test(a)),
-      false,
-      `secret in argv: ${c.argv.join(' ')}`,
-    );
-  }
-  const tokenRuns = s.calls
-    .filter((c) => c.options.input?.startsWith('peer-secret\n'))
-    .map((c) => (inner(c.argv) as string[]).slice(0, 2).join(' '));
-  deepEqual(tokenRuns, ['gh extension', 'gh extension', 'gh nibfin']);
-  equal(
-    s.calls.some((c) => c.options.input?.includes('claude-secret') && inner(c.argv)?.[0] === 'podman'),
-    true,
-  );
-  deepEqual(
-    world.keys.map((k) => k.title),
-    ['laptop', 'nibfin-e2e-peer-2026-11-26T10-00-00-000Z'],
-  );
-  deepEqual(s.peer.calls.find((c) => c.method === 'POST')?.body, {
-    title: 'nibfin-e2e-peer-2026-11-26T10-00-00-000Z',
-    key: 'ssh-ed25519 AAAAPUB',
+  equal(lines.some((l) => l.includes('--add-subgids')), false, 'an existing subgid range is kept');
+  deepEqual(w.mine.slots(), { claude: 0, scripted: 1 });
+  deepEqual(w.mine.loaded, { claude: 0, scripted: 1 });
+
+  const { commands, providerRestart, nibfinHost, ...facts } = w.facts;
+  deepEqual(facts, {
+    login: 'june-shoal',
+    id: ID,
+    home: w.home,
+    userReady: true,
+    installed: true,
+    cloned: true,
+    runnerCount: 1,
+    runnerAdd: true,
+    provider: 'scripted',
+    registered: [EXEC, PRIVATE],
   });
-  equal(s.host.peer?.keyId, 77);
-  equal(s.host.peer?.dir, '/home/e2epeer/sandbox');
-  await rejects(s.host.peer?.readPublic('/home/e2epeer/.ssh/id_ed25519') as Promise<string>, /only public key files/);
+  deepEqual(commands, [
+    { args: ['runner', 'add', 'claude', '--count', '1', '--yes'], code: 0, stdout: '', stderr: '' },
+    { args: ['init', '--yes'], code: 0, stdout: 'registered', stderr: '' },
+    { args: ['init', '-R', PRIVATE, '--yes'], code: 0, stdout: 'registered', stderr: '' },
+  ]);
+  equal(providerRestart?.provider, 'scripted');
+  deepEqual([nibfinHost?.name, nibfinHost?.worker, nibfinHost?.service], ['desk-peer', PEER_WORKER, 'active']);
+
+  // Credentials stay on stdin, and each account's commands use only its own.
+  for (const c of w.calls) equal(/secret/.test(c.argv.join(' ')), false, `secret in argv: ${c.argv.join(' ')}`);
+  for (const c of w.calls) {
+    const gh = inner(c.argv)?.[0] === 'gh';
+    equal(c.options.input?.startsWith(`${TOKEN}\n`) ?? false, gh, c.argv.join(' '));
+    equal(c.options.input?.includes('sandbox-secret') ?? false, false);
+  }
+  // No SSH key: the collaborator's account is only read, and nothing generates a key.
+  deepEqual([...new Set(w.requests.filter((r) => r.as === 'peer').map((r) => `${r.method} ${r.path}`))], ['GET /user']);
+  equal(lines.some((l) => /ssh/.test(l)), false);
+  // The Owner's nibfin-host is only read.
+  deepEqual([...new Set(w.ownerCalls.map((c) => c.argv.join(' ')))], ['gh nibfin status --json']);
+
+  const peer = w.host.peer;
+  deepEqual([peer?.login, peer?.id, peer?.keyId, peer?.dir], ['june-shoal', ID, undefined, join(w.home, 'sandbox')]);
+  const runnerHost = peer?.runnerHost(w.kit);
+  equal((await runnerHost?.ghNibfin(['status', '--json']))?.stdout.includes('desk-peer'), true);
+  equal(runnerHost?.facts('nibfin'), undefined, "the Owner's Runner count is never taken for the collaborator");
+  await rejects(peer?.readPublic(`${w.home}/.ssh/id_ed25519`) as Promise<string>, /only public key files/);
 });
 
-test('preparePeer: a failed peer command names the user, the session HOME and config folder, and keeps its cause', async () => {
-  for (const session of ['ok', 'unreadable'] as const) {
-    const s = services({ permission: 'write', keys: [] }, undefined, (argv) => {
-      const cmd = argv.join(' ');
-      if (cmd === 'gh extension install .') return { code: 1, stderr: 'failed to load config: permission denied' };
-      if (cmd === 'printenv HOME XDG_CONFIG_HOME')
-        return session === 'ok'
-          ? { stdout: '/home/e2epeer\n/home/e2epeer/.config\n' }
-          : { code: 125, stderr: 'cannot read the passwd entry of e2epeer' };
+test('preparePeer: a missing variable, another account, wrong access and another platform fail before any command or write', async () => {
+  const env = { E2E_CLAUDE_TOKEN: CLAUDE, E2E_COLLABORATOR_TOKEN: TOKEN, E2E_PEER_GITHUB_TOKEN: 'old-secret' };
+  const cases: [Options, RegExp][] = [
+    [{ env: { ...env, E2E_COLLABORATOR_TOKEN: '' } }, /^missing environment variable E2E_COLLABORATOR_TOKEN; next step: .*scopes repo and gist/],
+    [{ env: { ...env, E2E_CLAUDE_TOKEN: '' } }, /^missing environment variable E2E_CLAUDE_TOKEN$/],
+    [{ me: { login: 'taco3064', id: 1 } }, /^E2E_COLLABORATOR_TOKEN belongs to taco3064, expected june-shoal; next step: /],
+    [{ me: { login: 'june-shoal', id: -1 } }, /is not a positive integer/],
+    ...[EXEC, PRIVATE].flatMap((repo): [Options, RegExp][] => [
+      [{ permission: { [repo]: 'admin' } }, new RegExp(`^june-shoal is admin on ${repo}, .*next step: change its role to Write`)],
+      [{ permission: { [repo]: 'read' } }, new RegExp(`^june-shoal has read permission on ${repo}, expected write; next step: invite it`)],
+      [{ permission: { [repo]: 'missing' } }, new RegExp(`^june-shoal has none permission on ${repo}, expected write`)],
+    ]),
+  ];
+  for (const [options, why] of cases) {
+    const w = world(options);
+    match(await failure(w.prepare()), why);
+    deepEqual([w.calls, w.ownerCalls, w.requests.filter((r) => r.method !== 'GET')], [[], [], []]);
+    deepEqual(w.facts, {});
+  }
+  const w = world();
+  match(await failure(preparePeer(w.host, { ...w.kit, platform: 'windows' }, {})), /collaborator scenarios are Linux-only/);
+  deepEqual([w.calls, w.requests], [[], []]);
+});
+
+test('preparePeer: a failed command names the user, its HOME, the whole command and both streams, and no token', async () => {
+  const fails = (line: string) => (cmd: string[]) =>
+    cmd.join(' ') === line ? { code: 1, stdout: 'progress', stderr: 'scope_missing: the token has no gist scope' } : undefined;
+  for (const line of [
+    'gh extension install .',
+    'gh api user',
+    'gh nibfin runner add claude --count 1 --yes',
+    `systemctl --user restart nibfin-host-${ID}.service`,
+    'gh nibfin init --yes',
+    `gh nibfin init -R ${PRIVATE} --yes`,
+  ]) {
+    const w = world({ peerAnswer: fails(line) });
+    const reason = await failure(w.prepare());
+    equal(reason.startsWith('as e2epeer: '), true, reason);
+    equal(reason.includes(`${line} exited 1: `), true, reason);
+    match(reason, /scope_missing: the token has no gist scope/);
+    if (line.startsWith('gh')) match(reason, /stdout: progress/);
+    equal(reason.endsWith(`; peer session HOME=${w.home}, XDG_CONFIG_HOME=${w.home}/.config`), true, reason);
+    equal(reason.split('peer session HOME').length, 2, 'the session is named once');
+    equal(/secret/.test(reason), false, reason);
+    equal(w.host.peer, undefined);
+    if (line.includes('runner add')) deepEqual([w.facts.runnerAdd, w.facts.commands?.map((c) => c.code)], [true, [1]]);
+  }
+  // Podman's stdout can hold the Claude login, so only its stderr is shown.
+  const w = world({ peerAnswer: (cmd) => (cmd[0] === 'podman' ? { code: 125, stdout: CLAUDE, stderr: 'no storage' } : undefined) });
+  const reason = await failure(w.prepare());
+  match(reason, /^as e2epeer: podman volume create --ignore nibfin-home-claude exited 125: stderr: no storage; /);
+  equal(reason.includes(CLAUDE), false);
+  const unread = world({
+    peerAnswer: (cmd) => (cmd[0] === 'printenv' || cmd[0] === 'git' ? { code: 125, stderr: 'cannot read the passwd entry of e2epeer' } : undefined),
+  });
+  match(await failure(unread.prepare()), /HOME could not be read: printenv exited 125: stderr: cannot read the passwd entry of e2epeer/);
+});
+
+test('preparePeer: the read-back names another login, a wrong Worker, a sandbox not listed and a changed Owner host', async () => {
+  const login = world({ peerAnswer: (cmd) => (cmd.join(' ') === 'gh api user' ? { stdout: '{"login":"taco3064","id":1}' } : undefined) });
+  match(await failure(login.prepare()), /^as e2epeer: checking the GitHub login: gh api user is taco3064 \(id 1\), expected june-shoal \(id 333159609\); peer session HOME=/);
+  equal(login.facts.runnerAdd, undefined);
+
+  const wrong = world();
+  wrong.mine.worker = 'https://nibfin-1.test.workers.dev';
+  match(await failure(wrong.prepare()), /registered with the Worker https:\/\/nibfin-1\.test\.workers\.dev, expected the collaborator's own https:\/\/nibfin-333159609\.<subdomain>\.workers\.dev/);
+
+  const unlisted = world({ peerAnswer: (cmd) => (cmd.includes('-R') ? { stdout: 'ok' } : undefined) });
+  match(await failure(unlisted.prepare()), /sandbox-peer not registered with https:\/\/nibfin-333159609\.june-shoal\.workers\.dev after init; it lists taco3064\/nibfin-e2e-sandbox; /);
+  equal(unlisted.facts.registered, undefined);
+
+  const taken = world({
+    peerAnswer: (cmd) => {
+      if (cmd.includes('-R')) taken.owner.install({ scripted: 3 });
       return undefined;
-    });
-    let reason = '';
-    await rejects(preparePeer(s.host, 'linux', {}), (e: Error) => {
-      reason = e.message;
-      return true;
-    });
-    match(reason, /^as e2epeer: gh extension install exited 1: failed to load config: permission denied; /);
-    if (session === 'ok') match(reason, /peer session HOME=\/home\/e2epeer, XDG_CONFIG_HOME=\/home\/e2epeer\/\.config$/);
-    else match(reason, /HOME could not be read: printenv exited 125: cannot read the passwd entry of e2epeer$/);
-    equal(reason.includes('peer-secret'), false);
-    const read = s.calls.find((c) => inner(c.argv)?.[0] === 'printenv');
-    equal(read?.options.input, '', 'the session read carries no token');
-  }
+    },
+  });
+  match(await failure(taken.prepare()), /^the Owner's nibfin-host changed during the collaborator's preparation, .*R5\.75\): slots was scripted 4 and is scripted 3; last read: /);
+  equal(taken.host.peer, undefined);
+
+  // The Owner's jobs come and go by themselves.
+  const busy = world({
+    peerAnswer: (cmd) => {
+      if (cmd.includes('-R')) busy.owner.busy = { scripted: 1 };
+      return undefined;
+    },
+  });
+  await busy.prepare();
 });
 
-test('preparePeer: admin, read and no permission fail before any host change; other platforms are refused', async () => {
-  for (const [permission, why] of [
-    ['admin', /must be a write collaborator, not admin/],
-    ['read', /has read permission.*Issue #281/],
-    ['missing', /has none permission.*Issue #281/],
-  ] as const) {
-    const s = services({ permission, keys: [] });
-    await rejects(preparePeer(s.host, 'linux', {}), why);
-    deepEqual(s.calls, []);
-  }
-  const s = services({ permission: 'write', keys: [] });
-  await rejects(preparePeer(s.host, 'windows', {}), /collaborator scenarios are Linux-only/);
-  deepEqual(s.peer.calls, []);
+test("peerFiles: the collaborator's settings are read and replaced whole; absent, unreadable and unwritable files are told apart", async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'peer-files-'));
+  const file = join(dir, "it's $(here)", 'settings.json');
+  const files = peerFiles(withoutSudo);
+  equal(await files.read(file), undefined);
+  await rejects(files.replace(file, 'x'), /sh -c .* exited 1: stderr: .*(No such file|cannot create|nonexistent)/i);
+  mkdirSync(join(file, '..'));
+  // A leftover of an interrupted write must not lend the new file its mode.
+  writeFileSync(`${file}.e2e`, 'half', { mode: 0o644 });
+  const text = '{"name":"桌機"}\n';
+  await files.replace(file, text);
+  equal(await files.read(file), text);
+  equal(statSync(file).mode & 0o777, 0o600);
+  deepEqual(readdirSync(join(file, '..')), ['settings.json']);
+
+  // A text cut off on its way leaves the old file.
+  const cut = peerFiles((argv, o) => withoutSudo(argv, { ...o, input: o?.input?.slice(0, 4) }));
+  await rejects(cut.replace(file, '{"name":"other"}'), /the text arrived incomplete/);
+  equal(readFileSync(file, 'utf8'), text);
+  deepEqual(readdirSync(join(file, '..')), ['settings.json']);
+
+  // Something is there but cannot be read: never taken for absent.
+  rmSync(file);
+  symlinkSync(join(dir, 'gone'), file);
+  await rejects(files.read(file), /exited 1: stderr: /);
+  rmSync(file);
+  mkdirSync(file);
+  await rejects(files.read(file), /exited 1: stderr: .*directory/i);
+  const refused = peerFiles(async () => ({ code: 1, stdout: 'part of a file', stderr: 'Permission denied' }));
+  await rejects(refused.read(file), (e: Error) => /Permission denied/.test(e.message) && !e.message.includes('part of a file'));
 });
 
-test('preparePeer: a missing peer token fails naming the variable', async () => {
-  const s = services({ permission: 'write', keys: [] });
-  const env = { E2E_CLAUDE_TOKEN: 'c' };
-  const host: HostServices = { ...s.host, env, peerToken: () => requireEnv(env, 'E2E_PEER_GITHUB_TOKEN') };
-  await rejects(preparePeer(host, 'linux', {}), /missing environment variable E2E_PEER_GITHUB_TOKEN/);
-  deepEqual(s.calls, []);
+test('preparePeer: the provider switch keeps the other settings; a failed write names the file', async () => {
+  const w = world({
+    peerAnswer: (cmd) => {
+      if (cmd.join(' ') === 'gh nibfin runner add claude --count 1 --yes') w.mine.install({ claude: 1 }, { limits: { enabled: false } });
+      return cmd.includes('add') ? { stdout: 'added' } : undefined;
+    },
+  });
+  await w.prepare();
+  deepEqual(w.mine.settings().limits, { enabled: false });
+
+  const full = world({ peerAnswer: (cmd) => (cmd[0] === '/bin/sh' && cmd.length === 6 ? { code: 1, stderr: 'No space left on device' } : undefined) });
+  const reason = await failure(full.prepare());
+  match(reason, /^as e2epeer: putting the Runner slots on scripted: .*settings\.json cannot be written: .*No space left on device/);
+  deepEqual(full.mine.slots(), { claude: 1 });
 });
 
-test('teardownPeer: no_runners counts as passed, keys are deleted and read back; a leftover is reported', async () => {
-  const world: World = { permission: 'write', keys: [{ id: 9, title: 'nibfin-e2e-peer-x', key: 'ssh-ed25519 X' }] };
-  const s = services(world);
-  const { exec, calls } = fakeExec((argv) =>
-    inner(argv)?.[0] === 'gh' ? { code: 1, stderr: 'no_runners: no claude Runner on this host' } : undefined,
-  );
-  const host = { ...s.host, exec };
+test('peerStream: the lines of the command arrive without the process id, and stop ends the process as the peer user', { timeout: 20_000 }, async () => {
+  const killed: string[][] = [];
+  const exec: Exec = (argv, o) => {
+    killed.push(inner(argv) ?? []);
+    return withoutSudo(argv, o);
+  };
+  const real = createStream({ ...process.env }, () => {});
+  const stream = peerStream(exec, (argv, onLine) => real(argv.slice(5), onLine), () => {});
+  let first = () => {};
+  const seen: string[] = [];
+  const arrived = new Promise<void>((r) => (first = r));
+  const child = stream(['/bin/sh', '-c', 'echo 42; exec sleep 60'], (line) => {
+    seen.push(line);
+    first();
+  });
+  await arrived;
+  child.stop();
+  child.stop();
+  await child.closed;
+  deepEqual(seen, ['42'], 'only the first number is the process id');
+  equal(killed.length, 1);
+  match(killed[0]?.join(' ') ?? '', /^\/bin\/sh -c kill "\$1" sh [0-9]+$/);
+
+  // Stopped before the id arrived: it ends as soon as it does.
+  const early = stream(['sleep', '60'], () => {});
+  early.stop();
+  await early.closed;
+  equal(killed.length, 2);
+});
+
+test("teardownPeer: the slots go back to claude without a restart, the work is ended, and the collaborator's own removal ends its host", async () => {
+  const w = world();
+  await w.prepare();
+  w.repo(EXEC).issues.push({ number: 4, node_id: 'I4', state: 'open' });
+  w.repo(PRIVATE).issues.push({ number: 5, node_id: 'I5', state: 'open' });
+  const from = w.calls.length;
+  deepEqual(await w.teardown(), []);
+  deepEqual([w.repo(EXEC).issues[0]?.state, w.repo(PRIVATE).issues[0]?.state], ['closed', 'closed']);
+  const lines = w.lines(from);
+  equal(lines.every((l) => l.startsWith('peer: ')), true, lines.join('\n'));
+  equal(lines.some((l) => l.includes('restart')), false);
   deepEqual(
-    await teardownPeer(host, { login: 'peer-login', installed: true, cloned: true, home: '/home/e2epeer' }),
-    [],
+    lines.filter((l) => /podman ps|runner remove|status/.test(l)).map((l) => l.split(' ').slice(1, 4).join(' ')),
+    ['podman ps --quiet', 'podman ps --quiet', 'gh nibfin runner', 'gh nibfin status'],
   );
-  deepEqual(inner(calls[0]?.argv ?? []), ['gh', 'nibfin', 'runner', 'remove', 'claude', '--yes']);
-  equal(calls[0]?.argv[9], '/home/e2epeer/sandbox');
-  await teardownPeer(host, { login: 'peer-login', installed: true, home: '/home/e2epeer' });
-  equal(calls.at(-1)?.argv[9], '/home/e2epeer', 'without a clone the removal runs in the home directory');
-  equal(world.keys.length, 0);
+  deepEqual(w.mine.loadedAtRemove, [{ claude: 0, scripted: 1 }], 'no job could run on Claude before the removal');
+  deepEqual([w.mine.slots(), w.mine.service], [{ claude: 0, scripted: 0 }, 'inactive']);
+  deepEqual(w.mine.repos, [EXEC, PRIVATE], 'the registrations stay with the Worker');
+  deepEqual([w.owner.slots(), w.owner.service], [{ scripted: 4 }, 'active']);
+  equal(w.requests.some((r) => r.as === 'peer' && r.method !== 'GET'), false);
 
-  const failing = fakeExec((argv) => (inner(argv)?.[0] === 'gh' ? { code: 1, stderr: 'runner_busy' } : undefined));
-  world.keys.push({ id: 10, title: 'nibfin-e2e-peer-y', key: 'ssh-ed25519 Y' });
-  const stuck = stubGitHub((method, path) =>
-    method === 'GET' && path === '/user/keys' ? { status: 200, data: world.keys } : { status: 204 },
-  );
-  const problems = await teardownPeer(
-    { ...s.host, exec: failing.exec, peerGithub: stuck.gh },
-    { login: 'peer-login', installed: true, cloned: true, home: '/home/e2epeer' },
-  );
-  match(
-    problems.join('; '),
-    /runner remove claude --yes exited 1: runner_busy; SSH keys left on peer-login: nibfin-e2e-peer-y \(10\)/,
-  );
-  deepEqual(await teardownPeer(s.host, undefined), []);
+  // A repeat finds no slot (no_runners), and the Owner's slots may already be gone.
+  w.owner.install({ claude: 0, scripted: 0 });
+  deepEqual(await w.teardown(), []);
+});
+
+test('teardownPeer: a step that stopped part way is undone as far as it came', async () => {
+  const before = world({ peerAnswer: (cmd) => (cmd[0] === 'git' ? { code: 1 } : undefined) });
+  await failure(before.prepare());
+  const from = before.calls.length;
+  deepEqual(await before.teardown(), []);
+  equal(before.calls.length, from, 'runner add did not run, so there is nothing to remove');
+  deepEqual(await teardownPeer(before.host, before.kit, undefined), []);
+
+  const add = world({ peerAnswer: (cmd) => (cmd.includes('add') ? { code: 1, stderr: 'scope_missing' } : undefined) });
+  await failure(add.prepare());
+  deepEqual(await add.teardown(), []);
+  equal(existsSync(add.mine.file), false);
+
+  const init = world({ peerAnswer: (cmd) => (cmd.includes('init') ? { code: 1 } : undefined) });
+  await failure(init.prepare());
+  deepEqual(await init.teardown(), []);
+  equal(init.mine.service, 'inactive');
+});
+
+test('teardownPeer: every problem is reported, the removal still runs, and a changed Owner host is named', async () => {
+  let down = false;
+  const w = world({
+    peerAnswer: (cmd) => {
+      if (down && cmd[1] === 'ps') return { code: 125, stderr: 'cannot connect to Podman' };
+      if (down && cmd.includes('remove') && cmd[1] === 'nibfin') w.owner.install({ scripted: 3 });
+      return undefined;
+    },
+  });
+  await w.prepare();
+  down = true;
+  const problems = await w.teardown();
+  equal(problems.length, 3, problems.join('\n'));
+  match(problems[0] ?? '', /^as e2epeer: ending the work left on taco3064\/nibfin-e2e-sandbox: podman ps exited 125: cannot connect to Podman; peer session HOME=/);
+  match(problems[1] ?? '', /^as e2epeer: ending the work left on taco3064\/nibfin-e2e-sandbox-peer: /);
+  match(problems[2] ?? '', /^the Owner's nibfin-host changed during the collaborator's cleanup, .*slots was scripted 4 and is scripted 3/);
+  equal(w.mine.service, 'inactive');
+
+  const stuck = world({
+    peerAnswer: (cmd) => (cmd.join(' ') === 'gh nibfin runner remove claude --yes' ? { code: 1, stderr: 'runner_remove_failed' } : undefined),
+  });
+  await stuck.prepare();
+  const left = await stuck.teardown();
+  match(left.join('\n'), /^as e2epeer: removing the Runners: gh nibfin runner remove claude --yes exited 1: stderr: runner_remove_failed; .*\nas e2epeer: reading back the removal: nibfin-host must have no slot and not run after runner remove; nibfin-host desk-peer: service active/);
 });

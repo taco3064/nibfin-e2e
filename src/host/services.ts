@@ -24,7 +24,7 @@ export interface HostServices {
   /** `<repo root>/.e2e-work/`: deleted and recreated on first use in this process. */
   workDir(): string;
   sandboxToken(): string;
-  /** GitHub REST as the collaborator account (`E2E_PEER_GITHUB_TOKEN`): its own SSH keys, the `review-events` PR reviews and the `setup` scenario's read of the test owner's App. */
+  /** GitHub REST as the collaborator account (`E2E_COLLABORATOR_TOKEN`): the `collaborator` step's own calls and the `setup` scenario's read of the test owner's App. */
   peerGithub: GitHub;
   peerToken(): string;
   /**
@@ -46,7 +46,7 @@ export function createServices(
 ): HostServices {
   let fresh = false;
   const sandboxToken = () => requireEnv(env, 'E2E_SANDBOX_TOKEN');
-  const peerToken = () => requireEnv(env, 'E2E_PEER_GITHUB_TOKEN');
+  const peerToken = () => requireEnv(env, 'E2E_COLLABORATOR_TOKEN');
   const rateLimits = createRateLimitTracker();
   return {
     env,

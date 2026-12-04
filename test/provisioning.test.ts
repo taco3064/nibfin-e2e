@@ -63,8 +63,8 @@ function harness(opts: { exec?: Exec; env?: Record<string, string>; fetch?: type
     repoRoot,
     workDir: () => work,
     sandboxToken,
-    peerGithub: createGitHub(() => requireEnv(env, 'E2E_PEER_GITHUB_TOKEN'), fake.fetch),
-    peerToken: () => requireEnv(env, 'E2E_PEER_GITHUB_TOKEN'),
+    peerGithub: createGitHub(() => requireEnv(env, 'E2E_COLLABORATOR_TOKEN'), fake.fetch),
+    peerToken: () => requireEnv(env, 'E2E_COLLABORATOR_TOKEN'),
     cloudflareEnv: () => ({}),
     log: () => {},
   };
@@ -931,4 +931,17 @@ test('nibfin: a nibfin-host that cannot be restarted on the scripted provider fa
   match(out.reason, /^systemctl --user restart nibfin-host-1\.service exited 5: Unit not found$/);
   equal(out.facts?.provider, undefined);
   equal(lines(calls).some((c) => c.startsWith('gh nibfin init')), false);
+});
+
+test('collaborator: a missing token fails the step naming the variable, and its teardown runs no command', async () => {
+  const h = harness();
+  const out = await h.runStep('collaborator');
+  equal(out.status, 'failed');
+  match(out.reason, /^missing environment variable E2E_COLLABORATOR_TOKEN; next step: /);
+  deepEqual(out.facts, {});
+  deepEqual(await h.teardown('collaborator'), {
+    status: 'passed',
+    reason: 'runner add did not run as the collaborator; nothing to remove',
+  });
+  deepEqual(h.calls, []);
 });

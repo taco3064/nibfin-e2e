@@ -99,7 +99,9 @@ async function readSettings(host: RunnerHost, userId: number): Promise<HostSetti
   } else {
     where = join(hostDir(host.env, userId), 'settings.json');
     try {
-      text = readFileSync(where, 'utf8');
+      const read = host.files ? await host.files.read(where) : readFileSync(where, 'utf8');
+      if (read === undefined) return undefined;
+      text = read;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
       throw new Error(`${where} cannot be read: ${(error as Error).message}`, { cause: error });
@@ -125,6 +127,13 @@ async function writeSettings(host: RunnerHost, userId: number, settings: HostSet
       machine.name,
       `umask 077; f=${vmSettings(userId)}; t="$f.e2e"; rm -f "$t"; printf %s ${shQuote(Buffer.from(text).toString('base64'))} | base64 -d > "$t" && mv -f "$t" "$f" || { rm -f "$t"; exit 4; }`,
     );
+  } else if (host.files) {
+    const file = join(hostDir(host.env, userId), 'settings.json');
+    try {
+      await host.files.replace(file, text);
+    } catch (error) {
+      throw new Error(`${file} cannot be written: ${(error as Error).message}`, { cause: error });
+    }
   } else {
     const file = join(hostDir(host.env, userId), 'settings.json');
     const temporary = `${file}.e2e`;

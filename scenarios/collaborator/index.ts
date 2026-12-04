@@ -191,7 +191,7 @@ export function sharedHostProblems(reg: Registered, ownerId: number | { error: s
 }
 
 /** R5.58: exactly one fixed-format request Issue by the collaborator. */
-function requestIssue(reg: Registered, login: string, keyId: number, problems: string[]): void {
+function requestIssue(reg: Registered, login: string, keyId: number | undefined, problems: string[]): void {
   if (reg.issues.length !== 1) {
     problems.push(requestIssueCount(reg.issues, login, reg.startedAt, reg.exitedAt, reg.leftOut));
     return;
@@ -596,4 +596,22 @@ export function retiring(s: Scenario): Scenario {
   };
 }
 
-export const collaboratorScenarios: Scenario[] = all.map(retiring);
+/**
+ * The scenarios that judge the earlier registration through a request Issue and an SSH key. Nothing
+ * runs them on a host while `collaboratorScenarios` holds them back; their unit tests still do.
+ */
+export const requestScenarios: Scenario[] = all.map(retiring);
+
+/**
+ * The collaborator scenarios as a run starts them. On the prepared host the collaborator has its own
+ * nibfin-host and Worker (Proposal R5.57, R5.58): the `runner add` of these scenarios would add a
+ * slot on real Claude and then wait for a request Issue that never comes. So each one ends before
+ * its first command, until #1132 rewrites them for the collaborator's own Worker.
+ */
+export const collaboratorScenarios: Scenario[] = requestScenarios.map((s) => ({
+  ...s,
+  run: async () =>
+    precondition(
+      'this scenario judges the registration through a request Issue, which a collaborator with an own Nibfin Worker does not use; it is rewritten in #1132',
+    ),
+}));
