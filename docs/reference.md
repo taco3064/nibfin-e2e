@@ -642,8 +642,9 @@ matching webhook (R5.88).
   `key` must be `usable`, `installed` must be `true` (the App is installed on the test owner's account;
   the endpoint also reports a suspended installation this way), `hook.url` this Worker's `/webhook`
   URL, and `hook.secret` either `match` or `hidden` (GitHub does not show the secret; the result then
-  says that the match is not proven). The answer must have no key block and no field named like a secret. A field the answer lacks fails as
-  `not reachable`. The call only reads; the endpoint that writes the webhook settings is never called.
+  says that the match is not proven). The answer must have no key block and no field named like a
+  secret. A field the answer lacks fails as `not reachable`. The call only reads; the endpoint that
+  writes the webhook settings is never called.
 - **What it does not prove.** The repair of a wrong webhook URL or secret (R5.85, R5.88), because a
   mismatch would interrupt the Owner's live App; that the webhook secret matches, when GitHub hides it;
   that the reported installation matches GitHub, which shows it only to the App's own key, and that key
