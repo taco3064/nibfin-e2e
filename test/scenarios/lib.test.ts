@@ -1,6 +1,5 @@
 import { deepEqual, equal, rejects, throws } from 'node:assert/strict';
-import { mkdtempSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdtempSync, readFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { indexPlatforms, predicateTypes } from '../../scenarios/image-provenance.ts';
@@ -8,7 +7,6 @@ import { Checks, excerpt, freeOfSecrets, redact, redactDeep } from '../../scenar
 import { containerHistory, parseEvent, project, watchJobContainers } from '../../scenarios/lib/containers.ts';
 import { buildOutput, causeCodes, imageLine, initEvents, jobLog } from '../../scenarios/lib/joblog.ts';
 import { PROBE_SCRIPT, parseProbe } from '../../scenarios/lib/probe.ts';
-import { editRunnerEnv, runnerDir, withEnvLine } from '../../scenarios/lib/runner-env.ts';
 import { createKit } from '../../scenarios/lib/kit.ts';
 import { loginFacts } from '../../scenarios/lib/volume.ts';
 import type { HostServices } from '../../src/host/services.ts';
@@ -333,28 +331,6 @@ test('the login settings reader returns derived values, never the token', () => 
   });
   equal(JSON.stringify(f).includes(TOKEN), false);
   deepEqual(loginFacts(undefined).exists, false);
-});
-
-test('the Runner .env edit keeps other lines and is idempotent', () => {
-  equal(withEnvLine('A=1\nB=2\n', 'NIBFIN_MODEL', 'sonnet'), 'A=1\nB=2\nNIBFIN_MODEL=sonnet\n');
-  equal(
-    withEnvLine(withEnvLine('A=1\nNIBFIN_MODEL=opus\n', 'NIBFIN_MODEL', 'sonnet'), 'NIBFIN_MODEL', 'sonnet'),
-    'A=1\nNIBFIN_MODEL=sonnet\n',
-  );
-  equal(withEnvLine('A=1\nNIBFIN_MODEL=sonnet\n', 'NIBFIN_MODEL', undefined), 'A=1\n');
-  equal(withEnvLine('A=1\n', 'NIBFIN_MODEL', undefined), 'A=1\n');
-  const data = mkdtempSync(join(tmpdir(), 'e2e-runner-'));
-  const env = { XDG_DATA_HOME: data };
-  equal(runnerDir(env, 'claude-1'), join(data, 'nibfin', 'runners', 'claude-1'));
-  equal(
-    runnerDir({ HOME: '/home/u' }, 'claude-1'),
-    join('/home/u', '.local', 'share', 'nibfin', 'runners', 'claude-1'),
-  );
-  mkdirSync(runnerDir(env, 'claude-1'), { recursive: true });
-  writeFileSync(join(runnerDir(env, 'claude-1'), '.env'), 'LANG=C.UTF-8\n');
-  editRunnerEnv(env, 'claude-1', 'NIBFIN_MODEL', 'sonnet');
-  editRunnerEnv(env, 'claude-1', 'NIBFIN_MODEL', 'sonnet');
-  equal(readFileSync(join(runnerDir(env, 'claude-1'), '.env'), 'utf8'), 'LANG=C.UTF-8\nNIBFIN_MODEL=sonnet\n');
 });
 
 test('index platforms ignore attestation entries; predicate types come from the DSSE payloads', () => {

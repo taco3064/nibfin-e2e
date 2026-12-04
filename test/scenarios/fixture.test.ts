@@ -18,7 +18,6 @@ import {
   recordRunnerEvent,
   registrationUser,
   runnerSlot,
-  setSlotServices,
   slotsOf,
   withRunnerHistory,
 } from '../../scenarios/lib/runners.ts';
@@ -76,57 +75,6 @@ test('prepareFixture fails naming the cause when the nibfin step recorded no Run
     /the nibfin provisioning step recorded no Runner count/,
   );
   deepEqual(h.fake.writes, []);
-});
-
-function systemctlHost(states: Record<string, string>, fail?: string) {
-  const calls: { argv: string[]; env?: Record<string, string> }[] = [];
-  const exec = async (argv: string[], options?: { env?: Record<string, string> }) => {
-    calls.push({ argv, env: options?.env });
-    const unit = argv.at(-1) ?? '';
-    if (argv[2] === 'is-active') return { code: 0, stdout: `${states[unit] ?? 'active'}\n`, stderr: '' };
-    if (unit === fail) return { code: 5, stdout: '', stderr: 'Unit not loaded.' };
-    if (argv[2] === 'stop') states[unit] = 'inactive';
-    if (argv[2] === 'start') states[unit] = 'active';
-    return { code: 0, stdout: '', stderr: '' };
-  };
-  return { calls, exec, states };
-}
-
-test('setSlotServices stops and starts the named slots only, with the user runtime directory, and reads them back', async () => {
-  const host = systemctlHost({});
-  await setSlotServices(host.exec, { XDG_RUNTIME_DIR: '/run/user/1001' }, 'stop', ['claude-3', 'claude-4']);
-  deepEqual(
-    host.calls.map((c) => c.argv.join(' ')),
-    [
-      'systemctl --user stop nibfin-runner-claude-3.service',
-      'systemctl --user stop nibfin-runner-claude-4.service',
-      'systemctl --user is-active nibfin-runner-claude-3.service',
-      'systemctl --user is-active nibfin-runner-claude-4.service',
-    ],
-  );
-  ok(host.calls.every((c) => c.env?.XDG_RUNTIME_DIR === '/run/user/1001'));
-  await setSlotServices(host.exec, { XDG_RUNTIME_DIR: '/run/user/1001' }, 'start', ['claude-3', 'claude-4']);
-  deepEqual(host.states, {
-    'nibfin-runner-claude-3.service': 'active',
-    'nibfin-runner-claude-4.service': 'active',
-  });
-});
-
-test('setSlotServices fails naming a unit whose command failed or that reads back in the wrong state', async () => {
-  const failing = systemctlHost({}, 'nibfin-runner-claude-4.service');
-  await rejects(
-    setSlotServices(failing.exec, {}, 'stop', ['claude-3', 'claude-4']),
-    /^Error: systemctl --user stop nibfin-runner-claude-4\.service exited 5: Unit not loaded\.$/,
-  );
-  const stuck = systemctlHost({});
-  const exec = async (argv: string[], options?: { env?: Record<string, string> }) =>
-    argv[2] === 'is-active' && argv[3] === 'nibfin-runner-claude-3.service'
-      ? { code: 0, stdout: 'deactivating\n', stderr: '' }
-      : stuck.exec(argv, options);
-  await rejects(
-    setSlotServices(exec, {}, 'stop', ['claude-3', 'claude-4']),
-    /^Error: after systemctl --user stop: nibfin-runner-claude-3\.service is deactivating$/,
-  );
 });
 
 const statusReads = (h: ReturnType<typeof setup>) => h.calls.filter((c) => c.argv.join(' ') === 'gh nibfin status --json').length;
@@ -326,8 +274,8 @@ test('preparing either sandbox reads the slots from nibfin-host and no runner re
 test('clearLibraryVariables removes only the library variables, writes nothing when none is set, and reports what stays', async () => {
   const h = setup();
   const r = h.repo(EXEC);
-  r.variables.push('NIBFIN_CONTAINER_LIMITS', 'NIBFIN_MEMORY', 'NIBFIN_INIT_OWNED');
-  r.variableValues.set('NIBFIN_MEMORY', '1024g');
+  r.variables.push('NIBFIN_MODEL', 'NIBFIN_INIT_OWNED');
+  r.variableValues.set('NIBFIN_MODEL', 'haiku');
   r.variableValues.set('NIBFIN_INIT_OWNED', 'kept');
   await clearLibraryVariables(h.kit, EXEC);
   deepEqual(r.variables, ['NIBFIN_INIT_OWNED']);
@@ -351,17 +299,20 @@ test('clearLibraryVariables removes only the library variables, writes nothing w
 test('library variables converge to the fixture before the content write; other variables are kept', async () => {
   const h = setup();
   const r = h.repo(EXEC);
-  r.variables.push('NIBFIN_CONTAINER_LIMITS', 'NIBFIN_MODEL', 'NIBFIN_INIT_OWNED');
+  r.variables.push('NIBFIN_MODEL', 'NIBFIN_INIT_OWNED');
   r.variableValues.set('NIBFIN_MODEL', 'opus');
   await prepareFixture(h.kit, EXEC, {
     files: [{ path: 'a.txt', content: 'a\n' }],
-    variables: { NIBFIN_MODEL: 'haiku', NIBFIN_MEMORY: '1024g' },
+    variables: { NIBFIN_MODEL: 'haiku' },
   });
-  deepEqual([...r.variables].sort(), ['NIBFIN_INIT_OWNED', 'NIBFIN_MEMORY', 'NIBFIN_MODEL']);
-  deepEqual([r.variableValues.get('NIBFIN_MODEL'), r.variableValues.get('NIBFIN_MEMORY')], ['haiku', '1024g']);
+  deepEqual([...r.variables].sort(), ['NIBFIN_INIT_OWNED', 'NIBFIN_MODEL']);
+  equal(r.variableValues.get('NIBFIN_MODEL'), 'haiku');
+  // A fixture that asks for none still removes the one an earlier fixture left.
+  await prepareFixture(h.kit, EXEC, { files: [] });
+  deepEqual(r.variables, ['NIBFIN_INIT_OWNED']);
   const w = h.fake.writes;
   ok(
-    w.indexOf(`DELETE /repos/${EXEC}/actions/variables/NIBFIN_CONTAINER_LIMITS`) <
+    w.indexOf(`PATCH /repos/${EXEC}/actions/variables/NIBFIN_MODEL`) <
       w.indexOf(`PATCH /repos/${EXEC}/git/refs/heads/main`),
   );
 });
@@ -393,7 +344,7 @@ test('order independence: each fixture gets the same writes and tree whichever r
     variables: { NIBFIN_MODEL: 'haiku' },
     ruleset: approvalRuleset(),
   };
-  const b: FixtureState = { files: [], variables: { NIBFIN_CONTAINER_LIMITS: 'off' } };
+  const b: FixtureState = { files: [], variables: { NIBFIN_MODEL: 'opus' } };
   const result = async (order: FixtureState[]) => {
     const h = setup();
     const out: { writes: string[]; tree: string; vars: string[]; rulesets: string[] }[] = [];
@@ -414,7 +365,7 @@ test('order independence: each fixture gets the same writes and tree whichever r
   const state = (x: (typeof ab)[number] | undefined) => [x?.tree, x?.vars, x?.rulesets];
   deepEqual(state(ab[1]), state(ba[0]));
   deepEqual(state(ab[0]), state(ba[1]));
-  deepEqual(state(ab[1]), [BASE_TREE, ['NIBFIN_CONTAINER_LIMITS=off'], []]);
+  deepEqual(state(ab[1]), [BASE_TREE, ['NIBFIN_MODEL=opus'], []]);
   // After a, b deletes a's ruleset before it writes the baseline back over a's content.
   const w = ab[1]?.writes ?? [];
   const del = w.findIndex((x) => x.startsWith(`DELETE /repos/${EXEC}/rulesets/`));

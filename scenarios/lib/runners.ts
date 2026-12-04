@@ -112,44 +112,12 @@ export const describeRegistrations = (rs: SlotRegistration[]) =>
     .join(', ') || 'none';
 
 /**
- * Stops or starts the systemd user services of the given Runner slots
- * (`nibfin-runner-<slot>.service`) and reads each back with `is-active`, so a scenario can run
- * with fewer active Runners than the host has. `systemctl --user` needs the user manager's
- * runtime directory, which a hosted job's shell may not set, so it is passed explicitly.
- * A failed command or a unit in the wrong state afterwards throws naming the unit.
- *
- * nibfin-host has one service and no unit per slot, so these units do not exist on an account
- * that has run `setup`. Only model-choice still calls this; its own rewrite (#1124) removes it.
- */
-export async function setSlotServices(
-  exec: (argv: string[], options?: { env?: Record<string, string> }) => Promise<ExecResult>,
-  env: Env,
-  action: 'stop' | 'start',
-  slots: string[],
-): Promise<void> {
-  const runtime = userRuntimeDir(env);
-  const options = runtime === undefined ? {} : { env: { XDG_RUNTIME_DIR: runtime } };
-  const units = slots.map((slot) => `nibfin-runner-${slot}.service`);
-  for (const unit of units) {
-    const r = await exec(['systemctl', '--user', action, unit], options);
-    if (r.code !== 0)
-      throw new Error(`systemctl --user ${action} ${unit} exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(-1000)}`);
-  }
-  const want = action === 'start' ? ['active'] : ['inactive', 'failed'];
-  const states = await slotServiceStates(exec, env, slots);
-  const wrong = slots
-    .map((slot) => ({ unit: `nibfin-runner-${slot}.service`, state: states.get(slot) ?? 'unknown' }))
-    .filter((x) => !want.includes(x.state))
-    .map((x) => `${x.unit} is ${x.state}`);
-  if (wrong.length) throw new Error(`after systemctl --user ${action}: ${wrong.join('; ')}`);
-}
-
-/**
  * Each slot's systemd user service state on this host (`systemctl --user is-active
  * nibfin-runner-<slot>.service`), keyed by slot: `active`, `inactive`, `failed` and so on, or
- * `unknown (exit N)` when the command printed nothing. The user manager's runtime directory
- * is passed as in `setSlotServices`. As those units do not exist beside nibfin-host, the rewrites
- * of model-choice (#1124) and dashboard-updates remove this.
+ * `unknown (exit N)` when the command printed nothing. `systemctl --user` needs the user
+ * manager's runtime directory, which a hosted job's shell may not set, so it is passed explicitly.
+ * nibfin-host has one service and no unit per slot, so these units do not exist on an account that
+ * has run `setup`. Only dashboard-updates still reads them; its own rewrite for nibfin-host removes this.
  */
 export async function slotServiceStates(
   exec: (argv: string[], options?: { env?: Record<string, string> }) => Promise<ExecResult>,
@@ -354,7 +322,7 @@ export function parseUnitShow(slot: string, code: number, text: string): UnitRea
 /**
  * Each slot's user service state (`systemctl --user show -p ActiveState -p SubState -p
  * NRestarts -p ActiveEnterTimestamp nibfin-runner-<slot>.service`), keyed by slot. On Linux
- * one command per unit with the user manager's runtime directory, as `setSlotServices` passes
+ * one command per unit with the user manager's runtime directory, as `slotServiceStates` passes
  * it; on Windows one script inside the podman machine VM (Proposal R5.10), which prints a
  * `nibfin-e2e-unit <slot> <exit>` line before each unit's output and never stops at a failed
  * unit. A unit missing from the output reads as unreadable; a failed VM call throws.

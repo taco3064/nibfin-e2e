@@ -1,17 +1,18 @@
 import type { KitFor } from './lib/kit.ts';
-import type { Outcome, Scenario } from '../src/types.ts';
-import { Checks, excerpt, redact } from './lib/checks.ts';
-import { clearLibraryVariables, close, comments, labels, prepareFixture } from './lib/fixture.ts';
+import type { Scenario } from '../src/types.ts';
+import { Checks, excerpt } from './lib/checks.ts';
+import { close, comments, labels, prepareFixture } from './lib/fixture.ts';
 import { agentRan } from './lib/analysis.ts';
 import { causeCodes } from './lib/joblog.ts';
+import { changeHostSettings, withLimits, withRestoredSettings } from './lib/runner-env.ts';
 import { runFirstJob } from './lib/single.ts';
 import { DEADLINE } from './lib/waits.ts';
 
 /**
  * Proposal R6.3 (and R6.1 on Windows): with limits off, the host memory check sets pending when memory is short.
- * The library variables it sets on the execution sandbox are removed again however it ends, so the
- * later scenarios that file Issues without prepareFixture do not run their Jobs under the memory check;
- * a failed removal fails this scenario, after any failure of its own.
+ * The limits and the memory a stage needs are nibfin-host's own settings. They are put back however
+ * the scenario ends, so no later Job runs without limits or is stopped by the memory check; a failed
+ * restore fails this scenario and keeps any failure of its own.
  */
 export function hostMemoryCheck(kitFor: KitFor): Scenario {
   return {
@@ -24,72 +25,52 @@ export function hostMemoryCheck(kitFor: KitFor): Scenario {
       const repo = kit.sandbox.execution;
       const c = new Checks(kit.secrets());
       let n: number | undefined;
-      let body: { outcome: Outcome } | { error: unknown };
-      try {
-        // No .nibfin.json, so no config or tool step can stop the Job first. Inside the try, so a
-        // throw after the variables were set still reaches their removal below.
-        await prepareFixture(kit, repo, {
-          files: [],
-          variables: { NIBFIN_CONTAINER_LIMITS: 'off', NIBFIN_MEMORY: '1024g' },
-        });
-        const job = await runFirstJob(kit, repo, {
-          title: 'e2e host memory check: add double(n)',
-          file: 'host-memory-check',
-          deadlineMs: DEADLINE.rejected,
-          stage: 'memory-checked',
-          onOpen: (i) => (n = i),
-        });
-        n = job.issue;
-        const p = job.projection;
-        c.hold(
-          'R6.1',
-          'a labelled Podman container ran the Job',
-          true,
-          p ? `image ${p.imageName}` : 'started and ended before it could be inspected',
-        );
-        if (p)
+      // No .nibfin.json, so no config or tool step can stop the Job first.
+      await prepareFixture(kit, repo, { files: [] });
+      return withRestoredSettings(kit, async () => {
+        try {
+          // More memory than any host has, so the check before the agent must stop the stage.
+          await changeHostSettings(kit, (s) => withLimits(s, { enabled: false, memory: '1024g' }));
+          const job = await runFirstJob(kit, repo, {
+            title: 'e2e host memory check: add double(n)',
+            file: 'host-memory-check',
+            deadlineMs: DEADLINE.rejected,
+            stage: 'memory-checked',
+            onOpen: (i) => (n = i),
+          });
+          n = job.issue;
+          const p = job.projection;
+          c.hold(
+            'R6.1',
+            'a labelled Podman container ran the Job',
+            true,
+            p ? `image ${p.imageName}` : 'started and ended before it could be inspected',
+          );
+          if (p)
+            c.hold(
+              'R6.3',
+              'with limits off the container has no memory or CPU limit',
+              p.memory === 0 && p.nanoCpus === 0 && p.cpuQuota === 0,
+              JSON.stringify({ memory: p.memory, nanoCpus: p.nanoCpus, cpuQuota: p.cpuQuota }),
+            );
+          const l = await labels(kit, repo, n);
+          const cs = await comments(kit, repo, n);
+          const comment = cs.map((x) => x.body).join('\n');
+          c.hold('R6.3', 'the Issue gets pending', l.includes('pending'), l.join(', '));
           c.hold(
             'R6.3',
-            'with limits off the container has no memory or CPU limit',
-            p.memory === 0 && p.nanoCpus === 0 && p.cpuQuota === 0,
-            JSON.stringify({ memory: p.memory, nanoCpus: p.nanoCpus, cpuQuota: p.cpuQuota }),
+            'a comment explains the host memory shortage with a cause code',
+            /memory/i.test(comment) && causeCodes(comment).length > 0,
+            excerpt(comment, 300, kit.secrets()) || 'no comment',
           );
-        const l = await labels(kit, repo, n);
-        const cs = await comments(kit, repo, n);
-        const comment = cs.map((x) => x.body).join('\n');
-        c.hold('R6.3', 'the Issue gets pending', l.includes('pending'), l.join(', '));
-        c.hold(
-          'R6.3',
-          'a comment explains the host memory shortage with a cause code',
-          /memory/i.test(comment) && causeCodes(comment).length > 0,
-          excerpt(comment, 300, kit.secrets()) || 'no comment',
-        );
-        const ran = agentRan(l, cs);
-        c.hold('R6.3', 'no agent ran', ran === undefined, ran ?? 'no shaped label, no Shape comment');
-        body = { outcome: c.outcome() };
-      } catch (error) {
-        body = { error };
-      }
-      if (n !== undefined) await close(kit, repo, n).catch(() => {});
-      let cleanup: string | undefined;
-      try {
-        await clearLibraryVariables(kit, repo);
-      } catch (error) {
-        cleanup = redact(
-          `removing the execution sandbox's library variables failed: ${error instanceof Error ? error.message : String(error)}`,
-          kit.secrets(),
-        );
-      }
-      if ('error' in body) {
-        if (cleanup === undefined) throw body.error;
-        const message = body.error instanceof Error ? body.error.message : String(body.error);
-        throw new Error(`${message}; ${cleanup}`, { cause: body.error });
-      }
-      if (cleanup === undefined) return body.outcome;
-      return {
-        status: 'failed',
-        reason: body.outcome.status === 'failed' ? `${body.outcome.reason}; ${cleanup}` : cleanup,
-      };
+          const ran = agentRan(l, cs);
+          c.hold('R6.3', 'no agent ran', ran === undefined, ran ?? 'no shaped label, no Shape comment');
+          return c.outcome();
+        } finally {
+          // Closed before the settings are restored, so no further stage of it starts after it.
+          if (n !== undefined) await close(kit, repo, n).catch(() => {});
+        }
+      });
     },
   };
 }

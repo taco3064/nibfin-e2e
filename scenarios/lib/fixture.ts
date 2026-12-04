@@ -26,8 +26,12 @@ import { DEADLINE } from './waits.ts';
 
 export { waitForIdleRunners } from './runners.ts';
 
-/** Repository variables the library manages; any other variable is never touched. */
-export const LIBRARY_VARIABLES = ['NIBFIN_MODEL', 'NIBFIN_CONTAINER_LIMITS', 'NIBFIN_MEMORY'] as const;
+/**
+ * Repository variables the library manages; any other variable is never touched. Nibfin reads none
+ * of them: NIBFIN_MODEL is set only to show that a Repository variable chooses no model (Proposal
+ * R6.28). The model and the container limits belong to nibfin-host's settings (`runner-env.ts`).
+ */
+export const LIBRARY_VARIABLES = ['NIBFIN_MODEL'] as const;
 export type LibraryVariable = (typeof LIBRARY_VARIABLES)[number];
 
 /** A fixture file: text content, a symlink to `symlink`, or a baseline path the fixture removes. */

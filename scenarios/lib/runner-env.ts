@@ -3,8 +3,10 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { Env } from '../../src/host/exec.ts';
+import type { Outcome } from '../../src/types.ts';
 import { runnerCount, whoami } from './github.ts';
 import { commandOutput, hostText, providerProblem, readHostStatus } from './host-status.ts';
+import { message } from './kit.ts';
 import { gapText, hostUnit, restartHost, slotGaps, slotsOf, waitForIdleRunners } from './runners.ts';
 import type { ProviderRestart, RunnerHost, SlotGaps } from './runners.ts';
 import { readMachine, shQuote, vmExec } from './vm.ts';
@@ -14,29 +16,10 @@ const dataDir = (env: Env) =>
   join(env.XDG_DATA_HOME?.trim() || join(env.HOME?.trim() || homedir(), '.local', 'share'), 'nibfin');
 
 /**
- * The directory of one GitHub Actions runner slot, as gh-nibfin lays it out for an account that
- * has not run `setup`. nibfin-host has no such directory. This and the `.env` helpers below only
- * serve model-choice and the collaborator scenarios, whose own rewrites (#1124, #1132) remove them.
+ * The value of the last `NIBFIN_PROVIDER=` line of a `.env` text, or undefined when it has none.
+ * nibfin-host has no such file: only the collaborator scenarios still read one, and their rewrite
+ * for nibfin-host (#1132) removes this.
  */
-export function runnerDir(env: Env, slot: string): string {
-  return join(dataDir(env), 'runners', slot);
-}
-
-/** Sets (or, with undefined, removes) `KEY=value` in a `.env` text, keeping every other line. Idempotent. */
-export function withEnvLine(text: string, key: string, value: string | undefined): string {
-  const lines = text.split('\n');
-  if (lines.at(-1) === '') lines.pop();
-  const kept = lines.filter((l) => !l.startsWith(`${key}=`));
-  if (value !== undefined) kept.push(`${key}=${value}`);
-  return kept.length ? kept.join('\n') + '\n' : '';
-}
-
-export function editRunnerEnv(env: Env, slot: string, key: string, value: string | undefined): void {
-  const file = join(runnerDir(env, slot), '.env');
-  writeFileSync(file, withEnvLine(readFileSync(file, 'utf8'), key, value));
-}
-
-/** The value of the last `NIBFIN_PROVIDER=` line of a `.env` text, or undefined when it has none. */
 export function providerOf(text: string): string | undefined {
   let value: string | undefined;
   for (const line of text.replace(/\r/g, '').split('\n'))
@@ -47,8 +30,14 @@ export function providerOf(text: string): string | undefined {
 /** The providers the harness writes: the test-only `scripted` one (Proposal R8.26) and Claude for real-AI runs. */
 export type SandboxProvider = 'scripted' | 'claude';
 
-/** nibfin-host's `settings.json`; the harness changes only `providers.<p>.slots`. */
+/**
+ * nibfin-host's `settings.json`, which it reads once at its start. The harness changes only
+ * `providers.<p>.slots`, `providers.<p>.model` (the Runner's NIBFIN_MODEL, Proposal R6.26) and
+ * `limits` (R6.3).
+ */
 export type HostSettings = Record<string, unknown>;
+
+const isObject = (v: unknown): v is HostSettings => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 /** The settings with `count` slots for `provider` and 0 for every other one, everything else and the order kept. */
 export function withProviderSlots(settings: HostSettings, provider: SandboxProvider, count: number): HostSettings {
@@ -58,8 +47,25 @@ export function withProviderSlots(settings: HostSettings, provider: SandboxProvi
   return { ...settings, providers };
 }
 
+/** The settings with `model` as the provider's model, or without one when it is undefined; everything else and the order kept. */
+export function withModel(settings: HostSettings, provider: SandboxProvider, model: string | undefined): HostSettings {
+  const providers = providersOf(settings);
+  const current = providers[provider];
+  if (!current) throw new Error(`nibfin-host's settings.json has no provider ${provider}`);
+  const next = { ...current };
+  if (model === undefined) delete next.model;
+  else next.model = model;
+  return { ...settings, providers: { ...providers, [provider]: next } };
+}
+
+/** The settings with the given container limit fields set; the other limits, everything else and the order kept. */
+export function withLimits(settings: HostSettings, fields: { enabled?: boolean; memory?: string }): HostSettings {
+  const limits = settings.limits ?? {};
+  if (!isObject(limits)) throw new Error("the limits in nibfin-host's settings.json are not an object");
+  return { ...settings, limits: { ...limits, ...fields } };
+}
+
 function providersOf(settings: HostSettings): Record<string, HostSettings> {
-  const isObject = (v: unknown): v is HostSettings => typeof v === 'object' && v !== null && !Array.isArray(v);
   const p = settings.providers;
   if (!isObject(p) || !Object.values(p).every(isObject))
     throw new Error("nibfin-host's settings.json has no providers object");
@@ -151,25 +157,82 @@ async function writeSettings(host: RunnerHost, userId: number, settings: HostSet
     throw new Error(`settings.json of nibfin-host-${userId} reads back different from what was written`);
 }
 
+/** The settings of the test owner's nibfin-host and its user id; a host without the file throws as run state. */
+async function currentSettings(host: RunnerHost): Promise<{ id: number; settings: HostSettings }> {
+  const { id } = await whoami(host.github);
+  const settings = await readSettings(host, id);
+  if (!settings) throw new Error(`run state: nibfin-host-${id} has no settings.json, so its provider cannot be set`);
+  return { id, settings };
+}
+
+/**
+ * Changes the settings of this host's nibfin-host and restarts it, as it reads them only at its
+ * start (Proposal R6.26). It first waits until all `count` slots are idle, so no job of an earlier
+ * fixture starts under the new settings, and it reads the written file back. It restarts also when
+ * the change leaves the file as it was, because an earlier write may not have been loaded.
+ */
+export async function changeHostSettings(
+  host: RunnerHost,
+  change: (settings: HostSettings) => HostSettings,
+  count: number = runnerCount(host.facts),
+): Promise<Pick<ProviderRestart, 'restartedAt' | 'settledAt'>> {
+  await waitForIdleRunners(host, count);
+  const { id, settings } = await currentSettings(host);
+  await writeSettings(host, id, change(settings));
+  return restartHost(host);
+}
+
+/**
+ * Runs a scenario body that may change nibfin-host's settings, and puts its `providers` and
+ * `limits` back as they were before it, whether it passed, failed or threw. The old values are
+ * written and the restart is issued before anything is waited for, so a scenario cut off by its
+ * time limit, whose waits all reject, restores them too. The restart is issued also when the file
+ * already has the old values, because the running nibfin-host may have loaded others. Then it waits
+ * for the new connection and for idle slots. A failed restore fails the scenario as run state and
+ * keeps the body's own failure in the reason, and a thrown one also as the cause.
+ */
+export async function withRestoredSettings(host: RunnerHost, body: () => Promise<Outcome>): Promise<Outcome> {
+  const { settings: before } = await currentSettings(host);
+  let result: { outcome: Outcome } | { error: unknown };
+  try {
+    result = { outcome: await body() };
+  } catch (error) {
+    result = { error };
+  }
+  let problem: string | undefined;
+  try {
+    const { id, settings: now } = await currentSettings(host);
+    const old: HostSettings = { ...now, providers: before.providers, limits: before.limits };
+    if (before.limits === undefined) delete old.limits;
+    await writeSettings(host, id, old);
+    const restart = await restartHost(host);
+    await waitForIdleRunners(host);
+    host.log(`nibfin-host's providers and limits are as before the scenario (restarted at ${restart.restartedAt}, connected at ${restart.settledAt})`);
+  } catch (error) {
+    problem = `run state: restoring nibfin-host's settings failed: ${message(error).replace(/^run state: /, '')}`;
+  }
+  if ('error' in result) {
+    if (problem === undefined) throw result.error;
+    throw new Error(`${problem}; the scenario had also failed: ${message(result.error)}`, { cause: result.error });
+  }
+  if (problem === undefined) return result.outcome;
+  const { status, reason } = result.outcome;
+  return { status: 'failed', reason: status === 'failed' ? `${problem}; the scenario had also failed: ${reason}` : problem };
+}
+
 /**
  * Puts every slot of this host's nibfin-host on `provider` (gh-nibfin offers no `scripted` option,
  * Proposal R8.26; this file is the Runner's provider setting, R4.17) and restarts nibfin-host so
- * its next job uses it. It first waits until all `count` slots (what the `nibfin` step added by
- * default) are idle, and checks the slots after the restart. It restarts also when the file
- * already has the wanted slots, because an earlier write may not have been loaded. Returns when
- * the restart was issued and when nibfin-host was connected again.
+ * its next job uses it (see `changeHostSettings`; `count` is what the `nibfin` step added by default),
+ * and checks the slots after the restart. Returns when the restart was issued and when nibfin-host
+ * was connected again.
  */
 export async function setRunnerProvider(
   host: RunnerHost,
   provider: SandboxProvider,
   count: number = runnerCount(host.facts),
 ): Promise<ProviderRestart> {
-  await waitForIdleRunners(host, count);
-  const { id } = await whoami(host.github);
-  const settings = await readSettings(host, id);
-  if (!settings) throw new Error(`run state: nibfin-host-${id} has no settings.json, so its provider cannot be set`);
-  await writeSettings(host, id, withProviderSlots(settings, provider, count));
-  const restart = await restartHost(host);
+  const restart = await changeHostSettings(host, (s) => withProviderSlots(s, provider, count), count);
   await requireProvider(host, provider, count);
   host.log(
     `the ${count} Runner slots run on ${provider} (nibfin-host restarted at ${restart.restartedAt}, connected at ${restart.settledAt})`,

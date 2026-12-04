@@ -53,7 +53,12 @@ provider, 0 on every other, with each other setting kept. The file is
 `${XDG_DATA_HOME:-~/.local/share}/nibfin/host/<GitHub user id>/settings.json`, on Windows
 inside the podman machine VM. nibfin-host reads it only at its start, so the harness then
 restarts `nibfin-host-<id>.service` and waits until `gh nibfin status --json` shows its link to
-the Worker connected since another time than before. `prepareFixture`, dashboard-updates and
+the Worker connected since another time than before. Two scenarios also change other fields of that
+file, with the same restart: model-choice sets and removes `providers.claude.model` (the Runner's
+`NIBFIN_MODEL`, R6.26), and host-memory-check sets `limits.enabled` to `false` and `limits.memory`
+to `1024g` (R6.3). Both put `providers` and `limits` back as they were and restart nibfin-host
+again, also when they fail or their time limit cuts them off. A harness that is killed leaves the
+changed file behind; on a reused machine, delete it before the next run. `prepareFixture`, dashboard-updates and
 dashboard-resolution check the provider of all slots before they file a fixture and stop with
 `run state: the Runner slots are …; expected scripted (Proposal R8.27)` and the host's state, so
 no fixture Job runs on real AI by accident.
@@ -65,7 +70,8 @@ blocked Shape, the repair decision with its options, the Shape choice and the in
 follow-up. Every other fixture runs on the defaults.
 
 Real-AI smoke scenarios carry `realAi: true` because their rules need the real CLI:
-model-choice (the model from the CLI's `init` event and the agent run's probe line),
+model-choice (the model from the Job log's line `[agent] session started: <id> (<model>)`, which
+Core prints when the CLI session starts, and the agent run's probe line),
 login-volume (the CLI home the observed Shape's agent probes), and runner-add-login,
 login-command and dashboard-login-relay (the real CLI login guide). They run only with
 `--all --real-ai`; then observed-job and model-choice switch the Runner slots to
@@ -79,10 +85,11 @@ run without real AI fails the release check (R8.16) with `N real-AI smoke rules 
 without real AI; a release needs a full run with real AI`.
 
 Scenarios that change a Runner's provider put it back on `scripted`, and a failed restore
-fails them as run state: upgrade (its R5.40 check leaves `claude`), model-choice,
+fails them as run state: upgrade (its R5.40 check leaves `claude`), model-choice (with its model),
 dashboard-operations' runner cycle (its new slots get `claude`; restored whether the cycle
 passed or failed, before its pause and resume part and the later Dashboard scenarios) and
 collaborator-register (the collaborator's new slot, through the peer user's own commands).
+host-memory-check changes no provider, but a failed restore of its limits fails it the same way.
 
 `.github/workflows/e2e.yml` is a protected path, so the workflow input that turns real AI on
 is applied by the Owner in a maintenance PR. Until then no workflow run uses real AI, and
@@ -532,8 +539,9 @@ Scenarios that run fixture Issues use the shared library in `scenarios/lib/`:
   for every Job container to end, and requires every Runner slot the `nibfin` step added idle on a
   connected nibfin-host with no running or held job,
   and on `provider` (`scripted` unless given; `requireProvider`, `runner-env.ts`);
-  then it sets the library variables (`NIBFIN_MODEL`, `NIBFIN_CONTAINER_LIMITS`,
-  `NIBFIN_MEMORY`) and deletes every `e2e-` ruleset; then it makes `main`'s tree
+  then it sets or removes the one library variable, `NIBFIN_MODEL`, and deletes every `e2e-`
+  ruleset. Nibfin does not read that variable: only model-choice sets it, to show that a Repository
+  variable chooses no model (R6.28), and removes it at its end. Then it makes `main`'s tree
   the recorded baseline plus exactly `files` (fast-forward only); only then does
   it create the fixture ruleset. A scenario's result so never depends on what ran
   before it. The private peer has no rulesets (Proposal R3.55).
@@ -542,9 +550,13 @@ Scenarios that run fixture Issues use the shared library in `scenarios/lib/`:
   only counts its slots; `slotsOf(n)` (`claude-1` … `claude-<n>`) are ordinals for messages.
   `setRunnerProvider(host, provider)` (`runner-env.ts`) waits for the slots to be idle, moves them
   all to the provider, reads the settings back and restarts nibfin-host; a Kit is a host, and a
-  scenario's `RunContext` becomes one through `runnerHostOf` (`runners.ts`). The helpers that read
-  GitHub runner registrations, per-slot services or `.env` files serve only scenarios not yet
-  rewritten for nibfin-host.
+  scenario's `RunContext` becomes one through `runnerHostOf` (`runners.ts`).
+- `changeHostSettings(host, change)` (`runner-env.ts`) does the same for any change of nibfin-host's
+  settings, such as `withModel` and `withLimits`. Call it inside `withRestoredSettings(host, body)`,
+  which puts `providers` and `limits` back after the body however it ends. It writes them and
+  issues the restart before it waits for anything, so a scenario that was cut off restores them too.
+- The helpers that read GitHub runner registrations, per-slot services or `.env` files serve only
+  scenarios not yet rewritten for nibfin-host.
 - `withScript(body, script)` (`script.ts`) appends the fixture's ` ```nibfin-script ` block, the
   known results the scripted provider gives each agent role.
 - `watchJobContainers` (`containers.ts`) follows the Job containers of a repository

@@ -1,10 +1,20 @@
 // Setting, checking and restoring the Runner slots of nibfin-host (Proposal R4.17, R5.79, R8.26, R8.27).
-import { deepEqual, equal, match, rejects, throws } from 'node:assert/strict';
+import { deepEqual, equal, match, ok, rejects, throws } from 'node:assert/strict';
 import { readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { test } from 'node:test';
 import { prepareFixture } from '../../scenarios/lib/fixture.ts';
-import { providerOf, requireProvider, restoreOwnerSlots, setRunnerProvider, withProviderSlots } from '../../scenarios/lib/runner-env.ts';
+import {
+  changeHostSettings,
+  providerOf,
+  requireProvider,
+  restoreOwnerSlots,
+  setRunnerProvider,
+  withLimits,
+  withModel,
+  withProviderSlots,
+  withRestoredSettings,
+} from '../../scenarios/lib/runner-env.ts';
 import { hostUnit, restartHost, slotUnits, unitText } from '../../scenarios/lib/runners.ts';
 import { EXEC, setup } from './kit.ts';
 
@@ -34,6 +44,29 @@ test('withProviderSlots moves every slot to the provider and keeps the model, th
   equal(JSON.stringify(withProviderSlots(next, 'claude', 4).providers), '{"codex":{"slots":0},"claude":{"slots":4,"model":"haiku"},"scripted":{"slots":0}}');
   equal(settings.providers.claude.slots, 2, 'the input is not changed');
   throws(() => withProviderSlots({}, 'claude', 1), /settings\.json has no providers object/);
+});
+
+test('withModel sets and removes one provider\'s model and keeps everything else and the order', () => {
+  const settings = { worker: 'w', providers: { codex: { slots: 1, model: 'c' }, claude: { slots: 2, later: 1 } }, limits: { enabled: false } };
+  const set = withModel(settings, 'claude', 'sonnet');
+  equal(
+    JSON.stringify(set),
+    '{"worker":"w","providers":{"codex":{"slots":1,"model":"c"},"claude":{"slots":2,"later":1,"model":"sonnet"}},"limits":{"enabled":false}}',
+  );
+  equal(JSON.stringify(withModel(set, 'claude', undefined)), JSON.stringify(settings));
+  equal(JSON.stringify(withModel(settings, 'claude', undefined)), JSON.stringify(settings));
+  throws(() => withModel(settings, 'scripted', 'x'), /settings\.json has no provider scripted/);
+});
+
+test('withLimits merges into the limits, or adds them, and keeps everything else and the order', () => {
+  const settings = { limits: { enabled: true, memory: '3g', pids: 4096 }, worker: 'w' };
+  equal(
+    JSON.stringify(withLimits(settings, { enabled: false, memory: '1024g' })),
+    '{"limits":{"enabled":false,"memory":"1024g","pids":4096},"worker":"w"}',
+  );
+  equal(JSON.stringify(withLimits({ worker: 'w' }, { enabled: false })), '{"worker":"w","limits":{"enabled":false}}');
+  equal(settings.limits.memory, '3g', 'the input is not changed');
+  throws(() => withLimits({ limits: 'off' }, { enabled: false }), /limits in nibfin-host's settings\.json are not an object/);
 });
 
 test('the user id must be a positive integer before it forms a unit name or a path', () => {
@@ -157,6 +190,111 @@ test('on Windows the settings are read, written and loaded inside the podman mac
   match(scripts[3] ?? '', /^export XDG_RUNTIME_DIR=.*; systemctl --user restart 'nibfin-host-1\.service'$/);
   equal(scripts.some((s) => s.includes('host-key')), false);
   equal(h.calls.some((c) => c.argv[0] === 'systemctl'), false);
+});
+
+const OFF = (s: Record<string, unknown>) => withLimits(s, { enabled: false, memory: '1024g' });
+const passed = { status: 'passed', reason: 'ok' } as const;
+
+test('changeHostSettings waits for idle slots, writes the change and restarts once with it', async () => {
+  const h = setup();
+  h.nibfin.busy = { scripted: 1 };
+  const sleep = h.kit.sleep;
+  h.kit.sleep = async (ms) => {
+    equal(h.nibfin.settings().limits, undefined);
+    h.nibfin.busy = {};
+    await sleep(ms);
+  };
+  await changeHostSettings(h.kit, OFF);
+  deepEqual(h.nibfin.restarts.map((s) => s.limits), [{ enabled: false, memory: '1024g' }]);
+  deepEqual(h.nibfin.settings().providers, { scripted: { slots: 2 } });
+
+  rmSync(h.nibfin.file);
+  await rejects(changeHostSettings(h.kit, OFF), /the Runner slots cannot be idle: /);
+});
+
+for (const [what, extra] of [
+  ['without limits', {}],
+  ['with the limits a WSL machine has', { limits: { enabled: false } }],
+  ['with limits of its own', { limits: { enabled: true, memory: '4g' } }],
+] as const)
+  test(`withRestoredSettings puts providers and limits back ${what}, after a pass, a failure and a throw`, async () => {
+    for (const end of ['pass', 'fail', 'throw'] as const) {
+      const h = setup();
+      h.nibfin.install({ claude: 0, scripted: 2 }, extra);
+      const before = h.nibfin.settings();
+      const boom = new Error('boom');
+      const run = withRestoredSettings(h.kit, async () => {
+        await changeHostSettings(h.kit, (s) => ({ ...withModel(OFF(withProviderSlots(s, 'claude', 2)), 'claude', 'sonnet'), name: 'renamed' }));
+        if (end === 'throw') throw boom;
+        return end === 'pass' ? passed : { status: 'failed', reason: 'own failure' };
+      });
+      if (end === 'throw') await rejects(run, (e) => e === boom);
+      else deepEqual(await run, end === 'pass' ? passed : { status: 'failed', reason: 'own failure' });
+      // Only the two fields go back; what else changed meanwhile is kept.
+      deepEqual(h.nibfin.settings(), { ...before, name: 'renamed' });
+      equal(JSON.stringify(h.nibfin.settings().providers), JSON.stringify(before.providers), 'the order of the providers');
+      equal(h.nibfin.restarts.length, 2);
+      deepEqual(h.nibfin.restarts[1], h.nibfin.settings());
+    }
+  });
+
+test('withRestoredSettings restarts also when the file already has the old values', async () => {
+  const h = setup();
+  await withRestoredSettings(h.kit, async () => passed);
+  equal(h.nibfin.restarts.length, 1);
+});
+
+test('withRestoredSettings writes the old settings and issues the restart after an abort, while slots are busy', async () => {
+  const h = setup();
+  const before = h.nibfin.settings();
+  await rejects(
+    withRestoredSettings(h.kit, async () => {
+      await changeHostSettings(h.kit, OFF);
+      h.nibfin.busy = { scripted: 1 };
+      h.abort('time limit of 75 min ran out');
+      await h.kit.sleep(1);
+      return passed;
+    }),
+    (e: Error) => {
+      match(e.message, /^run state: restoring nibfin-host's settings failed: time limit of 75 min ran out; the scenario had also failed: time limit/);
+      ok(e.cause instanceof Error);
+      return true;
+    },
+  );
+  deepEqual(h.nibfin.settings(), before);
+  equal(h.nibfin.restarts.length, 2);
+  deepEqual(h.nibfin.restarts[1], before);
+});
+
+test('withRestoredSettings reports a failed restore as run state and keeps the body\'s own failure', async () => {
+  const broken = () => {
+    let fail = false;
+    const h = setup({ respond: (argv) => (fail && argv[0] === 'systemctl' ? { code: 5, stderr: 'Unit not found' } : undefined) });
+    return { h, breakIt: () => (fail = true) };
+  };
+  const cause = "run state: restoring nibfin-host's settings failed: systemctl --user restart nibfin-host-1.service exited 5: Unit not found";
+  const a = broken();
+  deepEqual(await withRestoredSettings(a.h.kit, async () => (a.breakIt(), passed)), { status: 'failed', reason: cause });
+  const b = broken();
+  deepEqual(await withRestoredSettings(b.h.kit, async () => (b.breakIt(), { status: 'failed', reason: 'R6.3: x' })), {
+    status: 'failed',
+    reason: `${cause}; the scenario had also failed: R6.3: x`,
+  });
+  const c = broken();
+  const boom = new Error('boom');
+  await rejects(
+    withRestoredSettings(c.h.kit, async () => {
+      c.breakIt();
+      throw boom;
+    }),
+    (e: Error) => e.message === `${cause}; the scenario had also failed: boom` && e.cause === boom,
+  );
+  // Without a settings file there is nothing to restore, so the body does not run.
+  const none = setup();
+  rmSync(none.nibfin.file);
+  let ran = false;
+  await rejects(withRestoredSettings(none.kit, async () => ((ran = true), passed)), /^Error: run state: nibfin-host-1 has no settings\.json/);
+  equal(ran, false);
 });
 
 const cli = (h: ReturnType<typeof setup>) =>

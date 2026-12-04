@@ -258,11 +258,11 @@ test('a Secret and an unexpected variable after init fail R5.35; the variables t
   };
   h.repo(PEER).variables.push('NIBFIN_MODEL');
   deepEqual(await judge(), []);
-  h.repo(PEER).variables.push('NIBFIN_RUNNER');
+  h.repo(PEER).variables.push('NIBFIN_RUNNER', 'NIBFIN_CONTAINER_LIMITS', 'NIBFIN_MEMORY');
   h.repo(PEER).secrets.push('NIBFIN_GITHUB_TOKEN');
   deepEqual(await judge(), [
     'R5.35: o/peer has the Actions Secrets NIBFIN_GITHUB_TOKEN after init, which sets none',
-    'R5.35: o/peer has the Actions variables NIBFIN_RUNNER after init, which sets none',
+    'R5.35: o/peer has the Actions variables NIBFIN_RUNNER, NIBFIN_CONTAINER_LIMITS, NIBFIN_MEMORY after init, which sets none',
   ]);
 });
 

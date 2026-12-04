@@ -211,7 +211,7 @@ test('observed-job runs one fixture through Shape, Deliver and Review and record
   ok(w.indexOf(`PATCH /repos/${EXEC}/git/refs/heads/main`) < w.indexOf(`POST /repos/${EXEC}/rulesets`));
   deepEqual([issue.state, issue.state_reason], ['closed', 'not_planned']);
   deepEqual(h.repo(EXEC).rulesets, []);
-  equal(h.repo(EXEC).variableValues.get('NIBFIN_MODEL'), 'haiku');
+  deepEqual(h.repo(EXEC).variables, [], 'its Jobs run on the default model, and no fixture variable is set');
 
   deepEqual(
     f.jobs?.map((j) => [j.stage, j.id, j.projection?.mounts[0]?.name]),
