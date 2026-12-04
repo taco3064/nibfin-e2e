@@ -43,6 +43,9 @@ const END_GRACE = 10 * MIN;
 
 const iso = (ms: number | undefined) => (ms === undefined ? null : isoOf(ms));
 
+/** The title of a hold's Issue, which `status` may print. */
+export const holdTitle = (seconds: number) => `e2e hold: keep one Runner slot busy for ${seconds} s`;
+
 /** The hold as messages name it. */
 export const describeHold = (h: Pick<Hold, 'repo' | 'issue' | 'jobId' | 'host'>) =>
   `the hold job ${h.jobId} of ${h.repo}#${h.issue} on ${h.host}`;
@@ -66,7 +69,7 @@ export async function startHold(host: RunnerHost, repo: string, seconds: number)
   const body = withScript(TASK_BODY, { 'shape-author': { delay: seconds } });
   // A minute earlier, so a small difference between the host's clock and Podman's loses no event.
   const since = host.now() - MIN;
-  const issue = await openFixture(host, repo, `e2e hold: keep one Runner slot busy for ${seconds} s`, body);
+  const issue = await openFixture(host, repo, holdTitle(seconds), body);
   let last = 'nothing was read';
   try {
     const hold = await remoteWait(host, `the Shape job of the hold ${repo}#${issue} to start`, START_DEADLINE, 5000, async () => {
