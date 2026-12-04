@@ -1,212 +1,136 @@
-import { GitHubError } from '../../src/host/github.ts';
-import type { GitHub } from '../../src/host/github.ts';
-import { createCommit, createTree, mainHead } from '../../src/host/sandbox.ts';
-import { moveMainPastRulesets } from './fixture.ts';
-import { readFile } from './github.ts';
-import { sleep, waitFor } from './wait.ts';
-
-export const HOLD_PATH = '.github/workflows/e2e-hold.yml';
+import { containerHistory, runningJobContainers } from './containers.ts';
+import type { JobContainer } from './containers.ts';
+import { TASK_BODY } from './files.ts';
+import { addLabel, close, openFixture } from './fixture.ts';
+import { hostText, readHostStatus } from './host-status.ts';
+import type { HostStatus } from './host-status.ts';
+import { message } from './kit.ts';
+import { isoOf } from './runners.ts';
+import type { RunnerHost } from './runners.ts';
+import { withScript } from './script.ts';
+import { remoteWait } from './waits.ts';
 
 /**
- * A plain workflow that keeps one self-hosted Runner busy without an agent. Inputs reach
- * the script only through `env`; a run that starts after `notAfter` (epoch seconds) exits
- * at once, so a run a crashed leg left queued cannot hold a later host's Runner.
+ * One Runner slot kept busy without an AI: a fixture Issue whose `scripted` Shape only waits
+ * (Proposal R8.26) and which has `pause`, so no later stage takes the slot again.
  */
-export const HOLD_WORKFLOW = `name: e2e hold
-on:
-  workflow_dispatch:
-    inputs:
-      seconds:
-        required: true
-      notAfter:
-        required: true
-permissions: {}
-jobs:
-  hold:
-    runs-on: self-hosted
-    timeout-minutes: 10
-    steps:
-      - name: Hold the Runner
-        env:
-          S: \${{ inputs.seconds }}
-          NOT_AFTER: \${{ inputs.notAfter }}
-        run: |
-          case "$S" in ''|*[!0-9]*) echo "seconds must be digits"; exit 1;; esac
-          case "$NOT_AFTER" in ''|*[!0-9]*) echo "notAfter must be digits"; exit 1;; esac
-          if [ "$(date +%s)" -gt "$NOT_AFTER" ]; then echo "past notAfter; not holding"; exit 0; fi
-          sleep "$S"
-`;
-
 export interface Hold {
-  runId: number;
-  /** The Runner that took the job. */
-  runnerName: string;
-}
-
-interface Job {
-  status: string;
-  conclusion: string | null;
-  started_at: string | null;
-  completed_at: string | null;
-  runner_name: string | null;
+  repo: string;
+  issue: number;
+  /** The Nibfin job that holds the slot, and its container. */
+  jobId: string;
+  container: string;
+  /** The name of the nibfin-host that runs it. */
+  host: string;
+  startedAt: string;
+  seconds: number;
 }
 
 /** The hold's job as one read saw it. */
 export interface HoldJob {
-  status: string;
+  status: 'in_progress' | 'completed';
+  /** Null while it runs, then `success` for exit code 0 and otherwise `exit code <n>`. */
   conclusion: string | null;
   startedAt: string | null;
   completedAt: string | null;
-  runnerName: string | null;
 }
 
-async function jobs(gh: GitHub, repo: string, runId: number): Promise<Job[]> {
-  return gh.list<Job>(`/repos/${repo}/actions/runs/${runId}/jobs`, 'jobs');
-}
+const MIN = 60_000;
+/** How long the hold's job may take to start: the Issue's route job runs first. */
+const START_DEADLINE = 10 * MIN;
+/** How long the job may take beyond its delay. */
+const END_GRACE = 10 * MIN;
 
-const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const iso = (ms: number | undefined) => (ms === undefined ? null : isoOf(ms));
+
+/** The hold as messages name it. */
+export const describeHold = (h: Pick<Hold, 'repo' | 'issue' | 'jobId' | 'host'>) =>
+  `the hold job ${h.jobId} of ${h.repo}#${h.issue} on ${h.host}`;
+
+/** Why a hold cannot start: it must never run on a real AI, so every slot has to be on `scripted`. */
+function slotProblem(status: HostStatus): string | undefined {
+  const slots = (status.nibfinHost?.slots ?? []).filter((s) => s.total > 0);
+  if (slots.length && slots.every((s) => s.provider === 'scripted')) return undefined;
+  return `the hold fixture needs every Runner slot on scripted: ${hostText(status)}`;
+}
 
 /**
- * Adds or removes the hold workflow on main by one commit. It reads main first and writes
- * nothing when main already has the wanted state, so a repeat after a lost response writes at
- * most once. The tree and commit objects are created on main's current head before main is
- * moved; main is then fast-forwarded through `moveMainPastRulesets`, which sends the ref update
- * directly when no rule covers main (the private peer has no rulesets, Proposal R5.78) and
- * otherwise disables each covering repository ruleset (init's, R5.76) only for that update and
- * restores and reads it back. The Contents API is not used because such a ruleset refuses it.
- * The caller must hold no Nibfin stage that can merge while it runs.
+ * Keeps one slot busy for at least `seconds`: opens a fixture Issue whose Shape delays that long,
+ * waits until nibfin-host lists its Shape job as running and its container started, and then adds
+ * `pause`. It refuses before any write unless every slot is on `scripted`. When a step after
+ * opening the Issue fails, the Issue is closed and the error names the state last read.
  */
-async function writeHold(gh: GitHub, repo: string, change: 'add' | 'remove'): Promise<void> {
-  const present = (f: { text: string } | undefined) => (change === 'add' ? f?.text === HOLD_WORKFLOW : f === undefined);
-  if (present(await readFile(gh, repo, HOLD_PATH))) return;
-  const head = await mainHead(gh, repo);
-  if (!head)
-    throw new Error(
-      `${repo}: branch main does not exist, so the hold workflow ${HOLD_PATH} cannot be ${change === 'add' ? 'added' : 'removed'}`,
-    );
-  const entry =
-    change === 'add'
-      ? { path: HOLD_PATH, mode: '100644' as const, content: HOLD_WORKFLOW }
-      : { path: HOLD_PATH, delete: true as const };
-  const tree = await createTree(gh, repo, [entry], head.tree);
-  const commit = await createCommit(
-    gh,
-    repo,
-    tree,
-    head.commit,
-    `nibfin-e2e: ${change} the hold fixture workflow`,
-  );
+export async function startHold(host: RunnerHost, repo: string, seconds: number): Promise<Hold> {
+  const problem = slotProblem(await readHostStatus(host.ghNibfin));
+  if (problem) throw new Error(problem);
+  const body = withScript(TASK_BODY, { 'shape-author': { delay: seconds } });
+  // A minute earlier, so a small difference between the host's clock and Podman's loses no event.
+  const since = host.now() - MIN;
+  const issue = await openFixture(host, repo, `e2e hold: keep one Runner slot busy for ${seconds} s`, body);
+  let last = 'nothing was read';
   try {
-    await moveMainPastRulesets(gh, repo, commit);
+    const hold = await remoteWait(host, `the Shape job of the hold ${repo}#${issue} to start`, START_DEADLINE, 5000, async () => {
+      const status = await readHostStatus(host.ghNibfin);
+      last = hostText(status);
+      const job = status.nibfinHost?.jobs.find((j) => j.repo === repo && j.issue === issue && j.stage === 'shape');
+      if (job?.state !== 'running') return undefined;
+      const c = (await containerHistory(host.exec, repo, since)).find((x) => x.job === job.id);
+      if (c?.exitCode !== undefined) throw new Error(`the hold job ${job.id} of ${repo}#${issue} ended at once with exit code ${c.exitCode}`);
+      if (c?.startedAt === undefined) return undefined;
+      return {
+        repo,
+        issue,
+        jobId: job.id,
+        container: c.container,
+        host: status.nibfinHost?.name ?? 'a nibfin-host without a name',
+        startedAt: isoOf(c.startedAt),
+        seconds,
+      };
+    });
+    await addLabel(host, repo, issue, 'pause');
+    return hold;
   } catch (error) {
-    let written: string;
-    try {
-      const now = await mainHead(gh, repo);
-      written =
-        now?.commit === commit
-          ? `main was written: it is at the hold commit ${commit}`
-          : now?.commit === head.commit
-            ? `main was not written: it is still at ${head.commit}`
-            : `main is at ${String(now?.commit)}, neither the hold commit ${commit} nor the head ${head.commit} it started from`;
-    } catch (readError) {
-      written = `whether main was written is unknown: reading main afterwards failed: ${errorText(readError)}`;
-    }
-    throw new Error(
-      `${repo}: the hold workflow ${HOLD_PATH} could not be ${change === 'add' ? 'added to' : 'removed from'} main; ${written}; ${errorText(error)}`,
-      { cause: error },
+    const closed = await close(host, repo, issue).then(
+      () => '',
+      (e: unknown) => `; closing ${repo}#${issue} failed too: ${message(e)}`,
     );
+    throw new Error(`${message(error)}; last read: ${last}${closed}`, { cause: error });
   }
-  const after = await readFile(gh, repo, HOLD_PATH);
-  if (!present(after))
-    throw new Error(
-      change === 'add'
-        ? `${repo}: after adding the hold workflow, ${HOLD_PATH} on main reads back ${after ? 'with other content' : 'absent'}`
-        : `${repo}: after removing the hold workflow, ${HOLD_PATH} is still on main`,
-    );
 }
 
-/** Commits the hold workflow to main (idempotent), past any ruleset covering main. */
-export async function installHold(gh: GitHub, repo: string): Promise<void> {
-  await writeHold(gh, repo, 'add');
+/** The hold's container in Podman's event log; its `died` event gives the end also after the container was removed. */
+async function endOf(host: RunnerHost, hold: Hold): Promise<JobContainer | undefined> {
+  const history = await containerHistory(host.exec, hold.repo, Date.parse(hold.startedAt) - MIN);
+  return history.find((c) => c.container === hold.container && c.exitCode !== undefined);
 }
 
-/** Dispatches a hold and waits until its job runs on a Runner. */
-export async function startHold(gh: GitHub, repo: string, seconds: number): Promise<Hold> {
-  await installHold(gh, repo);
-  const notAfter = String(Math.floor(Date.now() / 1000) + 300);
-  const since = new Date(Date.now() - 5000).toISOString();
-  const body = { ref: 'main', inputs: { seconds: String(seconds), notAfter }, return_run_details: true };
-  // A just-committed workflow can take a moment before GitHub accepts a dispatch for it.
-  const url = `/repos/${repo}/actions/workflows/e2e-hold.yml/dispatches`;
-  const dispatch = async () => {
-    try {
-      return await gh.rest<{ workflow_run_id?: number } | undefined>('POST', url, body);
-    } catch (error) {
-      // Without support for run details GitHub refuses the flag; dispatch plainly and find the run below.
-      if (!(error instanceof GitHubError) || error.status !== 422 || !/return_run_details/.test(error.message))
-        throw error;
-      return gh.rest<undefined>('POST', url, { ref: body.ref, inputs: body.inputs });
-    }
-  };
-  const dispatched = await waitFor(dispatch, () => true, {
-    what: 'the hold dispatch to be accepted',
-    deadlineMs: 90_000,
-    intervalMs: 10_000,
-  });
-  let runId = dispatched.data?.workflow_run_id;
-  if (typeof runId !== 'number') {
-    const run = await waitFor(
-      async () => {
-        const runs = await gh.rest<{ workflow_runs: { id: number; created_at: string }[] }>(
-          'GET',
-          `/repos/${repo}/actions/workflows/e2e-hold.yml/runs?event=workflow_dispatch&per_page=20`,
-        );
-        return runs.data.workflow_runs.filter((r) => r.created_at >= since).sort((a, b) => a.id - b.id)[0];
-      },
-      (r) => r !== undefined,
-      { what: 'the dispatched hold run to be listed', deadlineMs: 120_000, intervalMs: 5000 },
-    );
-    runId = (run as { id: number }).id;
-  }
-  const id = runId;
-  const [job] = await waitFor(
-    () => jobs(gh, repo, id),
-    (js) => js[0]?.status === 'in_progress' && !!js[0].runner_name,
-    { what: `hold run ${id} to start on a Runner`, deadlineMs: 5 * 60_000, intervalMs: 5000 },
-  );
-  return { runId: id, runnerName: (job as Job).runner_name as string };
+const completed = (hold: Hold, c: JobContainer): HoldJob => ({
+  status: 'completed',
+  conclusion: c.exitCode === 0 ? 'success' : `exit code ${String(c.exitCode)}`,
+  startedAt: hold.startedAt,
+  completedAt: iso(c.endedAt),
+});
+
+/** Reads the hold's job once; a job that neither runs nor has an end in the event log throws, as its state is then unknown. */
+export async function readHoldJob(host: RunnerHost, hold: Hold): Promise<HoldJob> {
+  if ((await runningJobContainers(host.exec, hold.repo)).includes(hold.container))
+    return { status: 'in_progress', conclusion: null, startedAt: hold.startedAt, completedAt: null };
+  const c = await endOf(host, hold);
+  if (c) return completed(hold, c);
+  throw new Error(`${describeHold(hold)}: podman ps does not list its container ${hold.container} and podman events has no died event of it`);
 }
 
-/** Waits for the hold's job to end and returns its conclusion. */
-export async function finishHold(gh: GitHub, repo: string, hold: Hold): Promise<string> {
-  const [job] = await waitFor(
-    () => jobs(gh, repo, hold.runId),
-    (js) => js[0]?.status === 'completed',
-    {
-      what: `hold run ${hold.runId} to complete`,
-      deadlineMs: 10 * 60_000,
-      intervalMs: 10_000,
-    },
-  );
-  return String((job as Job).conclusion);
+/**
+ * Waits for the hold's job to end and returns its conclusion. Podman is read and not the Worker's
+ * records, because removing the last Runner ends this host's access to the records.
+ */
+export async function finishHold(host: RunnerHost, hold: Hold): Promise<string> {
+  const what = `${describeHold(hold)} to end (a died event of its container ${hold.container})`;
+  const c = await remoteWait(host, what, hold.seconds * 1000 + END_GRACE, 10_000, () => endOf(host, hold));
+  return String(completed(hold, c).conclusion);
 }
 
-/** Reads the hold's job once; throws when the run lists no job. */
-export async function readHoldJob(gh: GitHub, repo: string, hold: Hold): Promise<HoldJob> {
-  const [job] = await jobs(gh, repo, hold.runId);
-  if (!job) throw new Error(`hold run ${hold.runId} lists no job`);
-  return {
-    status: job.status,
-    conclusion: job.conclusion,
-    startedAt: job.started_at ?? null,
-    completedAt: job.completed_at ?? null,
-    runnerName: job.runner_name ?? null,
-  };
+/** Closes the hold's Issue; repeating it changes nothing. */
+export async function removeHold(host: Pick<RunnerHost, 'github'>, hold: Hold): Promise<void> {
+  await close(host, hold.repo, hold.issue);
 }
-
-/** Removes the hold workflow from main by a commit (nothing when it is absent), past any ruleset covering main. */
-export async function removeHold(gh: GitHub, repo: string): Promise<void> {
-  await writeHold(gh, repo, 'remove');
-}
-
-export { sleep };
