@@ -1,17 +1,20 @@
-import { deepEqual, equal, match, throws } from 'node:assert/strict';
+import { deepEqual, equal, match, ok, throws } from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  createPodmanMachineDetached,
   machineState,
   parseProcesses,
   parseTaskRun,
-  parseUnitShow,
-  runningMachines,
   strandedConsoles,
   taskEnded,
   unitDetached,
 } from '../../scenarios/management/podman-machine-detached.ts';
 import type { Snapshot } from '../../scenarios/management/podman-machine-detached.ts';
 import { startsMachine, startTask } from '../../scenarios/lib/start-task.ts';
+import type { ExecResult } from '../../src/host/exec.ts';
+import type { RunContext } from '../../src/types.ts';
+import { context } from './fake.ts';
+import { setup } from './kit.ts';
 
 const before = parseTaskRun('{"state":"Ready","lastRunTime":"2026-11-27T08:00:00.0000000+00:00","lastResult":0}');
 const run = (state: string, lastRunTime: string, lastResult?: number) => ({ state, lastRunTime, lastResult });
@@ -156,28 +159,140 @@ test('podman machine inspect: the state, or a throw', () => {
 });
 
 test('user unit: active under user@<uid>.service and not in a session scope', () => {
-  const show = (state: string, cg: string) => parseUnitShow(`ActiveState=${state}\nControlGroup=${cg}\n`);
+  const show = (ActiveState: string, ControlGroup: string) => ({ unit: 'x.service', ActiveState, ControlGroup });
   equal(
     unitDetached(show('active', '/user.slice/user-1001.slice/user@1001.service/app.slice/x.service'), 1001),
     undefined,
   );
   match(
     unitDetached(show('active', '/user.slice/user-1001.slice/session-3.scope'), 1001) ?? '',
-    /session-3\.scope, a login session/,
+    /not in a login session; it is active in \S+session-3\.scope/,
   );
   match(
     unitDetached(show('inactive', '/user.slice/user-1001.slice/user@1001.service/app.slice/x.service'), 1001) ?? '',
-    /is inactive/,
+    /it is inactive in/,
   );
   match(
     unitDetached(show('active', '/user.slice/user-1002.slice/user@1002.service/app.slice/x.service'), 1001) ?? '',
-    /not under user@1001\.service/,
+    /must be active under user@1001\.service.* it is active in \S+user-1002/,
   );
-  match(unitDetached({}, 1001) ?? '', /unknown state in no control group/);
+  match(unitDetached({ unit: 'x.service' }, 1001) ?? '', /it is of unknown state in no control group \(no property\)/);
 });
 
-test('podman machine list: running machine names; non-array throws', () => {
-  deepEqual(runningMachines('[]'), []);
-  deepEqual(runningMachines('[{"Name":"a","Running":false},{"Name":"b","Running":true}]'), ['b']);
-  throws(() => runningMachines('{"Name":"a"}'), /not a JSON array/);
+// ---- The scenario against a fake host, with a clock that only moves by its own waits. ----
+
+const TASK = '\\Nibfin podman machine';
+
+/**
+ * podman-machine-detached over a nibfin-host that serves two slots. On Windows stopping the machine
+ * takes nibfin-host down and starting it brings it back; `onStart` replaces what a start does.
+ */
+function detached(platform: 'linux' | 'windows', o: { onStart?: (start: () => void, by: 'task' | 'podman') => void } = {}) {
+  let taskRuns = 0;
+  const start = () => {
+    h.nibfin.machine = 'running';
+    void h.nibfin.respond(['systemctl', '--user', 'restart', h.nibfin.unit]);
+  };
+  const started = (by: 'task' | 'podman') => (o.onStart ? o.onStart(start, by) : start());
+  const h: ReturnType<typeof setup> = setup({
+    respond: (argv): Partial<ExecResult> | undefined => {
+      const x = argv.join(' ');
+      if (x === 'systemctl --user list-unit-files --no-legend --plain') return { stdout: 'a.service enabled enabled\n' };
+      if (argv[0] === 'loginctl') return { stdout: 'yes\n' };
+      if (x === 'podman machine stop') {
+        h.nibfin.machine = 'stopped';
+        h.nibfin.service = 'inactive';
+        return {};
+      }
+      if (x === 'podman machine start') {
+        started('podman');
+        return {};
+      }
+      if (argv[0] === 'powercfg') return { stdout: '' };
+      if (argv[0] !== 'powershell') return undefined;
+      const script = argv.at(-1) as string;
+      if (script.startsWith('Start-ScheduledTask')) {
+        taskRuns++;
+        started('task');
+        return {};
+      }
+      if (script.includes('Get-ScheduledTaskInfo'))
+        return { stdout: JSON.stringify({ state: 'Ready', lastRunTime: taskRuns ? T2 : '', lastResult: taskRuns ? 0 : 0x41303 }) };
+      if (script.includes('Win32_Process')) return { stdout: '{"self":1,"procs":[]}' };
+      if (script.includes('$t.Actions')) return { stdout: '{"actions":[{"execute":"podman.exe","arguments":"machine start"}],"triggers":[]}' };
+      return { stdout: JSON.stringify([TASK]) };
+    },
+  });
+  h.kit.platform = platform;
+  const hostBefore =
+    platform === 'linux'
+      ? { platform, units: [], linger: 'no', systemFiles: [], readAt: 1, pathDirs: [] }
+      : { platform, wslconfig: null, tasks: [], requestsOverride: { ok: true, output: '' } };
+  const deferred: (() => Promise<void>)[] = [];
+  const ctx = context(h.kit.github, {
+    exec: (argv, opts) => h.kit.exec(argv, opts),
+    target: { ghNibfinCommit: 'a'.repeat(40), platform, realAi: false },
+    facts: () => ({ commands: [{ args: ['runner', 'add', 'claude'], code: 0 }], imageDigest: 'sha256:x', runnerCount: 2, hostBefore }),
+    defer: ((fn: () => Promise<void>) => void deferred.push(fn)) as RunContext['defer'],
+  });
+  const ran = (command: string) => h.calls.filter((c) => c.argv.join(' ') === command).length;
+  return { h, ran, deferred, run: async () => createPodmanMachineDetached({ host: () => h.kit, uid: 1001 }).run(ctx) };
+}
+
+test("podman-machine-detached on Linux judges nibfin-host's own unit", async () => {
+  const good = await detached('linux').run();
+  equal(good.status, 'passed', good.reason);
+  const t = detached('linux');
+  t.h.nibfin.unitProps = { ControlGroup: '/user.slice/user-1001.slice/session-3.scope' };
+  match((await t.run()).reason, /^R5\.12: user unit nibfin-host-1\.service must be active under user@1001\.service and not in a login session; it is active in \S+session-3\.scope/);
+});
+
+test('podman-machine-detached on Windows passes when nibfin-host serves before the stop and after the task', async () => {
+  const t = detached('windows');
+  const out = await t.run();
+  equal(out.status, 'passed', out.reason);
+  match(out.reason, /task \\Nibfin podman machine restarted the machine and ended \(last result 0x0\)/);
+  equal(t.ran('podman machine stop'), 1);
+  equal(t.ran('podman machine start'), 0);
+  equal(t.deferred.length, 1);
+});
+
+test('podman-machine-detached on Windows does not stop the machine while a slot is busy, and names a nibfin-host that is down', async () => {
+  const busy = detached('windows');
+  busy.h.nibfin.busy = { scripted: 1 };
+  const out = await busy.run();
+  equal(out.status, 'failed');
+  match(out.reason, /^R5\.12: the Runner slots did not get idle, so the machine was not stopped: .*busy: 1 of 2 scripted/);
+  equal(busy.ran('podman machine stop'), 0);
+
+  const down = detached('windows');
+  down.h.nibfin.link = { state: 'connecting' };
+  match((await down.run()).reason, /after the runner add that started the machine exited \(code 0\): its link to the Worker is connecting; nibfin-host desk/);
+  equal(down.ran('podman machine stop'), 0);
+});
+
+test('podman-machine-detached on Windows fails when nibfin-host is down or short of slots after the task', async () => {
+  const down = detached('windows', { onStart: (start) => (start(), (down.h.nibfin.service = 'failed')) });
+  const out = await down.run();
+  equal(out.status, 'failed');
+  match(out.reason, /nibfin-host does not serve its slots 120 s after task \\Nibfin podman machine restarted the machine: its service is failed; nibfin-host desk/);
+  match(out.reason, /restore: timed out after 300 s waiting for nibfin-host to serve its slots again; last seen: its service is failed/);
+
+  const short = detached('windows', { onStart: (start) => (short.h.nibfin.install({ scripted: 1 }), start()) });
+  match((await short.run()).reason, /: it has 1 slot\(s\), expected the 2 provisioned; nibfin-host desk/);
+});
+
+test('podman-machine-detached on Windows starts a machine the task left stopped, and reads status again until it answers', async () => {
+  const t = detached('windows', { onStart: (start, by) => void (by === 'podman' && start()) });
+  const ghNibfin = t.h.kit.ghNibfin;
+  let failures = 2;
+  t.h.kit.ghNibfin = async (args) =>
+    t.ran('podman machine start') && failures-- > 0 ? { code: 1, stdout: '', stderr: 'machine_starting' } : ghNibfin(args);
+  const out = await t.run();
+  equal(out.status, 'failed');
+  match(out.reason, /podman machine is stopped 120 s after task/);
+  ok(!out.reason.includes('restore:'), out.reason);
+  equal(t.ran('podman machine start'), 1);
+  equal(failures, -1);
+  equal(t.h.nibfin.machine, 'running');
 });

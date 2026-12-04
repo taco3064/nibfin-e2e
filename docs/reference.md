@@ -584,13 +584,19 @@ Scenarios that run fixture Issues use the shared library in `scenarios/lib/`:
   (`HostConfig.NetworkMode` and `HostConfig.PortBindings` only) and which TCP sockets listen inside it
   (`/proc/net/tcp` and `/proc/net/tcp6`). With the host's network the sockets cannot be told apart,
   so it returns none to judge.
+- `readHostUnit` and `readHostContainer` (`host-unit.ts`) read the user service and the container of
+  the test owner's nibfin-host, on Windows those inside the podman machine VM. They select named
+  fields only, never the container environment, and a failed command throws. Each start of the
+  service makes a new container, so the same container id before and after a wait shows that
+  nibfin-host was not restarted in between.
 - `withScript(body, script)` (`script.ts`) appends the fixture's ` ```nibfin-script ` block, the
   known results the scripted provider gives each agent role.
 - `watchJobContainers` (`containers.ts`) follows the Job containers of a repository
   on `podman events`, each with its Issue, job id, stage, provider and exit code from the event.
   Given an Issue it counts only that Issue's agent stages, not `route` and `finish`. It keeps
   only an allowlisted projection of `podman container inspect`: the container environment
-  holds the Nibfin token. `containerHistory` reads the past containers of a repository once.
+  holds the Nibfin token. `containerHistory` reads the past containers of a repository once,
+  with the image each was created from, also those of `route` and `finish`.
 - `readIssueJobs` (`issue-jobs.ts`) lists the jobs of the fixture Issues with stage, state, start,
   end and result. It joins the Worker's job records (kept 24 hours) and nibfin-host's running and
   held jobs, both from `gh nibfin status --json`, with `containerHistory`, which gives a finished

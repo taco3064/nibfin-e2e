@@ -3,8 +3,7 @@ import { mainHead } from '../../src/host/sandbox.ts';
 import type { RunContext, Scenario } from '../../src/types.ts';
 import { Check, tail } from '../lib/check.ts';
 import { quiesceSandbox, removeInitWrites, writeMainFiles } from '../lib/fixture.ts';
-import { addedRefs, nibfinFacts, repoRefs } from '../lib/github.ts';
-import { hostText, readHostStatus } from '../lib/host-status.ts';
+import { addedRefs, repoRefs } from '../lib/github.ts';
 import { OLD_WORKFLOWS, initWrites, oldWorkflowsOnMain } from '../lib/init.ts';
 import type { Kit, KitFor } from '../lib/kit.ts';
 
@@ -68,7 +67,7 @@ async function readPull(gh: GitHub, repo: string, number: number): Promise<PullR
 export function initFiles(kitFor: KitFor): Scenario {
   return {
     id: 'init-files',
-    rules: ['R5.4', 'R5.7', 'R5.37'],
+    rules: ['R5.4', 'R5.37'],
     platforms: ['linux'],
     requires: ['nibfin'],
     run: (ctx) => run(ctx, kitFor(ctx)),
@@ -79,13 +78,6 @@ async function run(ctx: RunContext, kit: Kit) {
   const c = new Check();
   const gh = kit.github;
   const { execution, peer } = ctx.sandbox;
-  const image = `ghcr.io/taco3064/nibfin@${nibfinFacts(ctx).imageDigest}`;
-
-  await c.part('R5.7', async () => {
-    const status = await readHostStatus(kit.ghNibfin);
-    const now = status.nibfinHost?.image;
-    c.that(now === image, 'R5.7', `nibfin-host runs the image ${now ?? 'none'}, expected ${image}; ${hostText(status)}`);
-  });
 
   // No Nibfin stage may open a pull request or move main while init is judged.
   for (const repo of [execution, peer]) await quiesceSandbox(kit, repo);
@@ -145,6 +137,6 @@ async function run(ctx: RunContext, kit: Kit) {
   });
 
   return c.outcome(
-    `nibfin-host runs ${image}; init added no commit, branch or pull request to ${execution} and ${peer}; with the old workflow files on ${execution} main, it opened one pull request that deletes exactly those files`,
+    `init added no commit, branch or pull request to ${execution} and ${peer}; with the old workflow files on ${execution} main, it opened one pull request that deletes exactly those files`,
   );
 }

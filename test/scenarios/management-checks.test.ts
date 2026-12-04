@@ -32,11 +32,14 @@ import {
   newCronEntries,
   newTimerUnits,
   newTimers,
-  newVmUnits,
+  hostUnitProblem,
   periodicTriggers,
+  runnerNoPeriodic,
 } from '../../scenarios/management/runner-no-periodic.ts';
 import { changedKeys, withoutProvider } from '../../scenarios/management/upgrade.ts';
 import { poolLines } from '../../scenarios/management/wording.ts';
+import { context } from './fake.ts';
+import { setup } from './kit.ts';
 
 test('Dashboard flags compare by name and by the default cobra prints', () => {
   const help = 'Flags:\n      --count int   n (default 2)\n  -h, --help    help\n      --yes     y\n';
@@ -292,10 +295,54 @@ test('newCronEntries: all four availability transitions', () => {
   );
 });
 
-test('newVmUnits: the units runner add added in the VM; none is the positive-control failure', () => {
-  deepEqual(newVmUnits([u('a.service')], [u('a.service'), u('nibfin-runner-1.service')]), ['nibfin-runner-1.service']);
-  deepEqual(newVmUnits([u('a.service')], [u('a.service')]), []);
+const HOST_UNIT = 'nibfin-host-1.service';
+
+test("hostUnitProblem: nibfin-host's own unit must be listed, and be new where a baseline is given", () => {
+  const unit = u(HOST_UNIT, 'generated');
+  equal(hostUnitProblem(HOST_UNIT, [u('a.service'), unit]), undefined);
+  equal(hostUnitProblem(HOST_UNIT, [u('a.service'), unit], [u('a.service')]), undefined);
+  // Another new unit is no proof.
+  match(
+    hostUnitProblem(HOST_UNIT, [u('a.service'), u('b.service')], [u('a.service')]) ?? '',
+    /do not list nibfin-host-1\.service.*listed: a\.service, b\.service/,
+  );
+  match(hostUnitProblem(HOST_UNIT, [unit], [unit]) ?? '', /listed nibfin-host-1\.service already before runner add/);
 });
+
+/** runner-no-periodic on a host whose user manager now lists `units` and `timers`; on Windows the VM does. */
+async function noPeriodic(platform: 'linux' | 'windows', units: string[], timers: string[] = []) {
+  const answer = (command: string) => {
+    if (command.includes('list-unit-files')) return { stdout: units.map((x) => `${x} generated -\n`).join('') };
+    if (command.includes('list-timers')) return { stdout: timers.map((x) => `- - - - ${x} x.service\n`).join('') };
+    if (command.includes('crontab=present')) return { stdout: 'nibfin-e2e:crontab=present\n' };
+    return command.endsWith('crontab -l') ? { code: 1, stderr: 'no crontab for u' } : undefined;
+  };
+  const h = setup({ respond: (argv) => (argv[0] === 'powershell' ? { stdout: '[]' } : answer(argv.join(' '))) });
+  const base = { units: [u('a.service')], timers: [], cron: { available: true, entries: [] }, manager: true };
+  const hostBefore =
+    platform === 'linux'
+      ? { platform, units: base.units, linger: 'no', systemFiles: [], readAt: 1, pathDirs: [], periodic: base }
+      : { platform, wslconfig: null, tasks: [], requestsOverride: { ok: true, output: '' }, vm: base };
+  const ctx = context(h.kit.github, {
+    exec: (argv, o) => h.kit.exec(argv, o),
+    target: { ghNibfinCommit: 'a'.repeat(40), platform, realAi: false },
+    facts: () => ({ commands: [], imageDigest: 'sha256:x', runnerCount: 2, hostBefore }),
+  });
+  return runnerNoPeriodic.run(ctx);
+}
+
+for (const platform of ['linux', 'windows'] as const)
+  test(`runner-no-periodic on ${platform} needs nibfin-host's unit in the list and reports a new timer`, async () => {
+    const passed = await noPeriodic(platform, ['a.service', HOST_UNIT]);
+    equal(passed.status, 'passed', passed.reason);
+    match(passed.reason, /nibfin-host-1\.service/);
+    const missing = await noPeriodic(platform, ['a.service', 'other.service']);
+    equal(missing.status, 'failed');
+    match(missing.reason, /R5\.17: .*do not list nibfin-host-1\.service.*listed: a\.service, other\.service/);
+    const timer = await noPeriodic(platform, ['a.service', HOST_UNIT], ['0123abcd.timer']);
+    equal(timer.status, 'failed');
+    match(timer.reason, /lists the timer 0123abcd\.timer, which was not there before runner add/);
+  });
 
 test('periodicTriggers: logon and event triggers without repetition pass; time, daily, idle, unknown and repeating ones are flagged', () => {
   const t = (triggers: string[], repetitions = triggers.map(() => '')) =>
