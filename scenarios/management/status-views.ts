@@ -1,3 +1,4 @@
+import type { ExecResult } from '../../src/host/exec.ts';
 import type { GitHub } from '../../src/host/github.ts';
 import { userRuntimeDir } from '../../src/host/hoststate.ts';
 import type { RunContext, Scenario, ScenarioOutcome } from '../../src/types.ts';
@@ -14,6 +15,11 @@ import type { RunnerHost } from '../lib/runners.ts';
 import { statusValidator } from '../lib/schema.ts';
 import { tryExec } from '../lib/vm.ts';
 import { waitFor } from '../lib/wait.ts';
+import { ghNibfinWithoutCloudflare } from '../lib/worker-gist.ts';
+import { judgeHostSource, judgeRecordsRead, readGistRecord } from '../lib/worker-source.ts';
+import { checkWorkerOfGist } from './runner-add-setup.ts';
+import { judgeNoHost, judgeNoLogin, prepareNoHost } from './status-no-host.ts';
+import type { StatusHost, StatusOutput } from './status-no-host.ts';
 import {
   changedFields,
   hideOutput,
@@ -122,7 +128,14 @@ async function snapshot(gh: GitHub, repos: string[]): Promise<Snapshot> {
 const JOB_DEADLINE_MS = 10 * 60_000;
 
 /** Runs the scenario on `base`, whose clock tests replace; every reason leaves through `hideRepos`. */
-export async function runStatusViews(ctx: RunContext, base: RunnerHost = runnerHostOf(ctx)): Promise<ScenarioOutcome> {
+export async function runStatusViews(
+  ctx: RunContext,
+  base: StatusHost = {
+    ...runnerHostOf(ctx),
+    ghNibfin: (args, options) => ctx.ghNibfin(args, options),
+    gh: (args, options) => ctx.gh(args, options),
+  },
+): Promise<ScenarioOutcome> {
   const { execution, peer } = ctx.sandbox;
   const names: RepoNames = {
     owner: execution.split('/')[0] as string,
@@ -138,7 +151,7 @@ export async function runStatusViews(ctx: RunContext, base: RunnerHost = runnerH
   }
 }
 
-async function checkViews(ctx: RunContext, base: RunnerHost, names: RepoNames): Promise<ScenarioOutcome> {
+async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames): Promise<ScenarioOutcome> {
   const c = new Check();
   const gh = ctx.github;
   const { execution, peer } = ctx.sandbox;
@@ -147,8 +160,11 @@ async function checkViews(ctx: RunContext, base: RunnerHost, names: RepoNames): 
   const count = runnerCount(ctx.facts);
   const me = await whoami(gh);
 
+  /** Every status of this scenario runs with each Cloudflare variable empty, the shared helpers' calls too (Proposal R5.90). */
+  const ghNibfin = async (args: string[], env?: Record<string, string>) =>
+    (await ghNibfinWithoutCloudflare(base, args, env ? { env } : {})).result;
   /** The shared helpers get outputs without other repositories' names, so their messages and log lines have none. */
-  const host: RunnerHost = { ...base, ghNibfin: async (args) => hideOutput(await base.ghNibfin(args), names) };
+  const host: RunnerHost = { ...base, ghNibfin: async (args) => hideOutput(await ghNibfin(args), names) };
   /** A read whose failure is reported with the comparison that needs it; an abort ends the scenario. */
   const attempt = async <T>(read: () => Promise<T>): Promise<Read<T>> => {
     try {
@@ -170,15 +186,15 @@ async function checkViews(ctx: RunContext, base: RunnerHost, names: RepoNames): 
   /** One status call. The output stays as printed for the comparisons; only a quoted one is changed first. */
   const status = async (args: string[]) => {
     const command = ['gh nibfin status', ...args].join(' ');
-    const r = await base.ghNibfin(['status', ...args]);
+    const r = await ghNibfin(['status', ...args]);
     const shown = hideOutput(r, names);
     if (r.code !== 0) throw new Error(`${command} exited ${r.code}: ${commandOutput(shown)}`);
     return { command, stdout: r.stdout, shown };
   };
-  const statusJson = async <T>(args: string[]): Promise<{ command: string; data: T; stdout: string }> => {
+  const statusJson = async <T>(args: string[]): Promise<StatusOutput & { data: T }> => {
     const { command, stdout, shown } = await status([...args, '--json']);
     try {
-      return { command, stdout, data: JSON.parse(stdout) as T };
+      return { command, stdout, shown, data: JSON.parse(stdout) as T };
     } catch {
       throw new Error(`${command} did not print JSON: ${commandOutput(shown)}`);
     }
@@ -299,6 +315,23 @@ async function checkViews(ctx: RunContext, base: RunnerHost, names: RepoNames): 
       feedCommand: feedArgv.join(' '),
     });
 
+  // R5.90 and R5.89 with nibfin-host: the Worker is the one in its settings and in the owner's gist.
+  for (const v of views) {
+    judgeHostSource(c, v.command, v.status, measured.settingsAfter);
+    judgeRecordsRead(c, v.command, v.status);
+  }
+  for (const v of [person, repoView, ...measured.texts.flatMap((t) => ('value' in t ? [t.value] : []))])
+    judgeNoLogin(c, v.command, v.shown);
+  const gist = await readGistRecord(gh, ctx.signal);
+  const [first] = views;
+  if (first || 'error' in gist)
+    checkWorkerOfGist(c, {
+      command: person.command,
+      worker: first?.status.nibfinHost?.worker,
+      source: 'host.nibfinHost.worker',
+      gist,
+    });
+
   // R5.44
   const want = {
     repo: execution,
@@ -383,8 +416,28 @@ async function checkViews(ctx: RunContext, base: RunnerHost, names: RepoNames): 
       }
     }
   }
+
+  // R5.90 and R5.89 without nibfin-host. It runs after the reads that R5.42 measures.
+  const noHost = await attempt(async () => {
+    const show = (r: ExecResult) => hideOutput(r, names);
+    const env = await prepareNoHost(base, ctx.workPath('no-host'), ctx.workPath('gh-nibfin'), show);
+    const read = async (args: string[]): Promise<StatusOutput> => {
+      const r = await ghNibfin(args, env);
+      return { command: `gh nibfin ${args.join(' ')} without nibfin-host`, stdout: r.stdout, shown: show(r) };
+    };
+    return { json: await read(['status', '--json']), text: await read(['status']) };
+  });
+  if ('error' in noHost) c.fail('R5.90', `not exercised without nibfin-host: ${noHost.error}`);
+  else
+    judgeNoHost(c, {
+      ...noHost.value,
+      validate,
+      gistUrl: 'record' in gist ? gist.record.workerUrl : undefined,
+      sandboxes,
+      issue: { repo: execution, number: issueA.number },
+    });
   return c.outcome(
-    'both status views match the schema and agree with the host, GitHub and the Worker on nibfin-host, its slots, the login, the queue, Issues, blockers, jobs, permissions and registrations; status wrote nothing',
+    "both status views match the schema and agree with the host, GitHub and the Worker on nibfin-host, its slots, the login, the queue, Issues, blockers, jobs, permissions and registrations; status wrote nothing; without a Cloudflare login it read the Worker in nibfin-host's settings and, without nibfin-host, the one in the gist with the guide to runner add",
   );
 }
 
@@ -426,7 +479,7 @@ async function finishedJob(host: RunnerHost, repo: string, issue: Issue): Promis
 
 export const statusViews: Scenario = {
   id: 'status-views',
-  rules: ['R5.42', 'R5.43', 'R5.44', 'R5.45', 'R5.46', 'R5.47', 'R5.48', 'R5.49', 'R5.50'],
+  rules: ['R5.42', 'R5.43', 'R5.44', 'R5.45', 'R5.46', 'R5.47', 'R5.48', 'R5.49', 'R5.50', 'R5.89', 'R5.90'],
   platforms: ['linux'],
   requires: ['nibfin'],
   run: (ctx) => runStatusViews(ctx),

@@ -106,6 +106,8 @@ interface CommonView {
     host?: { running: boolean };
     providers?: { provider: string; loggedIn: boolean; error?: StatusError }[] | null;
   };
+  /** What the reader should do next, when this machine has no nibfin-host. */
+  nibfin?: { note?: unknown };
   nibfinRepos?: { repo: string; permission: string | null }[] | null;
   nibfinReposError?: StatusError;
 }
