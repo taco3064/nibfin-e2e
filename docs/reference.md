@@ -181,6 +181,9 @@ A leg interrupted after provisioning began can leave:
   a nibfin-host that both have nibfin-core#882, the change that stops counting silent hosts. On
   a machine that keeps running, the nibfin-host keeps running too and stays online.
 - The host's registration with the Worker, which stays.
+- Jobs in the Worker, which keeps a job until a host reports it done. A host of a later run can
+  receive one after the reset deleted its Issue, and then holds it
+  (see [Held jobs of deleted Issues](#held-jobs-of-deleted-issues)).
 
 If the `collaborator` step ran, the same holds for the collaborator's nibfin-host and its
 registration on the collaborator's own Worker, which the `sandboxes` guard does not read.
@@ -191,6 +194,19 @@ waiting scenarios count, since they are known up front. Everything else selected
 platform is listed in `notRun`, including a scenario cut off mid-run, and is never marked
 `failed`. An interrupted `--all` result fails its gate with `run interrupted: …; N scenarios
 not run`. A complete result has no `interrupted` field.
+
+### Held jobs of deleted Issues
+
+Wherever the harness requires that nibfin-host has no running or held job, or counts a held job as
+overlapping work, one kind of job does not count: a held job of an Issue in one of the two sandboxes
+for which GitHub answers 410 (deleted). The Issue is read with the credential of the account whose
+nibfin-host lists the job, and again at each poll. Each such job is named in the log, in a line that
+starts with `not counted`. The harness does not remove or finish the job.
+
+Everything else counts: a running job, a job of a commit or of another repository, and a held job
+whose Issue answers anything but 410 or could not be read. The failure then says why the deletion was
+not confirmed. A 404 is no confirmation, because GitHub also gives it to a reader without access.
+The code is `withoutDeletedIssueJobs` in `scenarios/lib/host-status.ts`.
 
 ## Gate
 
@@ -372,7 +388,7 @@ teardown then checks that it has no slot and no running service left, and that t
 nibfin-host is as it was right before this teardown. Its Worker keeps the sandboxes registered, as
 the Owner's does. The second reset
 first waits up to 6 minutes for this host's slots to be idle, and fails with the last state read
-when they are not.
+when they are not. [Held jobs of deleted Issues](#held-jobs-of-deleted-issues) do not count.
 
 Provisioning never runs `gh nibfin setup`: the Owner and the collaborator each ran it once, and the
 sandboxes are covered by each one's own App and Worker. The harness needs these environment variables:
@@ -481,10 +497,10 @@ text only, and the Dashboard's responses are never mocked or intercepted.
   with `pause` or `pending` in the create call, so none of them is dispatched;
   only fixture E (created by `dashboard-updates`) starts one local Job.
 - `dashboard-updates` requires earlier work in the sandboxes to have settled:
-  no running Job container of either sandbox, no job nibfin-host runs or holds, none
-  waiting in the Worker's queue, no unpaused `scope` or `request` Issue other than
-  the fixtures, and no open pull request in the execution sandbox. nibfin-host's own
-  container always runs and does not count. A source that cannot be read is not quiet.
+  no running Job container of either sandbox, no job nibfin-host runs or holds (except
+  [held jobs of deleted Issues](#held-jobs-of-deleted-issues)), none waiting in the Worker's
+  queue, no unpaused `scope` or `request` Issue other than the fixtures, and no
+  open pull request in the execution sandbox. nibfin-host's own container always runs and does not count. A source that cannot be read is not quiet.
   Otherwise it fails with a precondition reason naming what is still active, and
   asserts nothing about the product.
 - `dashboard-updates` creates fixture E only when every Runner slot is idle on
@@ -586,7 +602,8 @@ Scenarios that run fixture Issues use the shared library in `scenarios/lib/`:
   first call of every fixture. It closes open Issues, stops the agent stages still running with
   `podman stop` (nibfin-host then reports and acknowledges the job), waits on `podman events`
   for every Job container to end, and requires every Runner slot the `nibfin` step added idle on a
-  connected nibfin-host with no running or held job,
+  connected nibfin-host with no running or held job
+  (except [held jobs of deleted Issues](#held-jobs-of-deleted-issues)),
   and on `provider` (`scripted` unless given; `requireProvider`, `runner-env.ts`);
   then it sets or removes the one library variable, `NIBFIN_MODEL`, and deletes every `e2e-`
   ruleset. Nibfin does not read that variable: only model-choice sets it, to show that a Repository
@@ -597,9 +614,10 @@ Scenarios that run fixture Issues use the shared library in `scenarios/lib/`:
 - Runner slots are read from `gh nibfin status --json` (`host-status.ts`): `readHostStatus` checks
   the fields it returns, and `hostText` puts nibfin-host's state into every failure. nibfin-host
   only counts its slots; `slotsOf(n)` (`claude-1` … `claude-<n>`) are ordinals for messages.
-  `setRunnerProvider(host, provider)` (`runner-env.ts`) waits for the slots to be idle, moves them
-  all to the provider, reads the settings back and restarts nibfin-host; a Kit is a host, and a
-  scenario's `RunContext` becomes one through `runnerHostOf` (`runners.ts`).
+  `setRunnerProvider(host, provider)` (`runner-env.ts`) waits for the slots to be idle
+  ([held jobs of deleted Issues](#held-jobs-of-deleted-issues) do not count), moves them all to the
+  provider, reads the settings back and restarts nibfin-host; a Kit is a host, and a scenario's
+  `RunContext` becomes one through `runnerHostOf` (`runners.ts`).
 - `changeHostSettings(host, change)` (`runner-env.ts`) does the same for any change of nibfin-host's
   settings, such as `withModel`, `withLimits` and `withImage`. Call it inside `withRestoredSettings(host, body)`,
   which puts `providers` and `limits` back after the body however it ends. It writes them and
@@ -688,7 +706,7 @@ and as text, and compares them with what else shows the same facts:
 
 | Rule | Compared with |
 | --- | --- |
-| R5.42 | Both sandboxes on GitHub and nibfin-host's `settings.json` before and after the calls. A change while a sandbox job overlapped is measured again, up to three times |
+| R5.42 | Both sandboxes on GitHub and nibfin-host's `settings.json` before and after the calls. A change while a sandbox job overlapped is measured again, up to three times. [Held jobs of deleted Issues](#held-jobs-of-deleted-issues) are no overlap |
 | R5.43 | `settings.json`, `systemctl --user is-active` and `nibfin host status` on the host |
 | R5.44 | The fixture's blockers, the Worker's record of its `route` job and that container's exit code in Podman's event log |
 | R5.46 | The Worker's registrations in the same output, and `GET /repos/{owner}/{repo}` with the same login |
