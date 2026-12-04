@@ -108,8 +108,12 @@ test('upgrade: a second run on another Worker than the gist names, or without th
   await fails(upgrade, { secondWorkers: [other] }, differs);
   await fails(upgrade, { secondWorkers: [WORKER, other] }, differs);
   await fails(upgrade, { gistWorker: other }, new RegExp(`^R5\\.89: .* is ${WORKER}, but workerUrl in the owner's gist is ${other}$`));
-  for (const secondWorkers of [[], [ORG_WORKER]])
-    await fails(upgrade, { secondWorkers }, new RegExp(`^R5\\.89: .* names no Worker, but workerUrl in the owner's gist is ${WORKER}$`));
+  const none = new RegExp(`^R5\\.89: .* names no Worker, but workerUrl in the owner's gist is ${WORKER}$`);
+  for (const secondWorkers of [[], [ORG_WORKER], null]) {
+    await fails(upgrade, { secondWorkers }, none);
+    // A `not_applied` that is accepted because only App permissions are missing does not excuse the comparison.
+    await fails(upgrade, { secondWorkers, openItems: [`add in the App settings ${LINK}: missing: checks`] }, none);
+  }
   await fails(upgrade, { gistWorker: null }, /^R5\.89: the Worker of a second .* cannot be compared with the owner's gist: worker gist: GET \/gists listed 0 gist/);
 
   // nibfin-host's settings name the same Worker, so only the notes show that the gist was not used.

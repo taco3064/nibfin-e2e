@@ -59,8 +59,8 @@ export interface Deviations {
   /** The redeploy makes no new deployment, or has no item in the read-back. */
   sameDeployment?: boolean;
   noRedeployItem?: boolean;
-  /** The Workers the second `upgrade` lists, instead of the test owner's one. */
-  secondWorkers?: string[];
+  /** The Workers the second `upgrade` lists, instead of the test owner's one; null leaves out the `workers:` line. */
+  secondWorkers?: string[] | null;
   /** The Worker in the owner's gist, or null without a gist. */
   gistWorker?: string | null;
   /** A note the second `upgrade` prints. */
@@ -205,10 +205,11 @@ export function upgradeSim(d: Deviations = {}) {
       ...shown.map((x) => `[confirmed] ${x}: ${x.startsWith('redeploy') ? NEW_SHA : 'signed in for this run; nothing stored'}`),
       ...open.map((i) => `[not confirmed] ${i}`),
     ];
-    const urls = (nth === 2 ? d.secondWorkers : undefined) ?? [WORKER, ORG_WORKER];
-    const workers = urls.map((url) => `map[build:${NEW_SHA} current:true owner:true url:${url}]`).join(' ');
+    const urls = nth === 2 && d.secondWorkers !== undefined ? d.secondWorkers : [WORKER, ORG_WORKER];
+    const workers = urls?.map((url) => `map[build:${NEW_SHA} current:true owner:true url:${url}]`).join(' ');
+    const workersLine = workers === undefined ? [] : [`workers: [${workers}]`];
     const notes = nth === 2 && d.secondNote !== undefined ? ['notes:', `  - ${d.secondNote}`] : [];
-    const stdout = [`commit: ${NEW_SHA}`, `image: ${NEW_REF}`, `workers: [${workers}]`, 'items:', ...items.map((i) => `  ${i}`), ...notes, ''].join('\n');
+    const stdout = [`commit: ${NEW_SHA}`, `image: ${NEW_REF}`, ...workersLine, 'items:', ...items.map((i) => `  ${i}`), ...notes, ''].join('\n');
     const progress = changes.flatMap((x) => [`started: ${x}`, `done: ${x}`]);
     return open.length
       ? { code: 1, stdout, stderr: [...progress, 'not_applied: not current after upgrade'].join('\n') }
