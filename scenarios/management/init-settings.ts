@@ -32,12 +32,12 @@ async function volumes(ctx: RunContext): Promise<string[]> {
 }
 
 /** The names of the Actions Secrets (GitHub returns no values) and the Actions variables by name. */
-interface ActionsConfig {
+export interface ActionsConfig {
   secrets: string[];
   variables: Map<string, string>;
 }
 
-async function actionsConfig(gh: GitHub, repo: string): Promise<ActionsConfig> {
+export async function actionsConfig(gh: GitHub, repo: string): Promise<ActionsConfig> {
   const r = `/repos/${repo}/actions`;
   const secrets = (await gh.list<{ name: string }>(`${r}/secrets`, 'secrets')).map((s) => s.name);
   const variables = await gh.list<{ name: string; value: string }>(`${r}/variables`, 'variables');

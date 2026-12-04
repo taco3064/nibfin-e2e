@@ -39,7 +39,7 @@ export interface FirstJob {
 }
 
 /** The commit of a Job's checkout, or why it could not be read. */
-interface CommitRead {
+export interface CommitRead {
   commit?: string;
   error?: string;
 }
@@ -152,7 +152,7 @@ export async function runFirstJob(
  * container starts, so a later write to main does not change it. Only a full commit id is taken
  * from the output, which the Job's own programs could influence. It never rejects.
  */
-async function readCommit(kit: Kit, container: string): Promise<CommitRead> {
+export async function readCommit(kit: Kit, container: string): Promise<CommitRead> {
   const argv = ['podman', 'exec', container, 'git', '-C', '/workspace', 'rev-parse', 'HEAD'];
   const r = await tryExec(kit.exec, argv);
   if (r.code !== 0) return { error: `the commit of the Job could not be read: ${argv.join(' ')} exited ${r.code}: ${tail(r) || 'no output'}` };

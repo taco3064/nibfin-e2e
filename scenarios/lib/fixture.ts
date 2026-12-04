@@ -573,14 +573,19 @@ export async function deleteE2eRulesets(kit: Kit, repo: string): Promise<void> {
   await clearE2eRulesets(kit, repo);
 }
 
-/** Opens a fixture Issue with `scope`, assigned to the sandbox owner, and returns its number. */
-export async function openFixture(kit: Pick<Kit, 'github' | 'log'>, repo: string, title: string, body: string): Promise<number> {
-  const owner = repo.split('/')[0] as string;
+/** Opens a fixture Issue with `scope`, assigned only to `assignee` (the sandbox owner unless given), and returns its number. */
+export async function openFixture(
+  kit: Pick<Kit, 'github' | 'log'>,
+  repo: string,
+  title: string,
+  body: string,
+  assignee: string = repo.split('/')[0] as string,
+): Promise<number> {
   const { data } = await kit.github.rest<{ number: number }>('POST', `/repos/${repo}/issues`, {
     title,
     body,
     labels: ['scope'],
-    assignees: [owner],
+    assignees: [assignee],
   });
   kit.log(`${repo}: opened fixture #${data.number} (${title})`);
   return data.number;
