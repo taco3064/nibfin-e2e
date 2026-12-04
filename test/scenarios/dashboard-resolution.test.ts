@@ -665,6 +665,8 @@ test('unreadable jobs and logs, and a job without an id, are named, not thrown',
   const none = await jobsAfterPending(listFails, 803, T0);
   equal(repairCase(none), 'unknown');
   match(repairJobsText({ ...none, recordCodes: [] }), /^jobs unreadable: the job records could not be read; case: not shown/);
+  // Without the jobs, the unfinished record is not blamed on Core's repair stage.
+  doesNotMatch(repairJobsText({ ...none, recordCodes: ['CONFIG_INVALID'] }), /next step/);
 });
 
 test('jobsAfterPending keeps at most 12 jobs and reads 6 logs, newest first, and says how many jobs it left out', async () => {

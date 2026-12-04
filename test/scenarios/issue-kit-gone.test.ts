@@ -535,4 +535,7 @@ test('a pending whose automatic repair record is old ends a wait only when no jo
     reason({ worker: { queue: undefined, queueError: { code: 'worker_unreachable', message: 'timed out' } } }),
     /^Error: the queue of the Nibfin Worker https:\/\/\S+ could not be read: worker_unreachable: timed out$/,
   );
+  // Nor is an unreadable job list one without a running job: the snapshot fails and is not judged.
+  await rejects(reason({ host: { error: { code: 'podman_failed', message: 'exit status 125' } } }), /^Error: the running and held jobs of nibfin-host desk-1 could not be read .*: it reports podman_failed: exit status 125$/);
+  await rejects(reason({ host: { service: 'activating' } }), /^Error: the running and held jobs of nibfin-host desk-1 could not be read .*: its service is activating$/);
 });

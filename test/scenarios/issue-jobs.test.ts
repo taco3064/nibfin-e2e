@@ -3,7 +3,7 @@ import { deepEqual, equal, rejects, throws } from 'node:assert/strict';
 import { test } from 'node:test';
 import type { JobContainer } from '../../scenarios/lib/containers.ts';
 import { parseHostStatus } from '../../scenarios/lib/host-status.ts';
-import { describeJob, issueJobs, readHostLog, readIssueJobs } from '../../scenarios/lib/issue-jobs.ts';
+import { describeJob, issueJobs, readFinishedJobs, readHostLog, readIssueJobs } from '../../scenarios/lib/issue-jobs.ts';
 import { EXEC, PEER, setup } from './kit.ts';
 import { WORKER, jobId } from './nibfin-host.ts';
 import type { FakeRecord } from './nibfin-host.ts';
@@ -81,6 +81,23 @@ test('records that could not be read, and a missing Worker, throw with the reaso
   h.nibfin.statusError = undefined;
   const status = parseHostStatus(JSON.stringify(h.nibfin.status()));
   throws(() => issueJobs(status, [], 'someone'), /^Error: gh nibfin status --json lists no Nibfin Worker of someone/);
+});
+
+test('a job list nibfin-host did not give in full throws with its error or service state, and is never taken for no running job', async () => {
+  const h = setup();
+  h.nibfin.install({ scripted: 2 });
+  h.nibfin.records = [record('shape', 0, 60)];
+  const unread = (why: string) =>
+    new RegExp(`^Error: the running and held jobs of nibfin-host desk-1a2b3c4d could not be read from gh nibfin status --json: ${why}$`);
+  h.nibfin.error = { code: 'podman_failed', message: 'exit status 125' };
+  await rejects(readIssueJobs(h.kit, [EXEC, PEER], 0), unread('it reports podman_failed: exit status 125'));
+  h.nibfin.error = undefined;
+  h.nibfin.service = 'activating';
+  await rejects(readIssueJobs(h.kit, [EXEC, PEER], 0), unread('its service is activating'));
+  // The finished jobs come from the Worker's records, which were read.
+  deepEqual((await readFinishedJobs(h.kit, [EXEC, PEER], 0)).map((j) => [j.stage, j.state]), [['shape', 'done']]);
+  h.nibfin.service = 'active';
+  equal((await readIssueJobs(h.kit, [EXEC, PEER], 0)).jobs.length, 1);
 });
 
 test('a Worker without a record of the last 24 hours gives no finished job, and the first running or held ones', async () => {

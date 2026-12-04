@@ -5,7 +5,7 @@ import { tail } from './check.ts';
 import { containerHistory } from './containers.ts';
 import type { JobContainer } from './containers.ts';
 import { whoami } from './github.ts';
-import { errorLine, readHostStatus, workerOfOwner, workerRecords } from './host-status.ts';
+import { errorLine, jobListProblem, readHostStatus, workerOfOwner, workerRecords } from './host-status.ts';
 import type { HostStatus, WorkerRecord, WorkerStatus } from './host-status.ts';
 import { hostContainer } from './runners.ts';
 import type { RunnerHost } from './runners.ts';
@@ -55,14 +55,16 @@ export function workerFor(status: HostStatus, owner: string): WorkerStatus {
   throw new Error(`gh nibfin status --json lists no Nibfin Worker of ${owner}${why ? `: ${errorLine(why)}` : ''}`);
 }
 
+const byStart = (a: IssueJob, b: IssueJob) => Date.parse(a.startedAt ?? '') - Date.parse(b.startedAt ?? '');
+
 /**
- * Every job of every Issue of `owner` that nibfin-host or the Worker knows, oldest first. A record
+ * The finished jobs of every Issue of `owner` that the Worker has a record of, oldest first. A record
  * gets the id of the job of the same repository, Issue and stage whose time overlaps it most, each
  * used once; one Issue never has two jobs at once (Proposal R4.25), so an overlap is the same job.
- * A job nibfin-host still lists after its record was written counts once, as `done`. Records that
- * could not be read throw, so they are never taken for none.
+ * Records that could not be read throw, so they are never taken for none. The list of nibfin-host's
+ * jobs may be unreadable: it can only add an id Podman's event log does not give.
  */
-export function issueJobs(status: HostStatus, history: JobContainer[], owner: string): IssueJob[] {
+export function finishedJobs(status: HostStatus, history: JobContainer[], owner: string): IssueJob[] {
   const w = workerFor(status, owner);
   const known = workerRecords(status, w);
   const listed = status.nibfinHost?.jobs ?? [];
@@ -90,7 +92,7 @@ export function issueJobs(status: HostStatus, history: JobContainer[], owner: st
     used.add(c.id);
   }
 
-  const out: IssueJob[] = records.map((r) => {
+  const out = records.map((r): IssueJob => {
     const c = of.get(r);
     return {
       repo: r.repo,
@@ -106,7 +108,22 @@ export function issueJobs(status: HostStatus, history: JobContainer[], owner: st
       ...(c?.exitCode !== undefined ? { exitCode: c.exitCode } : {}),
     };
   });
-  for (const j of listed) {
+  return out.sort(byStart);
+}
+
+/**
+ * Every job of every Issue of `owner` that nibfin-host or the Worker knows, oldest first: the
+ * `finishedJobs`, and those nibfin-host runs or holds. A job it still lists after its record was
+ * written counts once, as `done`. Records or a job list that could not be read in full throw, so
+ * they are never taken for none.
+ */
+export function issueJobs(status: HostStatus, history: JobContainer[], owner: string): IssueJob[] {
+  const out = finishedJobs(status, history, owner);
+  const problem = jobListProblem(status);
+  if (problem !== undefined)
+    throw new Error(`the running and held jobs of nibfin-host ${status.nibfinHost?.name ?? 'without a name'} could not be read from gh nibfin status --json: ${problem}`);
+  const used = new Set(out.map((j) => j.id));
+  for (const j of status.nibfinHost?.jobs ?? []) {
     if (j.issue === undefined || used.has(j.id)) continue;
     const c = history.find((x) => x.job === j.id);
     out.push({
@@ -122,7 +139,7 @@ export function issueJobs(status: HostStatus, history: JobContainer[], owner: st
       ...(j.code !== undefined ? { code: j.code } : {}),
     });
   }
-  return out.sort((a, b) => Date.parse(a.startedAt ?? '') - Date.parse(b.startedAt ?? ''));
+  return out.sort(byStart);
 }
 
 /** One read of the jobs, with the count of queued jobs (of the whole Worker; status does not say whose they are). */
@@ -137,15 +154,31 @@ export interface JobsRead {
  * Reads the status and then the containers of `repos` (all of one owner) since `since` (epoch
  * milliseconds). In this order the container of every job the status lists is already in the event log.
  */
+async function readSources(host: Pick<RunnerHost, 'exec' | 'ghNibfin'>, repos: string[], since: number) {
+  const status = await readHostStatus(host.ghNibfin);
+  const owner = String(repos[0]).split('/')[0] as string;
+  const history: JobContainer[] = [];
+  for (const repo of repos) history.push(...(await containerHistory(host.exec, repo, since)));
+  return { status, owner, history };
+}
+
+/** Reads the `finishedJobs` only, which needs no answer of nibfin-host about its running jobs: it may be restarting. */
+export async function readFinishedJobs(
+  host: Pick<RunnerHost, 'exec' | 'ghNibfin'>,
+  repos: string[],
+  since: number,
+): Promise<IssueJob[]> {
+  const { status, owner, history } = await readSources(host, repos, since);
+  return finishedJobs(status, history, owner);
+}
+
+/** Reads the `issueJobs` of `repos` and the Worker's queue; throws when the jobs could not be read in full. */
 export async function readIssueJobs(
   host: Pick<RunnerHost, 'exec' | 'ghNibfin'>,
   repos: string[],
   since: number,
 ): Promise<JobsRead> {
-  const status = await readHostStatus(host.ghNibfin);
-  const owner = String(repos[0]).split('/')[0] as string;
-  const history: JobContainer[] = [];
-  for (const repo of repos) history.push(...(await containerHistory(host.exec, repo, since)));
+  const { status, owner, history } = await readSources(host, repos, since);
   const jobs = issueJobs(status, history, owner);
   const w = workerFor(status, owner);
   if (w.queue) return { jobs, queued: w.queue.queued };

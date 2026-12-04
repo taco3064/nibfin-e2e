@@ -372,6 +372,22 @@ export function workerRecords(status: HostStatus, w: WorkerStatus): WorkerRecord
   return w.records ?? [];
 }
 
+/**
+ * Why the list of jobs nibfin-host runs or holds is not known to be complete, or undefined when it
+ * is. Status prints an empty list when it could not ask nibfin-host or its service is not active,
+ * and leaves out jobs it cannot check, so only an active service without an error gives the whole list.
+ */
+export function jobListProblem(status: HostStatus): string | undefined {
+  const h = status.nibfinHost;
+  const e = h?.error ?? status.hostError;
+  if (e) return `it reports ${errorLine(e)}`;
+  if (!h) return 'status reports no nibfin-host';
+  if (h.installed === false) return 'nibfin-host is not installed';
+  if (h.installed === null) return 'nibfin-host could not be read';
+  if (h.service !== 'active') return `its service is ${h.service || 'unknown'}`;
+  return undefined;
+}
+
 /** Whether the Worker lists the repository as registered; GitHub names ignore case. */
 export const listsRepo = (w: WorkerStatus, repo: string): boolean => w.repos.some((r) => same(r, repo));
 

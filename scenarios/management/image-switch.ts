@@ -349,8 +349,23 @@ export function imageSwitch(kitFor: KitFor): Scenario {
           c.that(!extra.length, RULE, `besides PR #${pr}, gh nibfin upgrade --yes opened ${extra.join(', ')}`);
 
           // 7. The next Job: the first agent Job that started at or after merged_at.
-          const around = async () => jobsAround((await readIssueJobs(kit, [repo], since)).jobs, repo, issue, mergedAt);
-          const findNext = async () => (await around()).next;
+          // nibfin-host may restart after the merge, and its jobs cannot be read meanwhile, so a failed
+          // read is repeated until the wait's deadline and named when it was the last one.
+          let before: IssueJob[] | undefined;
+          let unread: string | undefined;
+          const findNext = async () => {
+            try {
+              const around = jobsAround((await readIssueJobs(kit, [repo], since)).jobs, repo, issue, mergedAt);
+              before = around.before;
+              unread = undefined;
+              return around.next;
+            } catch (error) {
+              if (kit.signal.aborted) throw error;
+              unread = message(error);
+              return undefined;
+            }
+          };
+          const lastRead = () => (unread === undefined ? '' : `; last read error: ${unread}`);
           let wake: string | undefined;
           let next: IssueJob | undefined;
           try {
@@ -372,7 +387,7 @@ export function imageSwitch(kitFor: KitFor): Scenario {
               await removeLabel(gh, repo, issue, 'scope');
               await addLabel(kit, repo, issue, 'scope');
             }
-            kit.log(`${repo}#${issue}: no agent Job after the merge; woke it once: ${wake}`);
+            kit.log(`${repo}#${issue}: no agent Job seen after the merge${lastRead()}; woke it once: ${wake}`);
             try {
               next = await remoteWait(
                 kit,
@@ -385,11 +400,11 @@ export function imageSwitch(kitFor: KitFor): Scenario {
               if (kit.signal.aborted) throw again;
               c.fail(
                 RULE,
-                `no agent Job of ${repo}#${issue} started after upgrade PR #${pr} merged at ${mergedAt}, even after one wake (${wake}): ${message(again)}; ${await issueState(kit, repo, issue)}`,
+                `no agent Job of ${repo}#${issue} was seen to start after upgrade PR #${pr} merged at ${mergedAt}, even after one wake (${wake}): ${message(again)}${lastRead()}; ${await issueState(kit, repo, issue)}`,
               );
             }
           }
-          const beforeJobs = (await around()).before.map(describeJob);
+          const beforeJobs = before?.map(describeJob).join(', ') ?? `not read (${unread ?? 'no reason'})`;
           let nextId: string | undefined;
           let nextNote = '';
           let runtimeNote = '';
@@ -483,7 +498,7 @@ export function imageSwitch(kitFor: KitFor): Scenario {
             `D_old ${old} (nibfin-core ${found.oldSha}) and D_new ${dNew} (nibfin-core ${found.newSha})`,
             `old container ${oldId} of job ${oldJob.id} kept ${ref(old)} over ${reads} read(s) after upgrade PR #${pr} merged at ${mergedAt}`,
             next ? `next container ${nextId ?? 'none'} of job ${next.id ?? '(id not known)'} ran ${ref(dNew)}${nextNote}${runtimeNote}` : 'no next Job',
-            `agent Jobs that started before the merge (not judged): ${beforeJobs.join(', ') || 'none'}`,
+            `agent Jobs that started before the merge (not judged): ${beforeJobs || 'none'}`,
             `wake: ${wake ?? 'none'}`,
           ];
           return c.outcome(parts.join('; '));
