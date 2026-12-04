@@ -5,11 +5,8 @@ import { childEnv, deferredRunning } from './exec.ts';
 import { readClaudeSettings } from './login.ts';
 import { createHostOperations } from './operations.ts';
 import { waitForCoreLimit } from './ratelimit.ts';
-import { setVisibility } from './sandbox.ts';
 import type { HostServices } from './services.ts';
 import type { HostContext } from '../types.ts';
-
-const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /** The host as scenarios see it. */
 export function createHostContext(host: HostServices): HostContext {
@@ -45,24 +42,6 @@ export function createHostContext(host: HostServices): HostContext {
       if (!host.peer)
         throw new Error('the collaborator is not prepared: the collaborator provisioning step did not pass');
       return host.peer;
-    },
-    async withExecutionVisibility(visibility, fn) {
-      await setVisibility(host.github, SANDBOX.execution, visibility);
-      let failure: { error: unknown } | undefined;
-      let value;
-      try {
-        value = await fn();
-      } catch (error) {
-        failure = { error };
-      }
-      try {
-        await setVisibility(host.github, SANDBOX.execution, 'public');
-      } catch (error) {
-        const also = failure ? `; the scenario had also failed: ${message(failure.error)}` : '';
-        throw new Error(`restoring ${SANDBOX.execution} to public failed: ${message(error)}${also}`, { cause: error });
-      }
-      if (failure) throw failure.error;
-      return value as Awaited<ReturnType<typeof fn>>;
     },
   };
 }

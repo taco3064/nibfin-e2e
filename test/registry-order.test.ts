@@ -24,7 +24,7 @@ test('every order declaration of the registry resolves, forms no cycle and holds
 
 test('with one scenario scored high, no other scenario starts between two collaborator scenarios', () => {
   const collaborators = new Set(COLLABORATOR_IDS);
-  equal(collaborators.size, 5);
+  equal(collaborators.size, 4);
   for (const p of legs)
     for (const s of onLeg(p)) {
       if (collaborators.has(s.id)) continue;

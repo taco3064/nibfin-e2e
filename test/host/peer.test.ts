@@ -297,11 +297,10 @@ test('preparePeer: the collaborator signs in, adds its own nibfin-host on script
   deepEqual([...new Set(w.ownerCalls.map((c) => c.argv.join(' ')))], ['gh nibfin status --json']);
 
   const peer = w.host.peer;
-  deepEqual([peer?.login, peer?.id, peer?.keyId, peer?.dir], ['june-shoal', ID, undefined, join(w.home, 'sandbox')]);
+  deepEqual([peer?.login, peer?.id, peer?.dir], ['june-shoal', ID, join(w.home, 'sandbox')]);
   const runnerHost = peer?.runnerHost(w.kit);
   equal((await runnerHost?.ghNibfin(['status', '--json']))?.stdout.includes('desk-peer'), true);
   equal(runnerHost?.facts('nibfin'), undefined, "the Owner's Runner count is never taken for the collaborator");
-  await rejects(peer?.readPublic(`${w.home}/.ssh/id_ed25519`) as Promise<string>, /only public key files/);
 });
 
 test('preparePeer: a missing variable, another account, wrong access and another platform fail before any command or write', async () => {

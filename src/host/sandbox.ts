@@ -662,11 +662,3 @@ async function visibilitySettled(deps: SandboxDeps, repo: string, change: Visibi
     slept = true;
   }
 }
-
-/** Sets the visibility and reads it back. */
-export async function setVisibility(gh: GitHub, repo: string, visibility: Visibility): Promise<void> {
-  await gh.rest('PATCH', `/repos/${repo}`, { visibility });
-  const { data } = await gh.rest<{ visibility?: string }>('GET', `/repos/${repo}`);
-  if (data.visibility !== visibility)
-    throw new Error(`${repo}: visibility reads back ${String(data.visibility)}, expected ${visibility}`);
-}

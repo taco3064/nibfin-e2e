@@ -1,7 +1,6 @@
 import { deepEqual, equal, match, rejects } from 'node:assert/strict';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { createHostContext } from '../../src/host/context.ts';
 import { GitHubError, GitHubNoResponse, createGitHub } from '../../src/host/github.ts';
 import {
   branchRules,
@@ -14,12 +13,10 @@ import {
   REFUSED_PAUSE_MS,
   RESET_PASSES,
   resetSandbox,
-  setVisibility,
   treeSha,
   VISIBILITY_WAIT_MS,
 } from '../../src/host/sandbox.ts';
-import type { HostServices } from '../../src/host/services.ts';
-import { FakeGitHub, cleanRepo, fakeExec } from './fakes.ts';
+import { FakeGitHub, cleanRepo } from './fakes.ts';
 
 const template = readTemplate(join(import.meta.dirname, '..', '..', 'sandbox-template'));
 const tree = treeSha(template);
@@ -432,64 +429,6 @@ test('a visibility that never reads back fails within the wait, naming the chang
   );
   deepEqual(fake.writes, ['PATCH /repos/o/exec']);
   equal(clock.t, VISIBILITY_WAIT_MS);
-});
-
-test('setVisibility reads the visibility back', async () => {
-  const { fake, repo, deps } = setup();
-  await setVisibility(deps.github, 'o/exec', 'private');
-  equal(repo.settings.visibility, 'private');
-  fake.failures.set('PATCH /repos/o/exec', 200);
-  await rejects(setVisibility(deps.github, 'o/exec', 'public'), /reads back private, expected public/);
-});
-
-function context(fake: FakeGitHub) {
-  const services = {
-    github: createGitHub(() => 'tok', fake.fetch),
-    exec: fakeExec().exec,
-    repoRoot: '/tmp/x',
-    sandboxToken: () => 'tok',
-  } as unknown as HostServices;
-  return createHostContext(services);
-}
-
-test('withExecutionVisibility runs fn private and restores public, also after a throw', async () => {
-  const fake = new FakeGitHub();
-  fake.repos.set('taco3064/nibfin-e2e-sandbox', cleanRepo('public', tree));
-  const repo = fake.repos.get('taco3064/nibfin-e2e-sandbox') as ReturnType<typeof cleanRepo>;
-  const ctx = context(fake);
-  let seen = '';
-  equal(await ctx.withExecutionVisibility('private', async () => ((seen = String(repo.settings.visibility)), 42)), 42);
-  equal(seen, 'private');
-  equal(repo.settings.visibility, 'public');
-  await rejects(
-    ctx.withExecutionVisibility('private', async () => {
-      throw new Error('scenario broke');
-    }),
-    /scenario broke/,
-  );
-  equal(repo.settings.visibility, 'public');
-});
-
-test('a failed restore fails the scenario and names both causes', async () => {
-  const fake = new FakeGitHub();
-  fake.repos.set('taco3064/nibfin-e2e-sandbox', cleanRepo('public', tree));
-  let calls = 0;
-  const original = fake.fetch;
-  fake.fetch = async (input, init) => {
-    if (init?.method === 'PATCH' && ++calls === 2)
-      return new Response(JSON.stringify({ message: 'nope' }), { status: 500 });
-    return original(input, init);
-  };
-  const ctx = context(fake);
-  const err = await ctx
-    .withExecutionVisibility('private', async () => {
-      throw new Error('inner');
-    })
-    .catch((e: Error) => e);
-  match(
-    String(err),
-    /restoring taco3064\/nibfin-e2e-sandbox to public failed: .*500: nope; the scenario had also failed: inner/,
-  );
 });
 
 test('a leftover tag that does not delete is reported by the read-back', async () => {

@@ -30,14 +30,18 @@ export const MANAGEMENT_IDS = [
 ];
 
 /**
- * The collaborator scenarios, in registry order. From the first to the last of them that runs,
- * the peer's Runners are registered and some of the Owner's Runner slots displaced; the last one
- * retires the peer's registrations and restores those slots. So every other scenario after the
- * management ones runs either before all of them or after all of them, never in between.
+ * The collaborator scenarios, in registry order. They change the execution sandbox's labels and the
+ * installation of the collaborator's App, and close its open Issues. So every other scenario after
+ * the management ones runs either before all of them or after all of them, never in between.
  */
-export const COLLABORATOR_IDS = collaboratorScenarios.map((s) => s.id);
+export const COLLABORATOR_IDS = [
+  'collaborator-register',
+  'collaborator-issue',
+  'collaborator-withdraw',
+  'collaborator-remove',
+];
 
-/** The login volume, model choice, `.nibfin.json`, host memory and image scenarios, then the collaborator Runners (Issues #299 and #300). */
+/** The login volume, model choice, `.nibfin.json`, host memory and image scenarios, then the collaborator's. */
 export function createScenarios(host: HostServices): Scenario[] {
   const kitFor = (ctx: Parameters<typeof createKit>[1]) => createKit(host, ctx);
   const others = [
@@ -50,10 +54,8 @@ export function createScenarios(host: HostServices): Scenario[] {
   const otherIds = others.map((s) => s.id);
   return [
     ...others,
-    // Collaborator Runners, after the others here since they register the peer's Runners and change the
-    // execution sandbox's visibility; they delete the peer's registrations before the Dashboard scenarios run (Issue #300).
-    // They share memoised phases and each later one relies on the earlier ones, so they keep their list order.
-    ...collaboratorScenarios.map((s, i) =>
+    // After the others here, and in their list order: the last one ends the collaborator's nibfin-host.
+    ...collaboratorScenarios(kitFor).map((s, i) =>
       ordered(s, { after: [...MANAGEMENT_IDS, ...otherIds, ...COLLABORATOR_IDS.slice(0, i)] }),
     ),
   ];

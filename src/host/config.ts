@@ -37,21 +37,21 @@ export const CODEX_VOLUME = 'nibfin-home-codex';
  */
 export const SCRIPTED_VOLUME = 'nibfin-home-scripted';
 
-/** The OS user that holds the collaborator's Runners, apart from the Owner's (Issue #300). */
+/** The OS user that holds the collaborator's nibfin-host and CLI login, apart from the Owner's on the same machine. */
 export const PEER_USER = 'e2epeer';
 
 /** The collaborator's GitHub account, which has its own Nibfin App and Worker (Proposal R5.57). */
 export const PEER_LOGIN = 'june-shoal';
 
+/**
+ * The variable with the id of the installation of the collaborator's App on the Owner's account: the
+ * number in the URL of its Configure page. It is no secret, and no call the gate's tokens can make
+ * returns it. Only the scenarios that change the installation read it.
+ */
+export const INSTALLATION_VARIABLE = 'E2E_COLLABORATOR_INSTALLATION_ID';
+
 /** How many Runner slots the collaborator's own nibfin-host gets on the shared machine. */
 export const PEER_RUNNER_COUNT = 1;
-
-/** The title `runner add` gives its request Issue (Proposal R5.58). */
-export const RUNNER_REQUEST_TITLE = 'Nibfin runner request';
-
-/** The job-started hook's lines in a Job's **Set up runner** log (Proposal R6.7). */
-export const HOOK_ACCEPTED = /Nibfin hook: accepted ([\w.-]+\/[\w.-]+)@([0-9a-f]{40}), image (sha256:[0-9a-f]{64})/;
-export const HOOK_REFUSED = /Nibfin hook: refused: ([^\r\n]*)/;
 
 /**
  * The test environment's Cloudflare variables, named like the Actions Secrets that hold them: the

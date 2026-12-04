@@ -1,4 +1,3 @@
-import type { Visibility } from './host/config.ts';
 import type { Env, ExecResult, Running } from './host/exec.ts';
 import type { GitHub } from './host/github.ts';
 import type { HostOperations } from './host/operations.ts';
@@ -81,8 +80,6 @@ export interface HostContext extends HostOperations {
    * tell time lost to them apart; absent where the client does not report its waits.
    */
   rateLimits?: RateLimitTracker;
-  /** Sets the execution sandbox's visibility, runs `fn`, then restores public; each change is read back. */
-  withExecutionVisibility<T>(visibility: Visibility, fn: () => Promise<T>): Promise<T>;
   /** Starts `gh nibfin …` alongside the caller in the execution clone, with `GH_TOKEN`; `path` replaces the child's `PATH`. */
   startGhNibfin(args: string[], options?: { path?: string }): Running;
   /** Starts another long-lived child (for example `podman events`); it gets no secret. */

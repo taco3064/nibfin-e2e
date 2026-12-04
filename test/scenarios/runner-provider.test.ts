@@ -6,7 +6,6 @@ import { test } from 'node:test';
 import { prepareFixture } from '../../scenarios/lib/fixture.ts';
 import {
   changeHostSettings,
-  providerOf,
   requireProvider,
   restoreOwnerSlots,
   setRunnerProvider,
@@ -18,17 +17,6 @@ import {
 } from '../../scenarios/lib/runner-env.ts';
 import { hostUnit, restartHost } from '../../scenarios/lib/runners.ts';
 import { EXEC, setup } from './kit.ts';
-
-test('providerOf reads the last NIBFIN_PROVIDER line and nothing else', () => {
-  deepEqual(
-    [
-      providerOf('A=1\nNIBFIN_PROVIDER=claude\n'),
-      providerOf('NIBFIN_PROVIDER=claude\r\nNIBFIN_PROVIDER=scripted\r\n'),
-      providerOf('XNIBFIN_PROVIDER=claude\nA=NIBFIN_PROVIDER=x\n'),
-    ],
-    ['claude', 'scripted', undefined],
-  );
-});
 
 test('withProviderSlots moves every slot to the provider and keeps the model, the limits, other fields and the order', () => {
   const settings = {
@@ -311,20 +299,18 @@ test('restoreOwnerSlots does nothing for served slots, busy or not, and whatever
   }
 });
 
-test('restoreOwnerSlots ends nibfin-host and adds it again for each gap and for a recorded change', async () => {
-  const cases: [string, (n: ReturnType<typeof setup>['nibfin']) => void, { slot: string; text: string }[], RegExp][] = [
-    ['short', (n) => n.install({ scripted: 1 }), [], /^\[\["claude-2"\],\[\],\[\],\[\]\]$/],
-    ['surplus', (n) => n.install({ claude: 1, scripted: 2 }), [], /^\[\[\],\[\],\["claude-3"\],\[\]\]$/],
-    ['down', (n) => (n.service = 'failed'), [], /^\[\[\],\["claude-1","claude-2"\],\[\],\[\]\]$/],
-    ['not installed', (n) => rmSync(n.file), [], /^\[\["claude-1","claude-2"\],\[\],\[\],\[\]\]$/],
-    ['recorded', () => {}, [{ slot: 'claude-2', text: 'x' }, { slot: 'claude-9', text: 'not ours' }], /^\[\[\],\[\],\[\],\["claude-2"\]\]$/],
+test('restoreOwnerSlots ends nibfin-host and adds it again for each gap', async () => {
+  const cases: [string, (n: ReturnType<typeof setup>['nibfin']) => void, RegExp][] = [
+    ['short', (n) => n.install({ scripted: 1 }), /^\[\["claude-2"\],\[\],\[\]\]$/],
+    ['surplus', (n) => n.install({ claude: 1, scripted: 2 }), /^\[\[\],\[\],\["claude-3"\]\]$/],
+    ['down', (n) => (n.service = 'failed'), /^\[\[\],\["claude-1","claude-2"\],\[\]\]$/],
+    ['not installed', (n) => rmSync(n.file), /^\[\["claude-1","claude-2"\],\[\],\[\]\]$/],
   ];
-  for (const [what, make, recorded, want] of cases) {
+  for (const [what, make, want] of cases) {
     const h = setup();
     make(h.nibfin);
-    const gaps = await restoreOwnerSlots(h.kit, 2, recorded);
-    match(JSON.stringify([gaps?.missing, gaps?.offline.map((o) => o.slot), gaps?.extra, gaps?.recorded]), want, what);
-    deepEqual(gaps?.foreign, []);
+    const gaps = await restoreOwnerSlots(h.kit, 2);
+    match(JSON.stringify([gaps?.missing, gaps?.offline.map((o) => o.slot), gaps?.extra]), want, what);
     deepEqual(cli(h), ['runner remove claude --yes', 'runner add claude --count 2 --yes'], what);
     // Every old slot was found by the removal, so exactly the added ones are there, on scripted.
     deepEqual([h.nibfin.slots().claude, h.nibfin.slots().scripted], [0, 2], what);
