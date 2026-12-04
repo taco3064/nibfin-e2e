@@ -216,7 +216,7 @@
   { "id": "R5.41", "notE2e": "規則已刪除" },
   { "id": "R5.1", "notE2e": "規則已刪除" },
   { "id": "R5.42", "platforms": ["linux"], "scenarios": ["status-views"] },
-  { "id": "R5.43", "platforms": ["linux"], "scenarios": ["status-views"] },
+  { "id": "R5.43", "platforms": ["linux"], "scenarios": ["status-views", "status-jobs"] },
   { "id": "R5.44", "platforms": ["linux"], "scenarios": ["status-views"] },
   { "id": "R5.45", "platforms": ["linux"], "scenarios": ["status-views"] },
   { "id": "R5.46", "platforms": ["linux"], "scenarios": ["status-views"] },

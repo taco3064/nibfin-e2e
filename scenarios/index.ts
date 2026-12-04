@@ -21,6 +21,7 @@ export const MANAGEMENT_IDS = [
   'wording',
   'dashboard',
   'status-views',
+  'status-jobs',
   'pause-resume',
   'confirm-preview',
   'setup',

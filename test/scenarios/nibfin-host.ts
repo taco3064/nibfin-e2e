@@ -133,6 +133,10 @@ export class FakeNibfinHost {
   records: FakeRecord[] = [];
   /** Why the Worker could not be read through nibfin-host; status then prints neither hosts nor records. */
   statusError: { code: string; message: string } | undefined;
+  /** The Worker's list of queued and running jobs; without it status prints only the counts. */
+  workerJobs: (() => Record<string, unknown>[]) | undefined;
+  /** What `status` prints without `--json`; without it, the JSON. */
+  text: (() => string) | undefined;
   /** The jobs the Worker counts as queued and as running. */
   queued = 0;
   running = 0;
@@ -269,6 +273,18 @@ export class FakeNibfinHost {
     this.onRestart();
   }
 
+  /** The service stops: its container and its link are gone, and the settings file stays. */
+  stopService(): void {
+    this.service = 'inactive';
+    this.link = undefined;
+    this.container = undefined;
+  }
+
+  /** A stopped service starts, loading the settings; a running one stays as it is. */
+  startService(): void {
+    if (this.service !== 'active') this.start();
+  }
+
   /** The busy slots of `provider`: the unexplained ones and one for each listed job that takes one, not capped at the total. */
   busyOf(provider: string): number {
     return (this.busy[provider] ?? 0) + this.jobs.filter((j) => takesSlot(j, provider)).length;
@@ -300,7 +316,7 @@ export class FakeNibfinHost {
       ...(keyed
         ? this.statusError
           ? { statusError: this.statusError }
-          : { hosts, ...(this.records.length ? { records: this.records } : {}) }
+          : { hosts, ...(this.records.length ? { records: this.records } : {}), ...(this.workerJobs ? { jobs: this.workerJobs() } : {}) }
         : { statusError: { code: 'host_missing', message: 'this machine has no nibfin-host yet' } }),
       repos: this.repos.map((repo) => ({ repo, worker: this.worker })),
     };
@@ -372,6 +388,7 @@ export class FakeNibfinHost {
     const ok = (stdout = '') => ({ code: 0, stdout, stderr: '' });
     const [a, b] = args;
     if (a === 'status' && args.includes('-R')) return ok(JSON.stringify(this.repoStatus(args[args.indexOf('-R') + 1] as string)));
+    if (a === 'status' && args.length === 1 && this.text) return ok(this.text());
     if (a === 'status') return ok(JSON.stringify(this.status()));
     if (a === 'init') {
       const repo = args.includes('-R') ? (args[args.indexOf('-R') + 1] as string) : this.execution;
@@ -531,7 +548,7 @@ export class FakeNibfinHost {
       : { code: 0, stdout: text, stderr: '' };
   }
 
-  /** Answers a command of the host: `gh nibfin …`, the Job containers and logs, the reads of its own service and container, and the state and the restart of the service; undefined for others. */
+  /** Answers a command of the host: `gh nibfin …`, the Job containers and logs, the reads of its own service and container, and the state, stop, start and restart of the service; undefined for others. */
   respond(argv: string[]): ExecResult | undefined {
     if (argv[0] === 'gh' && argv[1] === 'nibfin') return this.ghNibfin(argv.slice(2));
     if (argv[0] === 'podman') return this.podman(argv);
@@ -540,6 +557,11 @@ export class FakeNibfinHost {
     if (argv.join(' ') === `systemctl --user is-active ${this.unit}`)
       return { code: this.service === 'active' ? 0 : 3, stdout: `${this.service}\n`, stderr: '' };
     if (argv.join(' ') === 'systemctl --user daemon-reload') this.reload();
+    for (const [verb, act] of [['stop', () => this.stopService()], ['start', () => this.startService()]] as const) {
+      if (argv.join(' ') !== `systemctl --user ${verb} ${this.unit}`) continue;
+      act();
+      return { code: 0, stdout: '', stderr: '' };
+    }
     if (argv.join(' ') !== `systemctl --user restart ${this.unit}`) return undefined;
     this.restart();
     return { code: 0, stdout: '', stderr: '' };
