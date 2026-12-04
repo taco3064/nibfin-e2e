@@ -788,7 +788,9 @@ latest image while the hold still runs; when that was not seen, the rule is "not
 - **Missing App permissions.** GitHub has no API for them, so `upgrade` ends with `not_applied` and
   prints a link. That is accepted only when nothing else is unconfirmed and the link is there.
 - **Teardown.** Whatever happened, both scenarios end the command and the holds and put the two files and the running
-  image back. A failed step is reported as `run state`. A scenario that was cut off writes the files and
+  image back. Before that they wait up to 15 minutes for running jobs, but not for the link to the Worker or the
+  slot count, which the restore itself repairs. A failed step is reported as `run state`; after a restore that
+  worked, the scenario's own reason stays as it is. A scenario that was cut off writes the files and
   restarts nibfin-host without waiting for anything first.
 
 `image-digest` runs `setup --yes` (behind the guard of the `setup` scenario) and `upgrade --yes` once more and

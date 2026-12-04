@@ -8,17 +8,18 @@ import { waitForCoreLimit } from '../../src/host/ratelimit.ts';
 import type { RunContext, ScenarioOutcome } from '../../src/types.ts';
 import { message, precondition, tail } from './check.ts';
 import type { Check } from './check.ts';
-import { inspect } from './containers.ts';
+import { inspect, runningJobContainers } from './containers.ts';
 import { whoami } from './github.ts';
 import { describeHold, finishHold, readHoldJob, removeHold, startHold } from './hold.ts';
 import type { Hold, HoldJob } from './hold.ts';
+import { jobText, readHostStatus } from './host-status.ts';
 import { oldCandidates, tagDigest } from './image.ts';
 import type { CommitImage } from './image.ts';
 import type { Kit } from './kit.ts';
 import { IMAGE } from './observed-facts.ts';
 import { changeHostSettings, readSettings, withImage, writeSettings } from './runner-env.ts';
 import type { HostSettings } from './runner-env.ts';
-import { hostContainer, restartHost, waitForIdleRunners } from './runners.ts';
+import { hostContainer, restartHost } from './runners.ts';
 import { DEADLINE, remoteWait } from './waits.ts';
 import { ghNibfinWithoutCloudflare } from './worker-gist.ts';
 
@@ -155,6 +156,27 @@ const isRestored = (now: HostInstall, original: HostInstall) =>
   now.unit === original.unit &&
   now.container?.image === original.container?.image;
 
+/**
+ * Waits until nibfin-host runs no job. Its service, its link to the Worker and its slot count are not
+ * looked at, because the restore that follows is what repairs them, and a held job is not waited for,
+ * because it can need that link. Podman is asked too: a job's container outlives a stopped nibfin-host,
+ * whose status then lists no job.
+ */
+async function waitForNoRunningJob(kit: Kit): Promise<void> {
+  let last = '';
+  try {
+    await remoteWait(kit, 'nibfin-host to run no job', DEADLINE.quiesce, 10_000, async () => {
+      const jobs = ((await readHostStatus(kit.ghNibfin)).nibfinHost?.jobs ?? []).filter((j) => j.state === 'running').map(jobText);
+      const containers: string[] = [];
+      for (const repo of [kit.sandbox.execution, kit.sandbox.peer]) containers.push(...(await runningJobContainers(kit.exec, repo)));
+      last = [...jobs, ...containers.map((id) => `container ${id}`)].join(', ');
+      return last === '' ? true : undefined;
+    });
+  } catch (error) {
+    throw new Error(`${message(error)}${last && `; last read: ${last}`}`, { cause: error });
+  }
+}
+
 /** Writes both files back and restarts nibfin-host. The restart is issued before anything is waited for, so an aborted scenario gets it too. */
 async function restoreHostImage(kit: Kit, original: HostInstall): Promise<void> {
   await writeSettings(kit, original.userId, original.settings);
@@ -270,8 +292,9 @@ export async function settingsDuringJob(kit: Kit, { before, hold, run }: Upgrade
  * Runs the checks of a scenario that puts nibfin-host on an earlier image, then ends what they
  * started and puts nibfin-host back as `original`, whatever their outcome. The teardown steps are
  * independent: a failed one is reported as run state, together with the checks' own failure, and
- * the next still runs. Once the scenario is cut off every wait throws at once, so the files and the
- * restart come first then.
+ * the next still runs. The wait for running jobs before the restore is no such step: when it fails,
+ * the restore is done all the same and only its own result counts. Once the scenario is cut off every
+ * wait throws at once, so the files and the restart come first then.
  */
 export async function withRestoredHost(
   kit: Kit,
@@ -301,8 +324,17 @@ export async function withRestoredHost(
       // A state that cannot be read is restored like a different one.
       const now = await readHostInstall(kit, original.userId).catch(() => undefined);
       if (now && isRestored(now, original)) return;
-      if (wait) await step('waiting for the Runner slots to be idle', () => waitForIdleRunners(kit));
-      await restoreHostImage(kit, original);
+      let unfinished = '';
+      if (wait)
+        await waitForNoRunningJob(kit).catch((error: unknown) => {
+          unfinished = `the wait for running jobs before it failed: ${message(error)}`;
+          kit.log(`putting ${hostContainer(original.userId)} back: ${unfinished}`);
+        });
+      try {
+        await restoreHostImage(kit, original);
+      } catch (error) {
+        throw new Error([message(error), unfinished].filter(Boolean).join('; '), { cause: error });
+      }
     });
   const cutOff = kit.signal.aborted;
   if (cutOff) await restore(false);
