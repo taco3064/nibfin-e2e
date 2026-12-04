@@ -34,12 +34,12 @@ export interface Activity {
   runs: Map<string, string>;
 }
 
-/** One read of the Issue and the collaborator's side. */
+/** What a read of the Issue or of the collaborator's side gave; a source it did not read is absent. */
 export interface QuietRead {
-  labels: string[];
-  comments: Comment[];
-  jobs: IssueJob[];
-  containers: JobContainer[];
+  labels?: string[];
+  comments?: Comment[];
+  jobs?: IssueJob[];
+  containers?: JobContainer[];
 }
 
 /** Whether a comment is Nibfin's: it has Nibfin's marker, or the collaborator's App wrote it. */
@@ -47,11 +47,11 @@ const byNibfin = (slug: string) => (x: Comment) => markerOf(x.body) !== undefine
 
 /** Adds what one read shows. The fixture was filed with `scope` only, so any other label was added. */
 export function collect(seen: Activity, read: QuietRead, slug: string, secrets: string[]): void {
-  for (const l of read.labels) if (l !== 'scope') seen.writes.set(`label ${l}`, `the label ${l}`);
-  for (const x of read.comments.filter(byNibfin(slug)))
+  for (const l of read.labels ?? []) if (l !== 'scope') seen.writes.set(`label ${l}`, `the label ${l}`);
+  for (const x of (read.comments ?? []).filter(byNibfin(slug)))
     seen.writes.set(`comment ${x.user?.login} ${x.body}`, `a comment by ${x.user?.login ?? 'nobody'}: ${excerpt(x.body, 500, secrets)}`);
-  for (const j of read.jobs) seen.runs.set(`job ${j.id ?? `${j.stage} ${j.startedAt}`}`, describeJob(j));
-  for (const x of read.containers)
+  for (const j of read.jobs ?? []) seen.runs.set(`job ${j.id ?? `${j.stage} ${j.startedAt}`}`, describeJob(j));
+  for (const x of read.containers ?? [])
     seen.runs.set(`container ${x.container}`, `the ${x.stage ?? 'unnamed'} container ${x.container.slice(0, 12)} of job ${x.job ?? 'unknown'}`);
 }
 
@@ -62,32 +62,46 @@ export function judgeQuiet(c: Check, issue: string, { writes, runs }: Activity):
   c.that(!runs.size, 'R5.61', `${while_} still ran on the collaborator's Worker or host: ${[...runs.values()].join('; ')}`);
 }
 
-/** Watches the Issue for the whole quiet time and returns everything that happened; a source that cannot be read throws. */
-async function watchQuiet(kit: Kit, who: Collaborator, n: number, slug: string, since: number): Promise<Activity> {
+/**
+ * Watches the Issue for the whole quiet time and adds everything that happened to `seen` as soon as it
+ * is read, so the caller still has it when this throws. A source that cannot be read throws, after the
+ * other sources of the same round were read.
+ */
+async function watchQuiet(kit: Kit, who: Collaborator, n: number, slug: string, since: number, seen: Activity): Promise<void> {
   const repo = kit.sandbox.execution;
-  const seen: Activity = { writes: new Map(), runs: new Map() };
+  const secrets = kit.secrets();
   const end = kit.now() + QUIET_MS;
   for (;;) {
     throwIfAborted(kit.signal);
-    const issue = await readIssue(kit.github, repo, n);
-    const all = await comments(kit, repo, n);
-    const [jobs, containers] = await asPeer(who, async () => [
-      (await readIssueJobs(who.kit, [repo], since, who.peer.login)).jobs,
-      await containerHistory(who.kit.exec, repo, since),
-    ] as const);
-    collect(
-      seen,
-      {
-        labels: issue.labels,
-        comments: all,
-        jobs: jobs.filter((j) => j.repo === repo && j.issue === n),
-        containers: containers.filter((x) => x.issue === n),
+    let state = 'open';
+    const sources: (() => Promise<QuietRead>)[] = [
+      async () => {
+        const issue = await readIssue(kit.github, repo, n);
+        state = issue.state;
+        return { labels: issue.labels };
       },
-      slug,
-      kit.secrets(),
-    );
-    if (issue.state !== 'open') throw new Error(`${repo}#${n} is ${issue.state} while the App is not installed, so its silence proves nothing`);
-    if (kit.now() >= end) return seen;
+      async () => ({ comments: await comments(kit, repo, n) }),
+      async () => {
+        const { jobs } = await asPeer(who, () => readIssueJobs(who.kit, [repo], since, who.peer.login));
+        return { jobs: jobs.filter((j) => j.repo === repo && j.issue === n) };
+      },
+      async () => {
+        const containers = await asPeer(who, () => containerHistory(who.kit.exec, repo, since));
+        return { containers: containers.filter((x) => x.issue === n) };
+      },
+    ];
+    // A set, because reading the jobs reads the containers too, so one cause can fail both.
+    const problems = new Set<string>();
+    for (const source of sources) {
+      try {
+        collect(seen, await source(), slug, secrets);
+      } catch (error) {
+        problems.add(message(error));
+      }
+    }
+    if (state !== 'open') problems.add(`${repo}#${n} is ${state} while the App is not installed, so its silence proves nothing`);
+    if (problems.size) throw new Error([...problems].join('; '));
+    if (kit.now() >= end) return;
     await kit.sleep(QUIET_INTERVAL_MS);
   }
 }
@@ -136,7 +150,13 @@ async function run(ctx: RunContext, kit: Kit): Promise<ScenarioOutcome> {
     const since = kit.now() - 60_000;
     const n = await openForCollaborator(kit, who, 'Nibfin e2e: an Issue while the App is not installed');
     const issue = `${repo}#${n}`;
-    judgeQuiet(c, issue, await watchQuiet(kit, who, n, slug, since));
+    const seen: Activity = { writes: new Map(), runs: new Map() };
+    try {
+      await watchQuiet(kit, who, n, slug, since, seen);
+    } finally {
+      // Also when the watch ended early: what it saw until then is judged beside the reason it ended.
+      judgeQuiet(c, issue, seen);
+    }
 
     await approve();
     // A new event for the same Issue: the one of its opening is gone.

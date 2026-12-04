@@ -608,6 +608,47 @@ test('withdraw: a source that cannot be read fails with the account and the erro
   ended(w);
 });
 
+test('withdraw: what was seen before or beside a failed read, a closed Issue or an abort is still judged and quoted', async () => {
+  /** Runs one step in each sleep of the quiet time, so before the next round of reads. */
+  const during = async (...steps: ((w: World, i: Issue) => void)[]) => {
+    const w = world();
+    w.onSleep = () => {
+      const [i] = w.issues;
+      if (!w.installed && i) steps.shift()?.(w, i);
+    };
+    const reason = await fails(w, 'withdraw');
+    equal(steps.length, 0);
+    await w.cleanups();
+    ended(w);
+    return reason;
+  };
+  const consent = (w: World, i: Issue) => void w.comment(i, 'consent');
+  const unreadable = (w: World) => void (w.mine.statusError = { code: 'worker_unreachable', message: 'no answer' });
+  const quoted = /^R5\.59, R5\.61: while the collaborator's App was not installed, o\/exec#10 got a comment by nibfin-june-shoal\[bot\]: <!-- nibfin:consent -->\ntext; /;
+  const readError = /; run state: as june-shoal \(e2epeer\): the job records .* could not be read: worker_unreachable: no answer$/;
+
+  const before = await during(consent, unreadable);
+  match(before, quoted);
+  match(before, readError);
+  const beside = await during((w, i) => {
+    consent(w, i);
+    w.run(i, 'shape');
+    unreadable(w);
+  });
+  match(beside, quoted);
+  match(beside, /; R5\.61: .* still ran on the collaborator's Worker or host: the shape container /);
+  match(beside, readError);
+  const closed = await during(consent, (_, i) => void (i.state = 'closed'));
+  match(closed, quoted);
+  match(closed, /; run state: o\/exec#10 is closed while the App is not installed, so its silence proves nothing$/);
+  const refused = await during(consent, (w) => {
+    w.intercept = (_, call) => (call === `GET /repos/${EXEC}/issues/10/comments` ? { status: 403, data: { message: 'no access' } } : undefined);
+  });
+  match(refused, quoted);
+  match(refused, /; run state: .*403: no access/);
+  match(await during(consent, (w) => w.abort('time limit')), quoted);
+});
+
 test('withdraw: a refused removal and a failed restore are named, both restores are tried, and the fallback installs the App again', async () => {
   const refused = world();
   refused.intercept = (_, call) => (call.startsWith('DELETE /user/installations/') ? { status: 403, data: { message: 'Resource not accessible' } } : undefined);
@@ -659,6 +700,37 @@ test('remove: a slot left, a changed Owner host, an unlisted sandbox and a chang
   match(await during((w) => w.nibfin.install({ scripted: 3 })), /^R5\.75: the Owner's nibfin-host changed during the collaborator's runner remove, .*slots was scripted 4 and is scripted 3/);
   match(await during((w) => (w.nibfin.repos = [EXEC])), /^R5\.61: after .* the Owner's Worker no longer lists o\/peer$/);
   match(await during((w) => w.repo(EXEC).branches.set('main', 'e'.repeat(40))), /^R5\.61: .* changed the branches of o\/exec: lost main c{40}, gained main e{40}$/);
+});
+
+test("remove: a status that does not say what is left of the collaborator's host is no removal", async () => {
+  type Status = { host: { nibfinHost?: Record<string, unknown> }; nibfin: Record<string, unknown> };
+  const after = async (change: (s: Status) => void) => {
+    const w = world();
+    const status = w.mine.status.bind(w.mine);
+    w.mine.status = () => {
+      const s = status();
+      if (w.mine.loadedAtRemove.length) change(s as Status);
+      return s;
+    };
+    const reason = await fails(w, 'remove');
+    const start = "R5.61: the collaborator's nibfin-host could not be read with gh nibfin status --json after gh nibfin runner remove claude --yes as june-shoal: ";
+    equal(reason.slice(0, start.length), start);
+    return reason.slice(start.length);
+  };
+  // The gh user could not be read: status takes the earlier path and reports no nibfin-host.
+  const noUser = await after((s) => {
+    const error = { code: 'gh_failed', message: 'no answer from GitHub' };
+    delete s.host.nibfinHost;
+    s.nibfin = { path: 'earlier', host: 'unknown', error, hostError: error };
+  });
+  match(noUser, /^gh_failed: no answer from GitHub; /);
+  // settings.json could not be parsed: the host is installed, but its slots are not listed.
+  const noSettings = await after((s) => {
+    s.host.nibfinHost = { installed: true, service: 'inactive', slots: [], jobs: [], error: { code: 'podman_failed', message: 'settings.json is not valid' } };
+  });
+  match(noSettings, /^podman_failed: settings\.json is not valid; nibfin-host without a name: service inactive, /);
+  match(await after((s) => void (s.host.nibfinHost = { installed: null, slots: [], jobs: [] })), /^status does not know whether it is installed; /);
+  match(await after((s) => void Object.assign(s.host.nibfinHost ?? {}, { service: 'unknown' })), /^the state of its service is not known; /);
 });
 
 test('remove: a collaborator without a served slot is a precondition, before anything is removed', async () => {
