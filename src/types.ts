@@ -80,8 +80,8 @@ export interface HostContext extends HostOperations {
    * tell time lost to them apart; absent where the client does not report its waits.
    */
   rateLimits?: RateLimitTracker;
-  /** Starts `gh nibfin …` alongside the caller in the execution clone, with `GH_TOKEN`; `path` replaces the child's `PATH`. */
-  startGhNibfin(args: string[], options?: { path?: string }): Running;
+  /** Starts `gh nibfin …` alongside the caller in the execution clone, with `GH_TOKEN`; `path` replaces the child's `PATH`, `env` adds variables (never `GH_TOKEN` or `E2E_*`). */
+  startGhNibfin(args: string[], options?: { path?: string; env?: Record<string, string> }): Running;
   /** Starts another long-lived child (for example `podman events`); it gets no secret. */
   start(argv: string[]): Running;
   /** Runs one child to its end without any secret (for example `podman ps`), with optional stdin, cwd and extra variables. */

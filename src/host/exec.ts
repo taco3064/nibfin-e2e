@@ -178,8 +178,10 @@ export interface StartOptions {
   cwd?: string;
   /** Adds `GH_TOKEN` (the sandbox token) to the child's environment. Only for `gh`. */
   ghToken?: string;
-  /** Replaces the child's `PATH`. */
+  /** Replaces the child's `PATH`, also one in `env`. */
   path?: string;
+  /** Extra variables set after the filter, with the same refusals as `ExecOptions.env`. */
+  env?: Record<string, string>;
   /** How long `stop()` waits after SIGTERM before SIGKILL (default 5 s). */
   graceMs?: number;
   /** How long `stop()` waits for `close` after SIGKILL (default 5 s). */
@@ -221,7 +223,7 @@ export function createStart(
     const [cmd, ...args] = resolveArgv(argv, env);
     if (cmd === undefined) throw new Error('start: empty argv');
     log(`$ ${argv.join(' ')} &${options.cwd ? ` (in ${options.cwd})` : ''}`);
-    const base = childEnv(env, options.ghToken);
+    const base = childEnv(env, options.ghToken, options.env);
     const childEnvironment: Env = {};
     for (const [k, v] of Object.entries(base))
       if (options.path === undefined || k.toUpperCase() !== 'PATH') childEnvironment[k] = v;
