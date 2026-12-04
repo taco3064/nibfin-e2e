@@ -13,7 +13,8 @@ import {
 import type { BranchRule, TreeDeletion, TreeEntry } from '../../src/host/sandbox.ts';
 import type { GitHub } from '../../src/host/github.ts';
 import { excerpt, redact } from './checks.ts';
-import { readFile } from './github.ts';
+import { readFile, removeAdded } from './github.ts';
+import type { RepoRefs } from './github.ts';
 import { inspect, runningJobContainers, watchJobContainers } from './containers.ts';
 import type { Projection } from './containers.ts';
 import { baselineOf } from './kit.ts';
@@ -25,7 +26,7 @@ import { DEADLINE } from './waits.ts';
 
 export { waitForIdleRunners } from './runners.ts';
 
-/** Repository variables the library manages; variables `init` owns are never touched. */
+/** Repository variables the library manages; any other variable is never touched. */
 export const LIBRARY_VARIABLES = ['NIBFIN_MODEL', 'NIBFIN_CONTAINER_LIMITS', 'NIBFIN_MEMORY'] as const;
 export type LibraryVariable = (typeof LIBRARY_VARIABLES)[number];
 
@@ -391,6 +392,27 @@ export async function writeFixtureContent(
   return writeContent(kit, repo, files);
 }
 
+/**
+ * Undoes what `init` runs left in a repository since `before`: closes the pull requests and
+ * deletes the branches added (`removeAdded`), and puts main's tree back to the baseline
+ * (`writeFixtureContent`, whose conditions on the caller apply). Each part runs even when the
+ * other fails, and each reads its result back. Returns what is left; an empty list means clean.
+ */
+export async function removeInitWrites(kit: Kit, repo: string, before: RepoRefs): Promise<string[]> {
+  const left: string[] = [];
+  try {
+    left.push(...(await removeAdded(kit.github, repo, before)));
+  } catch (error) {
+    left.push(`${repo}: removing the added pull requests and branches failed: ${errorText(error)}`);
+  }
+  try {
+    await writeFixtureContent(kit, repo, []);
+  } catch (error) {
+    left.push(`${repo}: putting main back to the baseline failed: ${errorText(error)}`);
+  }
+  return left;
+}
+
 /** A file to change or add on main by `writeMainFiles`. */
 export interface MainFile {
   path: string;
@@ -535,7 +557,7 @@ export async function prepareFixture(kit: Kit, repo: string, state: FixtureState
 
 /**
  * Removes every library variable (LIBRARY_VARIABLES) from a sandbox repository and reads the
- * variables back; the repository's other variables, such as those `init` owns, are kept. It throws,
+ * variables back; the repository's other variables are kept. It throws,
  * naming the repository and each library variable still present with its value, if any remains.
  */
 export async function clearLibraryVariables(kit: Kit, repo: string): Promise<void> {

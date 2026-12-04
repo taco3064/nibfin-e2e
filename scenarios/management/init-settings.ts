@@ -4,9 +4,14 @@ import { branchProtection, branchRules, describeRulesets, rulesets } from '../..
 import type { BranchRule } from '../../src/host/sandbox.ts';
 import type { RunContext, Scenario } from '../../src/types.ts';
 import { Check, message, tail } from '../lib/check.ts';
-import { RULESET_FIELDS, rulesetBody, writeFixtureContent } from '../lib/fixture.ts';
+import { LIBRARY_VARIABLES, RULESET_FIELDS, removeInitWrites, rulesetBody, writeFixtureContent } from '../lib/fixture.ts';
 import type { RulesetDetail } from '../lib/fixture.ts';
-import { initPullRequests, nibfinFacts, openPulls, registrations, whoami } from '../lib/github.ts';
+import { nibfinFacts, repoRefs, whoami } from '../lib/github.ts';
+import type { RepoRefs } from '../lib/github.ts';
+import { errorLine, hostText, listsRepo, readHostStatus, readRegistration, sameUrl, workerOfOwner } from '../lib/host-status.ts';
+import type { HostStatus } from '../lib/host-status.ts';
+import { initWrites, oldWorkflowsOnMain } from '../lib/init.ts';
+import type { InitWrites } from '../lib/init.ts';
 import type { Kit, KitFor } from '../lib/kit.ts';
 
 export const FLOW_LABELS = ['request', 'scope', 'shaped', 'delivered', 'pause', 'pending'];
@@ -24,39 +29,102 @@ async function volumes(ctx: RunContext): Promise<string[]> {
     .sort();
 }
 
+/** The names of the Actions Secrets (GitHub returns no values) and the Actions variables by name. */
+interface ActionsConfig {
+  secrets: string[];
+  variables: Map<string, string>;
+}
+
+async function actionsConfig(gh: GitHub, repo: string): Promise<ActionsConfig> {
+  const r = `/repos/${repo}/actions`;
+  const secrets = (await gh.list<{ name: string }>(`${r}/secrets`, 'secrets')).map((s) => s.name);
+  const variables = await gh.list<{ name: string; value: string }>(`${r}/variables`, 'variables');
+  return { secrets, variables: new Map(variables.map((v) => [v.name, v.value])) };
+}
+
+/** The Secrets and variables that differ between two reads, by name only. */
+export function actionsConfigChanges(before: ActionsConfig, after: ActionsConfig): string[] {
+  const names = (a: string[], b: string[]) => a.filter((n) => !b.includes(n));
+  const had = [...before.variables.keys()];
+  const has = [...after.variables.keys()];
+  return [
+    ...names(after.secrets, before.secrets).map((n) => `added the Secret ${n}`),
+    ...names(before.secrets, after.secrets).map((n) => `removed the Secret ${n}`),
+    ...names(has, had).map((n) => `added the variable ${n}`),
+    ...names(had, has).map((n) => `removed the variable ${n}`),
+    ...has.filter((n) => had.includes(n) && before.variables.get(n) !== after.variables.get(n)).map((n) => `changed the variable ${n}`),
+  ];
+}
+
 /**
- * Secret, variables, fork PR approval and the default-branch ruleset init sets on one repository
- * (Proposal R5.35). The public repository gets a ruleset covering main (R5.76); the private one,
- * whose plan has no rulesets, gets neither a ruleset nor classic protection (R5.78).
+ * What a running `init` must leave alone on this host (Proposal R5.36): nibfin-host's name, Worker,
+ * image and slot totals as one line. A host that is missing or could not be read throws, so two
+ * unreadable reads never count as unchanged.
  */
-async function prerequisites(c: Check, gh: GitHub, repo: string, visibility: 'public' | 'private'): Promise<void> {
-  const r = `/repos/${repo}`;
-  await c.part('R5.35', async () => {
-    const s = await gh.rest('GET', `${r}/actions/secrets/NIBFIN_GITHUB_TOKEN`, undefined, [404]);
-    c.that(s.status === 200, 'R5.35', `${repo} has no Actions secret NIBFIN_GITHUB_TOKEN`);
-    const vars = await gh.list<{ name: string }>(`${r}/actions/variables`, 'variables');
-    c.that(vars.length > 0, 'R5.35', `${repo} has no Actions variable`);
-  });
-  await c.part('R5.35', async () => {
-    if (visibility === 'public') {
-      const { data } = await gh.rest<{ approval_policy?: string }>(
-        'GET',
-        `${r}/actions/permissions/fork-pr-contributor-approval`,
-      );
-      c.that(
-        data.approval_policy === 'all_external_contributors',
-        'R5.35',
-        `${repo} fork PR approval_policy is ${String(data.approval_policy)}, expected all_external_contributors`,
-      );
+export function hostSettings(status: HostStatus): string {
+  const h = status.nibfinHost;
+  if (h?.installed !== true) throw new Error(hostText(status));
+  const slots = h.slots.map((x) => `${x.provider} ${x.total}`).sort();
+  return `name ${h.name ?? 'none'}, Worker ${h.worker ?? 'none'}, image ${h.image ?? 'none'}, slots ${slots.join(', ') || 'none'}`;
+}
+
+/**
+ * Judges where `init` registered the sandboxes: with the Worker of the current gh login (Proposal
+ * R5.22), as the view of each Repository reports (R5.35, R5.49), and both with the one Worker this
+ * host's nibfin-host uses (R5.56).
+ */
+export async function checkRegistrations(c: Check, kit: Kit, login: string): Promise<void> {
+  const repos = [kit.sandbox.execution, kit.sandbox.peer];
+  let host: string | undefined;
+  await c.part('R5.22', async () => {
+    const status = await readHostStatus(kit.ghNibfin);
+    host = status.nibfinHost?.worker;
+    const worker = workerOfOwner(status, login);
+    if (!worker) {
+      const seen = status.workers.map((w) => `${w.url} of ${w.owner ?? 'an unknown owner'}`).join(', ') || 'none';
+      const why = status.error ? `; ${errorLine(status.error)}` : '';
+      c.fail('R5.22', `status lists no Nibfin Worker of the gh login ${login} (Workers listed: ${seen})${why}`);
+    } else if (worker.reposError) {
+      c.fail('R5.22', `the repositories registered with ${worker.url} could not be read: ${errorLine(worker.reposError)}`);
     } else {
-      const { data } = await gh.rest<{
-        run_workflows_from_fork_pull_requests?: boolean;
-        require_approval_for_fork_pr_workflows?: boolean;
-      }>('GET', `${r}/actions/permissions/fork-pr-workflows-private-repos`);
-      const ok =
-        data.run_workflows_from_fork_pull_requests === false || data.require_approval_for_fork_pr_workflows === true;
-      c.that(ok, 'R5.35', `${repo} runs fork PR workflows without approval (${JSON.stringify(data)})`);
+      for (const repo of repos)
+        c.that(
+          listsRepo(worker, repo),
+          'R5.22',
+          `${repo} is not among the repositories of ${worker.url}, the Worker of the gh login ${login}: ${worker.repos.join(', ') || 'none'}`,
+        );
     }
+  });
+  for (const repo of repos)
+    await c.part('R5.35', async () => {
+      const { registered, worker, error } = await readRegistration(kit.ghNibfin, repo);
+      const read = `status -R ${repo}`;
+      if (error || registered === undefined) {
+        c.fail('R5.35', `${read} could not tell whether it is registered: ${error ? errorLine(error) : 'it reports neither registered nor an error'}`);
+        return;
+      }
+      if (!c.that(registered, 'R5.35', `${read} reports it as not registered after init`)) return;
+      c.that(
+        worker !== undefined && sameUrl(worker, host),
+        'R5.56',
+        `${repo} is registered with the Worker ${worker ?? '(none named)'}, but this host's nibfin-host uses ${host ?? '(none read)'}; every Repository of the account shares one Worker`,
+      );
+    });
+}
+
+/**
+ * The Secrets and variables `init` must not set, and the default-branch ruleset it must, on one
+ * repository (Proposal R5.35). The sandbox reset removed every Secret and variable before `init`, and
+ * only the fixture library sets variables after it. The public repository gets a ruleset covering
+ * main (R5.76); the private one, whose plan has no rulesets, gets neither a ruleset nor classic
+ * protection (R5.78).
+ */
+export async function prerequisites(c: Check, gh: GitHub, repo: string, visibility: 'public' | 'private'): Promise<void> {
+  await c.part('R5.35', async () => {
+    const { secrets, variables } = await actionsConfig(gh, repo);
+    c.that(!secrets.length, 'R5.35', `${repo} has the Actions Secrets ${secrets.join(', ')} after init, which sets none`);
+    const others = [...variables.keys()].filter((n) => !(LIBRARY_VARIABLES as readonly string[]).includes(n));
+    c.that(!others.length, 'R5.35', `${repo} has the Actions variables ${others.join(', ')} after init, which sets none`);
   });
   await c.part('R5.35', async () => {
     const rules = await branchRules(gh, repo);
@@ -615,32 +683,7 @@ async function run(ctx: RunContext, kit: Kit) {
     );
   }
 
-  const me = await whoami(gh);
-  const prs = initPullRequests();
-  for (const [repo, n] of [
-    [execution, prs.execution],
-    [peer, prs.peer],
-  ] as const) {
-    const { data } = await gh.rest<{ user: { login: string } }>('GET', `/repos/${repo}/pulls/${n}`);
-    c.that(
-      data.user.login === me.login,
-      'R5.22',
-      `${repo} init PR #${n} was opened by ${data.user.login}, expected the gh login ${me.login}`,
-    );
-  }
-
-  const execRegs = await registrations(gh, execution);
-  const peerRegs = await registrations(gh, peer);
-  c.that(
-    execRegs.length === facts.runnerCount && peerRegs.length === 0,
-    'R5.56',
-    `after init on both, ${execution} has ${execRegs.length} registrations (expected ${facts.runnerCount}) and ${peer} ${peerRegs.length} (expected 0)`,
-  );
-  c.that(
-    execRegs.length > 0 && peerRegs.length === 0,
-    'R5.37',
-    `init chooses the execution or peer set by where the Runners are registered, but ${execution} has ${execRegs.length} and ${peer} ${peerRegs.length}`,
-  );
+  await checkRegistrations(c, kit, (await whoami(gh)).login);
 
   await prerequisites(c, gh, execution, 'public');
   await prerequisites(c, gh, peer, 'private');
@@ -723,7 +766,19 @@ async function run(ctx: RunContext, kit: Kit) {
   // ends the scenario here, before anything is changed.
   const initRulesets = (await covering(gh, execution)).details;
 
-  // Drift on the execution repository, then init again: it converges and opens no PR.
+  // The pull requests and branches before any init of this scenario; every restore removes what came after.
+  const refs: RepoRefs = await repoRefs(gh, execution);
+  const judgeWrites = (run: InitWrites, old: string[], when: string) => {
+    for (const change of run.changes)
+      c.fail('R5.35', `init --yes on ${execution} ${when} ${change}; init writes no file: ${tail(run.result)}`);
+    if (!old.length && run.pulls.length)
+      c.fail(
+        'R5.37',
+        `init --yes on ${execution} ${when} opened ${run.pulls.map((n) => `#${n}`).join(', ')} although main has no old Nibfin workflow file to delete: ${tail(run.result)}`,
+      );
+  };
+
+  // Drift on the execution repository, then init again: it converges and writes nothing.
   const r = `/repos/${execution}`;
   let seededId: number | undefined;
   let failure: unknown;
@@ -757,10 +812,12 @@ async function run(ctx: RunContext, kit: Kit) {
     }
     const rulesetIdsBefore = (await rulesets(gh, execution)).map((x) => x.id).sort((a, b) => a - b);
 
-    const regsBefore = (await registrations(gh, execution)).length;
+    const hostBefore = hostSettings(await readHostStatus(kit.ghNibfin));
+    const configBefore = await actionsConfig(gh, execution);
     const volsBefore = await volumes(ctx);
-    const prsBefore = (await openPulls(gh, execution)).map((p) => p.number);
-    const again = await ctx.ghNibfin(['init', '--yes']);
+    const old = await oldWorkflowsOnMain(gh, execution);
+    const second = await initWrites(gh, execution, refs, () => ctx.ghNibfin(['init', '--yes']));
+    const again = second.result;
     c.that(again.code === 0, 'R5.35', `init --yes on a drifted ${execution} exited ${again.code}: ${tail(again)}`);
     const { data } = await gh.rest<{ delete_branch_on_merge?: boolean; pull_request_creation_policy?: string }>(
       'GET',
@@ -781,14 +838,19 @@ async function run(ctx: RunContext, kit: Kit) {
       'R5.35',
       'init did not recreate the deleted label request',
     );
-    const prsAfter = (await openPulls(gh, execution)).map((p) => p.number).filter((n) => !prsBefore.includes(n));
-    c.that(
-      !prsAfter.length,
-      'R5.35',
-      `init on a repository whose main has the workflows opened PR ${prsAfter.map((n) => `#${n}`).join(', ')}`,
-    );
-    const regsAfter = (await registrations(gh, execution)).length;
-    c.that(regsAfter === regsBefore, 'R5.36', `init changed the runner registrations from ${regsBefore} to ${regsAfter}`);
+    judgeWrites(second, old, 'on drifted settings');
+    await c.part('R5.35', async () => {
+      const changes = actionsConfigChanges(configBefore, await actionsConfig(gh, execution));
+      c.that(
+        !changes.length,
+        'R5.35',
+        `init --yes on ${execution} ${changes.join(', ')}; init sets no Secret or variable`,
+      );
+    });
+    await c.part('R5.36', async () => {
+      const hostAfter = hostSettings(await readHostStatus(kit.ghNibfin));
+      c.that(hostAfter === hostBefore, 'R5.36', `init changed nibfin-host from [${hostBefore}] to [${hostAfter}]`);
+    });
     const volsAfter = await volumes(ctx);
     c.that(
       volsAfter.join(',') === volsBefore.join(','),
@@ -840,11 +902,11 @@ async function run(ctx: RunContext, kit: Kit) {
     failure = error;
   }
 
-  // Leave the repository as the provisioning init set it, whatever happened in a step: main's
-  // content (after the no-CI-job step), no seeded policy, init's settings, and init's own rulesets
-  // re-created from the snapshot and read back.
-  const restore = async (rewrite: boolean): Promise<string[]> => {
-    if (rewrite) await writeFixtureContent(kit, execution, []);
+  // Leave the repository as the provisioning init set it, whatever happened in a step: no seeded
+  // policy, no pull request or branch an init added, main's content, init's settings, and init's own
+  // rulesets re-created from the snapshot and read back. main is written while no policy covers it;
+  // when that or a removal fails, the rest is still restored.
+  const restore = async (): Promise<string[]> => {
     const ids = new Set((await rulesets(gh, execution)).filter((x) => x.name === SEED).map((x) => x.id));
     if (seededId !== undefined) ids.add(seededId);
     for (const id of ids) await gh.rest('DELETE', `${r}/rulesets/${id}`, undefined, [404], REPEATABLE);
@@ -853,6 +915,7 @@ async function run(ctx: RunContext, kit: Kit) {
     // reports protection that is left.
     if ((await branchProtection(gh, execution)) !== undefined)
       await gh.rest('DELETE', `${r}/branches/main/protection`, undefined, [404], REPEATABLE);
+    const left = await removeInitWrites(kit, execution, refs);
     const { data } = await gh.rest<
       { delete_branch_on_merge?: boolean; pull_request_creation_policy?: string } & MergeSettings
     >('GET', r);
@@ -871,25 +934,26 @@ async function run(ctx: RunContext, kit: Kit) {
     }
     if (!(await labels(gh, execution)).includes('request')) await gh.rest('POST', `${r}/labels`, { name: 'request' });
     for (const d of initRulesets) await gh.rest('POST', `${r}/rulesets`, rulesetBody(d, undefined));
-    const left: string[] = [];
     for (const x of await rulesets(gh, execution))
       if (x.name === SEED || ids.has(x.id)) left.push(`ruleset ${x.name} (id ${x.id})`);
     if ((await branchProtection(gh, execution)) !== undefined) left.push('branch protection on main');
     left.push(...snapshotProblems(initRulesets, (await covering(gh, execution)).details));
     return left;
   };
-  const finish = async (step: string, rewrite: boolean, failed: unknown): Promise<void> => {
-    const also = failed === undefined ? '' : `; the step had also failed: ${message(failed)}`;
+  const finish = async (step: string, failed: unknown): Promise<void> => {
+    // A throw below ends the scenario, so it carries the problems the checks recorded so far.
+    const recorded = c.problems.length ? `; recorded before: ${c.problems.join('; ')}` : '';
+    const also = (failed === undefined ? '' : `; the step had also failed: ${message(failed)}`) + recorded;
     let left: string[];
     try {
-      left = await restore(rewrite);
+      left = await restore();
     } catch (error) {
       throw new Error(`restoring ${execution} after ${step} failed: ${message(error)}${also}`, { cause: error });
     }
     if (left.length) throw new Error(`restoring ${execution} after ${step} did not stick: ${left.join('; ')}${also}`);
-    if (failed !== undefined) throw failed;
+    if (failed !== undefined) throw recorded ? new Error(message(failed) + recorded, { cause: failed }) : failed;
   };
-  await finish('the drift step', false, failure);
+  await finish('the drift step', failure);
 
   // No CI job (Proposal R5.77): main without the sandbox CI workflow and with no ruleset.
   let noCiFailure: unknown;
@@ -903,12 +967,15 @@ async function run(ctx: RunContext, kit: Kit) {
       );
     await writeFixtureContent(kit, execution, [{ path: CI_WORKFLOW, delete: true }]);
     await deleteCovering(gh, execution, 'before the no-CI-job init');
-    const noCi = await ctx.ghNibfin(['init', '--yes']);
+    const old = await oldWorkflowsOnMain(gh, execution);
+    const third = await initWrites(gh, execution, refs, () => ctx.ghNibfin(['init', '--yes']));
+    const noCi = third.result;
     c.that(
       noCi.code === 0,
       'R5.35',
       `init --yes on ${execution} with no CI workflow on main exited ${noCi.code}: ${tail(noCi)}`,
     );
+    judgeWrites(third, old, 'with no CI workflow on main');
     await c.part('R5.77', async () => {
       const read = await covering(gh, execution);
       const where = `${execution} after init --yes with no CI workflow on main`;
@@ -927,9 +994,9 @@ async function run(ctx: RunContext, kit: Kit) {
   } catch (error) {
     noCiFailure = error;
   }
-  await finish('the no-CI-job step', true, noCiFailure);
+  await finish('the no-CI-job step', noCiFailure);
 
   return c.outcome(
-    `labels, PR creation policy, rebase-only merge, settings link, Secret, variables and fork approval set on both sandboxes; the public one got the default-branch ruleset with every R5.76 rule and the private one, without rulesets on its plan, none and no protection; a second init converged with no PR, restored rebase-only, completed a seeded ruleset in place and turned off only the up-to-date requirement of it and of branch protection; with no CI workflow init created the ruleset without required checks and said so; init's rulesets were restored`,
+    `both sandboxes registered with the gh login's Worker, which this host uses; labels, PR creation policy, rebase-only merge and settings link set on both, with no Secret or variable from init; the public one got the default-branch ruleset with every R5.76 rule and the private one, without rulesets on its plan, none and no protection; a second init converged without writing to main, opening a PR, creating a branch or changing nibfin-host, restored rebase-only, completed a seeded ruleset in place and turned off only the up-to-date requirement of it and of branch protection; with no CI workflow init created the ruleset without required checks and said so; init's rulesets were restored`,
   );
 }

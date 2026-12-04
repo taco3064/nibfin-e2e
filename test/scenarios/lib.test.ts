@@ -11,7 +11,6 @@ import { PROBE_SCRIPT, parseProbe } from '../../scenarios/lib/probe.ts';
 import { editRunnerEnv, runnerDir, withEnvLine } from '../../scenarios/lib/runner-env.ts';
 import { createKit } from '../../scenarios/lib/kit.ts';
 import { loginFacts } from '../../scenarios/lib/volume.ts';
-import { initFiles } from '../../scenarios/management/init-files.ts';
 import type { HostServices } from '../../src/host/services.ts';
 import { EXEC, setup } from './kit.ts';
 import { ctxFor } from './sim.ts';
@@ -382,12 +381,4 @@ test('a kit redacts the sandbox, Claude and both Cloudflare tokens, and leaves o
   };
   const host = { env, workDir: () => '/tmp/none' } as unknown as HostServices;
   deepEqual(createKit(host, ctxFor()).secrets(), ['s', 'cf', 'cf-peer']);
-});
-
-test('the scenarios that judge the init pull requests fail as a precondition, as init opens none', async () => {
-  const ctx = ctxFor({ nibfin: { commands: [], imageDigest: 'sha256:d', hostBefore: {}, runnerCount: 2 } });
-  await rejects(
-    async () => initFiles.run(ctx),
-    /^Error: precondition not reached: init opens no pull request on the direct route \(#1126\)$/,
-  );
 });

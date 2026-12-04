@@ -1,215 +1,150 @@
 import type { GitHub } from '../../src/host/github.ts';
-import type { Scenario } from '../../src/types.ts';
-import { Check, message } from '../lib/check.ts';
-import { initPullRequests, nibfinFacts, readFile } from '../lib/github.ts';
-import { tagDigest } from '../lib/image.ts';
-import { readWorkflow, titleStartsWith, triggers, unpinnedImages } from '../lib/workflows.ts';
+import { mainHead } from '../../src/host/sandbox.ts';
+import type { RunContext, Scenario } from '../../src/types.ts';
+import { Check, tail } from '../lib/check.ts';
+import { quiesceSandbox, removeInitWrites, writeMainFiles } from '../lib/fixture.ts';
+import { addedRefs, nibfinFacts, repoRefs } from '../lib/github.ts';
+import { hostText, readHostStatus } from '../lib/host-status.ts';
+import { OLD_WORKFLOWS, initWrites, oldWorkflowsOnMain } from '../lib/init.ts';
+import type { Kit, KitFor } from '../lib/kit.ts';
 
-const WF = '.github/workflows/';
+/** A small valid workflow nothing starts: only a manual dispatch, or only a caller for the reusable one. */
+export const oldWorkflow = (path: string): string =>
+  `name: Old ${path.slice(path.lastIndexOf('/') + 1, -'.yml'.length)}
+on: ${path.endsWith('/nibfin-job.yml') ? 'workflow_call' : 'workflow_dispatch'}
+jobs:
+  old:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo nibfin-e2e fixture
+`;
 
-/** The files each init PR may add, as Proposal R5.2–R5.3 name them. */
-export const EXPECTED = {
-  execution: [
-    `${WF}nibfin-issue.yml`,
-    `${WF}nibfin-shared-runner.yml`,
-    `${WF}nibfin-job.yml`,
-    `${WF}nibfin-runner-request.yml`,
-  ],
-  peer: [`${WF}nibfin-issue.yml`],
-};
+/** What the judgment of `init`'s cleanup pull request reads of one pull request. */
+export interface PullRead {
+  number: number;
+  base: string;
+  commits: number;
+  files: { filename: string; status: string }[];
+}
 
 /**
- * How Proposal R5.7 judges one `uses:` value that names the Owner: undefined when it does
- * not name `taco3064/`, the commit SHA of an allowed nibfin-core JavaScript Action, or why
- * it is not allowed. Only `taco3064/nibfin-core[/<path>]@<40-hex SHA>` that is not a reusable
- * workflow is allowed.
+ * How the new pull requests differ from the one that Proposal R5.37 asks for: exactly one, on
+ * main, whose single commit deletes exactly `paths` and changes nothing else.
  */
-export function ownerUse(u: string): { sha: string } | { why: string } | undefined {
-  if (!/taco3064\//i.test(u)) return undefined;
-  const m = /^taco3064\/([^/@\s]+)((?:\/[^@\s]+)?)@([^@\s]+)$/i.exec(u);
-  if (!m) return { why: 'a workflow or action of the Owner' };
-  const [, repo = '', path = '', ref = ''] = m;
-  if (repo.toLowerCase() !== 'nibfin-core')
-    return {
-      why: 'a workflow or action of another Owner repository; R5.7 allows only the taco3064/nibfin-core Action',
-    };
-  if (/^\/\.github\/workflows\//i.test(path))
-    return { why: 'a reusable workflow of nibfin-core, which R5.7 does not allow' };
-  if (!/^[0-9a-f]{40}$/.test(ref)) return { why: `pinned to ${ref}, not a full 40-character commit SHA` };
-  return { sha: ref };
+export function cleanupPullProblems(pulls: PullRead[], paths: string[]): string[] {
+  const problems: string[] = [];
+  if (pulls.length !== 1)
+    problems.push(
+      `init opened ${pulls.length ? `${pulls.length} pull requests (${pulls.map((p) => `#${p.number}`).join(', ')})` : 'no pull request'}, expected exactly one that deletes the old workflow files`,
+    );
+  for (const p of pulls) {
+    const where = `pull request #${p.number}`;
+    if (p.base !== 'main') problems.push(`${where} is based on ${p.base}, expected main`);
+    if (p.commits !== 1) problems.push(`${where} has ${p.commits} commits, expected one`);
+    const missing = paths.filter((f) => !p.files.some((x) => x.filename === f));
+    if (missing.length) problems.push(`${where} does not delete ${missing.join(', ')}`);
+    for (const f of p.files) {
+      if (!paths.includes(f.filename)) problems.push(`${where} also changes ${f.filename} (${f.status})`);
+      else if (f.status !== 'removed') problems.push(`${where} has ${f.filename} as ${f.status}, expected removed`);
+    }
+  }
+  return problems;
 }
 
-/** What `ghcr.io/taco3064/nibfin:<sha>` points at, per nibfin-core commit SHA: its digest (none on a 404) or the read error. */
-export type ImageTags = ReadonlyMap<string, { digest?: string } | { error: string }>;
+async function readPull(gh: GitHub, repo: string, number: number): Promise<PullRead> {
+  const r = `/repos/${repo}/pulls/${number}`;
+  const { data } = await gh.rest<{ base: { ref: string } }>('GET', r);
+  return {
+    number,
+    base: data.base.ref,
+    commits: (await gh.list(`${r}/commits`)).length,
+    files: (await gh.list<{ filename: string; status: string }>(`${r}/files`)).map(({ filename, status }) => ({
+      filename,
+      status,
+    })),
+  };
+}
 
-/** Every check on one init PR's files; all of them run even after an unexpected file. */
-export function checkInitFiles(
-  c: Check,
-  repo: string,
-  kind: 'execution' | 'peer',
-  files: { path: string; text: string }[],
-  digest: string,
-  tags: ImageTags = new Map(),
-): void {
-  const paths = files.map((f) => f.path).sort();
-  const expected = EXPECTED[kind];
-  const extra = paths.filter((p) => !expected.includes(p));
-  const missing = expected.filter((p) => !paths.includes(p));
-  const rule = kind === 'execution' ? 'R5.3' : 'R5.2';
-  c.that(!missing.length, rule, `${repo} init PR lacks ${missing.join(', ')}`);
-  for (const p of extra) {
-    const r = /producer-pins\.json$/.test(p) ? 'R5.4' : /wake/i.test(p) ? 'R5.4' : rule;
-    c.fail(
-      r,
-      `${repo} init PR adds ${p}, which is not in the ${kind} set (${expected.map((e) => e.slice(WF.length)).join(', ')}) and nothing else`,
-    );
+export function initFiles(kitFor: KitFor): Scenario {
+  return {
+    id: 'init-files',
+    rules: ['R5.4', 'R5.7', 'R5.37'],
+    platforms: ['linux'],
+    requires: ['nibfin'],
+    run: (ctx) => run(ctx, kitFor(ctx)),
+  };
+}
+
+async function run(ctx: RunContext, kit: Kit) {
+  const c = new Check();
+  const gh = kit.github;
+  const { execution, peer } = ctx.sandbox;
+  const image = `ghcr.io/taco3064/nibfin@${nibfinFacts(ctx).imageDigest}`;
+
+  await c.part('R5.7', async () => {
+    const status = await readHostStatus(kit.ghNibfin);
+    const now = status.nibfinHost?.image;
+    c.that(now === image, 'R5.7', `nibfin-host runs the image ${now ?? 'none'}, expected ${image}; ${hostText(status)}`);
+  });
+
+  // No Nibfin stage may open a pull request or move main while init is judged.
+  for (const repo of [execution, peer]) await quiesceSandbox(kit, repo);
+  const snapshots = { execution: await repoRefs(gh, execution), peer: await repoRefs(gh, peer) };
+
+  /**
+   * Runs one step on a sandbox and then removes what it left there, whatever it found or threw,
+   * so the next `init` is judged on its own. When something is left, the scenario ends here, naming
+   * it together with every problem recorded so far.
+   */
+  const step = async (which: 'execution' | 'peer', rule: string, what: string, fn: () => Promise<void>) => {
+    const repo = ctx.sandbox[which];
+    await c.part(rule, fn);
+    const left = await removeInitWrites(kit, repo, snapshots[which]);
+    if (!left.length) return;
+    const recorded = c.problems.length ? `; recorded before: ${c.problems.join('; ')}` : '';
+    throw new Error(`cleaning up ${repo} after ${what} did not stick: ${left.join('; ')}${recorded}`);
+  };
+
+  for (const which of ['execution', 'peer'] as const) {
+    const repo = ctx.sandbox[which];
+    const args = which === 'peer' ? ['init', '-R', repo, '--yes'] : ['init', '--yes'];
+    const command = `gh nibfin ${args.join(' ')}`;
+    await step(which, 'R5.4', command, async () => {
+      const old = await oldWorkflowsOnMain(gh, repo);
+      c.that(!old.length, 'R5.4', `${repo}: main has the Nibfin files ${old.join(', ')}`);
+      const { result, changes } = await initWrites(gh, repo, snapshots[which], () => kit.ghNibfin(args));
+      c.that(result.code === 0, 'R5.4', `${command} on ${repo} exited ${result.code}: ${tail(result)}`);
+      for (const change of changes)
+        c.fail('R5.4', `${command} on ${repo} ${change}; init must add no file to the Repository: ${tail(result)}`);
+    });
   }
-  c.that(
-    (kind === 'execution') === paths.includes(`${WF}nibfin-shared-runner.yml`),
-    'R5.37',
-    `${repo} init PR ${kind === 'execution' ? 'lacks' : 'has'} nibfin-shared-runner.yml, so it is not the ${kind} version`,
+
+  await step('execution', 'R5.37', 'the init with old workflow files on main', async () => {
+    await writeMainFiles(
+      gh,
+      execution,
+      OLD_WORKFLOWS.map((path) => ({ path, content: oldWorkflow(path) })),
+      'nibfin-e2e fixture: old Nibfin workflow files',
+    );
+    const seeded = (await mainHead(gh, execution))?.commit;
+    const result = await kit.ghNibfin(['init', '--yes']);
+    const where = `gh nibfin init --yes on ${execution} with the old workflow files on main`;
+    const output = `init's output: ${tail(result)}`;
+    c.that(result.code === 0, 'R5.37', `${where} exited ${result.code}: ${tail(result)}`);
+    const pulls: PullRead[] = [];
+    for (const n of addedRefs(snapshots.execution, await repoRefs(gh, execution)).pulls)
+      pulls.push(await readPull(gh, execution, n));
+    for (const problem of cleanupPullProblems(pulls, OLD_WORKFLOWS))
+      c.fail('R5.37', `${where}: ${problem}${pulls.length ? '' : `; ${output}`}`);
+    const now = (await mainHead(gh, execution))?.commit;
+    c.that(
+      now === seeded,
+      'R5.37',
+      `${where} moved main from ${String(seeded)} to ${String(now)}; init must only propose the deletion by a pull request`,
+    );
+  });
+
+  return c.outcome(
+    `nibfin-host runs ${image}; init added no commit, branch or pull request to ${execution} and ${peer}; with the old workflow files on ${execution} main, it opened one pull request that deletes exactly those files`,
   );
-
-  for (const f of files) {
-    const w = readWorkflow(f.text);
-    const isWorkflow = f.path.startsWith(WF);
-    c.that(
-      isWorkflow && /^nibfin-[^/]+\.yml$/.test(f.path.slice(WF.length)),
-      'R5.5',
-      `${repo}: ${f.path} is not named .github/workflows/nibfin-*.yml`,
-    );
-    if (isWorkflow) {
-      c.that(
-        !!w.name?.startsWith('Nibfin · '),
-        'R5.5',
-        `${repo}: ${f.path} name is ${JSON.stringify(w.name ?? null)}, expected "Nibfin · …"`,
-      );
-      // A workflow only other workflows call creates no run of its own, so GitHub renders no title from it.
-      const reusableOnly = triggers(f.text).join() === 'workflow_call';
-      if (!reusableOnly) {
-        c.that(
-          titleStartsWith(w.runName ?? '', 'Nibfin'),
-          'R5.5',
-          `${repo}: ${f.path} run-name is ${JSON.stringify(w.runName ?? null)}, expected to start with "Nibfin"`,
-        );
-      }
-    }
-    for (const u of w.uses) {
-      const owner = ownerUse(u);
-      if (!owner) continue;
-      if ('why' in owner) {
-        c.fail('R5.7', `${repo}: ${f.path} uses ${u}, ${owner.why}`);
-        continue;
-      }
-      const tag = `ghcr.io/taco3064/nibfin:${owner.sha}`;
-      const found = tags.get(owner.sha);
-      if (found && 'error' in found)
-        c.fail('R5.7', `${repo}: ${f.path} uses ${u}, but ${tag} could not be read: ${found.error}`);
-      else if (!found?.digest)
-        c.fail('R5.7', `${repo}: ${f.path} uses ${u}, whose image tag ${tag} has no digest (none), expected ${digest}`);
-      else if (found.digest !== digest)
-        c.fail('R5.7', `${repo}: ${f.path} uses ${u}, whose image tag ${tag} is ${found.digest}, expected ${digest}`);
-    }
-    c.that(
-      !/github\.com\/taco3064\//i.test(f.text),
-      'R5.7',
-      `${repo}: ${f.path} refers to a github.com/taco3064/ repository`,
-    );
-    const callers = files.filter((o) => o !== f && localCalls(o.text).includes(f.path)).map((o) => o.text);
-    for (const { ref, why } of unpinnedImages(f.text, digest, callers)) {
-      c.fail(
-        'R5.7',
-        `${repo}: ${f.path} references ${ref}${why ? ` ${why}` : ''}, expected ghcr.io/taco3064/nibfin@${digest}`,
-      );
-    }
-    if (w.images.length)
-      c.that(
-        /\bpodman\b/.test(f.text),
-        'R5.7',
-        `${repo}: ${f.path} references the image but does not run it with podman`,
-      );
-  }
-
-  const shared = files.find((f) => f.path === `${WF}nibfin-shared-runner.yml`);
-  if (shared) {
-    // The shared runner's own Jobs and the local reusable workflows it calls, transitively.
-    const reached = [shared];
-    for (let i = 0; i < reached.length; i++) {
-      for (const p of localCalls((reached[i] as { text: string }).text)) {
-        const called = files.find((f) => f.path === p);
-        if (called && !reached.includes(called)) reached.push(called);
-      }
-    }
-    const runsOn = reached.flatMap((f) => readWorkflow(f.text).runsOn);
-    const calledNames = reached.slice(1).map((f) => f.path.slice(WF.length));
-    const where = calledNames.length
-      ? `nibfin-shared-runner.yml or the local workflows it calls (${calledNames.join(', ')})`
-      : 'nibfin-shared-runner.yml';
-    c.that(
-      runsOn.some((v) => /nibfin-/.test(v)),
-      'R5.7',
-      `${repo}: no runs-on in ${where} uses a nibfin- label (${runsOn.join(' | ') || 'none'})`,
-    );
-  }
 }
-
-/** The repository paths of the local reusable workflows a workflow calls (`uses: ./.github/workflows/…`). */
-function localCalls(text: string): string[] {
-  return readWorkflow(text)
-    .uses.filter((u) => u.startsWith(`./${WF}`))
-    .map((u) => u.slice(2).replace(/@.*$/, ''));
-}
-
-/** The GHCR commit tag of every allowed nibfin-core Action the files call; no Action means no read. */
-async function actionTags(files: { text: string }[]): Promise<ImageTags> {
-  const shas = new Set<string>();
-  for (const f of files) {
-    for (const u of readWorkflow(f.text).uses) {
-      const owner = ownerUse(u);
-      if (owner && 'sha' in owner) shas.add(owner.sha);
-    }
-  }
-  const tags = new Map<string, { digest?: string } | { error: string }>();
-  for (const sha of shas) {
-    try {
-      tags.set(sha, { digest: await tagDigest(sha) });
-    } catch (e) {
-      tags.set(sha, { error: message(e) });
-    }
-  }
-  return tags;
-}
-
-/** The files a PR adds or changes, read at its head. */
-async function prFiles(gh: GitHub, repo: string, n: number): Promise<{ path: string; text: string }[]> {
-  const { data: pr } = await gh.rest<{ head: { sha: string } }>('GET', `/repos/${repo}/pulls/${n}`);
-  const list = await gh.list<{ filename: string; status: string }>(`/repos/${repo}/pulls/${n}/files`);
-  const out: { path: string; text: string }[] = [];
-  for (const f of list) {
-    if (f.status === 'removed') continue;
-    const file = await readFile(gh, repo, f.filename, pr.head.sha);
-    out.push({ path: f.filename, text: file?.text ?? '' });
-  }
-  return out;
-}
-
-export const initFiles: Scenario = {
-  id: 'init-files',
-  rules: ['R5.2', 'R5.3', 'R5.4', 'R5.5', 'R5.7', 'R5.37'],
-  platforms: ['linux'],
-  requires: ['nibfin'],
-  async run(ctx) {
-    const c = new Check();
-    const facts = nibfinFacts(ctx);
-    const { execution, peer } = ctx.sandbox;
-    const prs = initPullRequests();
-    const execFiles = await prFiles(ctx.github, execution, prs.execution);
-    const peerFiles = await prFiles(ctx.github, peer, prs.peer);
-    const tags = await actionTags([...execFiles, ...peerFiles]);
-    checkInitFiles(c, execution, 'execution', execFiles, facts.imageDigest, tags);
-    checkInitFiles(c, peer, 'peer', peerFiles, facts.imageDigest, tags);
-    return c.outcome(
-      `init wrote exactly the execution and peer sets, Nibfin-named, self-contained and pinned to ${facts.imageDigest}`,
-    );
-  },
-};
