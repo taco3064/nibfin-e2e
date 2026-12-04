@@ -1,24 +1,29 @@
-import { untilAborted } from '../../src/abort.ts';
 import type { ExecResult } from '../../src/host/exec.ts';
-import { readHostState, readTask, userRuntimeDir } from '../../src/host/hoststate.ts';
-import type { HostRun, HostState, WindowsHostState } from '../../src/host/hoststate.ts';
+import { readHostState, readTask } from '../../src/host/hoststate.ts';
+import type { HostRun, LinuxHostState, WindowsHostState } from '../../src/host/hoststate.ts';
 import type { RunContext, Scenario } from '../../src/types.ts';
 import { Check, message, precondition, tail } from '../lib/check.ts';
-import { nibfinFacts, registrations } from '../lib/github.ts';
-import type { NibfinFacts, Registration } from '../lib/github.ts';
+import { nibfinFacts } from '../lib/github.ts';
+import type { NibfinFacts } from '../lib/github.ts';
+import { downProblem, hostText, readHostStatus, slotTotal } from '../lib/host-status.ts';
+import { inUserManager, readHostUnit, showText } from '../lib/host-unit.ts';
+import type { HostUnit } from '../lib/host-unit.ts';
+import { runnerHostOf, waitForIdleRunners } from '../lib/runners.ts';
+import type { RunnerHost } from '../lib/runners.ts';
 import { startTask } from '../lib/start-task.ts';
-import { sleep, waitFor } from '../lib/wait.ts';
-import { hostRun, newEnabledUnits, newTasks } from './runner-add-setup.ts';
+import { runningMachines } from '../lib/vm.ts';
+import { waitFor } from '../lib/wait.ts';
+import { hostRun, newTasks } from './runner-add-setup.ts';
 
 // Proposal R5.12: `podman machine` must not depend on the terminal or program that started
 // it. Windows: the machine outlives the provisioning `runner add` and the R5.13 start task.
-// Linux has no machine (R5.10): the Runners' units run under the user manager, not a session.
+// Linux has no machine (R5.10): nibfin-host's unit runs under the user manager, not a session.
 
 const RULE = 'R5.12';
 /** Task Scheduler: SCHED_S_TASK_RUNNING and SCHED_S_TASK_HAS_NOT_RUN. */
 const TASK_RUNNING = 0x41301;
 const TASK_HAS_NOT_RUN = 0x41303;
-/** How long the Runner services inside the VM get to start and reconnect after the task ended. */
+/** How long nibfin-host inside the VM gets to start and connect to the Worker after the task ended. */
 export const SETTLE_MS = 120_000;
 
 export const hex = (n: number | undefined) => (n === undefined ? 'none' : `0x${n.toString(16)}`);
@@ -145,34 +150,10 @@ export function machineState(stdout: string): string {
 
 // ---- Linux ----
 
-/** `KEY=VALUE` lines of `systemctl show`. */
-export function parseUnitShow(stdout: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const line of stdout.split(/\r?\n/)) {
-    const eq = line.indexOf('=');
-    if (eq > 0) out[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
-  }
-  return out;
-}
-
 /** Undefined when the unit is active in a cgroup under `user@<uid>.service` and not in a login session scope; otherwise the problem. */
-export function unitDetached(props: Record<string, string>, uid: number): string | undefined {
-  const active = props.ActiveState ?? '';
-  const cg = props.ControlGroup ?? '';
-  const inSession = cg.split('/').some((part) => /^session-.+\.scope$/.test(part));
-  const underManager = (cg + '/').includes(`/user@${uid}.service/`);
-  if (active === 'active' && underManager && !inSession) return undefined;
-  const where = inSession ? 'a login session' : `not under user@${uid}.service`;
-  return `is ${active || 'of unknown state'} in ${cg || 'no control group'}${active === 'active' ? `, ${where}` : ''}`;
-}
-
-/** Names of the `podman machine list --format json` entries that run. */
-export function runningMachines(stdout: string): string[] {
-  const v: unknown = JSON.parse(stdout.trim());
-  if (!Array.isArray(v)) throw new Error(`podman machine list is not a JSON array: ${stdout.trim().slice(0, 300)}`);
-  return v
-    .filter((m) => (m as { Running?: unknown })?.Running === true)
-    .map((m) => String((m as { Name?: unknown }).Name ?? '?'));
+export function unitDetached(unit: HostUnit, uid: number): string | undefined {
+  if (unit.ActiveState === 'active' && inUserManager(unit.ControlGroup, uid)) return undefined;
+  return `user unit ${unit.unit} must be active under user@${uid}.service and not in a login session; it is ${unit.ActiveState || 'of unknown state'} in ${unit.ControlGroup || 'no control group'} (${showText(unit)})`;
 }
 
 // ---- host reads ----
@@ -215,22 +196,27 @@ async function inspect(run: HostRun): Promise<string> {
   return machineState(r.stdout);
 }
 
-const regLine = (rs: Registration[]) =>
-  rs.map((r) => `${r.name} ${r.status}${r.busy ? ' busy' : ''}`).join(', ') || 'none';
+/** Why nibfin-host does not serve its slots, with the state read, or undefined when it does. */
+async function notServing(host: RunnerHost, count?: number): Promise<string | undefined> {
+  const status = await readHostStatus(host.ghNibfin);
+  const down = downProblem(status);
+  if (down !== undefined) return `${down}; ${hostText(status)}`;
+  if (count !== undefined && slotTotal(status) !== count)
+    return `it has ${slotTotal(status)} slot(s), expected the ${count} provisioned; ${hostText(status)}`;
+  return undefined;
+}
 
 // ---- legs ----
 
 async function windowsLeg(
   ctx: RunContext,
+  host: RunnerHost,
   c: Check,
   run: HostRun,
   before: WindowsHostState,
   now: WindowsHostState,
   facts: NibfinFacts,
 ): Promise<{ summary?: string; pre?: string }> {
-  const { execution } = ctx.sandbox;
-  const regs = () => registrations(ctx.github, execution);
-
   // Teardown backstop, even when a leg is skipped or the body aborted: only what fits the cleanup timeout.
   ctx.defer(async () => {
     const r = await ctx.exec(['podman', 'machine', 'inspect']);
@@ -262,14 +248,12 @@ async function windowsLeg(
       RULE,
       `podman machine is ${state} although the runner add that started it exited (code ${add.code})`,
     );
-    const rs = await regs();
-    c.that(rs.length > 0, RULE, `${execution} lists no runner registration after runner add exited`);
-    for (const r of rs)
-      c.that(
-        r.status === 'online',
-        RULE,
-        `registration ${r.name} is ${r.status} after the runner add that started the machine exited (code ${add.code})`,
-      );
+    const problem = await notServing(host);
+    c.that(
+      problem === undefined,
+      RULE,
+      `nibfin-host does not serve its slots after the runner add that started the machine exited (code ${add.code}): ${problem ?? ''}`,
+    );
   });
 
   // Leg 2: stopped, restarted by the R5.13 task, and the task has ended.
@@ -284,23 +268,9 @@ async function windowsLeg(
   const name = task;
 
   try {
-    await waitFor(regs, (rs) => rs.length > 0 && rs.every((r) => r.status === 'online' && !r.busy), {
-      what: `every ${execution} registration online and idle`,
-      deadlineMs: 10 * 60_000,
-      intervalMs: 15_000,
-      signal: ctx.signal,
-    });
+    await waitForIdleRunners(host);
   } catch (error) {
-    let seen: string;
-    try {
-      seen = regLine(await regs());
-    } catch (e) {
-      seen = `unreadable (${message(e)})`;
-    }
-    c.fail(
-      RULE,
-      `a Job keeps a Runner busy or a Runner is offline, so the machine was not stopped: ${seen} (${message(error)})`,
-    );
+    c.fail(RULE, `the Runner slots did not get idle, so the machine was not stopped: ${message(error)}`);
     return {};
   }
 
@@ -336,6 +306,8 @@ async function windowsLeg(
           deadlineMs: 5 * 60_000,
           intervalMs: 5_000,
           signal: ctx.signal,
+          now: host.now,
+          sleep: host.sleep,
         },
       );
     } catch (error) {
@@ -347,7 +319,7 @@ async function windowsLeg(
       return {};
     }
 
-    await untilAborted(sleep(SETTLE_MS), ctx.signal);
+    await host.sleep(SETTLE_MS);
     const secs = SETTLE_MS / 1000;
 
     await c.part(RULE, async () => {
@@ -359,18 +331,12 @@ async function windowsLeg(
       );
     });
     await c.part(RULE, async () => {
-      const rs = await regs();
+      const problem = await notServing(host, facts.runnerCount);
       c.that(
-        rs.length > 0,
+        problem === undefined,
         RULE,
-        `${execution} lists no runner registration ${secs} s after task ${name} restarted the machine`,
+        `nibfin-host does not serve its slots ${secs} s after task ${name} restarted the machine: ${problem ?? ''}`,
       );
-      for (const r of rs)
-        c.that(
-          r.status === 'online',
-          RULE,
-          `registration ${r.name} is ${r.status} ${secs} s after task ${name} restarted the machine`,
-        );
     });
     await c.part(RULE, async () => {
       const snap2 = await snapshot(run);
@@ -395,11 +361,14 @@ async function windowsLeg(
           const r = await run(['podman', 'machine', 'start']);
           if (r.code !== 0) throw failed('podman machine start', r);
         }
-        await waitFor(regs, (rs) => rs.length > 0 && rs.every((r) => r.status === 'online'), {
-          what: `every ${execution} registration online`,
+        // A status read that fails while the machine comes up is read again; the timeout names the last one.
+        await waitFor(async () => (await notServing(host)) ?? 'serving', (state) => state === 'serving', {
+          what: 'nibfin-host to serve its slots again',
           deadlineMs: 5 * 60_000,
           intervalMs: 10_000,
           signal: ctx.signal,
+          now: host.now,
+          sleep: host.sleep,
         });
       } catch (error) {
         throw new Error(`restore: ${message(error)}`, { cause: error });
@@ -408,65 +377,57 @@ async function windowsLeg(
   }
 }
 
-async function linuxLeg(
-  ctx: RunContext,
-  c: Check,
-  before: HostState & { platform: 'linux' },
-  now: HostState & { platform: 'linux' },
-): Promise<void> {
-  const units = newEnabledUnits(before, now);
-  c.that(units.length > 0, RULE, 'runner add enabled no user unit to check');
-  const uid = process.getuid?.();
-  const runtime = userRuntimeDir();
-  const env = runtime === undefined ? {} : { env: { XDG_RUNTIME_DIR: runtime } };
-  for (const u of units) {
-    await c.part(RULE, async () => {
-      if (uid === undefined) throw new Error('the host user has no uid');
-      const r = await ctx.exec(['systemctl', '--user', 'show', u, '--property=ActiveState,ControlGroup'], env);
-      if (r.code !== 0) throw failed(`systemctl --user show ${u}`, r);
-      const problem = unitDetached(parseUnitShow(r.stdout), uid);
-      c.that(
-        problem === undefined,
-        RULE,
-        `user unit ${u} ${problem ?? ''}; it must run under user@${uid}.service, not in a login session`,
-      );
-    });
-  }
+async function linuxLeg(host: RunnerHost, c: Check, now: LinuxHostState, uid: number | undefined): Promise<void> {
+  await c.part(RULE, async () => {
+    if (uid === undefined) throw new Error('the host user has no uid');
+    const problem = unitDetached(await readHostUnit(host), uid);
+    if (problem !== undefined) c.fail(RULE, problem);
+  });
   c.that(now.linger === 'yes', RULE, `Linger is "${now.linger}"; the user manager would stop with the last session`);
   await c.part(RULE, async () => {
-    const r = await ctx.exec(['podman', 'machine', 'list', '--format', 'json']);
-    if (r.code !== 0) throw failed('podman machine list', r);
-    for (const m of runningMachines(r.stdout))
-      c.fail(RULE, `podman machine ${m} is running; the Runners' Podman must not use one on Linux`);
+    for (const m of await runningMachines(host.exec))
+      c.fail(RULE, `podman machine ${m} is running; nibfin-host's Podman must not use one on Linux`);
   });
 }
 
-export const podmanMachineDetached: Scenario = {
-  id: 'podman-machine-detached',
-  rules: [RULE],
-  platforms: ['linux', 'windows'],
-  requires: ['nibfin'],
-  async run(ctx) {
-    const c = new Check();
-    const facts = nibfinFacts(ctx);
-    const run = hostRun(ctx);
-    const now = await readHostState(run, ctx.target.platform);
-    const before = facts.hostBefore;
-    if (now.platform !== ctx.target.platform || before.platform !== ctx.target.platform) {
-      return precondition(
-        `host state is ${now.platform} now and ${before.platform} before runner add, target ${ctx.target.platform}`,
-      );
-    }
-    if (now.platform === 'linux' && before.platform === 'linux') {
-      await linuxLeg(ctx, c, before, now);
-      return c.outcome("the Runners' user units run under the user manager, with linger and no podman machine");
-    }
-    if (now.platform === 'windows' && before.platform === 'windows') {
-      const { summary, pre } = await windowsLeg(ctx, c, run, before, now, facts);
-      if (pre && !c.problems.length) return precondition(pre);
-      if (pre) c.fail(RULE, `precondition not reached: ${pre}`);
-      return c.outcome(`podman machine ran after runner add exited; ${summary ?? 'task restart not checked'}`);
-    }
-    return precondition(`platform ${ctx.target.platform} is not covered`);
-  },
-};
+export interface DetachedDeps {
+  /** The host reads and the clock; tests replace them. */
+  host?: (ctx: RunContext) => RunnerHost;
+  /** The host user's uid (`process.getuid()`). */
+  uid?: number;
+}
+
+export function createPodmanMachineDetached(deps: DetachedDeps = {}): Scenario {
+  return {
+    id: 'podman-machine-detached',
+    rules: [RULE],
+    platforms: ['linux', 'windows'],
+    requires: ['nibfin'],
+    async run(ctx) {
+      const c = new Check();
+      const facts = nibfinFacts(ctx);
+      const run = hostRun(ctx);
+      const host = (deps.host ?? runnerHostOf)(ctx);
+      const now = await readHostState(run, ctx.target.platform);
+      const before = facts.hostBefore;
+      if (now.platform !== ctx.target.platform || before.platform !== ctx.target.platform) {
+        return precondition(
+          `host state is ${now.platform} now and ${before.platform} before runner add, target ${ctx.target.platform}`,
+        );
+      }
+      if (now.platform === 'linux') {
+        await linuxLeg(host, c, now, deps.uid ?? process.getuid?.());
+        return c.outcome("nibfin-host's user unit runs under the user manager, with linger and no podman machine");
+      }
+      if (now.platform === 'windows' && before.platform === 'windows') {
+        const { summary, pre } = await windowsLeg(ctx, host, c, run, before, now, facts);
+        if (pre && !c.problems.length) return precondition(pre);
+        if (pre) c.fail(RULE, `precondition not reached: ${pre}`);
+        return c.outcome(`podman machine ran after runner add exited; ${summary ?? 'task restart not checked'}`);
+      }
+      return precondition(`platform ${ctx.target.platform} is not covered`);
+    },
+  };
+}
+
+export const podmanMachineDetached: Scenario = createPodmanMachineDetached();

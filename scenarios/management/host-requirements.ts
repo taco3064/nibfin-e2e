@@ -1,20 +1,19 @@
-import { lstatSync, readFileSync, readdirSync, readlinkSync } from 'node:fs';
+import { lstatSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, normalize, posix } from 'node:path';
-import { GitHubError } from '../../src/host/github.ts';
-import { readHostState, userRuntimeDir } from '../../src/host/hoststate.ts';
+import { dirname, join, normalize } from 'node:path';
 import type { LinuxHostState } from '../../src/host/hoststate.ts';
-import type { Scenario } from '../../src/types.ts';
+import type { RuleId, Scenario } from '../../src/types.ts';
+import { message } from '../lib/check.ts';
 import { Checks } from '../lib/checks.ts';
-import type { Projection } from '../lib/containers.ts';
-import { registrations } from '../lib/github.ts';
-import type { Registration } from '../lib/github.ts';
+import { containerHistory } from '../lib/containers.ts';
+import type { JobContainer, Projection } from '../lib/containers.ts';
+import { hostText, readHostStatus } from '../lib/host-status.ts';
+import { containerProblem, readHostContainer, readHostUnit, showText } from '../lib/host-unit.ts';
 import type { Kit, KitFor } from '../lib/kit.ts';
 import { IMAGE } from '../lib/observed-facts.ts';
 import type { ObservedFacts } from '../lib/observed.ts';
 import type { SandboxProvider } from '../lib/runner-env.ts';
 import { homeVolume } from '../lib/volume.ts';
-import { newEnabledUnits } from './runner-add-setup.ts';
 
 /** The host reads the checks make; tests replace them. Nothing here writes or follows a symlink. */
 export interface HostFs {
@@ -22,10 +21,6 @@ export interface HostFs {
   lstat(path: string): { ctimeMs: number; dir: boolean } | undefined;
   /** Entry names of a directory, or undefined. */
   readdir(path: string): string[] | undefined;
-  /** A file's text, or undefined. */
-  readFile(path: string): string | undefined;
-  /** A symlink's target, or undefined. */
-  readlink(path: string): string | undefined;
 }
 
 const quiet = <T>(f: () => T): T | undefined => {
@@ -43,91 +38,7 @@ export const hostFs: HostFs = {
       return { ctimeMs: s.ctimeMs, dir: s.isDirectory() };
     }),
   readdir: (p) => quiet(() => readdirSync(p).sort()),
-  readFile: (p) => quiet(() => readFileSync(p, 'utf8')),
-  readlink: (p) => quiet(() => readlinkSync(p)),
 };
-
-/** The fields of the official runner's registration file `<root>/.runner` the checks use. */
-export interface RunnerFile {
-  agentId?: number;
-  agentName?: string;
-  gitHubUrl?: string;
-}
-
-/**
- * Parses `.runner` (JSON, possibly with a UTF-8 BOM); undefined when it is not a JSON object.
- * Keys are matched case-insensitively: the official runner writes its settings through a
- * camelCase contract resolver (`agentId`, `agentName`, `gitHubUrl`), and PascalCase still reads.
- */
-export function parseRunnerFile(text: string): RunnerFile | undefined {
-  let v: unknown;
-  try {
-    v = JSON.parse(text.replace(/^\uFEFF/, ''));
-  } catch {
-    return undefined;
-  }
-  if (typeof v !== 'object' || v === null || Array.isArray(v)) return undefined;
-  const o = v as Record<string, unknown>;
-  const field = (lower: string): unknown => {
-    const key = Object.keys(o).find((k) => k.toLowerCase() === lower);
-    return key === undefined ? undefined : o[key];
-  };
-  const rawId = field('agentid');
-  const name = field('agentname');
-  const url = field('githuburl');
-  const id =
-    typeof rawId === 'number' ? rawId : typeof rawId === 'string' && /^\d+$/.test(rawId) ? Number(rawId) : undefined;
-  return {
-    agentId: id,
-    agentName: typeof name === 'string' ? name : undefined,
-    gitHubUrl: typeof url === 'string' ? url : undefined,
-  };
-}
-
-/** The Listener's own diag log files: `Runner_<yyyyMMdd-HHmmss>-utc.log`. */
-export const DIAG_LOG = /^Runner_\d{8}-\d{6}-utc\.log$/;
-const VERSION_LINE = /^\[[^\]]*\] Version: (\d+\.\d+\.\d+)\s*$/;
-
-/** The version from the last `[<time> INFO <source>] Version: x.y.z` line of the logs, given in time order. */
-export function diagVersion(texts: string[]): string | undefined {
-  let found: string | undefined;
-  for (const t of texts)
-    for (const line of t.split('\n')) {
-      const m = VERSION_LINE.exec(line.replace(/\r$/, ''));
-      if (m) found = m[1];
-    }
-  return found;
-}
-
-/** Official runner releases are tagged `v<version>`. */
-export const releaseTag = (version: string) => `v${version.replace(/^v/, '')}`;
-
-/** The runner root when `path` is `<root>/bin/Runner.Listener`. */
-export function listenerRoot(path: string | undefined): string | undefined {
-  if (!path?.startsWith('/')) return undefined;
-  // POSIX on every host: the VM's paths read from Windows (runner-location) keep their slashes.
-  const p = posix.normalize(path);
-  return p.endsWith('/bin/Runner.Listener') ? p.slice(0, -'/bin/Runner.Listener'.length) || '/' : undefined;
-}
-
-export interface LocalRunner {
-  root: string;
-  file?: RunnerFile;
-}
-
-/** Local runner roots against the registrations: roots with no registration, and registrations backed by none or several. */
-export function matchRunners(local: LocalRunner[], regs: Pick<Registration, 'id' | 'name'>[]) {
-  const regOf = (r: LocalRunner) => regs.find((g) => r.file?.agentId === g.id && r.file?.agentName === g.name);
-  const unregistered = local.filter((r) => regOf(r) === undefined).map((r) => r.root);
-  const backing = (g: Pick<Registration, 'id' | 'name'>) => local.filter((r) => regOf(r) === g).map((r) => r.root);
-  const unbacked = regs.filter((g) => backing(g).length === 0).map((g) => g.name);
-  const duplicated = regs.filter((g) => backing(g).length > 1).map((g) => `${g.name} (${backing(g).join(', ')})`);
-  return { unregistered, unbacked, duplicated };
-}
-
-/** True when the URL names the repository (`https://github.com/<owner>/<repo>`, case-insensitive). */
-export const urlNamesRepo = (url: string | undefined, repo: string) =>
-  !!url && url.replace(/\/+$/, '').toLowerCase().endsWith(`/${repo.toLowerCase()}`);
 
 /**
  * Paths changed after `readAt`: each path that exists with a later ctime, and every such
@@ -166,47 +77,24 @@ export const mountsVolume = (mounts: Projection['mounts'], name: string) =>
 
 const under = (path: string, base: string) => path === base || path.startsWith(base.endsWith('/') ? base : `${base}/`);
 
-/** The PIDs of a cgroup and its children (`cgroup.procs` files under `/sys/fs/cgroup<cg>`). */
-export function cgroupPids(fs: HostFs, cgroup: string): number[] {
-  const out: number[] = [];
-  const visit = (dir: string) => {
-    for (const l of (fs.readFile(join(dir, 'cgroup.procs')) ?? '').split('\n'))
-      if (/^\d+$/.test(l.trim())) out.push(Number(l.trim()));
-    for (const n of fs.readdir(dir) ?? []) if (fs.lstat(join(dir, n))?.dir) visit(join(dir, n));
+/** Whether a container's whole command is `nibfin host run`, whatever init or directory comes before the program. */
+export const runsHost = (command: string[]): boolean => /(^|[\s/])nibfin host run$/.test(command.join(' '));
+
+/** The stages that run no agent; the watch of the observed fixture leaves them out, so only Podman's event log has them. */
+const LIGHT_STAGES = ['route', 'finish'];
+
+/** The fixture's containers whose image the event log does not show to be `ref`: another image, or none that could be read. */
+export function stageImages(history: JobContainer[], ref: string): { other: string[]; unread: string[] } {
+  const name = (c: JobContainer) => `${c.stage ?? '(no stage)'} container ${c.container.slice(0, 12)}`;
+  return {
+    other: history
+      .filter((c) => c.image !== undefined && c.image !== ref)
+      .map((c) => `${name(c)} runs ${c.image}`),
+    unread: [
+      ...LIGHT_STAGES.filter((s) => !history.some((c) => c.stage === s)).map((s) => `no ${s} container`),
+      ...history.filter((c) => c.image === undefined).map((c) => `${name(c)} names no image`),
+    ],
   };
-  visit(join('/sys/fs/cgroup', cgroup));
-  return out;
-}
-
-/** The parent PID from `/proc/<pid>/stat` text; the command name may hold spaces and parentheses. */
-export function statParent(text: string): number | undefined {
-  const rest = text
-    .slice(text.lastIndexOf(')') + 1)
-    .trim()
-    .split(/\s+/);
-  const ppid = Number(rest[1]);
-  return Number.isInteger(ppid) ? ppid : undefined;
-}
-
-/** `pid` and every descendant, from `/proc/*\/stat`. */
-export function descendants(fs: HostFs, pid: number): number[] {
-  const parent = new Map<number, number>();
-  for (const n of fs.readdir('/proc') ?? []) {
-    if (!/^\d+$/.test(n)) continue;
-    const p = statParent(fs.readFile(`/proc/${n}/stat`) ?? '');
-    if (p !== undefined) parent.set(Number(n), p);
-  }
-  const out = [pid];
-  for (let i = 0; i < out.length; i++) for (const [c, p] of parent) if (p === out[i] && !out.includes(c)) out.push(c);
-  return out;
-}
-
-/** The runner root a process runs from: `/proc/<pid>/exe`, else an absolute `argv[0]`. */
-export function processRoot(fs: HostFs, pid: number): string | undefined {
-  return (
-    listenerRoot(fs.readlink(`/proc/${pid}/exe`)) ??
-    listenerRoot((fs.readFile(`/proc/${pid}/cmdline`) ?? '').split('\0')[0])
-  );
 }
 
 /** A host command's result; a program that cannot start gives exit -1 with the reason. */
@@ -223,17 +111,17 @@ const list = (xs: string[], none = 'none') => (xs.length ? xs.join(', ') : none)
 const isProvider = (p: unknown): p is SandboxProvider => p === 'scripted' || p === 'claude';
 
 /**
- * Proposal R5.9: the host needs only the official GitHub Runner, Podman and a CLI login; it
- * does not install Core, and every Job runs the Core inside the Nibfin image. The login checks
- * expect the home volume of the provider the observed Jobs ran on; the Claude CLI login itself is
- * checked only when they ran on Claude, in a run with real AI (Proposal R8.27). Reads the host
- * (systemd, /proc, /sys/fs/cgroup, files and lstat metadata) and GitHub; writes nothing and
- * runs no runner binary.
+ * Proposal R5.9: the host needs only Podman, nibfin-host and a CLI login; it does not install Core,
+ * and every Job runs the Core inside the Nibfin image. Proposal R5.7: nibfin-host itself and every
+ * container of the observed fixture, `route` and `finish` included, run the Nibfin image by the
+ * installed digest. The login checks expect the home volume of the provider the observed Jobs ran on;
+ * the Claude CLI login itself is checked only when they ran on Claude, in a run with real AI (Proposal
+ * R8.27). Reads the host (status, systemd, Podman, /proc and lstat metadata) and writes nothing.
  */
 export function hostRequirements(kitFor: KitFor, fs: HostFs = hostFs, home: string = homedir()): Scenario {
   return {
     id: 'host-requirements',
-    rules: ['R5.9'],
+    rules: ['R5.7', 'R5.9'],
     platforms: ['linux'],
     requires: ['nibfin', 'observed-job'],
     async run(ctx) {
@@ -243,7 +131,6 @@ export function hostRequirements(kitFor: KitFor, fs: HostFs = hostFs, home: stri
       const before = nibfin.hostBefore as LinuxHostState | undefined;
       const digest = typeof nibfin.imageDigest === 'string' ? nibfin.imageDigest : undefined;
       const f = (kit.facts('observed-job') ?? {}) as unknown as ObservedFacts;
-      const execution = kit.sandbox.execution;
       if (
         !c.hold(
           'R5.9',
@@ -258,98 +145,57 @@ export function hostRequirements(kitFor: KitFor, fs: HostFs = hostFs, home: stri
         return c.outcome();
       }
       const readAt = before.readAt;
-      const runtime = userRuntimeDir(kit.env);
-      const userEnv = runtime === undefined ? undefined : { XDG_RUNTIME_DIR: runtime };
-
-      // 1. Official Runner.
-      const now = await readHostState((argv, env) => kit.exec(argv, { env }), 'linux', { env: kit.env });
-      const units = now.platform === 'linux' ? newEnabledUnits(before, now) : [];
-      c.hold('R5.9', 'runner add enabled user services', units.length > 0, list(units));
-      const local: LocalRunner[] = [];
-      for (const u of units) {
-        const cg = (
-          await kit.exec(['systemctl', '--user', 'show', '-p', 'ControlGroup', '--value', u], { env: userEnv })
-        ).stdout.trim();
-        let pids = cg ? cgroupPids(fs, cg) : [];
-        let source = `cgroup ${cg || '(none)'}`;
-        if (!pids.length) {
-          const main = Number(
-            (
-              await kit.exec(['systemctl', '--user', 'show', '-p', 'MainPID', '--value', u], { env: userEnv })
-            ).stdout.trim(),
-          );
-          pids = main > 0 ? descendants(fs, main) : [];
-          source = `MainPID ${main || 'none'} and its descendants`;
-        }
-        const roots = [...new Set(pids.map((p) => processRoot(fs, p)).filter((r): r is string => r !== undefined))];
-        c.hold(
-          'R5.9',
-          `user service ${u} runs the official runner's <root>/bin/Runner.Listener`,
-          roots.length > 0,
-          `${source}: ${pids.length} processes, runner roots ${list(roots)}`,
-        );
-        for (const root of roots) if (!local.some((l) => l.root === root)) local.push({ root });
-      }
-      const versions = new Set<string>();
-      for (const r of local) {
-        const text = fs.readFile(join(r.root, '.runner'));
-        r.file = text === undefined ? undefined : parseRunnerFile(text);
-        c.hold(
-          'R5.9',
-          `${r.root}/.runner is the official runner's registration file naming the execution sandbox`,
-          !!r.file && r.file.agentId !== undefined && !!r.file.agentName && urlNamesRepo(r.file.gitHubUrl, execution),
-          r.file
-            ? `AgentId ${String(r.file.agentId)}, AgentName ${r.file.agentName ?? 'none'}, GitHubUrl ${r.file.gitHubUrl ?? 'none'}`
-            : text === undefined
-              ? 'not readable'
-              : 'not a JSON object',
-        );
-        const diag = join(r.root, '_diag');
-        const logs = (fs.readdir(diag) ?? [])
-          .filter((n) => DIAG_LOG.test(n) && (fs.lstat(join(diag, n))?.ctimeMs ?? 0) > readAt)
-          .sort();
-        const version = diagVersion(logs.map((n) => fs.readFile(join(diag, n)) ?? ''));
-        if (
-          !c.hold(
-            'R5.9',
-            `the Listener's diag log under ${diag} names its version`,
-            version !== undefined,
-            `read ${list(logs, 'no Runner_*-utc.log changed after runner add')}; version ${version ?? 'none'}`,
-          ) ||
-          !version
-        )
-          continue;
-        versions.add(version);
-      }
-      for (const v of versions) {
-        const tag = releaseTag(v);
-        let status: number;
+      const ref = digest === undefined ? undefined : `${IMAGE}@${digest}`;
+      const expected = `expected ${ref ?? 'a pinned digest, but the nibfin step recorded none'}`;
+      /** A read that fails is a failed check naming why, and the checks that need it are left out. */
+      const reads = async <T>(rule: RuleId, what: string, read: () => Promise<T>): Promise<T | undefined> => {
         try {
-          status = (await kit.github.rest('GET', `/repos/actions/runner/releases/tags/${tag}`)).status;
+          return await read();
         } catch (error) {
-          status = error instanceof GitHubError ? error.status : -1;
+          c.hold(rule, what, false, message(error));
+          return undefined;
         }
+      };
+
+      // 1. nibfin-host, running as a container of the Nibfin image and not as a program on the host.
+      const status = await reads('R5.9', 'gh nibfin status reads nibfin-host', () => readHostStatus(kit.ghNibfin));
+      if (status) {
+        const h = status.nibfinHost;
         c.hold(
           'R5.9',
-          `runner version ${v} is a published actions/runner release`,
-          status === 200,
-          `GET /repos/actions/runner/releases/tags/${tag} → ${status}`,
+          'gh nibfin status reports nibfin-host installed with an active service',
+          h?.installed === true && h.service === 'active',
+          hostText(status),
+        );
+        c.hold(
+          'R5.7',
+          'gh nibfin status reports the installed image',
+          ref !== undefined && h?.image === ref,
+          `${h?.image ?? 'no image'}, ${expected}`,
         );
       }
-      const regs = await registrations(kit.github, execution);
-      const m = matchRunners(local, regs);
-      c.hold(
-        'R5.9',
-        `every local runner root is one of ${execution}'s registrations`,
-        local.length > 0 && m.unregistered.length === 0,
-        `roots without a registration: ${list(m.unregistered)}`,
-      );
-      c.hold(
-        'R5.9',
-        `every registration on ${execution} is backed by exactly one local runner root`,
-        regs.length > 0 && m.unbacked.length === 0 && m.duplicated.length === 0,
-        `registrations ${list(regs.map((g) => g.name))}; without a root: ${list(m.unbacked)}; with several: ${list(m.duplicated)}`,
-      );
+      const unit = await reads('R5.9', "nibfin-host's user service can be read", () => readHostUnit(kit));
+      if (unit) c.hold('R5.9', `the user service ${unit.unit} is active`, unit.ActiveState === 'active', showText(unit));
+      const container = await reads('R5.9', "nibfin-host's container can be read", () => readHostContainer(kit));
+      if (container) {
+        c.hold(
+          'R5.9',
+          `the container ${container.name} runs nibfin host run`,
+          runsHost(container.command),
+          container.command.join(' '),
+        );
+        c.hold(
+          'R5.7',
+          `the container ${container.name} runs the installed image`,
+          ref !== undefined && container.image === ref,
+          `${container.image}, ${expected}`,
+        );
+        const what = `the container ${container.name} is running in the cgroup of its user service`;
+        if (unit) {
+          const problem = await reads('R5.9', what, async () => (await containerProblem(kit, unit, container)) ?? '');
+          if (problem !== undefined) c.hold('R5.9', what, problem === '', problem || `container ${container.id}`);
+        } else c.hold('R5.9', what, false, 'not reachable: the user service could not be read');
+      }
 
       // 2. Podman.
       const version = await tryExec(kit, ['podman', '--version']);
@@ -439,7 +285,7 @@ export function hostRequirements(kitFor: KitFor, fs: HostFs = hostFs, home: stri
         `looked at ${cliPaths.join(', ')}; changed: ${list(changedLogin)}`,
       );
 
-      // 4. No Core on the host; Core from the image.
+      // 4. No Core on the host.
       const binDirs = [
         ...new Set([...before.pathDirs, join(home, '.local', 'bin'), '/usr/local/bin'].map((d) => normalize(d))),
       ];
@@ -462,23 +308,50 @@ export function hostRequirements(kitFor: KitFor, fs: HostFs = hostFs, home: stri
         newPkgs.length === 0,
         `looked in ${list(pkgDirs, 'no npm root or Python user site')}; new: ${list(newPkgs)}`,
       );
-      const ref = digest === undefined ? undefined : `${IMAGE}@${digest}`;
-      const others = images.filter((i) => i !== ref);
+
+      // 5. The image of every container of the observed fixture.
+      const others = images
+        .map((image, i) => ({ image, name: f.jobs?.[i]?.stage ?? `container ${i + 1}` }))
+        .filter((j) => j.image !== ref)
+        .map((j) => `${j.name} runs ${j.image}`);
       c.hold(
-        'R5.9',
-        'every Job container runs the Nibfin image by the pinned digest',
+        'R5.7',
+        'every agent Job container runs the installed image',
         ref !== undefined && images.length > 0 && others.length === 0,
-        `expected ${ref ?? 'a pinned digest'}; other images: ${list(others)}`,
+        `${expected}; other images: ${list(others)}`,
       );
       c.hold(
+        'R5.7',
+        'the Job log names the installed image',
+        ref !== undefined && f.shapeLog?.imageRef === ref,
+        `${f.shapeLog?.imageRef ?? 'no "Nibfin image:" line'}, ${expected}`,
+      );
+      const everyStage = 'every container of the observed fixture, route and finish included, runs the installed image';
+      const history = await reads('R5.7', everyStage, async () => {
+        if (f.issue === undefined) throw new Error('not reachable: the observed-job facts name no Issue');
+        return (await containerHistory(kit.exec, f.repo, readAt)).filter((x) => x.issue === f.issue);
+      });
+      const seen = history && ref !== undefined ? stageImages(history, ref) : { other: [], unread: [] };
+      if (history) {
+        const where = `podman events of ${f.repo}#${f.issue} since ${new Date(readAt).toISOString()}`;
+        const unread = seen.unread.length ? `not reachable in ${where}: ${seen.unread.join(', ')}` : '';
+        c.hold(
+          'R5.7',
+          everyStage,
+          ref !== undefined && !seen.other.length && !seen.unread.length,
+          [expected, seen.other.join(', '), unread].filter(Boolean).join('; '),
+        );
+      }
+      const foreign = [...new Set([...others, ...seen.other])];
+      c.hold(
         'R5.9',
-        'the Job log names the pinned image',
-        digest !== undefined && f.shapeLog?.imageRef?.includes(digest) === true,
-        f.shapeLog?.imageRef ?? 'no "Nibfin image:" line',
+        'each Job uses the Core in the image',
+        ref !== undefined && images.length > 0 && foreign.length === 0,
+        `${expected}; other images: ${list(foreign)}`,
       );
 
       return c.outcome(
-        `runner roots ${list(local.map((l) => l.root))}, version ${list([...versions])}; ${volumeNote}; ${binDirs.length} program and ${pkgDirs.length} package directories checked. ${notExercised}`,
+        `nibfin-host ${unit?.unit ?? 'service not read'}, container ${container?.id ?? 'not read'}; ${volumeNote}; ${binDirs.length} program and ${pkgDirs.length} package directories checked. ${notExercised}`,
       );
     },
   };

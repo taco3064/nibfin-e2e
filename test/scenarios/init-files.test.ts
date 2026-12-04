@@ -65,13 +65,6 @@ test('init-files passes when init writes nothing and then proposes exactly the d
   t.clean(PEER);
 });
 
-test('init-files names another nibfin-host image under R5.7 and still judges init', async () => {
-  const t = harness();
-  t.h.nibfin.image = 'ghcr.io/taco3064/nibfin@sha256:' + 'e'.repeat(64);
-  match(reasonOf(await t.run()), /^R5\.7: nibfin-host runs the image \S+@sha256:e+, expected \S+@sha256:d+; [^;]*$/);
-  equal(t.runs(), 3);
-});
-
 for (const repo of [EXEC, PEER])
   test(`init-files reports a pull request a clean init opens on ${repo} under R5.4, removes it and judges R5.37 on its own`, async () => {
     const at = repo === EXEC ? 0 : 1;

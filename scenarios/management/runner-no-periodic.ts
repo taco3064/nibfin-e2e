@@ -9,7 +9,8 @@ import {
 import type { Baseline, CronState, Periodic, TaskDetail } from '../../src/host/hoststate.ts';
 import type { Scenario } from '../../src/types.ts';
 import { Check } from '../lib/check.ts';
-import { nibfinFacts } from '../lib/github.ts';
+import { nibfinFacts, whoami } from '../lib/github.ts';
+import { hostUnit } from '../lib/runners.ts';
 import { hostRun, newTasks } from './runner-add-setup.ts';
 
 type Unit = { name: string; state: string };
@@ -72,10 +73,18 @@ export function periodicTriggers(detail: TaskDetail): string[] {
   return out;
 }
 
-/** User units in the VM that runner add added: the positive control that the read reached the Runners' user manager. */
-export function newVmUnits(before: Unit[], now: Unit[]): string[] {
-  const had = new Set(before.map((u) => u.name));
-  return now.filter((u) => !had.has(u.name)).map((u) => u.name);
+/**
+ * Why a unit list does not show nibfin-host's own unit, or undefined when it does: the proof that the
+ * read reached the user manager nibfin-host runs under. With `before`, the list read before runner
+ * add, the unit must also be new.
+ */
+export function hostUnitProblem(unit: string, now: Unit[], before?: Unit[]): string | undefined {
+  const names = (units: Unit[]) => list(units.map((u) => u.name));
+  if (!now.some((u) => u.name === unit))
+    return `the user unit files do not list ${unit}, so the read did not reach the user manager nibfin-host runs under (R5.10); listed: ${names(now)}`;
+  if (before?.some((u) => u.name === unit))
+    return `the user unit files listed ${unit} already before runner add, so they cannot show what runner add added; listed before: ${names(before)}`;
+  return undefined;
 }
 
 function baseline(b: Baseline<Periodic> | undefined, where: string): Periodic {
@@ -120,10 +129,13 @@ export const runnerNoPeriodic: Scenario = {
         const base = baseline(before.periodic, '');
         // After runner add the user manager must run (R5.15), so no read may fall back.
         const now = await readPeriodic(hostPeriodicRun(run, userRuntimeDir()), { noManagerOk: false });
+        const unit = hostUnit((await whoami(ctx.github)).id);
+        const problem = hostUnitProblem(unit, now.units);
+        if (problem !== undefined) return c.fail('R5.17', problem);
         const units = base.manager ? base.units : before.units;
         const cron = comparePeriodic(c, '', { units, timers: base.timers, cron: base.cron }, now);
         notes.push(
-          `host: ${now.timers.length} timers and ${now.cron.available ? `${now.cron.entries.length} crontab lines` : 'no cron'} compared${cron ? ` (${cron})` : ''}`,
+          `host: ${unit} listed; ${now.timers.length} timers and ${now.cron.available ? `${now.cron.entries.length} crontab lines` : 'no cron'} compared${cron ? ` (${cron})` : ''}`,
         );
       });
     }
@@ -154,20 +166,14 @@ export const runnerNoPeriodic: Scenario = {
       await c.part('R5.17', async () => {
         if (before.platform !== 'windows') throw new Error(`hostBefore is for ${before.platform}, not windows`);
         const base = baseline(before.vm, ' of the podman machine VM');
-        // runner add started the machine (R5.27) and the Runners run in it (R5.10).
+        // runner add started the machine (R5.27) and nibfin-host runs in it (R5.10).
         const now = await readVmPeriodic(run);
-        const added = newVmUnits(base.units, now.units);
-        if (!added.length) {
-          c.fail(
-            'R5.17',
-            `podman machine VM: the ssh session lists no user unit that runner add added; the read did not reach the Runners' user manager (R5.10) ` +
-              `(before: ${list(base.units.map((u) => u.name))}; now: ${list(now.units.map((u) => u.name))})`,
-          );
-          return;
-        }
+        const unit = hostUnit((await whoami(ctx.github)).id);
+        const problem = hostUnitProblem(unit, now.units, base.units);
+        if (problem !== undefined) return c.fail('R5.17', `podman machine VM: ${problem}`);
         const cron = comparePeriodic(c, 'podman machine VM: ', base, now);
         notes.push(
-          `VM units added: ${added.join(', ')}; ${now.timers.length} VM timers and ${now.cron.available ? `${now.cron.entries.length} VM crontab lines` : 'no VM cron'} compared${cron ? ` (${cron})` : ''}`,
+          `VM unit added: ${unit}; ${now.timers.length} VM timers and ${now.cron.available ? `${now.cron.entries.length} VM crontab lines` : 'no VM cron'} compared${cron ? ` (${cron})` : ''}`,
         );
       });
     }

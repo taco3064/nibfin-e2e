@@ -68,12 +68,12 @@ const late = (s: Scenario, after: string[] = []) => ordered(s, { after: [...AFTE
 // far as those declarations allow, and with no history runs this list as it is.
 export const scenarios: Scenario[] = [
   ordered(runnerAddSetup, { first: true }),
-  // Right after runner-add-setup: only this host's Runners are registered and nothing has changed them yet.
+  // Right after runner-add-setup: nothing has changed the nibfin-host that runner add installed yet.
   ordered(
     hostRequirements((ctx) => createKit(services, ctx)),
     { first: true, after: ['runner-add-setup'] },
   ),
-  // Also there, before podman-machine-detached restarts the machine: where those Runners run,
+  // Also there, before podman-machine-detached restarts the machine: where nibfin-host runs,
   // on the Linux host or inside the podman machine VM (R5.10).
   ordered(
     runnerLocation((ctx) => createKit(services, ctx)),
@@ -81,7 +81,7 @@ export const scenarios: Scenario[] = [
   ),
   // Reads only: compares the host (and the podman machine VM) with the state before runner add.
   ordered(runnerNoPeriodic, { first: true, after: ['runner-add-setup'] }),
-  // Waits idle with no command running, on the Runners from the provisioning runner add (Proposal R5.11):
+  // Waits idle with no command running, on the nibfin-host from the provisioning runner add (Proposal R5.11):
   // after host-requirements, runner-location and runner-no-periodic, which need nothing changed since runner-add-setup, before
   // podman-machine-detached stops and restarts the machine, and long before runner-remove.
   ordered(runnerAlwaysOn, { first: true, after: UNCHANGED_SINCE_SETUP }),

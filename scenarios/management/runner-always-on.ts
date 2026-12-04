@@ -1,16 +1,19 @@
-import { untilAborted } from '../../src/abort.ts';
-import { readHostState, readRequestsOverride, userRuntimeDir } from '../../src/host/hoststate.ts';
+import { readRequestsOverride } from '../../src/host/hoststate.ts';
 import type { ExecResult } from '../../src/host/exec.ts';
 import type { RunContext, Scenario } from '../../src/types.ts';
-import { Check, precondition, tail } from '../lib/check.ts';
-import { nibfinFacts, registrations } from '../lib/github.ts';
-import type { Registration } from '../lib/github.ts';
-import { sleep } from '../lib/wait.ts';
-import { hostRun, newEnabledUnits } from './runner-add-setup.ts';
+import { Check, message, precondition, tail } from '../lib/check.ts';
+import { nibfinFacts } from '../lib/github.ts';
+import { downProblem, hostText, isInstalled, readHostStatus } from '../lib/host-status.ts';
+import type { HostStatus } from '../lib/host-status.ts';
+import { cgroupOf, inUserManager, readCgroup, readHostContainer, readHostUnit, showText } from '../lib/host-unit.ts';
+import { runnerHostOf } from '../lib/runners.ts';
+import type { RunnerHost } from '../lib/runners.ts';
+import { DEADLINE, remoteWait } from '../lib/waits.ts';
+import { hostRun } from './runner-add-setup.ts';
 
 /**
  * The idle wait with no command running: 5× WSL's default `vmIdleTimeout` (60 s) and 20× its
- * `instanceIdleTimeout` (15 s), with time for GitHub to see a stopped Runner as offline.
+ * `instanceIdleTimeout` (15 s), with time for the Worker to see a stopped nibfin-host as gone.
  */
 export const ALWAYS_ON_WAIT_MS = 300_000;
 
@@ -52,28 +55,6 @@ export function parseInhibitors(json: string): Inhibitor[] {
 }
 
 /** `systemctl show` `Key=Value` lines as a record. */
-export function parseShow(stdout: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const line of stdout.split(/\r?\n/)) {
-    const eq = line.indexOf('=');
-    if (eq > 0) out[line.slice(0, eq)] = line.slice(eq + 1);
-  }
-  return out;
-}
-
-/** The unified (`0::<path>`) cgroup of a `/proc/<pid>/cgroup` text, or undefined (cgroup v1). */
-export function cgroupOf(text: string): string | undefined {
-  for (const line of text.split(/\r?\n/)) if (line.startsWith('0::')) return line.slice(3).trim();
-  return undefined;
-}
-
-/** Whether a cgroup path lies under the user manager `user@<uid>.service` and in no login session scope. */
-export function inUserManager(path: string | undefined, uid: number | undefined): boolean {
-  if (!path || uid === undefined) return false;
-  const parts = path.split('/');
-  return parts.includes(`user@${uid}.service`) && !parts.some((p) => /^session-.*\.scope$/.test(p));
-}
-
 const SECTIONS = new Set(['DISPLAY', 'SYSTEM', 'AWAYMODE', 'EXECUTION', 'PERFBOOST', 'ACTIVELOCKSCREEN']);
 
 export interface PowerRequest {
@@ -125,132 +106,148 @@ const CALLER = /podman|gvproxy|win-sshproxy|\bwsl|wslservice|wslhost|wslrelay|vm
 /** Whether a power request entry or its detail names Podman, WSL or Nibfin (not GitHub's hosted agent). */
 export const nibfinPowerCaller = (text: string): boolean => CALLER.test(text);
 
-/** Registrations that are listed but not online. */
-export const notOnline = (regs: Pick<Registration, 'name' | 'status'>[]) => regs.filter((r) => r.status !== 'online');
-
-/**
- * Problems after the wait: each registration seen before it must still be listed and online;
- * one already offline before is reported again only when its state changed.
- */
-export function afterWaitProblems(
-  before: Pick<Registration, 'name' | 'status'>[],
-  after: Pick<Registration, 'name' | 'status'>[],
-  waitS: number,
-): string[] {
-  const problems: string[] = [];
-  for (const b of before) {
-    const now = after.find((a) => a.name === b.name)?.status ?? 'no longer listed';
-    if (now === 'online' || (b.status !== 'online' && now === b.status)) continue;
-    problems.push(
-      `registration ${b.name} is ${now} after ${waitS} s idle with no command running (it was ${b.status} before the wait); the Runners must keep running`,
-    );
-  }
-  return problems;
+export interface AlwaysOnDeps {
+  /** The host reads and the clock; tests replace them. */
+  host?: (ctx: RunContext) => RunnerHost;
+  /** The host user's uid (`process.getuid()`). */
+  uid?: number;
 }
 
-const DIGITS = /^\d+$/;
-
-export const runnerAlwaysOn: Scenario = {
-  id: 'runner-always-on',
-  rules: ['R5.11'],
-  platforms: ['linux', 'windows'],
-  requires: ['nibfin'],
-  async run(ctx) {
-    const c = new Check();
-    const facts = nibfinFacts(ctx);
-    const { execution } = ctx.sandbox;
-    const run = hostRun(ctx);
-    const waitS = ALWAYS_ON_WAIT_MS / 1000;
-
-    // (a) Before the wait: the provisioning runner add has exited and its Runners are online.
-    const before = await registrations(ctx.github, execution);
-    if (!before.length)
-      return precondition(
-        `${execution} lists no runner registration, so no Runner exists to keep running (runner-add-setup checks runner add)`,
-      );
-    for (const r of notOnline(before))
-      c.fail(
-        'R5.11',
-        `registration ${r.name} is ${r.status} before the wait, after the provisioning runner add has exited; expected online`,
-      );
-    const running = facts.commands.filter((x) => typeof x.code !== 'number');
-    c.that(
-      !running.length,
+/**
+ * nibfin-host right after the idle wait: its service is active, the container is the one from before
+ * the wait, and it is connected to the Worker. Each start of the service makes a new container, so
+ * another id means that nibfin-host, or the machine under it, stopped and started again. The first two
+ * are judged on the first read. nibfin-host connects again by itself after a dropped link, so only a
+ * link that stays down is a failure.
+ */
+async function afterWait(host: RunnerHost, c: Check, idBefore: string | undefined, waitS: number): Promise<void> {
+  let serving = false;
+  let last: HostStatus | undefined;
+  await c.part('R5.11', async () => {
+    last = await readHostStatus(host.ghNibfin);
+    serving = c.that(
+      last.nibfinHost?.service === 'active',
       'R5.11',
-      `provisioning commands without an exit code: ${running.map((x) => x.args.join(' ')).join(', ')}`,
+      `nibfin-host's service is ${last.nibfinHost?.service || 'unknown'} after ${waitS} s idle, expected active; ${hostText(last)}`,
     );
-
-    // (b) The wait, with no gh nibfin, podman or other host command running.
-    ctx.log(`runner-always-on: waiting ${waitS} s with no command running`);
-    await untilAborted(sleep(ALWAYS_ON_WAIT_MS), ctx.signal);
-
-    // (c) Every registration seen before is still listed and online.
-    await c.part('R5.11', async () => {
-      const after = await registrations(ctx.github, execution);
-      for (const p of afterWaitProblems(before, after, waitS)) c.fail('R5.11', p);
-    });
-
-    let summary = '';
-    if (ctx.target.platform === 'linux') summary = await linux(ctx, c, facts.hostBefore);
-    if (ctx.target.platform === 'windows') summary = await windows(ctx, c, facts.hostBefore, run);
-    return c.outcome(
-      `after ${waitS} s idle, ${before.length} registrations on ${execution} still online; ${summary}; no sleep/idle inhibitor or power request`,
+  });
+  await c.part('R5.11', async () => {
+    const now = await readHostContainer(host);
+    c.that(
+      now.running,
+      'R5.11',
+      `the container ${now.name} (${now.id}) is not running after ${waitS} s idle`,
     );
-  },
-};
+    c.that(
+      idBefore === undefined || now.id === idBefore,
+      'R5.11',
+      `the container ${now.name} is ${now.id} after ${waitS} s idle and was ${idBefore ?? 'not read'} before, so nibfin-host stopped and started again during the wait`,
+    );
+  });
+  if (!serving) return;
+  await c.part('R5.11', async () => {
+    try {
+      await remoteWait(host, 'nibfin-host to be connected to the Worker', DEADLINE.runnerOnline, 10_000, async () => {
+        if (last !== undefined && downProblem(last) === undefined) return true;
+        last = await readHostStatus(host.ghNibfin);
+        return downProblem(last) === undefined ? true : undefined;
+      });
+    } catch (error) {
+      if (host.signal.aborted) throw error;
+      throw new Error(`after ${waitS} s idle: ${message(error)}; ${last ? hostText(last) : 'no status read'}`, { cause: error });
+    }
+  });
+}
+
+export function createRunnerAlwaysOn(deps: AlwaysOnDeps = {}): Scenario {
+  return {
+    id: 'runner-always-on',
+    rules: ['R5.11'],
+    platforms: ['linux', 'windows'],
+    requires: ['nibfin'],
+    async run(ctx) {
+      const c = new Check();
+      const facts = nibfinFacts(ctx);
+      const host = (deps.host ?? runnerHostOf)(ctx);
+      const waitS = ALWAYS_ON_WAIT_MS / 1000;
+
+      // (a) Before the wait: the provisioning runner add has exited and nibfin-host serves its slots.
+      const before = await readHostStatus(host.ghNibfin);
+      if (!isInstalled(before))
+        return precondition(
+          `${hostText(before)}, so there is no nibfin-host to keep running (runner-add-setup checks runner add)`,
+        );
+      const down = downProblem(before);
+      c.that(
+        down === undefined,
+        'R5.11',
+        `before the wait, after the provisioning runner add has exited, nibfin-host does not serve its slots: ${down ?? ''}; ${hostText(before)}`,
+      );
+      let idBefore: string | undefined;
+      await c.part('R5.11', async () => {
+        idBefore = (await readHostContainer(host)).id;
+      });
+      const running = facts.commands.filter((x) => typeof x.code !== 'number');
+      c.that(
+        !running.length,
+        'R5.11',
+        `provisioning commands without an exit code: ${running.map((x) => x.args.join(' ')).join(', ')}`,
+      );
+
+      // (b) The wait, with no gh nibfin, podman or other host command running.
+      ctx.log(`runner-always-on: waiting ${waitS} s with no command running`);
+      await host.sleep(ALWAYS_ON_WAIT_MS);
+
+      // (c) The machine first, as any other read needs it, then the same nibfin-host as before.
+      if (host.platform === 'windows') await machineRuns(ctx, c);
+      await afterWait(host, c, idBefore, waitS);
+
+      let summary = '';
+      if (host.platform === 'linux') summary = await linux(ctx, c, facts.hostBefore, host, deps.uid ?? process.getuid?.());
+      if (host.platform === 'windows') summary = await windows(ctx, c, facts.hostBefore);
+      return c.outcome(
+        `after ${waitS} s idle, the container ${idBefore ?? 'not read'} of nibfin-host still runs and is connected; ${summary}; no sleep/idle inhibitor or power request`,
+      );
+    },
+  };
+}
+
+export const runnerAlwaysOn: Scenario = createRunnerAlwaysOn();
 
 const show = (r: ExecResult) => tail(r, 300) || `exit ${r.code}, no output`;
 
+/** (d) nibfin-host's service runs under the user manager and not in a login session, and nothing keeps the host awake. */
 async function linux(
   ctx: RunContext,
   c: Check,
   hostBefore: ReturnType<typeof nibfinFacts>['hostBefore'],
+  host: RunnerHost,
+  uid: number | undefined,
 ): Promise<string> {
-  const uid = process.getuid?.();
-  const runtime = userRuntimeDir();
-  const userEnv = runtime === undefined ? {} : { env: { XDG_RUNTIME_DIR: runtime } };
-  let units: string[] = [];
-
-  // (d) Every Runner unit runs under the user manager, not in a login session.
+  let name = 'the user service of nibfin-host';
   await c.part('R5.11', async () => {
-    if (hostBefore.platform !== 'linux')
-      throw new Error(`the host state before runner add is for ${hostBefore.platform}, expected linux`);
-    const now = await readHostState(hostRun(ctx), 'linux');
-    if (now.platform !== 'linux') throw new Error('the host state is not linux');
-    units = newEnabledUnits(hostBefore, now);
-    if (!c.that(units.length > 0, 'R5.11', 'no systemd user unit enabled by runner add, so no Runner unit to check'))
-      return;
-    for (const u of units) {
-      await c.part('R5.11', async () => {
-        const r = await ctx.exec(
-          ['systemctl', '--user', 'show', '-p', 'ActiveState,SubState,ControlGroup,MainPID', u],
-          userEnv,
-        );
-        if (r.code !== 0) return c.fail('R5.11', `systemctl --user show ${u} exited ${r.code}: ${show(r)}`);
-        const p = parseShow(r.stdout);
-        const values = `ActiveState=${p.ActiveState ?? '?'} SubState=${p.SubState ?? '?'} ControlGroup=${p.ControlGroup ?? '?'} MainPID=${p.MainPID ?? '?'}`;
-        c.that(
-          p.ActiveState === 'active',
-          'R5.11',
-          `user unit ${u} is not active after ${ALWAYS_ON_WAIT_MS / 1000} s idle (${values})`,
-        );
-        c.that(
-          inUserManager(p.ControlGroup, uid),
-          'R5.11',
-          `user unit ${u} does not run under user@${uid ?? '?'}.service outside any login session (${values})`,
-        );
-        const pid = p.MainPID ?? '0';
-        if (DIGITS.test(pid) && pid !== '0') {
-          const cg = await ctx.exec(['cat', `/proc/${pid}/cgroup`]);
-          const path = cg.code === 0 ? cgroupOf(cg.stdout) : undefined;
-          c.that(
-            !!path && !!p.ControlGroup && path.startsWith(p.ControlGroup),
-            'R5.11',
-            `user unit ${u} main process ${pid} is in cgroup ${path ?? `unreadable (${show(cg)})`}, expected under ${p.ControlGroup ?? '?'} (${values})`,
-          );
-        }
-      });
-    }
+    const unit = await readHostUnit(host);
+    name = unit.unit;
+    const values = `(${showText(unit)})`;
+    c.that(
+      unit.ActiveState === 'active',
+      'R5.11',
+      `user unit ${name} is not active after ${ALWAYS_ON_WAIT_MS / 1000} s idle ${values}`,
+    );
+    c.that(
+      inUserManager(unit.ControlGroup, uid),
+      'R5.11',
+      `user unit ${name} does not run under user@${uid ?? '?'}.service outside any login session ${values}`,
+    );
+    const pid = Number(unit.MainPID);
+    if (!c.that(Number.isSafeInteger(pid) && pid > 0, 'R5.11', `user unit ${name} has no main process ${values}`)) return;
+    const { path, text } = await readCgroup(host, pid);
+    const own = unit.ControlGroup;
+    c.that(
+      !!path && !!own && (path === own || path.startsWith(`${own}/`)),
+      'R5.11',
+      `user unit ${name} main process ${pid} is in cgroup ${path ?? `unknown (read: ${text || 'nothing'})`}, expected under ${own || '(no ControlGroup)'} ${values}`,
+    );
   });
 
   // Nothing Nibfin set up holds a sleep or idle inhibitor.
@@ -310,16 +307,10 @@ async function linux(
       c.that(states[i] !== 'masked', 'R5.11', `${t} is masked${before}, so the host cannot sleep`);
     });
   });
-  return `user units ${units.join(', ') || 'none'} active under the user manager`;
+  return `${name} active under the user manager`;
 }
 
-async function windows(
-  ctx: RunContext,
-  c: Check,
-  hostBefore: ReturnType<typeof nibfinFacts>['hostBefore'],
-  run: ReturnType<typeof hostRun>,
-): Promise<string> {
-  // (e) The machine keeps running on its own: no process that started it remains.
+async function machineRuns(ctx: RunContext, c: Check): Promise<void> {
   await c.part('R5.11', async () => {
     const r = await ctx.exec(['podman', 'machine', 'inspect']);
     const state = r.code === 0 ? (JSON.parse(r.stdout) as { State?: string }[])[0]?.State : undefined;
@@ -329,6 +320,14 @@ async function windows(
       `podman machine is ${state ?? `not readable (${show(r)})`} after ${ALWAYS_ON_WAIT_MS / 1000} s idle, expected running`,
     );
   });
+}
+
+async function windows(
+  ctx: RunContext,
+  c: Check,
+  hostBefore: ReturnType<typeof nibfinFacts>['hostBefore'],
+): Promise<string> {
+  // (e) The machine keeps running on its own: no process that started it remains.
   await c.part('R5.11', async () => {
     const script =
       'ConvertTo-Json -Compress @(Get-Process -Name gh-nibfin -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })';
@@ -368,7 +367,7 @@ async function windows(
         'R5.11',
         `the power request overrides before runner add could not be read: ${was.output.slice(-300)}`,
       );
-    const now = await readRequestsOverride(run);
+    const now = await readRequestsOverride(hostRun(ctx));
     if (!now.ok) return c.fail('R5.11', `the power request overrides cannot be read now: ${now.output.slice(-300)}`);
     const had = new Set(overrideLines(was.output));
     for (const l of overrideLines(now.output).filter((x) => !had.has(x)))
