@@ -9,7 +9,6 @@ import { Check, message, precondition, redact, tail } from '../lib/check.ts';
 import { redact as redactValues } from '../lib/checks.ts';
 import { WORKER_VARS, readWorkerAccount } from '../lib/cloudflare.ts';
 import type { WorkerAccount } from '../lib/cloudflare.ts';
-import { whoami } from '../lib/github.ts';
 import { sameUrl } from '../lib/host-status.ts';
 import { detectCloudflareLogin, ghNibfinWithoutCloudflare, readWorkerGist } from '../lib/worker-gist.ts';
 import type { GistSummary, WorkerGist } from '../lib/worker-gist.ts';
@@ -41,7 +40,8 @@ export const accountItems = (owner: Owner) => ({
 });
 
 /**
- * The App as an account that does not own it reads it; 403 and 404 mean that account cannot see it.
+ * The App as the run's own installation token, which is not its owner's login, reads it; 403 and 404
+ * mean that token cannot see it.
  * `permissions` and `events` are as received, because only the owner endpoint's judge needs them and
  * a malformed one must not keep `setup` from running.
  */
@@ -127,7 +127,7 @@ export function rerunBlocker(account: WorkerAccount, app: AppRead | undefined, o
     return {
       status: 'failed',
       reason:
-        `R5.82: the App ${slug} is not readable by another account, so it is not public or no longer exists ` +
+        `R5.82: the App ${slug} is not readable with the run's own token, so it is not public or no longer exists ` +
         `(GET /apps/${slug} answered ${app.status}); setup was not run`,
     };
   if (app.clientId !== clientId)
@@ -271,7 +271,7 @@ export function judgeAccount(c: Check, before: WorkerAccount, after: WorkerAccou
 /** Judges that the App is the same one after `setup`, and still public. */
 export function judgeApp(c: Check, before: AppRead, after: AppRead, slug: string): void {
   if (after.status !== 200)
-    return c.fail('R5.82', `the App ${slug} is not readable by another account after setup (GET answered ${after.status})`);
+    return c.fail('R5.82', `the App ${slug} is not readable with the run's own token after setup (GET answered ${after.status})`);
   const text = (a: AppRead) => (a.status === 200 ? `id ${a.id}, client id ${a.clientId}` : `unreadable (${a.status})`);
   c.that(
     text(before) === text(after),
@@ -360,11 +360,17 @@ interface InPlace {
  * outcome that says why not (see `rerunBlocker`). Every scenario that runs `setup` calls this first.
  */
 export async function readInPlace(
-  host: Pick<HostServices, 'fetch' | 'peerGithub'>,
+  host: Pick<HostServices, 'fetch' | 'appReadToken' | 'appGithub'>,
   ctx: Pick<RunContext, 'signal'>,
   env: Record<string, string>,
   owner: Owner,
 ): Promise<InPlace | ScenarioOutcome> {
+  // First, so that nothing is read when the App could not be shown to be public anyway.
+  try {
+    host.appReadToken();
+  } catch (error) {
+    return precondition(`${message(error)}; setup was not run`);
+  }
   const credentials = { token: env.CLOUDFLARE_API_TOKEN ?? '', accountId: env.CLOUDFLARE_ACCOUNT_ID ?? '' };
   const readAccount = () => readWorkerAccount(host.fetch, credentials, workerName(owner), ctx.signal);
   let before: WorkerAccount;
@@ -372,12 +378,8 @@ export async function readInPlace(
   try {
     before = await readAccount();
     const slug = before.vars.NIBFIN_APP_SLUG;
-    if (usableSlug(slug)) {
-      // Anyone can read a public App, but its owner can read a private one too.
-      if ((await whoami(host.peerGithub)).id === owner.id)
-        return notReached(`the second account is the test owner ${owner.login}, so it cannot show that the App is public`);
-      app = await readApp(host.peerGithub, slug);
-    }
+    // The run's installation token reads another App only while it is public.
+    if (usableSlug(slug)) app = await readApp(host.appGithub, slug);
   } catch (error) {
     if (ctx.signal.aborted) throw error;
     return notReached(`the account could not be read before setup: ${message(error)}`);
@@ -399,7 +401,7 @@ export async function setupWithToken(
   return { code: r.code, stdout: hide(r.stdout), stderr: hide(r.stderr) };
 }
 
-type Services = Pick<HostServices, 'cloudflareEnv' | 'fetch' | 'peerGithub' | 'sandboxToken'>;
+type Services = Pick<HostServices, 'cloudflareEnv' | 'fetch' | 'appReadToken' | 'appGithub' | 'sandboxToken'>;
 
 async function rerun(
   host: Services,
@@ -431,7 +433,7 @@ async function rerun(
     judgeAccount(c, before, after, owner);
   });
   await c.part('R5.85', async () => {
-    const appAfter = await readApp(host.peerGithub, slug);
+    const appAfter = await readApp(host.appGithub, slug);
     if (appAfter.status === 200) reported = appAfter;
     judgeApp(c, app, appAfter, slug);
   });
@@ -489,7 +491,7 @@ export async function withCloudflare(
 ): Promise<ScenarioOutcome> {
   let env: Record<string, string>;
   try {
-    env = host.cloudflareEnv('owner');
+    env = host.cloudflareEnv();
   } catch (error) {
     return precondition(message(error));
   }

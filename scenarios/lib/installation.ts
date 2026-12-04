@@ -23,7 +23,7 @@ export function installationId(env: Env): number | undefined {
 }
 
 /** What the caller reports when the id is not set. */
-export const NO_INSTALLATION_ID = `the variable ${INSTALLATION_VARIABLE} is not set; next step: set it to ${WHERE}, and pass it to the gate's run job`;
+export const NO_INSTALLATION_ID = `the variable ${INSTALLATION_VARIABLE} is not set; next step: set it to ${WHERE}`;
 
 /** What a refusal can mean, by GitHub's status; a missing permission is answered with 403 or 404. */
 const NEXT_STEP: Record<number, string> = {

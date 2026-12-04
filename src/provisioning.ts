@@ -447,34 +447,41 @@ export function createProvisioning(host: HostServices): ProvisioningStep[] {
       requires: ['nibfin'],
       run: (ctx) => runObservedJob(createKit(host, ctx), { realAi: ctx.target.realAi }),
     },
-    {
-      // The collaborator's own login, nibfin-host and Worker registration beside the Owner's (Proposal
-      // R5.57, R5.75): its teardown runs before nibfin's and the sandbox reset.
-      id: 'collaborator',
-      requires: ['gh-nibfin', 'podman', 'nibfin'],
-      async run(ctx): Promise<StepOutcome> {
-        const facts: PeerFacts = {};
-        const kit = createKit(host, ctx);
-        const done = (status: 'passed' | 'failed', reason: string): StepOutcome => ({
-          status,
-          reason: redact(reason, kit.secrets()),
-          facts: redactDeep({ ...facts }, kit.secrets()),
-        });
-        try {
-          return done('passed', await preparePeer(host, kit, facts));
-        } catch (error) {
-          return done('failed', message(error));
-        }
-      },
-      async teardown(ctx) {
-        const facts = ctx.facts('collaborator') as PeerFacts | undefined;
-        if (facts?.runnerAdd !== true)
-          return { status: 'passed', reason: 'runner add did not run as the collaborator; nothing to remove' };
-        const kit = createKit(host, ctx);
-        const problems = await teardownPeer(host, kit, facts);
-        if (problems.length) return { status: 'failed', reason: redact(problems.join('; '), kit.secrets()) };
-        return { status: 'passed', reason: "the collaborator's Runners are removed and the Owner's nibfin-host is unchanged" };
-      },
-    },
   ];
+}
+
+/**
+ * The collaborator's own login, nibfin-host and Worker registration beside the Owner's (Proposal
+ * R5.57, R5.75), with the account the starter gave the host (`HostServices.collaborator`). The
+ * collaborator scenarios are run by hand (R8.32), so `createProvisioning` does not list this step.
+ * Its teardown must run before nibfin's and the sandbox reset.
+ */
+export function collaboratorStep(host: HostServices): ProvisioningStep {
+  return {
+    id: 'collaborator',
+    requires: ['gh-nibfin', 'podman', 'nibfin'],
+    async run(ctx): Promise<StepOutcome> {
+      const facts: PeerFacts = {};
+      const kit = createKit(host, ctx);
+      const done = (status: 'passed' | 'failed', reason: string): StepOutcome => ({
+        status,
+        reason: redact(reason, kit.secrets()),
+        facts: redactDeep({ ...facts }, kit.secrets()),
+      });
+      try {
+        return done('passed', await preparePeer(host, kit, facts));
+      } catch (error) {
+        return done('failed', message(error));
+      }
+    },
+    async teardown(ctx) {
+      const facts = ctx.facts('collaborator') as PeerFacts | undefined;
+      if (facts?.runnerAdd !== true)
+        return { status: 'passed', reason: 'runner add did not run as the collaborator; nothing to remove' };
+      const kit = createKit(host, ctx);
+      const problems = await teardownPeer(host, kit, facts);
+      if (problems.length) return { status: 'failed', reason: redact(problems.join('; '), kit.secrets()) };
+      return { status: 'passed', reason: "the collaborator's Runners are removed and the Owner's nibfin-host is unchanged" };
+    },
+  };
 }

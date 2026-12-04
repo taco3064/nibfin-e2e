@@ -34,6 +34,12 @@ export function envKey(env: Env, name: string, platform = process.platform): str
 }
 
 /**
+ * The Cloudflare variables no child inherits. The harness no longer reads
+ * `CLOUDFLARE_API_TOKEN_PEER`, but an Actions Secret of that name still exists.
+ */
+const DROPPED_CLOUDFLARE: readonly string[] = [...CLOUDFLARE_VARIABLES, 'CLOUDFLARE_API_TOKEN_PEER'];
+
+/**
  * The environment a child gets: the host environment without any `E2E_*` secret, without
  * the Owner's `NIBFIN_GITHUB_TOKEN`, without the test environment's Cloudflare variables and
  * without an inherited `GH_TOKEN`. `GH_TOKEN` is set only when the caller passes one, and a
@@ -49,7 +55,7 @@ export function childEnv(
   for (const [k, v] of Object.entries(env)) {
     const upper = k.toUpperCase();
     if (upper.startsWith('E2E_') || upper === 'GH_TOKEN' || upper === 'NIBFIN_GITHUB_TOKEN') continue;
-    if ((CLOUDFLARE_VARIABLES as readonly string[]).includes(upper)) continue;
+    if (DROPPED_CLOUDFLARE.includes(upper)) continue;
     out[k] = v;
   }
   for (const [k, v] of Object.entries(extra)) {

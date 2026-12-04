@@ -40,9 +40,6 @@ export const SCRIPTED_VOLUME = 'nibfin-home-scripted';
 /** The OS user that holds the collaborator's nibfin-host and CLI login, apart from the Owner's on the same machine. */
 export const PEER_USER = 'e2epeer';
 
-/** The collaborator's GitHub account, which has its own Nibfin App and Worker (Proposal R5.57). */
-export const PEER_LOGIN = 'june-shoal';
-
 /**
  * The variable with the id of the installation of the collaborator's App on the Owner's account: the
  * number in the URL of its Configure page. It is no secret, and no call the gate's tokens can make
@@ -53,17 +50,14 @@ export const INSTALLATION_VARIABLE = 'E2E_COLLABORATOR_INSTALLATION_ID';
 /** How many Runner slots the collaborator's own nibfin-host gets on the shared machine. */
 export const PEER_RUNNER_COUNT = 1;
 
-/**
- * The test environment's Cloudflare variables, named like the Actions Secrets that hold them: the
- * test owner's API token and account id, and the collaborator's API token.
- */
-export const CLOUDFLARE_VARIABLES = ['CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ACCOUNT_ID', 'CLOUDFLARE_API_TOKEN_PEER'] as const;
+/** The test owner's Cloudflare variables, named like the Actions Secrets that hold them: its API token and account id. */
+export const CLOUDFLARE_VARIABLES = ['CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ACCOUNT_ID'] as const;
 
 export type SecretName =
   | 'E2E_SANDBOX_TOKEN'
   | 'E2E_CLAUDE_TOKEN'
   | 'NIBFIN_GITHUB_TOKEN'
-  | 'E2E_COLLABORATOR_TOKEN'
+  | 'E2E_APP_READ_TOKEN'
   | (typeof CLOUDFLARE_VARIABLES)[number];
 
 /** Reads a required variable; the error names the variable, never a value. */

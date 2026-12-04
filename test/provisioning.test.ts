@@ -9,13 +9,14 @@ import { createHostContext } from '../src/host/context.ts';
 import type { Exec, ExecResult } from '../src/host/exec.ts';
 import { createGitHub } from '../src/host/github.ts';
 import { readTemplate, treeSha } from '../src/host/sandbox.ts';
-import type { HostServices } from '../src/host/services.ts';
+import type { CollaboratorAccount, HostServices } from '../src/host/services.ts';
 import { MAX_REASON } from '../src/gate/file.ts';
 import {
   GUARD_WAIT_MS,
   OUTPUT_BUDGET,
   REST_WAIT_MS,
   RUNNER_COUNT,
+  collaboratorStep,
   createProvisioning,
   outputOf,
   readPeriodicBaseline,
@@ -34,7 +35,9 @@ const tree = treeSha(readTemplate(join(repoRoot, 'sandbox-template')));
 const COMMIT = 'a'.repeat(40);
 const DIGEST = 'sha256:' + 'd'.repeat(64);
 
-function harness(opts: { exec?: Exec; env?: Record<string, string>; fetch?: typeof fetch; platform?: Platform } = {}) {
+function harness(
+  opts: { exec?: Exec; env?: Record<string, string>; fetch?: typeof fetch; platform?: Platform; collaborator?: CollaboratorAccount } = {},
+) {
   const fake = new FakeGitHub();
   fake.repos.set(EXEC, cleanRepo('public', tree));
   fake.repos.set(PEER, cleanRepo('private', tree));
@@ -67,12 +70,15 @@ function harness(opts: { exec?: Exec; env?: Record<string, string>; fetch?: type
     repoRoot,
     workDir: () => work,
     sandboxToken,
-    peerGithub: createGitHub(() => requireEnv(env, 'E2E_COLLABORATOR_TOKEN'), fake.fetch),
-    peerToken: () => requireEnv(env, 'E2E_COLLABORATOR_TOKEN'),
+    appReadToken: () => 'ghs_app-read',
+    appGithub: createGitHub(() => 'ghs_app-read', fake.fetch),
+    collaborator: opts.collaborator,
     cloudflareEnv: () => ({}),
     log: () => {},
   };
   const steps = new Map(createProvisioning(services).map((s) => [s.id, s]));
+  // The collaborator's step is not registered; its tests run it beside the registered ones.
+  const runnable = new Map([...steps, ['collaborator', collaboratorStep(services)]]);
   const facts = new Map<string, Record<string, unknown> | undefined>();
   const logs: string[] = [];
   const ctx: RunContext = {
@@ -84,11 +90,11 @@ function harness(opts: { exec?: Exec; env?: Record<string, string>; fetch?: type
     upcoming: () => [],
   };
   const runStep = async (id: string): Promise<StepOutcome> => {
-    const out = await withFastClock(() => steps.get(id)?.run(ctx) as Promise<StepOutcome>);
+    const out = await withFastClock(() => runnable.get(id)?.run(ctx) as Promise<StepOutcome>);
     facts.set(id, out.facts);
     return out;
   };
-  const teardown = (id: string) => withFastClock(async () => steps.get(id)?.teardown?.(ctx));
+  const teardown = (id: string) => withFastClock(async () => runnable.get(id)?.teardown?.(ctx));
   return {
     fake,
     nibfin,
@@ -113,9 +119,10 @@ test('the steps are registered in order with their prerequisites', () => {
       ['sandboxes', ['gh-nibfin']],
       ['nibfin', ['gh-nibfin', 'podman', 'claude-login', 'sandboxes']],
       ['observed-job', ['nibfin']],
-      ['collaborator', ['gh-nibfin', 'podman', 'nibfin']],
     ],
   );
+  const kept = collaboratorStep({} as HostServices);
+  deepEqual([kept.id, kept.requires], ['collaborator', ['gh-nibfin', 'podman', 'nibfin']]);
 });
 
 const STATUS = 'gh nibfin status --json';
@@ -1028,15 +1035,27 @@ test('nibfin: a nibfin-host that cannot be restarted on the scripted provider fa
   equal(lines(calls).some((c) => c.startsWith('gh nibfin init')), false);
 });
 
-test('collaborator: a missing token fails the step naming the variable, and its teardown runs no command', async () => {
+test("collaborator: without the collaborator's account the step fails saying what to give, and its teardown runs no command", async () => {
   const h = harness();
   const out = await h.runStep('collaborator');
   equal(out.status, 'failed');
-  match(out.reason, /^missing environment variable E2E_COLLABORATOR_TOKEN; next step: /);
+  match(out.reason, /^the collaborator's account is missing; next step: whoever starts the collaborator scenarios must give /);
   deepEqual(out.facts, {});
   deepEqual(await h.teardown('collaborator'), {
     status: 'passed',
     reason: 'runner add did not run as the collaborator; nothing to remove',
   });
   deepEqual(h.calls, []);
+});
+
+test("collaborator: a handed-in token is hidden from the step's reason and facts", async () => {
+  const token = 'handed-in-collaborator-token';
+  const github = createGitHub(
+    () => token,
+    async () => Response.json({ login: token, id: 2 }),
+  );
+  const out = await harness({ collaborator: { login: 'someone', token, github } }).runStep('collaborator');
+  equal(out.status, 'failed');
+  match(out.reason, /^the collaborator's token belongs to \[secret value removed by nibfin-e2e\], expected someone; /);
+  equal(JSON.stringify(out).includes(token), false);
 });

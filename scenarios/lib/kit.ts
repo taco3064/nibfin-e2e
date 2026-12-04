@@ -2,6 +2,7 @@ import { untilAborted } from '../../src/abort.ts';
 import { createStream } from '../../src/host/exec.ts';
 import type { Env, Exec, ExecResult, Stream } from '../../src/host/exec.ts';
 import type { GitHub } from '../../src/host/github.ts';
+import { secretValuesOf } from '../../src/host/secrets.ts';
 import type { HostServices } from '../../src/host/services.ts';
 import type { Platform, RunContext } from '../../src/types.ts';
 
@@ -53,16 +54,7 @@ export function createKit(host: HostServices, ctx: RunContext): Kit {
     log: ctx.log,
     facts: ctx.facts,
     ghToken: () => host.sandboxToken(),
-    secrets: () =>
-      [
-        host.env.E2E_SANDBOX_TOKEN,
-        host.env.E2E_CLAUDE_TOKEN,
-        host.env.E2E_COLLABORATOR_TOKEN,
-        host.env.CLOUDFLARE_API_TOKEN,
-        host.env.CLOUDFLARE_API_TOKEN_PEER,
-      ]
-        .map((s) => s?.trim())
-        .filter((s): s is string => !!s),
+    secrets: () => secretValuesOf(host),
     now: () => Date.now(),
     sleep: (ms) => untilAborted(new Promise((r) => setTimeout(r, ms)), ctx.signal),
     signal: ctx.signal,

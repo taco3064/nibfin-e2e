@@ -8,6 +8,7 @@ test('children get no E2E_* variable, no NIBFIN_GITHUB_TOKEN and no inherited GH
     PATH: '/bin',
     E2E_SANDBOX_TOKEN: 's',
     e2e_claude_token: 'c',
+    E2E_APP_READ_TOKEN: 'ghs_app-read',
     GH_TOKEN: 'old',
     NIBFIN_GITHUB_TOKEN: 'owner',
     nibfin_github_token: 'o2',
@@ -27,14 +28,28 @@ test('children inherit no Cloudflare credential; one command gets what its own o
   deepEqual(childEnv(env, 's', { CLOUDFLARE_API_TOKEN: 'given' }), { PATH: '/bin', CLOUDFLARE_API_TOKEN: 'given', GH_TOKEN: 's' });
 });
 
-test('the Cloudflare variables are read only when asked for, per account, and a missing one is named', () => {
+test("the test owner's Cloudflare variables are read only when asked for, and a missing one is named", () => {
   const all = { CLOUDFLARE_API_TOKEN: 'owner', CLOUDFLARE_ACCOUNT_ID: 'account', CLOUDFLARE_API_TOKEN_PEER: 'peer' };
   const host = createServices('/tmp/none', () => {}, all);
-  deepEqual(host.cloudflareEnv('owner'), { CLOUDFLARE_API_TOKEN: 'owner', CLOUDFLARE_ACCOUNT_ID: 'account' });
-  deepEqual(host.cloudflareEnv('peer'), { CLOUDFLARE_API_TOKEN: 'peer' });
+  deepEqual(host.cloudflareEnv(), { CLOUDFLARE_API_TOKEN: 'owner', CLOUDFLARE_ACCOUNT_ID: 'account' });
   const none = createServices('/tmp/none', () => {}, {});
-  throws(() => none.cloudflareEnv('owner'), /^Error: missing environment variable CLOUDFLARE_API_TOKEN$/);
-  throws(() => none.cloudflareEnv('peer'), /^Error: missing environment variable CLOUDFLARE_API_TOKEN_PEER$/);
+  throws(() => none.cloudflareEnv(), /^Error: missing environment variable CLOUDFLARE_API_TOKEN$/);
+});
+
+test('the App read token is only an installation token; a missing one is named and another value is never shown', () => {
+  const of = (env: Record<string, string>) => createServices('/tmp/none', () => {}, env);
+  for (const token of ['ghs_abc123', 'ghs_12345_eyJhbGciOi.eyJpc3Mi.c2ln-_']) {
+    const host = of({ E2E_APP_READ_TOKEN: ` ${token}\n` });
+    equal(host.appReadToken(), token);
+    equal(host.collaborator, undefined);
+  }
+  for (const env of [{}, { E2E_APP_READ_TOKEN: '  ' }] as Record<string, string>[])
+    throws(() => of(env).appReadToken(), /^Error: missing environment variable E2E_APP_READ_TOKEN$/);
+  for (const token of ['ghp_user', 'github_pat_user', 'gho_user', 'ghu_user'])
+    throws(
+      () => of({ E2E_APP_READ_TOKEN: token }).appReadToken(),
+      (e: Error) => /^E2E_APP_READ_TOKEN must hold the run's own github\.token/.test(e.message) && !e.message.includes(token),
+    );
 });
 
 test('npm runs through node on Windows and as is elsewhere', () => {

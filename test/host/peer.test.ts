@@ -3,14 +3,15 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { requireEnv } from '../../src/host/config.ts';
 import { createExec, createStream } from '../../src/host/exec.ts';
 import type { Exec, ExecResult } from '../../src/host/exec.ts';
 import { createGitHub } from '../../src/host/github.ts';
 import { freeRange, peerArgv, peerFiles, peerStream, preparePeer, teardownPeer } from '../../src/host/peer.ts';
 import type { PeerFacts } from '../../src/host/peer.ts';
-import type { HostServices } from '../../src/host/services.ts';
+import type { CollaboratorAccount, HostServices } from '../../src/host/services.ts';
+import { collaboratorStep } from '../../src/provisioning.ts';
 import type { Kit } from '../../scenarios/lib/kit.ts';
+import { context } from '../scenarios/fake.ts';
 import { FakeNibfinHost } from '../scenarios/nibfin-host.ts';
 import { setup } from '../scenarios/kit.ts';
 import { cleanRepo, fakeExec, fakeRunning } from './fakes.ts';
@@ -118,6 +119,8 @@ interface Options {
   /** june-shoal's permission by sandbox; `missing` answers 404. */
   permission?: Record<string, string>;
   env?: Record<string, string>;
+  /** What the starter gives of the collaborator's account; `null` gives none. */
+  collaborator?: Partial<CollaboratorAccount> | null;
   /** Answers a peer command first; undefined falls through to the default answers. */
   peerAnswer?: (cmd: string[]) => Partial<ExecResult> | undefined;
 }
@@ -136,7 +139,7 @@ function world(options: Options = {}) {
   mine.execution = EXEC;
   s.fake.repos.set(EXEC, cleanRepo('public', 'base-tree'));
   s.fake.repos.set(PRIVATE, cleanRepo('private', 'base-tree'));
-  const env = options.env ?? { E2E_SANDBOX_TOKEN: 'sandbox-secret', E2E_CLAUDE_TOKEN: CLAUDE, E2E_COLLABORATOR_TOKEN: TOKEN };
+  const env = options.env ?? { E2E_SANDBOX_TOKEN: 'sandbox-secret', E2E_CLAUDE_TOKEN: CLAUDE };
   const requests: { as: string; method: string; path: string }[] = [];
   const fetchAs =
     (as: string): typeof fetch =>
@@ -183,7 +186,10 @@ function world(options: Options = {}) {
     const cmd = inner(argv);
     return cmd?.[0] === '/bin/sh' && !options.peerAnswer?.(cmd) ? withoutSudo(argv, o) : r;
   };
-  const peerToken = () => requireEnv(env, 'E2E_COLLABORATOR_TOKEN');
+  const collaborator: CollaboratorAccount | undefined =
+    options.collaborator === null
+      ? undefined
+      : { login: 'june-shoal', token: TOKEN, github: createGitHub(() => TOKEN, fetchAs('peer')), ...options.collaborator };
   const github = createGitHub(() => 'sandbox-secret', fetchAs('owner'));
   const host: HostServices = {
     env,
@@ -193,8 +199,9 @@ function world(options: Options = {}) {
     repoRoot: '/tmp/none',
     workDir: () => '/tmp/none/.e2e-work',
     sandboxToken: () => 'sandbox-secret',
-    peerGithub: createGitHub(peerToken, fetchAs('peer')),
-    peerToken,
+    appReadToken: () => 'ghs_app-read',
+    appGithub: github,
+    collaborator,
     cloudflareEnv: () => ({}),
     start: () => fakeRunning(),
     log: () => {},
@@ -303,12 +310,15 @@ test('preparePeer: the collaborator signs in, adds its own nibfin-host on script
   equal(runnerHost?.facts('nibfin'), undefined, "the Owner's Runner count is never taken for the collaborator");
 });
 
-test('preparePeer: a missing variable, another account, wrong access and another platform fail before any command or write', async () => {
-  const env = { E2E_CLAUDE_TOKEN: CLAUDE, E2E_COLLABORATOR_TOKEN: TOKEN, E2E_PEER_GITHUB_TOKEN: 'old-secret' };
+test('preparePeer: a missing variable or account, another account, wrong access and another platform fail before any command or write', async () => {
+  // A token the environment still holds under the old name is not taken for the collaborator's.
+  const env = { E2E_CLAUDE_TOKEN: CLAUDE, E2E_COLLABORATOR_TOKEN: 'old-secret' };
   const cases: [Options, RegExp][] = [
-    [{ env: { ...env, E2E_COLLABORATOR_TOKEN: '' } }, /^missing environment variable E2E_COLLABORATOR_TOKEN; next step: .*scopes repo and gist/],
+    [{ env, collaborator: null }, /^the collaborator's account is missing; next step: whoever starts the collaborator scenarios must give the collaborator's account: /],
+    [{ collaborator: { token: '  ' } }, /^the collaborator's token is blank; next step: whoever starts the collaborator scenarios must give /],
     [{ env: { ...env, E2E_CLAUDE_TOKEN: '' } }, /^missing environment variable E2E_CLAUDE_TOKEN$/],
-    [{ me: { login: 'taco3064', id: 1 } }, /^E2E_COLLABORATOR_TOKEN belongs to taco3064, expected june-shoal; next step: /],
+    [{ me: { login: 'taco3064', id: 1 } }, /^the collaborator's token belongs to taco3064, expected june-shoal; next step: give a token of june-shoal$/],
+    [{ collaborator: { login: 'someone-else' } }, /^the collaborator's token belongs to june-shoal, expected someone-else; /],
     [{ me: { login: 'june-shoal', id: -1 } }, /is not a positive integer/],
     ...[EXEC, PRIVATE].flatMap((repo): [Options, RegExp][] => [
       [{ permission: { [repo]: 'admin' } }, new RegExp(`^june-shoal is admin on ${repo}, .*next step: change its role to Write`)],
@@ -325,6 +335,29 @@ test('preparePeer: a missing variable, another account, wrong access and another
   const w = world();
   match(await failure(preparePeer(w.host, { ...w.kit, platform: 'windows' }, {})), /collaborator scenarios are Linux-only/);
   deepEqual([w.calls, w.requests], [[], []]);
+});
+
+test('teardownPeer: without the account nothing runs, and the problem says what to give', async () => {
+  const w = world();
+  await w.prepare();
+  const from = w.calls.length;
+  delete w.host.collaborator;
+  const problems = await w.teardown();
+  equal(problems.length, 1);
+  match(problems[0] ?? '', /^the collaborator's account is missing; next step: whoever starts/);
+  equal(w.calls.length, from);
+});
+
+test('collaboratorStep: a handed-in token the product prints reaches no reason and no fact', async () => {
+  const w = world({
+    peerAnswer: (cmd) => (cmd.includes('add') && cmd.includes('--count') ? { code: 1, stdout: `token ${TOKEN}`, stderr: `bad ${TOKEN}` } : undefined),
+  });
+  const ctx = context(w.kit.github, { ghNibfin: w.kit.ghNibfin });
+  const out = await collaboratorStep(w.host).run(ctx);
+  equal(out.status, 'failed');
+  match(out.reason, /runner add claude --count 1 --yes exited 1: .*\[secret value removed by nibfin-e2e\]/s);
+  match(JSON.stringify(out.facts?.commands), /bad \[secret value removed by nibfin-e2e\]/);
+  equal(JSON.stringify(out).includes(TOKEN), false);
 });
 
 test('preparePeer: a failed command names the user, its HOME, the whole command and both streams, and no token', async () => {
