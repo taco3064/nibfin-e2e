@@ -323,7 +323,7 @@ through another step), in this order:
 | `podman`       | Linux: checks Podman. Windows: installs the pinned Podman MSI (sha256 checked) and runs `podman machine init`; `runner add` starts the machine                                                                                                                                                                                                                                                                                   |
 | `claude-login` | Writes the Claude token into `env` of `settings.json` in the `nibfin-home-claude` volume, keeping every other key                                                                                                                                                                                                                                                                                                                |
 | `sandboxes`    | Needs `gh-nibfin`. Refuses, before any write, when `gh nibfin status --json` finds no Nibfin Worker of the sandbox owner or when another host stays online on it for 5 minutes; then resets both sandboxes and reads them back |
-| `nibfin`       | In a clone of the execution sandbox: records the host state (`hostBefore`; on Windows it first adds a `[wsl2]` section with the default `nestedVirtualization=true` when `.wslconfig` has none), then `gh nibfin runner add claude --count <n>` (4 on Linux, 2 on Windows, recorded as `runnerCount`), which installs nibfin-host and registers it with the owner's Worker; reads the image digest from `status --json`; puts every slot on `scripted` (recorded as `provider` and `providerRestart`); `init` on execution then peer. It then checks that the Worker lists both sandboxes (`registered`) and that `init` left no pull request and no commit (R5.35), and records each sandbox's `main` head and tree as its baseline and the host as `nibfinHost` |
+| `nibfin`       | In a clone of the execution sandbox: records the host state (`hostBefore`; on Windows it first adds a `[wsl2]` section with the default `nestedVirtualization=true` when `.wslconfig` has none), then `gh nibfin runner add claude --count <n>` (4 on Linux, 2 on Windows, recorded as `runnerCount`), run in the host user's home directory (recorded as `runnerAddDir`) because registering the host must not depend on a Repository (R5.29; the step fails when git finds that directory in one, and writes nothing there), which installs nibfin-host and registers it with the owner's Worker; reads the image digest from `status --json`; puts every slot on `scripted` (recorded as `provider` and `providerRestart`); `init` on execution then peer, both in the clone. It then checks that the Worker lists both sandboxes (`registered`) and that `init` left no pull request and no commit (R5.35), and records each sandbox's `main` head and tree as its baseline and the host as `nibfinHost` |
 | `observed-job` | Runs one fixture on the execution sandbox through Shape, Deliver and Review (on the `scripted` defaults; with `--real-ai` on Claude) and records what its Jobs ran with (container projection, probe output, log facts, login volume facts, how the PR ended) for the scenarios that read it                                                                                                                                                                                        |
 | `collaborator` | Linux only. Before any write, checks that `E2E_COLLABORATOR_TOKEN` belongs to `june-shoal` and that this account has write (not admin) access to both sandboxes. Creates the OS user `e2epeer` (subordinate ids, linger and its user manager); installs the built gh-nibfin for it; clones the execution sandbox into its home; writes its `nibfin-home-claude` volume; checks that its `gh` is signed in as `june-shoal`. Then, as the collaborator, `runner add claude --count 1` installs its own nibfin-host beside the Owner's and registers it with its own Worker (R5.57, R5.75), the slot goes to `scripted`, and `init` registers execution then peer with that Worker (R5.58). It reads back the collaborator's host, Worker and registered sandboxes, and that the Owner's nibfin-host is as before |
 
@@ -486,7 +486,7 @@ reused). A selected rule with no entry is a coverage gap that files a `request`
      `.e2e-work/`; the gh-nibfin clone is `workPath('gh-nibfin')`),
      `browserEnv()` for a browser, and `claudeSettings()` (the login volume's
      settings.json, compared in memory only);
-   - `facts('nibfin')`: the command results, nibfin-host, the registered sandboxes, image digest and
+   - `facts('nibfin')`: the command results, the directory `runner add` ran in, nibfin-host, the registered sandboxes, image digest and
      `hostBefore`, the host state read just before `runner add` (Linux: user
      unit files, linger and `/etc/systemd/system`; without a running user
      manager the units are the globally enabled ones plus the user's own
@@ -520,7 +520,9 @@ reused). A selected rule with no entry is a coverage gap that files a `request`
    delays and which is then paused, so it keeps one Runner slot busy; it is
    refused unless every slot is on `scripted`, `finishHold` takes the job's
    result from the container's `died` event and `removeHold` closes the Issue)
-   and `--help` and read-back parsing.
+   and `--help` and read-back parsing (`parseRemaining` in `gh.ts` gives the slots left per provider).
+   `outcomeOf` (`check.ts`) adds the checks whose condition could not be created or read to the
+   outcome as `precondition not reached`, so they never count as a pass.
 
 2. Import it in `scenarios/index.ts` and add it to the list `createScenarios`
    returns (a scenario that needs the host's processes takes the `HostServices`),
@@ -555,8 +557,18 @@ Scenarios that run fixture Issues use the shared library in `scenarios/lib/`:
   settings, such as `withModel` and `withLimits`. Call it inside `withRestoredSettings(host, body)`,
   which puts `providers` and `limits` back after the body however it ends. It writes them and
   issues the restart before it waits for anything, so a scenario that was cut off restores them too.
+- `slotsToClaude(host, keepScripted)` (`runner-env.ts`) moves the slots in the settings file to
+  `claude`, all but `keepScripted` of them, without a restart.
 - The helpers that read GitHub runner registrations, per-slot services or `.env` files serve only
   scenarios not yet rewritten for nibfin-host.
+- `readWorkerLive` (`worker-live.ts`) reads the Worker's public `GET /live` once and returns how many
+  hosts are online and registered. It sends no credential, refuses any URL but the account's own
+  Worker and follows no redirect. After `runner remove` has revoked the host key, status can no
+  longer read the Worker's hosts; the registered count is then the independent read.
+- `readHostPorts` (`listeners.ts`) reads what nibfin-host's container publishes
+  (`HostConfig.NetworkMode` and `HostConfig.PortBindings` only) and which TCP sockets listen inside it
+  (`/proc/net/tcp` and `/proc/net/tcp6`). With the host's network the sockets cannot be told apart,
+  so it returns none to judge.
 - `withScript(body, script)` (`script.ts`) appends the fixture's ` ```nibfin-script ` block, the
   known results the scripted provider gives each agent role.
 - `watchJobContainers` (`containers.ts`) follows the Job containers of a repository
@@ -677,9 +689,18 @@ first, on the fresh host and the newly registered sandboxes; `upgrade` runs earl
 image has little time to move after `runner add`. `setup` comes before `upgrade`, which may redeploy the Worker; the two never overlap. `runner-always-on` follows `host-requirements`, `runner-location` and `runner-no-periodic` and adds a 5-minute idle
 wait with no command running (Proposal R5.11). Their fixture Issues are left paused or without `scope`. Then come the Issue #299 and site scenarios, then the
 Dashboard scenarios. `runner-add-login` runs alone after them: it starts a Codex
-login through `runner add codex`, abandons it at the guide (Proposal R5.30) and
-removes what the attempt created. `runner-remove` comes last because it removes every
-local Runner and the login volume.
+login through `runner add codex`, abandons it at the guide (Proposal R5.30),
+removes what the attempt created and waits until nibfin-host serves the slots it had.
+`runner-remove` comes last because it removes every slot, nibfin-host's host key and the login volume.
+
+`runner-remove` holds one slot busy for 300 s with the hold fixture and runs two removals meanwhile.
+`runner remove` takes only `claude` slots, as no option offers `scripted` (R8.26), so the scenario
+moves the idle slots to `claude` in the settings file, removes them, then does the same with the
+last slot. The first removal must leave one slot while the held Job runs on; slots are only counts, so
+which one of them was removed cannot be seen from outside. The second must return only after that Job
+succeeded, with nibfin-host stopped, its container gone and one host fewer in the Worker's `GET /live`.
+Another host registered or revoked on the same Worker between the two `/live` reads would also change
+that count; the failure gives both totals.
 
 ## Proposal relay
 
