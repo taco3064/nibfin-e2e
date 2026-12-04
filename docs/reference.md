@@ -859,7 +859,7 @@ Proposal fixes no wording; neither is a text layout (`status-job-checks.ts`):
   block. When the block has one job line, of the expected stage, the whole block is the job's part;
   otherwise it is the line of that stage with the lines below it, up to a later stage name on it. The
   stage and the reason must stand in the part; the host in the part or the less indented lines above
-  it. A reason is a word left after the known facts, times (with the `for` of a duration), the provider,
+  it. A reason is a word left after the known facts, times (also in words, as `an hour`, with the `for`, `about` or `less than` before them), the provider,
   label lists, state words and the words that label a fact are removed, or text after a word starting
   with `wait`.
 

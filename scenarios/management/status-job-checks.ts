@@ -131,14 +131,19 @@ export interface TextJobs {
 const URL_TEXT = /https?:\/\/\S+/g;
 const REPO_TOKEN = /(?<![\p{L}\p{N}_./-])[\p{L}\p{N}_.-]+\/[\p{L}\p{N}_.-]+/gu;
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
-/** The words that label a length of time, such as the `for` of `for about 5m`; they go with it. */
-const FOR = String.raw`(?:(?<![\p{L}\p{N}_-])for\s+(?:(?:about|around|over|under|almost|nearly|approximately|more\s+than|less\s+than|at\s+least|the\s+(?:last|past))\s+|[~<>≈]\s*)*)?`;
+/**
+ * The words that label or approximate a time, such as the `for` of `for 5m` or the `less than` of
+ * `less than a minute`; they go with it.
+ */
+const LEAD = String.raw`(?:(?<![\p{L}\p{N}_-])(?:for|about|around|over|under|almost|nearly|approximately|roughly|just|more\s+than|less\s+than|at\s+least|the\s+(?:last|past))\s+|[~<>≈]\s*)*`;
 const CLOCK = String.raw`(?<![\p{L}\p{N}])\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?`;
-const SPAN = String.raw`\d+(?:\.\d+)?\s?(?:ms|seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|[smhd])(?![\p{L}])`;
+const UNIT = String.raw`(?:ms|seconds?|secs?|minutes?|mins?|hours?|hrs?|days?)`;
+/** A length of time with its count in digits (`5m`) or in words (`an hour`, `half a minute`, `a few seconds`). */
+const SPAN = String.raw`(?:\d+(?:\.\d+)?\s?(?:${UNIT}|[smhd])|(?<![\p{L}\p{N}_-])(?:half\s+)?(?:an?\s+(?:few\s+|couple\s+of\s+)?|few\s+)${UNIT})(?![\p{L}])(?:\s+and\s+a\s+half(?![\p{L}]))?`;
 const TIMES = [
   /\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?/g,
-  new RegExp(`${FOR}${CLOCK}`, 'giu'),
-  new RegExp(String.raw`${FOR}(?<![\p{L}\p{N}])${SPAN}(?:(?:\s*,)?(?:\s*and(?![\p{L}]))?\s*${SPAN})*(?:\s+ago\b)?`, 'giu'),
+  new RegExp(`${LEAD}${CLOCK}`, 'giu'),
+  new RegExp(String.raw`${LEAD}(?<![\p{L}\p{N}])${SPAN}(?:(?:\s*,)?(?:\s*and(?![\p{L}]))?\s*${SPAN})*(?:\s+ago\b)?`, 'giu'),
 ];
 /**
  * An Issue's labels as a line may list them: in brackets, after `labels:`, or as the bare pair of a
@@ -357,7 +362,9 @@ export function hasTextReason(part: TextPart, want: WantedJob, names: TextNames)
     word(want.stage, 'giu'),
   ];
   return part.lines.some((line) => {
-    const rest = wordsOf(known.reduce((s, p) => s.replace(p, ' '), line));
+    // A mark stays where a fact was, so that the `for` of `waiting for <host> 5m` is not read as the
+    // label of the time.
+    const rest = wordsOf(known.reduce((s, p) => s.replace(p, ' | '), line));
     if (rest.some((w) => !NOT_A_REASON.has(w) && !w.startsWith('wait'))) return true;
     // `waiting on <host>` or `waits for the` before a stage name that was cut off.
     const at = rest.findIndex((w) => w.startsWith('wait'));
