@@ -2446,303 +2446,260 @@ export function repoImageProblems(o: { shown: string; status: StatusImage; provi
   return problems;
 }
 
-/** An Issue as the R9.3 graph check knows it: its number and its title. */
-export interface GraphIssue {
+// ---- The repo view's dependency graph by accessible name (Proposal R9.3) -------------
+
+/** A fixture Issue as the R9.3 graph check knows it. */
+export interface GraphFixture {
+  key: FixtureKey;
+  /** Its repository as `owner/name`; an Issue is told by repository and number together. */
+  repo: string;
   number: number;
   title: string;
+  /** Its `html_url`, which the Issue link in its node points to. */
+  url: string;
+  /** The fixtures it is blocked by. */
+  blockedBy: FixtureKey[];
+  closed: boolean;
+}
+
+/** The fixtures `FIXTURES` sets up, with the repository, number, title and URL of each created Issue. */
+export function graphFixtures(
+  issues: Record<Exclude<FixtureKey, 'E'>, { repo: string; number: number; title: string; html_url: string }>,
+): GraphFixture[] {
+  return FIXTURES.map((spec) => {
+    const i = issues[spec.key as Exclude<FixtureKey, 'E'>];
+    return {
+      key: spec.key,
+      repo: i.repo,
+      number: i.number,
+      title: i.title,
+      url: i.html_url,
+      blockedBy: spec.blockedBy,
+      closed: !!spec.closed,
+    };
+  });
+}
+
+/** The fixtures of the graph and the repository (`owner/name`) the repo view shows. */
+export interface GraphIssues {
+  fixtures: GraphFixture[];
+  viewed: string;
+}
+
+/** The Issues and numbers a name or a text mentions (see `readName`). */
+export interface NameReading {
+  /** Whether it writes any Issue as `#n`; its other numbers are then plain numbers, such as a count. */
+  hashed: boolean;
+  /** The Issues mentioned, in order; `null` is an Issue that is no fixture. */
+  issues: (GraphFixture | null)[];
+  /** The whole numbers not written as `#n`, in order. Without any `#n`, `issues` reads these same numbers. */
+  numbers: number[];
 }
 
 /**
- * Whether the accessible name `name` names exactly the edge between the two Issues of `pair`
- * (Proposal R9.3 asks that each edge can be told apart and fixes no wording, order or direction).
- * Each fixture's full title is looked for first, case-insensitively and not followed by a word
- * character (so "fixture A" is not found in "fixture AB"), longest title first; a found title is
- * replaced by a space so the numbers inside it ("#298" in "[e2e #298] …") are not counted again.
- * In what is left, each `#<digits>` and each bare whole number is an Issue reference: a fixture's
- * number names that fixture, any other number names an unknown Issue. The name matches only when
- * it names both Issues of the pair, in either order, and nothing else; connector words are ignored.
+ * `text` without any fixture's full title (case-insensitive, not followed by a word character,
+ * longest first) and without the `[e2e #298]` tag a shortened title leaves, so neither a title nor
+ * a number inside one is ever read as naming an Issue.
  */
-export function edgeNamesPair(name: string, pair: [GraphIssue, GraphIssue], fixtures: GraphIssue[]): boolean {
-  const named = new Set<number>();
-  let rest = name;
-  for (const fx of [...fixtures].sort((a, b) => b.title.length - a.title.length)) {
-    if (!fx.title) continue;
-    const re = new RegExp(`${fx.title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?!\\w)`, 'gi');
-    const next = rest.replace(re, ' ');
-    if (next !== rest) named.add(fx.number);
-    rest = next;
-  }
-  for (const m of rest.matchAll(/#(\d+)(?!\d)|\b(\d+)\b/g)) {
-    const n = Number(m[1] ?? m[2]);
-    if (!fixtures.some((fx) => fx.number === n)) return false;
-    named.add(n);
-  }
-  const [x, y] = pair;
-  return x.number !== y.number && named.size === 2 && named.has(x.number) && named.has(y.number);
-}
-
-/** How many edge-like element names an R9.3 failure lists before it counts the rest. */
-export const EDGE_NAMES_MAX = 20;
-
-/**
- * What an R9.3 failure says it saw in the graph: how many edge-like elements there were and up to
- * `EDGE_NAMES_MAX` of their accessible names, each quoted and cut to 60 characters, or that there
- * were none. When the page could not be read (`error` set), it says so with the read's error, cut
- * to 200 characters, since nothing about the graph was observed then.
- */
-export function edgeLikeDetail(names: string[], error?: string): string {
-  if (error !== undefined) return `the graph could not be read: ${quote(error || '(no message)', 200)}`;
-  if (!names.length) return 'no edge-like elements in the graph';
-  const shown = names.slice(0, EDGE_NAMES_MAX).map((n) => quote(n, 60));
-  const more = names.length - shown.length;
-  const noun = names.length === 1 ? 'element' : 'elements';
-  return `${names.length} edge-like ${noun}; names: ${shown.join(', ')}${more ? ` …(${more} more)` : ''}`;
-}
-
-/** A point in viewport CSS pixels, as the R9.3 geometry read measures it. */
-export interface GraphPoint {
-  x: number;
-  y: number;
-}
-
-/** A node's box in viewport CSS pixels: `x`/`y` are its left and top edges. */
-export interface GraphBox {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-
-/** One drawn `path`, `line` or `polyline` of the graph, reduced to its two ends in viewport pixels. */
-export interface GraphSegment {
-  tag: string;
-  from: GraphPoint;
-  to: GraphPoint;
+export function withoutTitles(text: string, fixtures: GraphFixture[]): string {
+  let rest = text;
+  for (const { title } of [...fixtures].sort((a, b) => b.title.length - a.title.length))
+    if (title) rest = rest.replace(new RegExp(`${escapeRe(title)}(?!\\w)`, 'gi'), ' ');
+  return rest.replace(/\[e2e #298\]/gi, ' ');
 }
 
 /**
- * How far, in CSS pixels, a drawn edge's end may lie outside a node's box and still count as
- * reaching that node. An edge often stops short of the card border to leave room for its
- * arrowhead marker, or for a small gap the layout keeps between line and card; 12 px covers a
- * usual arrowhead and gap while staying well below the spacing between two laid-out nodes.
+ * Reads which Issues `name` mentions, by repository and number:
+ * - titles are removed first (see `withoutTitles`);
+ * - `owner/repo#n` and `repo#n` are that repository's Issue, ignoring case;
+ * - a bare `#n` is the viewed repository's fixture with that number, else another repository's;
+ * - when no Issue is written as `#n`, each whole number is read as a bare Issue number;
+ * - digits inside a repository name are never numbers;
+ * - any other reference is an unknown Issue.
  */
-export const EDGE_END_TOLERANCE_PX = 12;
-
-/** Whether point `p` lies inside `box` or no more than `tol` pixels from its border. */
-export function endTouches(p: GraphPoint, box: GraphBox, tol = EDGE_END_TOLERANCE_PX): boolean {
-  const dx = Math.max(box.x - p.x, 0, p.x - (box.x + box.width));
-  const dy = Math.max(box.y - p.y, 0, p.y - (box.y + box.height));
-  return Math.hypot(dx, dy) <= tol;
+export function readName(name: string, { fixtures, viewed }: GraphIssues): NameReading {
+  const inViewed = (fx: GraphFixture) => sameRepo(fx.repo, viewed);
+  const bare = (n: number) =>
+    fixtures.find((fx) => fx.number === n && inViewed(fx)) ?? fixtures.find((fx) => fx.number === n) ?? null;
+  const qualified = (repo: string, n: number) => {
+    const named = fixtures.filter(
+      (fx) =>
+        fx.number === n &&
+        (repo.includes('/') ? sameRepo(repo, fx.repo) : fx.repo.split('/').pop()?.toLowerCase() === repo.toLowerCase()),
+    );
+    return named.find(inViewed) ?? named[0] ?? null;
+  };
+  const refs: (GraphFixture | null)[] = [];
+  let rest = withoutTitles(name, fixtures).replace(
+    /((?:[\w.-]+\/)*[\w.-]+)?#(\d+)(?!\d)/g,
+    (_all, prefix: string | undefined, digits: string) => {
+      // A prefix of punctuation alone, as in `#1-#2`, is a connector and not a repository.
+      refs.push(prefix && /\w/.test(prefix) ? qualified(prefix, Number(digits)) : bare(Number(digits)));
+      return ' ';
+    },
+  );
+  const repos = new Set(fixtures.flatMap((fx) => [fx.repo, fx.repo.split('/').pop() as string]).concat(viewed));
+  for (const repo of [...repos].sort((a, b) => b.length - a.length))
+    rest = rest.replace(new RegExp(`(?<![\\w.-])${escapeRe(repo)}(?![\\w-])`, 'gi'), ' ');
+  const numbers = [...rest.matchAll(/\b\d+\b/g)].map((m) => Number(m[0]));
+  return refs.length ? { hashed: true, issues: refs, numbers } : { hashed: false, issues: numbers.map(bare), numbers };
 }
 
-/** The fixture numbers whose node boxes the point touches (see `endTouches`). */
-function touched(p: GraphPoint, boxes: Map<number, GraphBox>, tol: number): Set<number> {
-  return new Set([...boxes].filter(([, box]) => endTouches(p, box, tol)).map(([n]) => n));
+/** Whether a reading names exactly the Issues `x` and `y`, in either order, and no other number. */
+function namesPair(r: NameReading, x: GraphFixture, y: GraphFixture): boolean {
+  return (
+    x !== y &&
+    !(r.hashed && r.numbers.length) &&
+    r.issues.every((i) => i === x || i === y) &&
+    r.issues.includes(x) &&
+    r.issues.includes(y)
+  );
 }
 
 /**
- * Whether a drawn segment joins the node boxes of the two Issues numbered in `pair`, so that the
- * edge between them can be told apart by its drawing (Proposal R9.3 fixes no name or markup for
- * an edge, nor a direction). It does only when both boxes are known, one end touches one pair
- * box and the other end the other one, in either order, no box is touched by both ends (a
- * segment drawn inside one node, such as a stage track, joins nothing), and the boxes touched by
- * either end are exactly the pair's (a segment that also reaches a third node is not this edge).
+ * Whether the accessible name `name` names exactly the edge between the two fixtures of `pair`
+ * (Proposal R9.3: an edge's name contains the numbers of the dependent and the blocker; their order
+ * and the connecting words are free). A name that also mentions a third Issue or another number,
+ * such as one naming several edges, is not this edge's.
  */
-export function segmentJoins(
-  seg: GraphSegment,
-  pair: [number, number],
-  boxes: Map<number, GraphBox>,
-  tol = EDGE_END_TOLERANCE_PX,
-): boolean {
-  const [x, y] = pair;
-  if (x === y || !boxes.has(x) || !boxes.has(y)) return false;
-  const from = touched(seg.from, boxes, tol);
-  const to = touched(seg.to, boxes, tol);
-  if ([...from].some((n) => to.has(n))) return false;
-  const all = new Set([...from, ...to]);
-  if (all.size !== 2 || !all.has(x) || !all.has(y)) return false;
-  return (from.has(x) && to.has(y)) || (from.has(y) && to.has(x));
+export function edgeNamesPair(name: string, pair: [GraphFixture, GraphFixture], issues: GraphIssues): boolean {
+  return namesPair(readName(name, issues), ...pair);
 }
 
-/** How many segments that miss a node box an R9.3 failure lists before it counts the rest. */
-export const EDGE_ENDS_MAX = 10;
-
-const px = (v: number) => String(Math.round(v));
-const pointText = (p: GraphPoint) => `(${px(p.x)},${px(p.y)})`;
-
-/** A node box with a short account of how the graph read chose it, for a failure (Proposal R1.14). */
-export interface NodeBox extends GraphBox {
-  how: string;
-}
-
-/** One pair box as a failure writes it: its geometry and how it was chosen, or why it is missing. */
-function boxText(b: GraphBox | NodeBox | undefined, missing: string | undefined): string {
-  if (!b) return missing ? `no node box (${missing})` : 'no node box';
-  const geometry = `${px(b.x)},${px(b.y)} ${px(b.width)}×${px(b.height)}`;
-  return 'how' in b && b.how ? `${geometry} (${b.how})` : geometry;
-}
-
-/**
- * The geometry half of an R9.3 failure (Proposal R1.14): the two node boxes of the pair, in the
- * pair's order and rounded to whole pixels as `x,y w×h`, each followed in parentheses by how it
- * was chosen when the box carries that (`NodeBox.how`); a node that was not found is "no node box",
- * followed by its reason from `missing` when one is given. Then how many segments were read, and up
- * to `EDGE_ENDS_MAX` segments whose ends touch neither pair box or only one of them, as
- * `<tag> (x1,y1)→(x2,y2)`, then how many more there were. A segment that touches both pair boxes
- * but does not count (it also reaches another node, or one box at both ends) is not listed, since
- * its ends do reach the two nodes.
- */
-export function edgeEndsDetail(
-  pairBoxes: [GraphBox | NodeBox | undefined, GraphBox | NodeBox | undefined],
-  segments: GraphSegment[],
-  tol = EDGE_END_TOLERANCE_PX,
-  missingWhy: [string | undefined, string | undefined] = [undefined, undefined],
-): string {
-  const boxes = `node boxes ${boxText(pairBoxes[0], missingWhy[0])} and ${boxText(pairBoxes[1], missingWhy[1])}`;
-  if (!segments.length) return `${boxes}; no segments read`;
-  const reaches = (s: GraphSegment, b: GraphBox | undefined) => !!b && (endTouches(s.from, b, tol) || endTouches(s.to, b, tol));
-  const missing = segments.filter((s) => !(reaches(s, pairBoxes[0]) && reaches(s, pairBoxes[1])));
-  const read = `${segments.length} ${segments.length === 1 ? 'segment' : 'segments'} read`;
-  if (!missing.length) return `${boxes}; ${read}; none misses a node box`;
-  const shown = missing.slice(0, EDGE_ENDS_MAX).map((s) => `${s.tag} ${pointText(s.from)}→${pointText(s.to)}`);
-  const more = missing.length - shown.length;
-  return `${boxes}; ${read}; ends missing a node box (±${tol} px): ${shown.join(', ')}${more ? ` …(${more} more)` : ''}`;
-}
-
-/**
- * One element the R9.3 marker read found in, or attached to, a dependent's node box (Proposal R9.3:
- * closed blockers collapse into a small marker on their dependent that can be expanded).
- */
-export interface MarkerItem {
-  /** The explicit `role`, else the implicit role of its tag (`button`, `link`, …), else `<tag>`. */
+/** One element of the browser's accessibility tree (see `readNames` in views.ts). */
+export interface NameEntry {
   role: string;
-  /** Its accessible name: `aria-label`, `aria-labelledby`, `title` or an SVG `<title>`; for a control, its content when it has none. */
+  /** Its accessible name; '' when it has none. */
   name: string;
-  /** The text it draws: a control's whole drawn text, another element's own drawn text nodes. */
-  text: string;
-  /** Whether it is a control: a `button` or `summary`, an element with `aria-expanded` or `aria-haspopup`, or `[role=button|switch|tab|menuitem]`, and never a link or inside one. */
+  /** The index of its parent in the same list; absent for the root. */
+  parent?: number;
+  /** A link's target. */
+  url?: string;
+  /** Whether it is a button or disclosure, or can be focused, expanded or opens a popup. */
   control: boolean;
-  /** Whether it is an `a[href]` or lies inside one; such an item is never clicked. */
-  link?: boolean;
-  /** Whether it lies inside the node's element or is drawn attached to its box. */
-  place: 'inside' | 'attached';
-  /** The item's centre in viewport pixels, where it is hovered when it has no safe point. */
-  centre: [number, number];
-  /** A viewport point that hits the item (or a descendant) and no link, so a click there acts on the item alone; absent when there is none. */
-  at?: [number, number];
-  /** Why it counts as attached, for a failure. */
-  why?: string;
+  /** The browser's id of its DOM node. */
+  node?: number;
 }
 
-/** One place the closed blocker's number or title appears on the page, and how it is shown. */
-export interface CSighting {
-  /** How it is shown: `drawn text <tag> w×h`, `hidden text <tag> w×h`, `tooltip`, or `accessible name of <tag>`. */
-  how: string;
-  /** Where: `inside B's node`, `attached to B`, `in #N's node` or `elsewhere`. */
-  where: string;
-}
+/** Entries that are the document or its text rather than named elements. */
+const NOT_ELEMENTS = new Set(['RootWebArea', 'StaticText', 'InlineTextBox']);
 
-/** One read of a dependent's node for its collapsed closed-blocker marker (see `markerRead` in views.ts). */
-export interface MarkerRead {
-  /** The dependent's node box from the graph read, with how it was chosen. */
-  box?: NodeBox;
-  /** Why the dependent has no node element: the graph read's reason, or that its box matched no element. */
-  boxMissing?: string;
-  /** The items inside the node, then those attached to it, in document order. */
-  items: MarkerItem[];
-  /** The node's drawn text. */
-  text: string;
-  /** Where the closed blocker appears on the page. */
-  c: CSighting[];
-  /** The read joined, so a later read can tell whether any of it changed. */
-  sig: string;
-  /** Set when the page could not be read at all: the read's own error. */
-  error?: string;
+/** The collapsed count R9.3 puts in a dependent's marker: how many of its blockers are closed. */
+export function closedBlockers(b: GraphFixture, fixtures: GraphFixture[]): GraphFixture[] {
+  return fixtures.filter((fx) => fx.closed && b.blockedBy.includes(fx.key));
 }
 
 /**
- * Wording that marks closed or hidden blockers in a marker's accessible name or drawn text, such as
- * "1 closed", "closed blocker", "hidden", "collapsed", "+1" or "2 more" (Proposal R9.3 fixes no
- * wording, so no one exact string is required).
+ * The graph's nodes, edges and collapsed markers among the accessibility entries, found by
+ * accessible name alone (Proposal R9.3). Each method returns the matching indexes in tree order.
+ * - A fixture's node is an element, not a link or heading, whose name mentions that fixture first
+ *   and which contains a link to its Issue, as every Issue offers in every view (R9.19). So a
+ *   mention, such as a "Waiting on" link or a heading, is never a node.
+ * - An edge is an element, not a link or heading, neither a node nor inside one, whose name names
+ *   exactly its two Issues.
+ * - A dependent's collapsed marker is an element whose own name mentions the dependent, no other
+ *   Issue but its closed blockers, and the collapsed count. It is never a node, a holder of a node
+ *   or of an open fixture's Issue link, a link or heading, inside a link, or a pause or resume
+ *   control or inside one, because pausing needs no confirmation (R9.21).
+ * A name without any `#n` that fits both an edge and a marker is the marker on a control and the
+ * edge on anything else.
  */
-export const MARKER_NAME = /closed|hidden|collapsed|blocker|\+\s*\d+|\d+\s*more/i;
+export function graphNames(entries: NameEntry[], issues: GraphIssues) {
+  const { fixtures } = issues;
+  const readings = entries.map((e) => readName(e.name, issues));
+  const above = (i: number): number[] => {
+    const out: number[] = [];
+    for (let p = entries[i]?.parent; p !== undefined; p = entries[p]?.parent) out.push(p);
+    return out;
+  };
+  const linksTo = (url: string | undefined, fx: GraphFixture) =>
+    url === fx.url || !!url?.startsWith(`${fx.url}?`) || !!url?.startsWith(`${fx.url}#`);
+  /** The fixtures each element holds a link to. */
+  const holds = entries.map(() => new Set<GraphFixture>());
+  entries.forEach((e, i) => {
+    if (e.role !== 'link') return;
+    for (const fx of fixtures) if (linksTo(e.url, fx)) for (const p of above(i)) holds[p]?.add(fx);
+  });
+  const element = (i: number) => {
+    const e = entries[i] as NameEntry;
+    return !NOT_ELEMENTS.has(e.role) && !!e.name;
+  };
+  const plain = (i: number) => element(i) && !['link', 'heading'].includes(entries[i]?.role ?? '');
+  const nodeOf = entries.map((_, i) => {
+    const first = readings[i]?.issues[0];
+    return plain(i) && first && holds[i]?.has(first) ? first : undefined;
+  });
+  const isNode = (i: number) => nodeOf[i] !== undefined;
+  const holdsNode = new Set(entries.flatMap((_, i) => (isNode(i) ? above(i) : [])));
+  const pauses = (i: number) => {
+    const e = entries[i] as NameEntry;
+    return e.control && /\b(pause|resume)\b/i.test(withoutTitles(e.name, fixtures));
+  };
+  const fitsEdge = (i: number, x: GraphFixture, y: GraphFixture) =>
+    plain(i) && ![i, ...above(i)].some(isNode) && namesPair(readings[i] as NameReading, x, y);
+  const fitsMarker = (i: number, b: GraphFixture) => {
+    if (!plain(i) || isNode(i) || holdsNode.has(i)) return false;
+    if ([...(holds[i] ?? [])].some((fx) => !fx.closed)) return false;
+    if (above(i).some((p) => entries[p]?.role === 'link') || [i, ...above(i)].some(pauses)) return false;
+    const r = readings[i] as NameReading;
+    const closed = closedBlockers(b, fixtures);
+    const at = r.numbers.indexOf(closed.length);
+    if (at < 0) return false;
+    // Without any `#n` one of the numbers is the count; the others are the Issues mentioned.
+    const mentioned = r.hashed ? r.issues : r.issues.filter((_, k) => k !== at);
+    return mentioned.includes(b) && mentioned.every((m) => m === b || (!!m && closed.includes(m)));
+  };
+  const all = (fits: (i: number) => boolean) => entries.flatMap((_, i) => (fits(i) ? [i] : []));
+  return {
+    entries,
+    readings,
+    nodes: (fx: GraphFixture) => all((i) => nodeOf[i] === fx),
+    edges: (x: GraphFixture, y: GraphFixture) =>
+      all(
+        (i) =>
+          fitsEdge(i, x, y) &&
+          !(!readings[i]?.hashed && entries[i]?.control && [x, y].some((b) => fitsMarker(i, b))),
+      ),
+    markers: (b: GraphFixture) =>
+      all(
+        (i) =>
+          fitsMarker(i, b) &&
+          !(!readings[i]?.hashed && !entries[i]?.control && b.blockedBy.some((k) => {
+            const blocker = fixtures.find((fx) => fx.key === k);
+            return !!blocker && fitsEdge(i, b, blocker);
+          })),
+      ),
+    /** Whether the entry is a named element that is not the document or its text. */
+    element,
+  };
+}
+export type GraphNames = ReturnType<typeof graphNames>;
 
-/** What expanding a chosen marker does: click a control at its safe point, or hover anything else. */
-export interface ChosenMarker {
-  item: MarkerItem;
-  act: 'click' | 'hover';
+/** How an R9.3 failure names a fixture's Issue: `#n` in the viewed repository, else `owner/repo#n`. */
+export function graphRef(fx: GraphFixture, viewed: string): string {
+  return sameRepo(fx.repo, viewed) ? `#${fx.number}` : `${fx.repo}#${fx.number}`;
 }
 
+/** How many accessible names an R9.3 failure lists before it counts the rest. */
+export const GRAPH_NAMES_MAX = 20;
+
+/** An accessibility entry as a failure writes it: its role and its name, cut to 60 characters. */
+export const entryText = (e: NameEntry) => `${e.role} ${quote(e.name, 60)}`;
+
 /**
- * Chooses the collapsed closed-blocker marker among a dependent's items: the first whose name or
- * drawn text matches `MARKER_NAME`, looking at controls inside the node, then controls attached to
- * it, then other elements inside, then other elements attached. A control with a safe point is
- * clicked; anything else (a non-control, a control whose every point lands in a link, or a link)
- * is only hovered, so expanding a marker never follows a link off the Dashboard.
+ * What an R9.3 failure says it found: the accessible names with their roles, those mentioning one
+ * of the `expected` Issues first, then the other named elements that are not links or headings,
+ * up to `GRAPH_NAMES_MAX` and a count of the rest, or that there were none.
  */
-export function chooseClosedMarker(items: MarkerItem[]): ChosenMarker | undefined {
-  const marks = (i: MarkerItem) => MARKER_NAME.test(i.name) || MARKER_NAME.test(i.text);
-  const control = (i: MarkerItem) => i.control && !i.link;
-  const order: ((i: MarkerItem) => boolean)[] = [
-    (i) => control(i) && i.place === 'inside',
-    (i) => control(i) && i.place === 'attached',
-    (i) => !control(i) && i.place === 'inside',
-    (i) => !control(i) && i.place === 'attached',
+export function namesDetail(graph: GraphNames, expected: GraphFixture[]): string {
+  const named = graph.entries.flatMap((e, i) => (graph.element(i) ? [{ e, i }] : []));
+  const mentions = ({ i }: { i: number }) => !!graph.readings[i]?.issues.some((x) => !!x && expected.includes(x));
+  const listed = [
+    ...named.filter(mentions),
+    ...named.filter((n) => !mentions(n) && !['link', 'heading'].includes(n.e.role)),
   ];
-  for (const step of order) {
-    const item = items.find((i) => step(i) && marks(i));
-    if (item) return { item, act: control(item) && item.at ? 'click' : 'hover' };
-  }
-  return undefined;
-}
-
-/** A fixture as a marker failure names it: its key, number and repository (`owner/name`). */
-export interface MarkerEnd {
-  key: string;
-  number: number;
-  repo: string;
-}
-
-/** How many items and C sightings an R9.3 marker failure lists before it counts the rest. */
-export const MARKER_ITEMS_MAX = 20;
-/** How much of the dependent's drawn text an R9.3 marker failure quotes. */
-export const MARKER_TEXT_MAX = 300;
-
-/** A marker item as a failure names it: `role "name"`, its drawn text when that differs, and why it is attached. */
-export function markerItemText(i: MarkerItem): string {
-  const name = i.name || i.text;
-  const text = i.text && i.text !== name ? ` showing ${quote(i.text, 60)}` : '';
-  return `${i.role} ${quote(name, 60)}${text}${i.why ? ` (${i.why})` : ''}`;
-}
-
-const capped = (parts: string[], max = MARKER_ITEMS_MAX) => {
-  const more = parts.length - max;
-  return parts.slice(0, max).join(', ') + (more > 0 ? ` …(${more} more)` : '');
-};
-
-/**
- * What the repo view's R9.3 marker check expects and reports when no collapsed closed-blocker
- * marker is found on the dependent `b` for its closed blocker `c` (Proposal R1.14: a failure names
- * its own cause). A failed read reports only its error. A dependent without a node reports why.
- * Otherwise the failure names the node's box and how it was chosen, the controls inside it and
- * the items attached to it, its drawn text, and every place C's number or title appears and how,
- * or that it appears nowhere, so a wrong node, a marker drawn another way and a missing marker can
- * be told apart.
- */
-export function closedMarkerFailure(read: MarkerRead, b: MarkerEnd, c: MarkerEnd, viewed: string): { expected: string; detail: string } {
-  const ref = (e: MarkerEnd) => (sameRepo(e.repo, viewed) ? `#${e.number}` : `${e.repo}#${e.number}`);
-  const expected = `a collapsed closed-blocker marker on ${b.key} (${ref(b)}) that lists ${c.key} (${ref(c)})`;
-  if (read.error !== undefined) return { expected, detail: edgeLikeDetail([], read.error) };
-  if (!read.box) return { expected, detail: `${b.key}: no node (${read.boxMissing ?? 'no reason read'})` };
-  const inside = read.items.filter((i) => i.place === 'inside' && i.control);
-  const attached = read.items.filter((i) => i.place === 'attached');
-  const seen = read.c.map((s) => `${s.how} ${s.where}`);
-  const detail = [
-    `${b.key}'s node ${boxText(read.box, undefined)}`,
-    `controls inside: ${inside.length ? capped(inside.map(markerItemText)) : 'none'}`,
-    `attached: ${attached.length ? capped(attached.map(markerItemText)) : 'none'}`,
-    `text: ${read.text ? quote(read.text, MARKER_TEXT_MAX) : 'none'}`,
-    `${c.key} (${ref(c)}): ${seen.length ? capped(seen) : 'nowhere on the page'}`,
-  ].join('; ');
-  return { expected, detail };
+  if (!listed.length) return 'no accessible names found';
+  const shown = listed.slice(0, GRAPH_NAMES_MAX).map(({ e }) => entryText(e));
+  const more = listed.length - shown.length;
+  return `accessible names found: ${shown.join(', ')}${more ? ` …(${more} more)` : ''}`;
 }
