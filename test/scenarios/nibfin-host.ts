@@ -109,8 +109,8 @@ export class FakeNibfinHost {
   busy: Record<string, number> = {};
   jobs: FakeJob[] = [];
   error: { code: string; message: string } | undefined;
-  /** What status says of the machine that runs Podman. */
-  machine = { describe: 'Podman on Linux', running: true };
+  /** What status prints as the host that runs Podman; the VM state on Windows is `machine`. */
+  podmanHost = { describe: 'Podman on Linux', running: true };
   /** Why the Worker's queue could not be read; status then prints no queue. */
   queueError: { code: string; message: string } | undefined;
   /** The Worker's job records; status leaves the list out when it is empty, as the product does. */
@@ -255,7 +255,7 @@ export class FakeNibfinHost {
     return {
       schemaVersion: 2,
       host: {
-        host: this.machine,
+        host: this.podmanHost,
         providers: Object.entries(this.logins).map(([provider, loggedIn]) => {
           const error = this.loginErrors[provider];
           return { provider, loggedIn, ...(error ? { error } : {}) };
