@@ -535,8 +535,8 @@ Scenarios that run fixture Issues use the shared library in `scenarios/lib/`:
 - `readHostLog` (`issue-jobs.ts`) reads a job's log by its id with `nibfin host log` in the test
   owner's nibfin-host container (kept 7 days).
 - `jobLog` (`joblog.ts`) waits until nibfin-host has finished a job, then returns its log and its
-  record and saves the log, with secrets removed, to `.e2e-work/logs/`; `initEvents` reads the
-  Claude CLI's `system`/`init` events from it.
+  record, which it takes from a new status read, and saves the log, with secrets removed, to
+  `.e2e-work/logs/`; `initEvents` reads the Claude CLI's `system`/`init` events from it.
 - `e2e/probe.sh` (`probe.ts`) is committed by fixtures whose Skill text asks the
   agent to paste its output; it prints names, versions and booleans only.
 - Every local wait is event-driven; the deadlines are in `waits.ts`. The only
