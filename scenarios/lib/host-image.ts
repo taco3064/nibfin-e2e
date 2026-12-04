@@ -44,6 +44,8 @@ export interface EarlierImage {
   old: { sha: string; digest: string };
   /** The nibfin-core commit the latest image is tagged with. */
   newSha: string;
+  /** The nibfin-core main commits that were read to find them, newest first. */
+  commits: string[];
 }
 
 /** The nearest earlier nibfin-core main image whose attestation verifies (Proposal R8.1), and the commit of the latest one. */
@@ -60,7 +62,7 @@ export async function earlierImage(ctx: Pick<RunContext, 'gh'>, kit: Kit, dNew: 
   const tried: string[] = [];
   for (const c of picked.older) {
     const v = await ctx.gh(['attestation', 'verify', `oci://${imageRef(c.digest)}`, '--repo', CORE]);
-    if (v.code === 0) return { old: c, newSha: picked.current.sha };
+    if (v.code === 0) return { old: c, newSha: picked.current.sha, commits: commits.map((x) => x.sha) };
     tried.push(`${c.sha} → ${c.digest}: gh attestation verify exited ${v.code} (${tail(v, 300)})`);
   }
   throw new NotReached(`no earlier image of ${IMAGE} verifies against ${CORE}: ${tried.join('; ')}`);
