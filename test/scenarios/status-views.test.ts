@@ -1,24 +1,30 @@
 // status-views over a fake host, Worker and GitHub: what each rule compares, and which names a reason may hold.
 import { deepEqual, equal, match, ok } from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { parseHostStatus } from '../../scenarios/lib/host-status.ts';
 import { HIDDEN_REPO, changedFields, hideOutput, hideRepos, overlappingJobs, sandboxJobs, unregisteredRepo } from '../../scenarios/management/status-view-checks.ts';
 import type { RepoNames } from '../../scenarios/management/status-view-checks.ts';
+import { podmanScript, statusLogin } from '../../scenarios/management/status-no-host.ts';
 import { r542Decision, runStatusViews, snapshotDiff } from '../../scenarios/management/status-views.ts';
 import type { Field, Snapshot } from '../../scenarios/management/status-views.ts';
 import type { ExecResult } from '../../src/host/exec.ts';
+import type { GhNibfinOptions } from '../../src/types.ts';
+import { CLOUDFLARE_ENV_BLANK, RECORD_DESCRIPTION, recordFileName } from '../../scenarios/lib/worker-gist.ts';
 import { context, routes } from './fake.ts';
 import type { Handler } from './fake.ts';
 import { EXEC, PEER, setup, testDataHome } from './kit.ts';
-import { jobId } from './nibfin-host.ts';
+import { WORKER, jobId } from './nibfin-host.ts';
 import type { FakeRecord } from './nibfin-host.ts';
 
 const PUBLIC = 'o/tool';
 const FREE = 'o/free';
 const SECRET = 'o/secret-plan';
 const FOREIGN = 'friend/hidden-thing';
+/** A gist id as GitHub gives it; only its start may be quoted. */
+const GIST = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
 const T0 = Date.parse('2026-12-01T10:00:00Z');
 const iso = (s: number) => new Date(T0 + s * 1000).toISOString();
 /** The fixture Issues in the order the scenario creates them; B is the peer's. */
@@ -38,7 +44,17 @@ function harness() {
     /** Replaces a whole command; `at` counts the status commands from 1. */
     status: (args: string[], at: number) => Partial<ExecResult> | undefined;
     exec: (argv: string[]) => Partial<ExecResult> | undefined;
-  } = { view: () => {}, text: (t) => t, status: () => undefined, exec: () => undefined };
+    /** The same for what status prints in the context without nibfin-host. */
+    noHostView: (v: Json) => void;
+    noHostText: (t: string) => string;
+    /** Replaces the `gh extension install` that prepares that context. */
+    gh: () => Partial<ExecResult>;
+  } = { view: () => {}, text: (t) => t, status: () => undefined, exec: () => undefined, noHostView: () => {}, noHostText: (t) => t, gh: () => ({}) };
+  /** The URL in the owner's gist. */
+  const gist = { url: WORKER };
+  /** The variables of every `gh nibfin` command, and the options of every `gh` command. */
+  const envs: Record<string, string>[] = [];
+  const ghCalls: { args: string[]; cwd?: string; env?: Record<string, string> }[] = [];
   n.repos = [EXEC, PEER, PUBLIC, SECRET, FOREIGN];
   n.records = [{ repo: EXEC, issue: A, stage: 'route', host: n.name, startedAt: iso(10), endedAt: iso(30), result: 'success' }];
   n.containers = [{ id: 'c1', repo: EXEC, issue: A, job: jobId(1), stage: 'route', startedAt: T0 + 12_000, endedAt: T0 + 28_000, exitCode: 0 }];
@@ -57,6 +73,13 @@ function harness() {
   }
   table[`PATCH /repos/${PEER}/issues/${B}`] = { data: {} };
   table[`POST /repos/${EXEC}/issues/${A}/dependencies/blocked_by`] = { status: 201, data: {} };
+  const owner = { login: 'owner', id: 1 };
+  const gistItem = { id: GIST, description: RECORD_DESCRIPTION, public: false, owner, created_at: iso(0) };
+  table['GET /gists'] = { data: [gistItem] };
+  table[`GET /gists/${GIST}`] = () => {
+    const content = JSON.stringify({ version: 1, owner: { ...owner, type: 'User' }, workerUrl: gist.url, app: { clientId: 'Iv23li' } });
+    return { data: { ...gistItem, files: { [recordFileName(1)]: { content, truncated: false } } } };
+  };
   table['GET /user'] = { data: { login: 'owner', id: 1 } };
   table[`GET /repos/${PUBLIC}`] = { data: { permissions: { ...permissions, admin: false, maintain: false } } };
   table['GET /users/o/repos'] = {
@@ -106,19 +129,52 @@ function harness() {
       EXEC, `  #${C} e2e status: open blocker`, `  #${A} e2e status: blocked Issue`, `    blocked by: ${EXEC}#${C} open`, `    job route: success on ${n.name}`, `  #${P} other`,
     ].join('\n'));
   };
+  /** The person view as gh-nibfin prints it when nibfin-host's files are not there. */
+  const noHostView = (): Json => {
+    const s = structuredClone(n.status()) as Json;
+    const missing = { code: 'host_missing', message: 'this machine has no nibfin-host yet' };
+    const worker: Json = { ...s.nibfin.workers[0], statusError: missing };
+    const a: Json = { ...issue(EXEC, A), jobsError: missing };
+    delete worker.hosts;
+    delete worker.records;
+    delete a.jobs;
+    const v: Json = {
+      ...s,
+      host: { ...s.host, nibfinHost: { installed: false, slots: null, jobs: null } },
+      nibfin: {
+        path: 'worker', source: 'gist', host: 'absent',
+        note: 'this machine has no nibfin-host yet; run gh nibfin runner add',
+        workers: [worker],
+      },
+      repos: [{ repo: EXEC, permission: 'ADMIN', issues: [a] }],
+    };
+    hooks.noHostView(v);
+    return v;
+  };
+  const noHostText = () =>
+    hooks.noHostText([
+      'nibfin-host: none on this machine (gh nibfin runner add sets it up)',
+      `Worker ${n.worker}`, '  queue: 0 queued, 0 running', EXEC, `  #${A} e2e status: blocked Issue`,
+    ].join('\n'));
   let at = 0;
   const printed = (stdout: string): ExecResult => ({ code: 0, stdout, stderr: '' });
   const host = {
     ...h.kit,
     github,
     exec: async (argv: string[], o?: { env?: Record<string, string> }) => {
-      const r = hooks.exec(argv);
+      const r = hooks.exec(argv) ?? (argv[0] === 'which' ? { stdout: '/usr/bin/podman\n' } : undefined);
       return r ? { code: 0, stdout: '', stderr: '', ...r } : h.kit.exec(argv, o);
     },
-    ghNibfin: async (args: string[]) => {
+    gh: async (args: string[], o: { cwd?: string; env?: Record<string, string> } = {}) => {
+      ghCalls.push({ args, ...o });
+      return { code: 0, stdout: '', stderr: '', ...hooks.gh() };
+    },
+    ghNibfin: async (args: string[], o: GhNibfinOptions = {}) => {
       equal(args[0], 'status');
+      envs.push(o.env ?? {});
       const r = hooks.status(args, ++at);
       if (r) return { code: 0, stdout: '', stderr: '', ...r };
+      if (o.env?.XDG_DATA_HOME !== undefined) return printed(args.includes('--json') ? JSON.stringify(noHostView()) : noHostText());
       const repo = args.includes('-R') ? args[args.indexOf('-R') + 1] : undefined;
       return printed(args.includes('--json') ? JSON.stringify(view(repo)) : text());
     },
@@ -137,7 +193,7 @@ function harness() {
   };
   /** No reason and no log line names a repository that is private or another owner's. */
   const nameless = (said: string) => ok(!/secret-plan|hidden-thing/i.test(said), said);
-  return { h, n, table, calls, hooks, schema, run, abort: h.abort, logs: h.logs };
+  return { h, n, work, gist, envs, ghCalls, table, calls, hooks, schema, run, abort: h.abort, logs: h.logs };
 }
 
 /** Runs the harness after `change` and returns the reason of the failure it must give. */
@@ -525,4 +581,139 @@ test('an abort ends the scenario with its own reason', async () => {
   let error: unknown;
   await t.run().catch((e: unknown) => (error = e));
   match(String(error), /the work limit passed/);
+});
+
+const LOGIN = 'Approve the Cloudflare sign-in at https://dash.cloudflare.com/oauth2/device with ABCD-1234';
+const NO_HOST = 'gh nibfin status --json without nibfin-host: ';
+
+test('R5.90: every status runs with the Cloudflare variables empty, and only the last two without nibfin-host', async () => {
+  const t = harness();
+  const out = await t.run();
+  equal(out.status, 'passed', out.reason);
+  for (const env of t.envs) for (const k of CLOUDFLARE_ENV_BLANK) equal(env[k], '', k);
+  const data = join(t.work, 'no-host', 'data');
+  deepEqual(t.envs.map((e) => e.XDG_DATA_HOME).filter((x) => x !== undefined), [data, data]);
+  deepEqual(t.envs.slice(-2).map((e) => e.XDG_DATA_HOME), [data, data]);
+  equal(t.envs.at(-1)?.PATH?.split(':')[0], join(t.work, 'no-host', 'bin'));
+  equal(t.envs.at(-1)?.HOME, undefined);
+  deepEqual(t.ghCalls, [{ args: ['extension', 'install', '.'], cwd: join(t.work, 'gh-nibfin'), env: { XDG_DATA_HOME: data } }]);
+  // The script gives Podman the host's own directory back.
+  ok(readFileSync(join(t.work, 'no-host', 'bin', 'podman'), 'utf8').includes(`XDG_DATA_HOME='${t.h.kit.env.XDG_DATA_HOME}'`));
+});
+
+test('R5.90 and R5.89: another Worker in status, the settings or the gist, another source and unread records are named with both URLs', async () => {
+  const other = 'https://nibfin-1.other.workers.dev';
+  const repo = (change: (v: Json) => void) => failure((t) => (t.hooks.view = (v, r) => void (r === EXEC && change(v))));
+  match(await repo((v) => (v.nibfin.workers[0].url = other)), new RegExp(`R5\\.90: ${REPO}nibfin\\.workers lists ${other}, expected only ${WORKER}, the worker in nibfin-host's settings\\.json`));
+  match(await repo((v) => v.nibfin.workers.push({ ...v.nibfin.workers[0], url: other })), new RegExp(`R5\\.90: .*lists ${WORKER}, ${other}, expected only ${WORKER}`));
+  match(await repo((v) => (v.nibfin.source = 'gist')), /R5\.90: gh nibfin status -R o\/exec --json: nibfin\.source is gist, expected host/);
+  match(
+    await repo((v) => (v.nibfin.workers[0].statusError = { code: 'worker_unreachable', message: 'HTTP 500' })),
+    /R5\.90: gh nibfin status -R o\/exec --json: the job records of \S+ \S+ \S+ \S+ could not be read: worker_unreachable: HTTP 500/,
+  );
+  const set = await failure((t) => void t.n.install({ scripted: 2 }, { worker: other }));
+  match(set, new RegExp(`R5\\.90: ${HOST}nibfin\\.workers lists ${WORKER}, expected only ${other}`));
+  const gist = await failure((t) => (t.gist.url = other));
+  deepEqual(rulesOf(gist), ['R5.89']);
+  match(gist, new RegExp(`^R5\\.89: ${HOST}host\\.nibfinHost\\.worker is ${WORKER}, but workerUrl in the owner's gist is ${other}`));
+  match(gist, new RegExp(`R5\\.89: ${NO_HOST}nibfin\\.workers lists ${WORKER}, but workerUrl in the owner's gist is ${other}`));
+});
+
+test('R5.89: an unreadable gist is reported once with its own error and without its whole id', async () => {
+  const reason = await failure((t) => (t.table[`GET /gists/${GIST}`] = { status: 404, data: {} }));
+  match(reason, /^R5\.89: the Worker of gh nibfin status --json cannot be compared with the owner's gist: worker gist: GET \/gists\/a1b2c3d4… returned 404; the sandbox token [^:]*$/);
+  equal(reason.includes(GIST), false);
+});
+
+test('R5.90: a login prompt in stderr, JSON or text is quoted, and an Issue title that looks like one is not', async () => {
+  const at = (command: string) => new RegExp(`^R5\\.90: ${command} shows a Cloudflare login in the line "("error": ")?Approve the Cloudflare sign-in`);
+  match(await failure((t) => (t.hooks.view = (v, r) => void (r === EXEC && (v.latestImage = { error: LOGIN })))), at(`gh nibfin status -R ${EXEC} --json`));
+  match(await failure((t) => (t.hooks.text = (x) => `${x}\n${LOGIN}`)), at('gh nibfin status'));
+  match(await failure((t) => (t.hooks.noHostText = (x) => `${LOGIN}\n${x}`)), at('gh nibfin status without nibfin-host'));
+
+  const titled = harness();
+  const rename = (v: Json) => {
+    for (const i of [...(v.issues ?? []), ...(v.repos?.[0].issues ?? [])]) i.title = LOGIN;
+  };
+  titled.hooks.view = rename;
+  titled.hooks.noHostView = rename;
+  titled.hooks.text = titled.hooks.noHostText = (x) => x.replace(/(#\d+) .*/g, `$1 ${LOGIN}`);
+  const out = await titled.run();
+  equal(out.status, 'passed', out.reason);
+});
+
+test('statusLogin reads stderr unchanged, JSON without issues and text without Issue lines', () => {
+  const login = (stdout: string, stderr = '') => statusLogin({ stdout, stderr })?.line;
+  equal(login('{}', `x\n${LOGIN}`), LOGIN);
+  equal(login(JSON.stringify({ issues: [{ title: LOGIN }], repos: [{ issues: [{ title: LOGIN }] }] })), undefined);
+  equal(login(JSON.stringify({ nibfin: { error: { message: LOGIN } } })), `"message": "${LOGIN}"`);
+  equal(login(`  #7 ${LOGIN}\n    blocked by: o/exec#8 ${LOGIN}`), undefined);
+  equal(login(`  #7 title\n${LOGIN}`), LOGIN);
+});
+
+test('without nibfin-host: host-key data, a missing queue, sandbox or guide, and a wrong source each fail with the field', async () => {
+  const json = (change: (v: Json) => void) => failure((t) => (t.hooks.noHostView = change));
+  const w = (change: (w: Json) => void) => json((v) => change(v.nibfin.workers[0]));
+  const a = (change: (i: Json) => void) => json((v) => change(v.repos[0].issues[0]));
+  const cases: [Promise<string>, string][] = [
+    [w((x) => (x.records = [])), `nibfin.workers[] of ${WORKER} has records, which need the host key`],
+    [w((x) => (x.hosts = [{ name: 'desk', online: true }])), `nibfin.workers[] of ${WORKER} has hosts, which need the host key`],
+    [w((x) => delete x.statusError), `nibfin.workers[] of ${WORKER} has no statusError`],
+    [a((i) => (i.jobs = [{ stage: 'route', state: 'done', startedAt: iso(10) }])), `${EXEC}#${A} has in jobs the finished route job started ${iso(10)}, which needs the host key`],
+    [a((i) => delete i.jobsError), `${EXEC}#${A} has no jobsError`],
+    [json((v) => (v.repos = [])), `${EXEC}#${A} is not listed`],
+    [w((x) => {
+      delete x.queue;
+      x.queueError = { code: 'worker_unreachable', message: 'HTTP 502' };
+    }), `nibfin.workers[].queue of ${WORKER} is missing (worker_unreachable: HTTP 502)`],
+    [w((x) => (x.repos = x.repos.filter((r: Json) => r.repo !== PEER))), `nibfin.workers[].repos of ${WORKER} does not list ${PEER}`],
+    [w((x) => (x.reposError = { code: 'worker_unreachable', message: 'x' })), 'is given with an error (worker_unreachable: x)'],
+    [json((v) => delete v.nibfin.note), 'nibfin.note is missing, expected that this machine has no host and to run runner add'],
+    [json((v) => (v.nibfin.note = 'this machine has no nibfin-host yet')), 'nibfin.note is "this machine has no nibfin-host yet", expected'],
+    [json((v) => (v.nibfin.source = 'host')), 'nibfin.path and source are worker and host, expected worker and gist without an error'],
+    [json((v) => (v.nibfin.error = { code: 'gist_failed', message: 'HTTP 500' })), 'nibfin.path and source are worker and gist (gist_failed: HTTP 500), expected'],
+    [json((v) => (v.host.nibfinHost.installed = true)), 'host.nibfinHost.installed is true, expected false'],
+  ];
+  for (const [reason, want] of cases) {
+    const said = await reason;
+    deepEqual(rulesOf(said), ['R5.90'], said);
+    ok(said.startsWith(`R5.90: ${NO_HOST}`) && said.includes(want), `${want}\n${said}`);
+  }
+  const text = (change: (t: string) => string) => failure((t) => (t.hooks.noHostText = change));
+  match(await text((x) => x.replace('runner add', 'setup')), /^R5\.90: gh nibfin status without nibfin-host: the text output has no line that says this machine has no host and names runner add$/);
+  match(await text((x) => x.replace(WORKER, '')), /^R5\.89: gh nibfin status without nibfin-host: the text output does not show https:\/\/nibfin-1/);
+});
+
+test('without nibfin-host: a context that still shows a host, cannot tell, or could not be prepared is not exercised', async () => {
+  const state = (host: string, hostError?: object) =>
+    failure((t) => (t.hooks.noHostView = (v) => void Object.assign(v.nibfin, { host, note: undefined }, hostError ? { hostError } : {})));
+  match(await state('present'), /^R5\.90: gh nibfin status --json without nibfin-host: not exercised: nibfin\.host is present, expected absent with an empty XDG_DATA_HOME$/);
+  match(await state('unknown', { code: 'podman_failed', message: 'exit 125' }), /not exercised: nibfin\.host is unknown, expected absent with an empty XDG_DATA_HOME \(podman_failed: exit 125\)$/);
+  match(await failure((t) => (t.hooks.gh = () => ({ code: 1, stderr: 'no executable' }))), /^R5\.90: not exercised without nibfin-host: gh extension install \. with its own XDG_DATA_HOME exited 1: stderr: no executable; stdout: no output$/);
+  match(await failure((t) => (t.hooks.exec = (argv) => (argv[0] === 'which' ? { code: 1 } : undefined))), /^R5\.90: not exercised without nibfin-host: which podman exited 1/);
+});
+
+test('without nibfin-host: a failed status gives its output without private names, beside the host branch\'s failure', async () => {
+  const t = harness();
+  let calls = 0;
+  t.hooks.status = (args) => (t.envs.at(-1)?.XDG_DATA_HOME && args.includes('--json') && ++calls ? { code: 1, stderr: `gist_failed: ${SECRET}` } : undefined);
+  t.hooks.view = (v, r) => void (r === EXEC && (v.nibfin.source = 'gist'));
+  const { reason } = await t.run();
+  equal(calls, 1);
+  match(reason, /nibfin\.source is gist, expected host/);
+  ok(reason.includes(`${NO_HOST}exited 1: stderr: gist_failed: ${HIDDEN_REPO}`), reason);
+});
+
+test('the podman script gives the real Podman the host\'s XDG_DATA_HOME, or none, and its arguments unchanged', () => {
+  const dir = join(mkdtempSync(join(testDataHome(), 'script-')), "it's bin");
+  mkdirSync(dir);
+  const real = join(dir, 'podman');
+  writeFileSync(real, '#!/bin/sh\nprintf "%s\\n" "${XDG_DATA_HOME-unset}" "$@"\n', { mode: 0o755 });
+  const run = (dataHome: string | undefined) => {
+    const script = join(dir, 'wrapper');
+    writeFileSync(script, podmanScript(real, dataHome), { mode: 0o755 });
+    return execFileSync(script, ['volume', 'exists', "a b'c"], { env: { PATH: process.env.PATH, XDG_DATA_HOME: '/replaced' }, encoding: 'utf8' });
+  };
+  equal(run("/own'er data"), "/own'er data\nvolume\nexists\na b'c\n");
+  equal(run(undefined), "unset\nvolume\nexists\na b'c\n");
 });
