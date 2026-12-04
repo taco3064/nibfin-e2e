@@ -369,19 +369,23 @@ export function detectCloudflareLogin(text: string): { line: string } | undefine
 /**
  * Runs `gh nibfin …` with every Cloudflare variable in `CLOUDFLARE_ENV_BLANK` set empty, over
  * whatever the host or the caller set, so the command cannot use a Cloudflare credential; the
- * harness `gh` login stays. No host directory is created: gh-nibfin runs wrangler only inside
- * its setup container, which has no host volume.
+ * harness `gh` login stays. Only an explicit `cloudflareToken` is added back, as
+ * `CLOUDFLARE_API_TOKEN`, for a command that must use the token instead of a device login
+ * (Proposal R5.92); a token in `options.env` is still dropped. No host directory is created:
+ * gh-nibfin runs wrangler only inside its setup container, which has no host volume, so no
+ * stored wrangler login reaches the command either.
  */
 export async function ghNibfinWithoutCloudflare(
   ctx: Pick<HostContext, 'ghNibfin'>,
   args: string[],
-  options: GhNibfinOptions = {},
+  { cloudflareToken, ...options }: GhNibfinOptions & { cloudflareToken?: string } = {},
 ): Promise<{ result: ExecResult; cloudflareLogin: { line: string } | undefined }> {
   const blanks = Object.fromEntries(CLOUDFLARE_ENV_BLANK.map((k) => [k, '']));
   // A caller's own spelling of a blanked name (any case) is dropped so the blank wins on every platform.
   const env = Object.fromEntries(
     Object.entries(options.env ?? {}).filter(([k]) => !CLOUDFLARE_ENV_BLANK.includes(k.toUpperCase())),
   );
-  const result = await ctx.ghNibfin(args, { ...options, env: { ...env, ...blanks } });
+  const token: Record<string, string> = cloudflareToken === undefined ? {} : { CLOUDFLARE_API_TOKEN: cloudflareToken };
+  const result = await ctx.ghNibfin(args, { ...options, env: { ...env, ...blanks, ...token } });
   return { result, cloudflareLogin: detectCloudflareLogin(`${result.stdout}\n${result.stderr}`) };
 }

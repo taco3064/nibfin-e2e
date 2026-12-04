@@ -357,7 +357,7 @@ variables of the same names:
 | Secret                      | Account          | What it is for                                                                                        |
 | --------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------- |
 | `CLOUDFLARE_API_TOKEN`      | the test owner   | The Cloudflare sign-in of `gh nibfin upgrade` and of a `setup` rerun without a person (Proposal R5.92) |
-| `CLOUDFLARE_ACCOUNT_ID`     | the test owner   | The Cloudflare account of the test owner's Worker                                                     |
+| `CLOUDFLARE_ACCOUNT_ID`     | the test owner   | The test owner's Cloudflare account, for the harness's own reads; the `setup` rerun does not get it   |
 | `CLOUDFLARE_API_TOKEN_PEER` | the collaborator | The same sign-in for the collaborator's own Worker                                                    |
 
 `runner add`, `init` and `status` need none of them (R5.36, R5.89, R5.90), so provisioning reads
@@ -566,7 +566,8 @@ on them through this kit:
 
 `setup` (`scenarios/management/setup.ts`, Linux) reruns `gh nibfin setup --yes` for the test owner,
 whose App and Worker the Owner created once and also uses for other repositories. It checks that
-everything is in place and that the rerun changed and created nothing (Proposal R5.80, R5.82–R5.85).
+everything is in place, that the rerun changed and created nothing (Proposal R5.80, R5.82–R5.85), and
+that it did its Cloudflare steps with the API token and no device login (R5.92).
 
 - **What it reads.** `setup`'s own read-back; the `workers.dev` subdomain and the Worker's owner and
   App variables, secret names and latest deployment through the Cloudflare API
@@ -577,9 +578,15 @@ everything is in place and that the rerun changed and created nothing (Proposal 
   and belong to the test owner. On a broken account an unattended rerun could deploy to the live
   Worker and wait for a click, so the scenario fails instead, naming the item and what was read. Run
   `gh nibfin setup` by hand then.
+- **The Cloudflare login.** The command gets `CLOUDFLARE_API_TOKEN` and every other Cloudflare variable
+  empty (`ghNibfinWithoutCloudflare` in `scenarios/lib/worker-gist.ts`). gh-nibfin runs wrangler only in
+  a fresh setup container, so no stored login exists. Any Cloudflare sign-in line in the output fails
+  R5.92 with that line quoted, and the subdomain and Worker items must be confirmed.
+  `CLOUDFLARE_ACCOUNT_ID` is only for the harness's own reads, so the token must give access to exactly
+  one account; with several, `setup` stops with `cloudflare_account_ambiguous` before it writes anything.
 - **What it does not prove.** The device login and the creation of the subdomain, which happen only in
-  the first, attended run (R5.83), and that the App private key and webhook secret are stored *only*
-  in the Worker (R5.84).
+  the first, attended run (R5.83); a rerun with neither a token nor a login, which needs a person; and
+  that the App private key and webhook secret are stored *only* in the Worker (R5.84).
 - **What it hides.** Secret values, Cloudflare account ids and email addresses, in every reason.
 
 #### Owner maintenance change: Secrets for `setup`

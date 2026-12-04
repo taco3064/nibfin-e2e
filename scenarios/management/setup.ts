@@ -9,6 +9,7 @@ import { redact as redactValues } from '../lib/checks.ts';
 import { WORKER_VARS, readWorkerAccount } from '../lib/cloudflare.ts';
 import type { WorkerAccount } from '../lib/cloudflare.ts';
 import { whoami } from '../lib/github.ts';
+import { detectCloudflareLogin, ghNibfinWithoutCloudflare } from '../lib/worker-gist.ts';
 
 const NO_CHANGE = 'No change needed';
 const SECRET_NAMES = ['NIBFIN_APP_PRIVATE_KEY', 'NIBFIN_WEBHOOK_SECRET'];
@@ -194,6 +195,31 @@ export function judgeReadBack(c: Check, stdout: string, owner: Owner, subdomain:
   for (const i of others) c.fail('R5.85', `the read-back has [not confirmed] ${i.text}`);
 }
 
+/**
+ * Judges that the rerun did its Cloudflare steps with the API token from the environment and no
+ * device login (R5.92). The sign-in item reads the same with a token and with a device login, so the
+ * output is searched for a login, whatever the exit code. `r` must already be hidden as a whole,
+ * because the quoted line is cut. A failed command without a login line is judged by its exit code.
+ */
+export function judgeCloudflareLogin(c: Check, r: ExecResult, owner: Owner): void {
+  const login = detectCloudflareLogin(`${r.stdout}\n${r.stderr}`);
+  if (login)
+    c.fail(
+      'R5.92',
+      'gh nibfin setup --yes should finish its Cloudflare steps with the API token from the environment and no ' +
+        `device login, but its output has the Cloudflare sign-in line "${login.line}"; output read: ${tail(r)}`,
+    );
+  if (r.code !== 0) return;
+  const { items } = parseReadBack(r.stdout);
+  const { subdomain, worker } = accountItems(owner);
+  for (const label of [subdomain, worker]) {
+    const s = stateOf(items, label);
+    const problem = 'problem' in s ? s.problem : s.confirmed ? undefined : `it read [not confirmed] ${label}: ${s.state}`;
+    if (problem)
+      c.fail('R5.92', `gh nibfin setup --yes did not finish the Cloudflare step "${label}" with the API token: ${problem}`);
+  }
+}
+
 /** Judges what Cloudflare reports after `setup` on its own, and against the state before it. */
 export function judgeAccount(c: Check, before: WorkerAccount, after: WorkerAccount, owner: Owner): void {
   const worker = workerName(owner);
@@ -279,7 +305,8 @@ async function rerun(
   if (blocked) return blocked;
   const slug = before.vars.NIBFIN_APP_SLUG as string;
 
-  const raw = await ctx.ghNibfin(['setup', '--yes'], { env });
+  // The runner's own login match is not used: it was cut before anything was hidden.
+  const { result: raw } = await ghNibfinWithoutCloudflare(ctx, ['setup', '--yes'], { cloudflareToken: credentials.token });
   const r: ExecResult = { code: raw.code, stdout: hide(raw.stdout), stderr: hide(raw.stderr) };
   const c = new Check();
   let after: WorkerAccount | undefined;
@@ -294,13 +321,15 @@ async function rerun(
     'R5.85',
     `setup opened GitHub's App create page although the App ${slug} exists: ${tail(r)}`,
   );
+  judgeCloudflareLogin(c, r, owner);
   // After a failed command the read-back is missing or partial; judging it would report one cause under every rule.
   if (c.that(r.code === 0, 'R5.80', `gh nibfin setup --yes exited ${r.code}: ${tail(r)}`))
     judgeReadBack(c, r.stdout, owner, (after ?? before).subdomain);
   const count = Object.keys(accountItems(owner)).length;
   return c.outcome(
     `gh nibfin setup --yes found the Worker ${workerName(owner)} and the App ${slug} in place: all ${count} account items ` +
-      `read "${NO_CHANGE}", and Cloudflare and GitHub show the same state and latest deployment as before. Not proven: ` +
+      `read "${NO_CHANGE}", and Cloudflare and GitHub show the same state and latest deployment as before. ` +
+      'The Cloudflare steps finished with the API token from the environment and no device login. Not proven: ' +
       'that the App private key and webhook secret are only in the Worker (R5.84), and the first attended run (device ' +
       'login and subdomain creation, R5.83)',
   );
@@ -313,14 +342,18 @@ async function rerun(
  * runs `setup` only when there is nothing for it to repair (see `rerunBlocker`).
  *
  * With `--yes` there is no preview (Proposal R5.21), so the per-item result is judged in the
- * read-back, and against what Cloudflare and GitHub report before and after. Not covered: the device
- * login and the creation of the subdomain (R5.83), which happen only in the first, attended run, and
- * that the two secrets are nowhere but in the Worker (R5.84), which cannot be proven.
+ * read-back, and against what Cloudflare and GitHub report before and after. The command gets the
+ * Cloudflare API token and no other Cloudflare variable or login, and must not start a device login
+ * (R5.92).
+ *
+ * Not covered: the device login and the creation of the subdomain (R5.83), which happen only in the
+ * first, attended run; a rerun with neither a token nor a login, which needs a person for the device
+ * login; and that the two secrets are nowhere but in the Worker (R5.84), which cannot be proven.
  */
 export function setup(host: Services): Scenario {
   return {
     id: 'setup',
-    rules: ['R5.80', 'R5.82', 'R5.83', 'R5.84', 'R5.85'],
+    rules: ['R5.80', 'R5.82', 'R5.83', 'R5.84', 'R5.85', 'R5.92'],
     platforms: ['linux'],
     requires: ['nibfin'],
     async run(ctx) {

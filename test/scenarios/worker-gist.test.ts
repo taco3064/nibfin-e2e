@@ -234,3 +234,20 @@ test('the runner blanks every Cloudflare variable over the caller and keeps othe
   deepEqual(out.cloudflareLogin, { line: 'Visit https://dash.cloudflare.com/oauth2/auth now' });
   equal(out.result.code, 0);
 });
+
+test('the runner adds back only an explicit token and does not pass the option on', async () => {
+  const seen: (GhNibfinOptions | undefined)[] = [];
+  const ctx = {
+    ghNibfin: async (_args: string[], options?: GhNibfinOptions): Promise<ExecResult> => {
+      seen.push(options);
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  };
+  await ghNibfinWithoutCloudflare(ctx, ['setup', '--yes'], {
+    cloudflareToken: 'explicit-token',
+    input: 'y\n',
+    env: { cloudflare_api_token: 'caller-token', CLOUDFLARE_ACCOUNT_ID: 'acct', KEEP: '1' },
+  });
+  const blanks = Object.fromEntries(CLOUDFLARE_ENV_BLANK.map((k) => [k, '']));
+  deepEqual(seen, [{ input: 'y\n', env: { KEEP: '1', ...blanks, CLOUDFLARE_API_TOKEN: 'explicit-token' } }]);
+});
