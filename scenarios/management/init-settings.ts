@@ -9,7 +9,7 @@ import { LIBRARY_VARIABLES, RULESET_FIELDS, removeInitWrites, rulesetBody, write
 import type { RulesetDetail } from '../lib/fixture.ts';
 import { nibfinFacts, repoRefs, whoami } from '../lib/github.ts';
 import type { RepoRefs } from '../lib/github.ts';
-import { errorLine, hostText, listsRepo, readHostStatus, readRegistration, sameUrl, workerOfOwner } from '../lib/host-status.ts';
+import { errorLine, hostText, listsRepo, readHostStatus, readRegistration, sameUrl, workerAt, workerOfOwner } from '../lib/host-status.ts';
 import type { HostStatus } from '../lib/host-status.ts';
 import { initWrites, oldWorkflowsOnMain } from '../lib/init.ts';
 import type { InitWrites } from '../lib/init.ts';
@@ -79,7 +79,7 @@ export function hostSettings(status: HostStatus): string {
 export function registeredHosts(status: HostStatus): string[] {
   const h = status.nibfinHost;
   if (h?.installed !== true) throw new Error(hostText(status));
-  const worker = status.workers.find((w) => sameUrl(w.url, h.worker));
+  const worker = workerAt(status, h.worker);
   if (!worker) {
     const listed = status.workers.map((w) => w.url).join(', ') || 'none';
     const why = status.error ? `; ${errorLine(status.error)}` : '';
