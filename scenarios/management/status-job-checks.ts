@@ -335,36 +335,49 @@ export function readTextJobs(text: string, want: WantedJob, names: TextNames): T
   return { parts, stages: [...stages] };
 }
 
-/** Words that say nothing of why a job waits: the job's state and the labels of its facts. */
+/** Words that only refine another one: an article, a pointer, a link or an adverb of the present. */
+const FILLERS = ['an', 'the', 'this', 'and', 'currently', 'now', 'still', 'already'];
+/** Words that say nothing of why a job waits: the job's state, the labels of its facts and fillers. */
 const NOT_A_REASON = new Set(
   [
     'queued', 'running', 'online', 'offline',
     'job', 'jobs', 'stage', 'host', 'hosts', 'on', 'since', 'state', 'status', 'issue', 'issues', 'repo', 'repository',
     'repositories', 'commit', 'id', 'provider', 'started', 'at', 'reason', 'utc', 'ago', 'nibfin', 'no', 'none', 'yet',
-    'currently', 'now', 'still',
+    ...FILLERS,
   ],
 );
-/** Words that, alone after a word starting with `wait`, still give no reason. */
-const NOT_AFTER_WAIT = new Set(['since', 'at', 'started', 'utc', 'ago', 'reason', 'no', 'none', 'yet', 'currently', 'now', 'still']);
+/**
+ * Words that, alone after a word starting with `wait`, still give no reason. `on` and `host` are not
+ * among them: `waiting on <host>` and `waiting: host offline` say why.
+ */
+const NOT_AFTER_WAIT = new Set([
+  'queued', 'running', 'job', 'jobs', 'stage', 'state', 'status', 'issue', 'issues', 'repo', 'repository', 'repositories',
+  'commit', 'id', 'provider', 'since', 'at', 'started', 'utc', 'ago', 'reason', 'no', 'none', 'yet',
+  ...FILLERS,
+]);
 const PROVIDERS = ['scripted', 'claude', 'codex'];
 /** What stands where a known fact was taken out of a line. */
 const FACT = '|';
-/** The end of a fact on such a line: its mark, a number such as the Issue's, or the word `job` or `issue`. */
-const AFTER_FACT = String.raw`(?<=(?:\||\d|(?<![\p{L}\p{N}_-])(?:job|issue))[\s)\]]*\s)`;
+const START = String.raw`(?<![\p{L}\p{N}_-])`;
+const END = String.raw`(?![\p{L}\p{N}_-])`;
+const ADVERB = '(?:currently|now|still|already|also)';
 /**
- * Words that only join the facts of a job, as in `shape job of owner/name#12` or `#12 shape is queued`.
+ * Words that only join the facts of a job, as in `the shape job of owner/name#12 has been queued`.
  * The same words elsewhere can be part of a reason, as in `waits for <host>` or `its host is offline`,
  * so they are taken out only between these neighbours.
  */
 const JOINS = [
-  // `of`, `for` or `in` between a fact, or the state of the job, and a Repository, Issue or other fact.
+  // A preposition, with its article, before a fact or the label of one. The `for` or `on` right after a
+  // word starting with `wait` stays: it says what the job waits for.
   new RegExp(
-    String.raw`(?:${AFTER_FACT}|(?<=(?<![\p{L}\p{N}_-])(?:queued|running)\s+))(?<![\p{L}\p{N}_-])(?:of|for|in)(?:\s+the(?![\p{L}\p{N}_-]))?(?=\s+(?:\||#?\s*\d|(?:job|issue|repo|repository|commit)(?![\p{L}\p{N}_-])))`,
+    String.raw`${START}(?<!wait\p{L}*(?:\s+${ADVERB})*[\s:,]+(?=(?:for|on)${END}))(?:of|for|in|on|at|from|to|by|with|under|within|inside)(?:\s+(?:the|an?|its|this)${END})?(?=\s+(?:\||#?\s*\d|(?:job|issue|stage|state|status|host|repo|repository|commit|provider)${END}))`,
     'giu',
   ),
-  // `is` between a fact and the state of the job.
+  // `is`, `was` or `has been` before the state of the job or a fact, said of the job: after a fact, the
+  // word `job`, `issue`, `stage` or `state`, or at the start of a clause. After `host` it stays, as it
+  // then says something of the host.
   new RegExp(
-    String.raw`${AFTER_FACT}is(?=\s+(?:(?:currently|now|still)\s+)?(?:queued|running|waiting|online|offline|on)(?![\p{L}\p{N}_-]))`,
+    String.raw`(?<=(?:^|[,;:(–—]|(?:\||\d|${START}(?:job|issue|stage|state|status|and))[\s)\]]*\s)\s*(?:${ADVERB}\s+)*)${START}(?:is|was|(?:has|had)(?:\s+${ADVERB})*\s+been)(?=\s+(?:${ADVERB}\s+)*(?:(?:the|an?)\s+)?(?:\||(?:queued|running|waiting|online|offline|on|job|stage|state)${END}))`,
     'giu',
   ),
 ];
