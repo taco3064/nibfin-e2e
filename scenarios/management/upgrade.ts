@@ -3,7 +3,6 @@ import type { ExecResult } from '../../src/host/exec.ts';
 import type { GitHub } from '../../src/host/github.ts';
 import type { HostServices } from '../../src/host/services.ts';
 import type { RunContext, Scenario, ScenarioOutcome } from '../../src/types.ts';
-import { readLiveBuild } from '../lib/app-status.ts';
 import { Check, message, precondition, tail } from '../lib/check.ts';
 import { readWorkerAccount } from '../lib/cloudflare.ts';
 import type { WorkerAccount } from '../lib/cloudflare.ts';
@@ -28,6 +27,7 @@ import type { HostStatus } from '../lib/host-status.ts';
 import { requireCurrentImage } from '../lib/image.ts';
 import type { Kit, KitFor } from '../lib/kit.ts';
 import { DEADLINE, remoteWait } from '../lib/waits.ts';
+import { readLiveBuild } from '../lib/worker-live.ts';
 import { parseReadBack, withCloudflare, workerName, workerUrlOf } from './setup.ts';
 
 /** How long the Worker may keep reporting its old build after a deploy. */
