@@ -309,10 +309,10 @@ export class FakeNibfinHost {
     return this.records.filter((r) => r.repo === repo).sort((a, b) => Date.parse(b.endedAt) - Date.parse(a.endedAt))[0];
   }
 
-  /** The registration part of the repository view (`status -R`); a test may replace it. */
+  /** The registration part of the repository view (`status -R`), whose own `repo` has the host in front; a test may replace it. */
   repoStatus = (repo: string): Record<string, unknown> => {
     const registered = this.repos.includes(repo);
-    return { schemaVersion: 2, repo, registered, ...(registered ? { registration: { repo, worker: this.worker } } : {}) };
+    return { schemaVersion: 2, repo: `github.com/${repo}`, registered, ...(registered ? { registration: { repo, worker: this.worker } } : {}) };
   };
 
   /** Answers `gh nibfin <args>` for status, runner add, runner remove and init. */

@@ -21,7 +21,7 @@ export interface RepoNames {
   owner: string;
   /** The sandboxes and the repositories GitHub lists as public. */
   nameable: Set<string>;
-  /** Every name a `repo` field of a JSON output held so far, which is how other owners' names are known. */
+  /** Every `owner/name` a `repo` field of a JSON output held so far, which is how other owners' names are known. */
   seen: Set<string>;
 }
 
@@ -70,7 +70,9 @@ export function hideOutput<T extends { stdout: string; stderr: string }>(r: T, n
   try {
     const v: unknown = JSON.parse(r.stdout);
     mapStrings(v, (text, key) => {
-      if (key === 'repo' && text.includes('/')) names.seen.add(text.toLowerCase());
+      // The repository view gives its own as `github.com/owner/name`. With the host kept, `github.com`
+      // would count as an owner, and `hideRepos` would take `github.com/owner` for a whole name.
+      if (key === 'repo' && text.includes('/')) names.seen.add(text.toLowerCase().split('/').slice(-2).join('/'));
       return text;
     });
     stdout = JSON.stringify(mapStrings(v, (text) => hideRepos(text, names)));
