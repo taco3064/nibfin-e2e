@@ -1,6 +1,7 @@
 // Reading `gh nibfin status --json`: the parsed fields and the decisions the harness takes from them.
 import { deepEqual, equal, match, rejects, throws } from 'node:assert/strict';
 import { test } from 'node:test';
+import { createGitHub } from '../../src/host/github.ts';
 import {
   hostText,
   idleProblem,
@@ -11,6 +12,7 @@ import {
   readRegistration,
   restProblem,
   sameUrl,
+  withoutDeletedIssueJobs,
   workerRecords,
 } from '../../scenarios/lib/host-status.ts';
 import type { WorkerStatus } from '../../scenarios/lib/host-status.ts';
@@ -231,4 +233,70 @@ test('Worker URLs compare without a final slash, and no URL matches none', () =>
   equal(sameUrl(URL + '/', URL), true);
   equal(sameUrl(URL, 'https://other.workers.dev'), false);
   equal(sameUrl(URL, undefined), false);
+});
+
+/** A GitHub that gives every request the same answer, with the requests it got. */
+function answering(answer: () => Response) {
+  const calls: string[] = [];
+  const github = createGitHub(() => 'tok', async (input, init) => {
+    calls.push(`${init?.method ?? 'GET'} ${new globalThis.URL(String(input)).pathname}`);
+    return answer();
+  });
+  return { github, calls };
+}
+const json = (status: number, data: unknown) => () => new Response(JSON.stringify(data), { status });
+const SANDBOXES = { execution: 'o/exec', peer: 'o/peer' };
+
+test('only held jobs whose sandbox Issue answers 410 are left out, and the status read stays as it was', async () => {
+  const { github, calls } = answering(json(410, { message: 'This issue was deleted' }));
+  const jobs = [
+    { ...HELD, id: 'exec' },
+    { ...HELD, id: 'peer', repo: 'O/Peer', issue: 8 },
+    { ...HELD, id: 'running', state: 'running', code: undefined },
+    { ...HELD, id: 'commit', issue: undefined },
+    { ...HELD, id: 'other', repo: 'o/exec-2' },
+  ];
+  const s = withHost({ jobs });
+  const before = clone(s);
+  const got = await withoutDeletedIssueJobs(github, SANDBOXES, s);
+  deepEqual(got.deleted.map((j) => j.id), ['exec', 'peer']);
+  deepEqual(got.status.nibfinHost?.jobs.map((j) => j.id), ['running', 'commit', 'other']);
+  equal(got.unconfirmed.size, 0);
+  deepEqual(calls, ['GET /repos/o/exec/issues/7', 'GET /repos/o/peer/issues/8']);
+  deepEqual(clone(s), before);
+  // Nothing but the job list differs.
+  deepEqual({ ...got.status, nibfinHost: { ...got.status.nibfinHost, jobs: [] } }, { ...s, nibfinHost: { ...s.nibfinHost, jobs: [] } });
+});
+
+test('a held job stays, with the reason, when its Issue is not confirmed as deleted', async () => {
+  const cases: [() => Response, RegExp][] = [
+    [json(404, { message: 'Not Found' }), /returned 404, which does not confirm a deletion$/],
+    [json(200, { state: 'open' }), /returned 200, the Issue is open$/],
+    [json(200, { state: 'closed' }), /returned 200, the Issue is closed$/],
+    [json(301, { message: 'Moved Permanently' }), /returned 301: Moved Permanently$/],
+    [json(403, { message: 'Resource not accessible' }), /returned 403: Resource not accessible$/],
+    [() => { throw new Error('socket hang up'); }, /socket hang up/],
+  ];
+  for (const [answer, why] of cases) {
+    const s = withHost({ jobs: [HELD] });
+    const got = await withoutDeletedIssueJobs(answering(answer).github, SANDBOXES, s);
+    deepEqual(got.deleted, []);
+    deepEqual(got.status, s);
+    const [text] = [...got.unconfirmed.values()];
+    match(text ?? '', /^shape of o\/exec#7 \(job j-1, .*\), its Issue is not confirmed as deleted: .*GET \/repos\/o\/exec\/issues\/7/);
+    match(text ?? '', why);
+  }
+});
+
+test('without a held job of a sandbox Issue GitHub is not read, and an abort during the read ends it with its reason', async () => {
+  const { github, calls } = answering(json(410, {}));
+  for (const s of [parse(HOST), parse(gist(0)), withHost({ jobs: [{ ...HELD, state: 'running' }, { ...HELD, repo: 'x/exec' }] })])
+    equal((await withoutDeletedIssueJobs(github, SANDBOXES, s)).status, s);
+  deepEqual(calls, []);
+  const stop = new AbortController();
+  const aborting = answering(() => {
+    stop.abort(new Error('budget ran out'));
+    throw new Error('socket hang up');
+  });
+  await rejects(withoutDeletedIssueJobs(aborting.github, SANDBOXES, withHost({ jobs: [HELD] }), stop.signal), /^Error: budget ran out$/);
 });

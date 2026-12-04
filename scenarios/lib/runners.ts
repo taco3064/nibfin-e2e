@@ -4,8 +4,17 @@ import type { GitHub } from '../../src/host/github.ts';
 import { userRuntimeDir } from '../../src/host/hoststate.ts';
 import type { Platform, RunContext } from '../../src/types.ts';
 import { runnerCount, whoami } from './github.ts';
-import { downProblem, hostText, idleProblem, isInstalled, readHostStatus, slotTotal } from './host-status.ts';
-import type { HostStatus } from './host-status.ts';
+import {
+  downProblem,
+  hostText,
+  idleProblem,
+  isInstalled,
+  logDeletedIssueJobs,
+  readHostStatus,
+  slotTotal,
+  withoutDeletedIssueJobs,
+} from './host-status.ts';
+import type { HostJob, HostStatus } from './host-status.ts';
 import { readMachine, shQuote, vmExec } from './vm.ts';
 import { DEADLINE, remoteWait } from './waits.ts';
 
@@ -89,8 +98,9 @@ export interface RunnerHost {
   /** Set when nibfin-host belongs to another OS user (Linux only); otherwise the harness reads and writes its files directly. */
   files?: HostFiles;
   env: Env;
+  /** The client of the account nibfin-host belongs to. */
   github: GitHub;
-  sandbox: { execution: string };
+  sandbox: { execution: string; peer: string };
   platform: Platform;
   facts(stepId: string): Record<string, unknown> | undefined;
   log(message: string): void;
@@ -120,12 +130,16 @@ export function runnerHostOf(ctx: RunContext): RunnerHost {
 /**
  * Re-reads nibfin-host's status every 10 s until its service is active, it is connected to the
  * Worker, it has `count` slots in all (what the `nibfin` step added by default), none is busy and
- * no job runs or is held, within the quiesce deadline. A failed status command or a machine
- * without nibfin-host fails at once; the timeout gives the last state read and the time waited.
+ * no job runs or is held, within the quiesce deadline. A held job whose sandbox Issue GitHub
+ * confirms as deleted does not count and is logged (`withoutDeletedIssueJobs`). A failed status
+ * command or a machine without nibfin-host fails at once; the timeout gives the last state read and
+ * the time waited.
  */
 export async function waitForIdleRunners(host: RunnerHost, count: number = runnerCount(host.facts)): Promise<void> {
   const start = host.now();
   let last: HostStatus | undefined;
+  let problem: string | undefined;
+  let deleted: HostJob[] = [];
   let fatal: unknown;
   let logged = false;
   try {
@@ -137,18 +151,23 @@ export async function waitForIdleRunners(host: RunnerHost, count: number = runne
         fatal = error;
         throw error;
       }
-      const problem = idleProblem(last, count);
+      const counted = await withoutDeletedIssueJobs(host.github, host.sandbox, last, host.signal);
+      deleted = counted.deleted;
+      problem = idleProblem(counted.status, count);
       if (problem === undefined) return true;
+      problem = [problem, ...counted.unconfirmed.values()].join('; ');
       if (!logged) {
         logged = true;
         host.log(`waiting for the Runner slots to be idle: ${problem}`);
       }
       return undefined;
     });
+    logDeletedIssueJobs(host.log, deleted);
   } catch (error) {
     if (host.signal.aborted || error === fatal || last === undefined) throw error;
+    logDeletedIssueJobs(host.log, deleted);
     throw new Error(
-      `the ${count} Runner slots are not idle (after waiting ${Math.round((host.now() - start) / 1000)} s): ${idleProblem(last, count) ?? 'idle'}; last read: ${hostText(last)}`,
+      `the ${count} Runner slots are not idle (after waiting ${Math.round((host.now() - start) / 1000)} s): ${problem ?? 'idle'}; last read: ${hostText(last)}`,
       { cause: error },
     );
   }

@@ -22,7 +22,7 @@ function fakeGitHub(seed: Record<string, FakeIssue[]> = {}) {
   const repos = new Map<string, FakeIssue[]>(Object.entries(seed));
   const calls: string[] = [];
   let n = 100;
-  const extra = { pulls: [] as { number: number }[] };
+  const extra = { pulls: [] as { number: number }[], deleted: [] as number[] };
   const all = () => [...repos.values()].flat();
   const route = (method: string, path: string, body?: Record<string, unknown>): unknown => {
     if (path === '/user') return { login: 'owner' };
@@ -66,6 +66,8 @@ function fakeGitHub(seed: Record<string, FakeIssue[]> = {}) {
   const gh: GitHub = {
     rest: async <T>(method: string, path: string, body?: unknown) => {
       calls.push(`${method} ${path}`);
+      const number = Number(/\/issues\/(\d+)$/.exec(path)?.[1]);
+      if (extra.deleted.includes(number)) return { status: 410, data: { message: 'This issue was deleted' } as T };
       return { status: 200, data: route(method, path, body as Record<string, unknown>) as T };
     },
     list: async <T>(path: string, key?: string) => {
@@ -92,9 +94,12 @@ function fakeGitHub(seed: Record<string, FakeIssue[]> = {}) {
 /** An idle nibfin-host with its Worker, as the quiet check reads them. */
 function quietHost() {
   const nibfin = new FakeNibfinHost({ dataHome: testDataHome() }).install({ scripted: 2 });
+  const logs: string[] = [];
   return {
     nibfin,
+    logs,
     host: {
+      log: (m: string) => void logs.push(m),
       exec: async (argv: string[]) => nibfin.respond(argv) ?? { code: 0, stdout: '', stderr: '' },
       ghNibfin: async (args: string[]) => nibfin.ghNibfin(args),
     },
@@ -220,4 +225,33 @@ test('the quiet check names a job nibfin-host holds, a queued job and each sourc
     /nibfin-host's jobs could not be read: it reports host_unreachable: no answer/,
   );
   match(await problems((h) => (h.owner = 'someone')), /the Worker's queue could not be read: status lists no Nibfin Worker of o/);
+});
+
+test('the quiet check does not count a held job of a deleted sandbox Issue, and still counts everything else', async () => {
+  const held = { id: jobId(1), repo: 'o/peer', issue: 5, stage: 'shape', provider: 'scripted', state: 'held', code: 'GITHUB_READ_FAILED', startedAt: '2026-12-01T10:00:00Z' };
+  const check = async (deleted: number[], change: (h: FakeNibfinHost) => void = () => {}) => {
+    const { nibfin, host, logs } = quietHost();
+    nibfin.jobs = [held];
+    change(nibfin);
+    const f = fakeGitHub();
+    f.extra.deleted = deleted;
+    const said = await assertQuietSandboxes({ github: f.gh, sandboxes, host, jobsTimeoutMs: 0 }).then(() => 'quiet', (e: Error) => e.message);
+    return { said, logs, calls: f.calls };
+  };
+  const leftover = await check([5]);
+  equal(leftover.said, 'quiet');
+  equal(leftover.logs.length, 1);
+  match(leftover.logs[0] ?? '', /^not counted, .*410 .*: shape of o\/peer#5 \(job /);
+
+  const unconfirmed = await check([]);
+  match(unconfirmed.said, /nibfin-host has the shape of o\/peer#5 \(job [^)]*\), its Issue is not confirmed as deleted: GitHub GET \/repos\/o\/peer\/issues\/5 returned 200/);
+  deepEqual(unconfirmed.logs, []);
+
+  match((await check([5], (h) => (h.queued = 1))).said, /still active.*: 1 job\(s\) wait in the Worker's queue$/);
+  const running = await check([5], (h) => (h.jobs = [{ ...held, state: 'running', code: undefined }]));
+  match(running.said, /nibfin-host has the shape of o\/peer#5 \(job [^)]*, running, [^)]*\)$/);
+  // An incomplete job list is judged as unread, whatever the Issues of its jobs are.
+  const unread = await check([5], (h) => (h.error = { code: 'podman_failed', message: '1 job left out' }));
+  match(unread.said, /nibfin-host's jobs could not be read: it reports podman_failed: 1 job left out$/);
+  equal(unread.calls.includes('GET /repos/o/peer/issues/5'), false);
 });

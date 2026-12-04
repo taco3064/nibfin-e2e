@@ -235,7 +235,7 @@ function world(options: Options = {}) {
     dir: `${HOME}/sandbox`,
     ghNibfin: asPeer.ghNibfin,
     github: peerGithub,
-    runnerHost: (r) => ({ ...asPeer, env: { XDG_DATA_HOME: dataHome }, github: peerGithub, sandbox: { execution: EXEC }, platform: 'linux', facts: () => undefined, log: r.log, now: r.now, sleep: r.sleep, signal: r.signal }),
+    runnerHost: (r) => ({ ...asPeer, env: { XDG_DATA_HOME: dataHome }, github: peerGithub, sandbox: { execution: EXEC, peer: PEER }, platform: 'linux', facts: () => undefined, log: r.log, now: r.now, sleep: r.sleep, signal: r.signal }),
     kit: (k) => ({ ...k, ...asPeer, stream: events.stream }),
   };
   const ctx: RunContext = context(kit.github, {
@@ -738,6 +738,24 @@ test('remove: a collaborator without a served slot is a precondition, before any
   w.mine.install({ scripted: 0 });
   match(await fails(w, 'remove'), /^precondition not reached: as june-shoal \(e2epeer\): the 1 Runner slots are not idle/);
   deepEqual(w.mine.loadedAtRemove, []);
+});
+
+test("remove: a held job of a deleted Issue is confirmed with the collaborator's credential, never the Owner's", async () => {
+  const path = `GET /repos/${EXEC}/issues/99`;
+  for (const reader of [PEER_LOGIN, 'owner']) {
+    const w = world();
+    const asked: string[] = [];
+    w.mine.jobs = [{ id: jobId(50), repo: EXEC, issue: 99, stage: 'shape', provider: 'scripted', state: 'held', code: 'GITHUB_READ_FAILED', startedAt: '2026-12-01T10:00:00Z' }];
+    w.intercept = (as, call) => {
+      if (call !== path) return undefined;
+      asked.push(as);
+      return as === reader ? { status: 410, data: { message: 'This issue was deleted' } } : { status: 404, data: { message: 'Not Found' } };
+    };
+    const out = await w.scenario('remove');
+    const blocked = /the 1 Runner slots are not idle .*issues\/99 returned 404/.test(out.reason);
+    equal(blocked, reader !== PEER_LOGIN, out.reason);
+    deepEqual([...new Set(asked)], [PEER_LOGIN]);
+  }
 });
 
 test("issue jobs are read from the Worker of the given account, and by default from the repository owner's", async () => {

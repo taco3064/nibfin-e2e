@@ -5,7 +5,7 @@ import type { RunContext, Scenario, ScenarioOutcome } from '../../src/types.ts';
 import { Check, message, precondition, redact, tail } from '../lib/check.ts';
 import { createIssue, runnerCount, whoami } from '../lib/github.ts';
 import type { Issue } from '../lib/github.ts';
-import { commandOutput, parseHostStatus, readHostStatus } from '../lib/host-status.ts';
+import { commandOutput, logDeletedIssueJobs, parseHostStatus, readHostStatus, withoutDeletedIssueJobs } from '../lib/host-status.ts';
 import { oldWorkflowsOnMain } from '../lib/init.ts';
 import { describeJob, readFinishedJobs } from '../lib/issue-jobs.ts';
 import type { IssueJob } from '../lib/issue-jobs.ts';
@@ -267,7 +267,15 @@ async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames): 
       const { baseline, person, repo } = measured;
       const read = await attempt(async () => {
         const later = [parseHostStatus(person.stdout), parseHostStatus(repo.stdout), await readHostStatus(host.ghNibfin)];
-        return overlappingJobs(sandboxJobs(baseline, sandboxes), later.map((s) => sandboxJobs(s, sandboxes)));
+        // A held job of a deleted Issue writes nothing, so it explains no change.
+        const counted = [];
+        for (const s of later) counted.push(await withoutDeletedIssueJobs(gh, ctx.sandbox, s, ctx.signal));
+        const jobs = overlappingJobs(sandboxJobs(baseline, sandboxes), counted.map((x) => sandboxJobs(x.status, sandboxes)));
+        // The same job can be in all three reads, and one that counts in any of them is an overlap.
+        const still = new Set(counted.flatMap((x) => x.status.nibfinHost?.jobs ?? []).map((j) => j.id));
+        const left = new Map(counted.flatMap((x) => x.deleted).filter((j) => !still.has(j.id)).map((j) => [j.id, j]));
+        logDeletedIssueJobs(host.log, [...left.values()]);
+        return [...jobs, ...new Set(counted.flatMap((x) => [...x.unconfirmed.values()]))];
       });
       if ('error' in read) {
         c.fail('R5.42', `the sandboxes on GitHub or nibfin-host's settings changed across the status calls, and whether a Nibfin job overlapped is not known (${read.error}): ${diff.join('; ')}`);

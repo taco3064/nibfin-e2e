@@ -247,7 +247,7 @@ export function peerRunnerHost(host: HostServices, home: string, run: HostRun): 
     files: peerFiles(exec),
     env: { HOME: home, XDG_DATA_HOME: dataHomeOf(home) },
     github: host.peerGithub,
-    sandbox: { execution: SANDBOX.execution },
+    sandbox: { execution: SANDBOX.execution, peer: SANDBOX.peer },
     platform: 'linux',
     facts: () => undefined,
     log: run.log,

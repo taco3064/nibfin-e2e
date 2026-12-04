@@ -1,5 +1,7 @@
+import { throwIfAborted } from '../../src/abort.ts';
 import type { ExecResult } from '../../src/host/exec.ts';
-import { redact } from './check.ts';
+import type { GitHub } from '../../src/host/github.ts';
+import { message, redact } from './check.ts';
 
 /** An error object of `gh nibfin status --json`. */
 export interface StatusError {
@@ -350,6 +352,64 @@ export function restProblem(status: HostStatus): string | undefined {
 }
 
 const same = (a: string | undefined, b: string) => a?.toLowerCase() === b.toLowerCase();
+
+/** A status without the held jobs whose sandbox Issue GitHub confirms as deleted. */
+export interface WithoutDeletedIssueJobs {
+  /** A copy of the status that lacks only the jobs in `deleted`. */
+  status: HostStatus;
+  /** The jobs left out. */
+  deleted: HostJob[];
+  /** Each held job of a sandbox Issue that stays in `status`, with its text and why its Issue is not confirmed as deleted. */
+  unconfirmed: Map<HostJob, string>;
+}
+
+/**
+ * Leaves out the jobs nibfin-host holds for an Issue that no longer exists: the Worker keeps a job
+ * until a host reports it done, so a host can receive one whose Issue a sandbox reset deleted. Only
+ * a 410 for the Issue confirms that; GitHub also answers 404 to a reader without access. `github`
+ * must be the client of the account whose nibfin-host gave the status. A failed read keeps the job
+ * with the reason, except after `signal` aborted, which rejects with the abort reason. Messages
+ * must quote the original status, which is not changed.
+ */
+export async function withoutDeletedIssueJobs(
+  github: GitHub,
+  sandboxes: { execution: string; peer: string },
+  status: HostStatus,
+  signal?: AbortSignal,
+): Promise<WithoutDeletedIssueJobs> {
+  const deleted: HostJob[] = [];
+  const unconfirmed = new Map<HostJob, string>();
+  for (const job of status.nibfinHost?.jobs ?? []) {
+    const repo = [sandboxes.execution, sandboxes.peer].find((s) => same(job.repo, s));
+    if (job.state !== 'held' || job.issue === undefined || repo === undefined) continue;
+    const path = `/repos/${repo}/issues/${job.issue}`;
+    let why: string;
+    try {
+      const r = await github.rest<{ state?: string } | undefined>('GET', path, undefined, [404, 410]);
+      if (r.status === 410) {
+        deleted.push(job);
+        continue;
+      }
+      why =
+        r.status === 404
+          ? `GitHub GET ${path} returned 404, which does not confirm a deletion`
+          : `GitHub GET ${path} returned ${r.status}${r.status === 200 ? `, the Issue is ${r.data?.state ?? 'in an unknown state'}` : ''}`;
+    } catch (error) {
+      throwIfAborted(signal);
+      why = message(error);
+    }
+    unconfirmed.set(job, `${jobText(job)}, its Issue is not confirmed as deleted: ${why}`);
+  }
+  if (!status.nibfinHost || !deleted.length) return { status, deleted, unconfirmed };
+  const jobs = status.nibfinHost.jobs.filter((j) => !deleted.includes(j));
+  return { status: { ...status, nibfinHost: { ...status.nibfinHost, jobs } }, deleted, unconfirmed };
+}
+
+/** Logs the jobs a wait or check left out as `withoutDeletedIssueJobs` found them; without one it logs nothing. */
+export function logDeletedIssueJobs(log: (message: string) => void, deleted: HostJob[]): void {
+  if (deleted.length)
+    log(`not counted, because GitHub answers 410 (deleted) for the Issue of each held job: ${deleted.map(jobText).join(', ')}`);
+}
 
 /** The Worker of `owner` that status listed. */
 export const workerOfOwner = (status: HostStatus, owner: string): WorkerStatus | undefined =>
