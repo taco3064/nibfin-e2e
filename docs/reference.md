@@ -54,9 +54,9 @@ provider, 0 on every other, with each other setting kept. The file is
 inside the podman machine VM. nibfin-host reads it only at its start, so the harness then
 restarts `nibfin-host-<id>.service` and waits until `gh nibfin status --json` shows its link to
 the Worker connected since another time than before. Two scenarios also change other fields of that
-file, with the same restart: model-choice sets and removes `providers.claude.model` (the Runner's
-`NIBFIN_MODEL`, R6.26), and host-memory-check sets `limits.enabled` to `false` and `limits.memory`
-to `1024g` (R6.3). Both put `providers` and `limits` back as they were and restart nibfin-host
+file, with the same restart: model-choice removes and then sets `providers.claude.model` (the
+Runner's `NIBFIN_MODEL`, R6.26), and host-memory-check sets `limits.enabled` to `false` and
+`limits.memory` to `1024g` (R6.3). Both put `providers` and `limits` back as they were and restart nibfin-host
 again, also when they fail or their time limit cuts them off. A harness that is killed leaves the
 changed file behind; on a reused machine, delete it before the next run. `prepareFixture`, dashboard-updates and
 dashboard-resolution check the provider of all slots before they file a fixture and stop with
@@ -78,11 +78,25 @@ login-command and dashboard-login-relay (the real CLI login guide). They run onl
 `claude` for their Jobs and back to `scripted` afterwards. `--real-ai` is a usage error
 with any other selection: retests and rule or section runs never use real AI. Without it
 those scenarios are left out, and the rules only they cover (R5.30, R5.34, R6.11, R6.12,
-R6.16, R6.26–R6.28, R7.6) are listed as `notInMode` (`not run in this mode`) in `--list`,
+R6.16, R6.26–R6.28, R7.6, R7.11) are listed as `notInMode` (`not run in this mode`) in `--list`,
 the result and the gate's plan and report: never a coverage gap, never filed, and coverage
 still counts them. A selection whose rules are all real-AI-only runs nothing. An `--all`
 run without real AI fails the release check (R8.16) with `N real-AI smoke rules are not run
 without real AI; a release needs a full run with real AI`.
+
+model-choice runs four Shape Jobs one after the other, first without a model in the Runner's
+provider setting and then with one. Both sandboxes have the Repository variable
+`NIBFIN_MODEL=haiku`, which must choose nothing (R6.28):
+
+| Runner's `NIBFIN_MODEL` | `models` in `.nibfin.json` | The Shape must run |
+| --- | --- | --- |
+| not set | `claude.shape: sonnet` | Sonnet (R7.11) |
+| not set | `claude.deliver: sonnet`, `codex.shape: fable` | Opus, Core's default (R6.27, R7.11) |
+| not set | no `.nibfin.json` | Opus, Core's default (R6.27) |
+| `sonnet` | `claude.shape: opus` | Sonnet (R6.26) |
+
+It ends the work earlier scenarios left in both sandboxes before it switches the slots to
+`claude`, so none of that work runs on real Claude.
 
 Scenarios that change a Runner's provider put it back on `scripted`, and a failed restore
 fails them as run state: upgrade (its R5.40 check leaves `claude`), model-choice (with its model),
@@ -138,7 +152,8 @@ it: the step or scenarios in progress fail with `harness budget of N min ran out
 during this step` (or `scenario`), get 2 minutes to unwind, and later ones are
 `failed` with `not run: …`. Teardown then runs until the budget ends; a teardown
 step it cuts off fails. Each scenario also runs under a time limit of its own:
-75 minutes by default, or the scenario's `limitMs` (dashboard-resolution has 90).
+75 minutes by default, or the scenario's `limitMs` (dashboard-resolution has 90,
+model-choice 120).
 When it runs out first, only that scenario's signal aborts. The scenario gets the
 same 2 minutes to unwind, and its cleanups run. It then fails with `time limit of N
 min ran out during this scenario`, quoting its last log line and that line's time

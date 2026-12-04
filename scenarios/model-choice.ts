@@ -1,11 +1,11 @@
 import type { KitFor } from './lib/kit.ts';
-import type { Outcome, Scenario } from '../src/types.ts';
+import type { Outcome, RuleId, Scenario } from '../src/types.ts';
 import { markerOf } from './lib/analysis.ts';
 import { SHAPE_MARKER } from './lib/marks.ts';
 import { Checks, excerpt } from './lib/checks.ts';
 import { OVERRIDE_MARKER, OVERRIDE_TEXT, PROBE_FILE, json } from './lib/files.ts';
 import { clearLibraryVariables, close, comments, labels, prepareFixture, quiesceSandbox } from './lib/fixture.ts';
-import type { Comment } from './lib/fixture.ts';
+import type { Comment, FixtureState } from './lib/fixture.ts';
 import { message } from './lib/kit.ts';
 import { first, parseProbe } from './lib/probe.ts';
 import { runnerCount } from './lib/github.ts';
@@ -67,80 +67,169 @@ export function shapeProbeLine(cs: Comment[], secrets: string[]): { ok: boolean;
   return { ok: false, detail: `first_instruction_line in ${source} is "${excerpt(line, 120, secrets)}"` };
 }
 
+/** The model the Repository variable NIBFIN_MODEL names in both sandboxes; it must choose nothing (Proposal R6.28). */
+const VARIABLE = 'haiku';
+/** Core's default model for Claude (Proposal R6.27). */
+const DEFAULT = 'opus';
+
+/** One Shape Job, the model each source names for it, and the model family it must run. */
+interface Situation {
+  name: string;
+  /** Names the Job's saved log. */
+  key: string;
+  sandbox: 'execution' | 'peer';
+  /** The model in the Runner's provider setting (NIBFIN_MODEL), when set. */
+  runner?: string;
+  /** The `models` block of the fixture's `.nibfin.json`; without one the fixture has no such file. */
+  models?: Partial<Record<'claude' | 'codex', Record<string, string>>>;
+  expected: string;
+  /** The rules the model decides, each with what it says here. */
+  holds: [RuleId, string][];
+}
+
 /**
- * Proposal R6.26, R6.27, R6.28, R7.2 (absent), R7.6 (override). nibfin-host has one model per
- * provider for all its slots, so the two models are compared by two Jobs one after the other: the
- * first with a model in the Runner's provider setting, the second without one. Both sandboxes have
- * a Repository variable naming a third model, which must choose nothing.
+ * The expected model of each situation differs from what every other source names. Those without a
+ * Runner model come first, so no earlier setting of this scenario can explain the Sonnet of the first.
+ */
+const REPOSITORY: Situation = {
+  name: 'Repository model used',
+  key: 'repository',
+  sandbox: 'execution',
+  models: { claude: { shape: 'sonnet' } },
+  expected: 'sonnet',
+  holds: [['R7.11', "without a model in the Runner's provider setting, the Shape ran the model of models.claude.shape, Sonnet"]],
+};
+/** The `codex` model is one Claude accepts, so a wrong use of it shows in the session line instead of failing the Job. */
+const OTHER_ITEMS: Situation = {
+  name: 'default otherwise',
+  key: 'default',
+  sandbox: 'execution',
+  models: { claude: { deliver: 'sonnet' }, codex: { shape: 'fable' } },
+  expected: DEFAULT,
+  holds: [
+    ['R7.11', 'the models of another claude item and of codex were not used for the Shape on Claude, which ran Opus'],
+    ['R6.27', 'with models naming none for the Shape on Claude, the Shape ran the Claude default, Opus'],
+  ],
+};
+const NO_FILE: Situation = {
+  name: 'no .nibfin.json',
+  key: 'no-file',
+  sandbox: 'peer',
+  expected: DEFAULT,
+  holds: [['R6.27', "without a model in the Runner's provider setting and the Repository, the Shape ran the Claude default, Opus"]],
+};
+const RUNNER: Situation = {
+  name: 'Runner wins',
+  key: 'runner',
+  sandbox: 'execution',
+  runner: 'sonnet',
+  models: { claude: { shape: 'opus' } },
+  expected: 'sonnet',
+  holds: [['R6.26', "the model in the Runner's provider setting, Sonnet, went before the one of models.claude.shape"]],
+};
+
+/** What each source of a model names in a situation, for the failure text (Proposal R1.14). */
+const sourcesOf = (s: Situation) =>
+  [
+    `Runner's NIBFIN_MODEL ${s.runner ?? 'not set'}`,
+    s.models ? `.nibfin.json models ${JSON.stringify(s.models)}` : 'no .nibfin.json',
+    `Repository variable ${VARIABLE}`,
+    `Core's default ${DEFAULT}`,
+  ].join(', ');
+
+/** The fixture of a situation; one with a `models` block also replaces the Shape text, which keeps the Shape short. */
+const fixtureOf = (s: Situation): FixtureState => ({
+  files: s.models
+    ? [
+        {
+          path: '.nibfin.json',
+          content: json({ skills: { shape: { mode: 'override', path: '.nibfin/skills/shape-override.md' } }, models: s.models }),
+        },
+        { path: '.nibfin/skills/shape-override.md', content: OVERRIDE_TEXT },
+        PROBE_FILE,
+      ]
+    : [],
+  variables: { NIBFIN_MODEL: VARIABLE },
+});
+
+/**
+ * Proposal R6.26, R6.27, R6.28, R7.2 (absent), R7.6 (override), R7.11. nibfin-host has one model per
+ * provider for all its slots, so the situations run one after the other: first those without a model
+ * in the Runner's provider setting, then the one with it. Both sandboxes have a Repository variable
+ * naming a model no situation expects.
+ *
+ * Both sandboxes are prepared before the slots switch to `claude`, which only waits for idle slots
+ * and ends nothing itself: an Issue an earlier scenario left open, or a stage of it still running,
+ * ends while the slots are on `scripted` and never runs on real Claude (Proposal R8.27).
  */
 export function modelChoice(kitFor: KitFor): Scenario {
   return {
     id: 'model-choice',
-    rules: ['R6.26', 'R6.27', 'R6.28', 'R7.2', 'R7.6'],
+    rules: ['R6.26', 'R6.27', 'R6.28', 'R7.2', 'R7.6', 'R7.11'],
     platforms: ['linux'],
     requires: ['nibfin'],
     // A real-AI smoke scenario (Proposal R8.27): the model comes from the line Core logs when the
     // CLI session starts, and the override check from the line the agent run probes.
     realAi: true,
+    // Four real Shape Jobs, one after the other.
+    limitMs: 120 * 60_000,
     async run(ctx) {
       const kit = kitFor(ctx);
       const { execution, peer } = kit.sandbox;
       const opened: [string, number][] = [];
       const c = new Checks(kit.secrets());
       const count = runnerCount(kit.facts);
-      const run = (repo: string) =>
-        runFirstJob(kit, repo, {
-          title: 'e2e model choice: add double(n)',
-          file: `model-choice-${repo.split('/')[1]}`,
-          deadlineMs: DEADLINE.shape,
-          stage: 'Shape',
-          pauseWhenShaped: true,
-          onOpen: (n) => opened.push([repo, n]),
-        });
-      const compare = async (): Promise<Outcome> => {
-        // Both Jobs run on real Claude (Proposal R8.27), the first with the Runner's own model.
-        await changeHostSettings(kit, (s) => withModel(withProviderSlots(s, 'claude', count), 'claude', 'sonnet'), count);
-        await requireProvider(kit, 'claude', count);
-        const ex = await run(execution);
-        // A stage that started before `pause` landed could otherwise keep a slot busy.
-        await quiesceSandbox(kit, execution);
-        await changeHostSettings(kit, (s) => withModel(s, 'claude', undefined), count);
-        await requireProvider(kit, 'claude', count);
-        const pe = await run(peer);
+      const reads: { ok: boolean; text: string }[] = [];
 
-        const withSetting = modelOf(ex, kit.secrets());
-        const without = modelOf(pe, kit.secrets());
-        c.hold(
-          'R6.26',
-          "with the model sonnet in the Runner's provider setting and nibfin-host restarted, the Job ran a Sonnet model",
-          /sonnet/i.test(withSetting.model ?? ''),
-          withSetting.detail,
-        );
-        c.hold(
-          'R6.27',
-          "without a model in the Runner's provider setting and the Repository, the Job ran the Claude default, Opus",
-          /opus/i.test(without.model ?? ''),
-          without.detail,
-        );
-        c.hold(
-          'R6.28',
-          'the Repository variable NIBFIN_MODEL=haiku chose no model',
-          [withSetting, without].every(({ model }) => model !== undefined && !/haiku/i.test(model)),
-          `${withSetting.detail}, ${without.detail}`,
-        );
+      /**
+       * Prepares and runs one situation, judges its model and then whatever `judge` adds, and ends
+       * its work, so no later stage keeps a slot busy. A step that throws ends the scenario; its
+       * error keeps the checks that had already failed.
+       */
+      const runSituation = async (
+        s: Situation,
+        prepare: () => Promise<unknown>,
+        judge?: (job: FirstJob, read: ReturnType<typeof modelOf>) => Promise<void>,
+      ): Promise<void> => {
+        const repo = kit.sandbox[s.sandbox];
+        try {
+          await prepare();
+          const job = await runFirstJob(kit, repo, {
+            title: 'e2e model choice: add double(n)',
+            file: `model-choice-${s.key}`,
+            deadlineMs: DEADLINE.shape,
+            stage: 'Shape',
+            pauseWhenShaped: true,
+            onOpen: (n) => opened.push([repo, n]),
+          });
+          const read = modelOf(job, kit.secrets());
+          const model = read.model?.toLowerCase();
+          const text = `${read.detail}, sources: ${sourcesOf(s)}`;
+          for (const [rule, what] of s.holds) c.hold(rule, `${s.name}: ${what}`, model?.includes(s.expected) ?? false, text);
+          reads.push({ ok: model !== undefined && !model.includes(VARIABLE), text: `${s.name}: ${text}` });
+          await judge?.(job, read);
+          await quiesceSandbox(kit, repo);
+        } catch (error) {
+          throw new Error([...c.failed, `${s.name} (${sourcesOf(s)}): ${message(error)}`].join('; '), { cause: error });
+        }
+      };
 
-        // R7.6 reads the comments as they were when shaped was observed; later comments do not count.
-        let atShaped = ex.shaped?.comments;
+      /** R7.6 reads the comments as they were when shaped was observed; later comments do not count. */
+      const judgeOverride = async (job: FirstJob): Promise<void> => {
+        let atShaped = job.shaped?.comments;
         let readNow = '';
         if (!atShaped) {
-          readNow = `comments at shaped unreadable (${ex.shaped?.commentsError ?? 'not captured'}); read now: `;
-          atShaped = await comments(kit, execution, ex.issue);
+          readNow = `comments at shaped unreadable (${job.shaped?.commentsError ?? 'not captured'}); read now: `;
+          atShaped = await comments(kit, execution, job.issue);
         }
         const r76 = shapeProbeLine(atShaped, kit.secrets());
         c.hold('R7.6', 'override replaces the built-in Shape text entirely', r76.ok, readNow + r76.detail);
-        // R7.2 uses the shaped the wait saw; Deliver may lawfully remove it later (Proposal R4.10, R3.39).
-        const seen = pe.shaped?.labels ?? [];
-        const now = await labels(kit, peer, pe.issue).then(
+      };
+
+      /** R7.2 uses the shaped the wait saw; Deliver may lawfully remove it later (Proposal R4.10, R3.39). */
+      const judgeNoFile = async (job: FirstJob, read: ReturnType<typeof modelOf>): Promise<void> => {
+        const seen = job.shaped?.labels ?? [];
+        const now = await labels(kit, peer, job.issue).then(
           (l) => l.join(', ') || 'none',
           (error: unknown) => `unreadable: ${message(error)}`,
         );
@@ -148,30 +237,44 @@ export function modelChoice(kitFor: KitFor): Scenario {
         c.hold(
           'R7.2',
           'without .nibfin.json the Job ran its agent with the defaults',
-          without.session && seen.includes('shaped'),
-          `${without.session ? 'the Job log has a session line' : without.detail}; labels when shaped was observed: ${seenText}${now === seenText ? '' : `; labels now: ${now}`}`,
+          read.session && seen.includes('shaped'),
+          `${read.session ? 'the Job log has a session line' : read.detail}; labels when shaped was observed: ${seenText}${now === seenText ? '' : `; labels now: ${now}`}`,
         );
-        const outcome = c.outcome();
-        try {
-          await quiesceSandbox(kit, peer);
-        } catch (error) {
-          throw outcome.status === 'failed' ? new Error(`${outcome.reason}; ${message(error)}`, { cause: error }) : error;
-        }
-        return outcome;
+      };
+
+      const prepareOnClaude = (s: Situation) =>
+        prepareFixture(kit, kit.sandbox[s.sandbox], { ...fixtureOf(s), provider: 'claude' });
+
+      const compare = async (): Promise<Outcome> => {
+        // Every Job runs on real Claude (Proposal R8.27), the first three without a model of the Runner.
+        await runSituation(REPOSITORY, async () => {
+          await changeHostSettings(kit, (s) => withModel(withProviderSlots(s, 'claude', count), 'claude', REPOSITORY.runner), count);
+          await requireProvider(kit, 'claude', count);
+        });
+        await runSituation(OTHER_ITEMS, () => prepareOnClaude(OTHER_ITEMS));
+        await runSituation(NO_FILE, async () => {}, judgeNoFile);
+        await runSituation(
+          RUNNER,
+          async () => {
+            await changeHostSettings(kit, (s) => withModel(s, 'claude', RUNNER.runner), count);
+            await prepareOnClaude(RUNNER);
+          },
+          judgeOverride,
+        );
+        const wrong = reads.filter((r) => !r.ok);
+        c.hold(
+          'R6.28',
+          `the Repository variable NIBFIN_MODEL=${VARIABLE} chose no model`,
+          wrong.length === 0,
+          (wrong.length ? wrong : reads).map((r) => r.text).join(' | '),
+        );
+        return c.outcome();
       };
       const body = async (): Promise<Outcome> => {
-        await prepareFixture(kit, execution, {
-          files: [
-            {
-              path: '.nibfin.json',
-              content: json({ skills: { shape: { mode: 'override', path: '.nibfin/skills/shape-override.md' } } }),
-            },
-            { path: '.nibfin/skills/shape-override.md', content: OVERRIDE_TEXT },
-            PROBE_FILE,
-          ],
-          variables: { NIBFIN_MODEL: 'haiku' },
-        });
-        await prepareFixture(kit, peer, { files: [], variables: { NIBFIN_MODEL: 'haiku' } });
+        // Preparing the execution sandbox waits until every slot is idle, also of work left in the peer.
+        await quiesceSandbox(kit, peer);
+        await prepareFixture(kit, execution, fixtureOf(REPOSITORY));
+        await prepareFixture(kit, peer, fixtureOf(NO_FILE));
         return withRestoredSettings(kit, async () => {
           try {
             return await compare();
