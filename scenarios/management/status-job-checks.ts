@@ -137,6 +137,16 @@ const TIMES = [
   /(?<![\p{L}\p{N}])(?:\d+(?:\.\d+)?\s?(?:ms|seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|[smhd])(?![\p{L}]))+(?:\s+ago\b)?/giu,
 ];
 /**
+ * An Issue's labels as a line may list them: in brackets, after `labels:`, or as the bare pair of a
+ * held Issue. `scope` is also a stage name, so a label list would otherwise make the Issue's line a job
+ * line; its words give no waiting reason either.
+ */
+const LABELS = [
+  /[[(](?:[^[\]()]*,)?\s*(?:scope|pause)\s*(?:,[^[\]()]*)?[\])]/gi,
+  /(?<![\p{L}\p{N}_-])labels?\s*:\s*[\p{L}\p{N}_-]+(?:\s*,\s*[\p{L}\p{N}_-]+)*/giu,
+  /(?<![\p{L}\p{N}_-])(?:scope\s*,\s*pause|pause\s*,\s*scope)(?![\p{L}\p{N}_-])/giu,
+];
+/**
  * A line that only gives a waiting reason, such as `waiting: …` or `waits for …`. A stage or Issue it
  * names is part of the reason, so the line is no job line of its own.
  */
@@ -147,11 +157,11 @@ const stageWords = () => new RegExp(`(?<![\\p{L}\\p{N}_-])(?:${STAGES.join('|')}
 const repoName = (repo: string, flags = 'iu') =>
   new RegExp(`(?<![\\p{L}\\p{N}_.-])${literal(repo)}(?![\\p{L}\\p{N}_-]|\\.[\\p{L}\\p{N}])`, flags);
 
-/** The line with Repository names, host names, links and times blanked out, every other character in its place. */
+/** The line with Repository names, host names, links, times and label lists blanked out, every other character in its place. */
 function masked(line: string, names: TextNames): string {
   const blank = (s: string) => ' '.repeat(s.length);
   let out = line;
-  for (const p of [URL_TEXT, REPO_TOKEN, UUID, word(names.host, 'giu'), ...TIMES]) out = out.replace(p, blank);
+  for (const p of [URL_TEXT, REPO_TOKEN, UUID, word(names.host, 'giu'), ...TIMES, ...LABELS]) out = out.replace(p, blank);
   return out;
 }
 
@@ -159,17 +169,30 @@ interface Line {
   text: string;
   masked: string;
   indent: number;
-  /** The first stage word of the line: the stage of the job it shows. */
+  /** The first stage word of a job line: the stage of the job it shows. */
   stage?: string;
+  /** Whether the line lies below a job line, so that all it says belongs to that job. */
+  below: boolean;
 }
 
+/**
+ * The lines of the text output. A line indented below a job line is part of that job whatever it
+ * says, so a stage it names, as in the reason of a `route` job that waits behind the Shape job,
+ * makes it no job line of its own.
+ */
 function linesOf(text: string, names: TextNames): Line[] {
+  /** The indent of the job line that encloses the lines being read. */
+  let job: number | undefined;
   return text.split(/\r?\n/).map((raw) => {
     let line = raw;
     for (const title of names.titles) line = line.split(title).join('');
     const m = masked(line, names);
-    const stage = REASON_LINE.test(line) ? undefined : stageWords().exec(m)?.[0].toLowerCase();
-    return { text: line, masked: m, indent: raw.length - raw.trimStart().length, ...(stage ? { stage } : {}) };
+    const indent = raw.length - raw.trimStart().length;
+    if (raw.trim() && job !== undefined && indent <= job) job = undefined;
+    const below = job !== undefined;
+    const stage = below || REASON_LINE.test(line) ? undefined : stageWords().exec(m)?.[0].toLowerCase();
+    if (stage) job = indent;
+    return { text: line, masked: m, indent, below, ...(stage ? { stage } : {}) };
   });
 }
 
@@ -214,7 +237,8 @@ export function readTextJobs(text: string, want: WantedJob, names: TextNames): T
   const stages = new Set<string>();
   for (let top = 0; top < lines.length; top++) {
     const first = lines[top] as Line;
-    if (REASON_LINE.test(first.text) || !number.test(first.masked)) continue;
+    // A line below a job line, or one that only gives a reason, starts no Issue block.
+    if (first.below || REASON_LINE.test(first.text) || !number.test(first.masked)) continue;
     const end = endOf(lines, top);
     const block = lines.slice(top, end);
     const jobs = block.flatMap((l, i) => (l.stage ? [{ l, at: top + i }] : []));
@@ -255,6 +279,7 @@ export function hasTextReason(part: TextPart, want: WantedJob, names: TextNames)
     word(names.host, 'giu'),
     ...PROVIDERS.map((p) => word(p, 'giu')),
     ...TIMES,
+    ...LABELS,
     word(want.stage, 'giu'),
   ];
   return part.lines.some((line) => {

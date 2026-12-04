@@ -848,13 +848,16 @@ Proposal fixes no wording; neither is a text layout (`status-job-checks.ts`):
   and the reason a non-empty value of a field whose name contains `wait` or `reason`. gh-nibfin's schema
   did not name this list when the scenario was written; the rules stand in one place.
 - **Text.** After the fixture titles are removed, an Issue block is a line that names the Issue number
-  with the more deeply indented lines below it. A line's stage is the first stage name on it, outside
-  Repository and host names; a line that starts as a waiting reason (`waiting: …`, `waits …`) is no
-  job line. When the block has one job line, of the expected stage, the whole block is the job's part;
+  with the more deeply indented lines below it. A job line is a line with a stage name on it, outside
+  Repository and host names and label lists (`[scope, pause]`, `labels: …`); its stage is the first
+  one. A line that starts as a waiting reason (`waiting: …`, `waits …`) is no job line, and neither
+  is any line indented below a job line: it belongs to that job whatever it says, and starts no Issue
+  block. When the block has one job line, of the expected stage, the whole block is the job's part;
   otherwise it is the line of that stage with the lines below it, up to a later stage name on it. The
   stage and the reason must stand in the part; the host, Repository and Issue number in the part or
   the less indented lines above it. A reason is a word left after the known facts, times, the provider,
-  state words and labels are removed, or text after a word starting with `wait`.
+  label lists, state words and the words that label a fact are removed, or text after a word starting
+  with `wait`.
 
 **Not created.** With another host online on the Worker, or without a running hold, nothing is judged
 (`precondition not reached`). The first two situations need the hold to run before and after their
