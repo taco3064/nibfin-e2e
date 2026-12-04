@@ -40,8 +40,8 @@ export async function mainDigest(fetchFn: typeof fetch = fetch): Promise<string>
 }
 
 /**
- * Undefined when GHCR `:main` is still the digest `init` resolved; otherwise a
- * "precondition not reached" failure naming both: a newer image makes a PR correct.
+ * Undefined when GHCR `:main` is still the digest `runner add` took; otherwise a
+ * "precondition not reached" failure naming both: with a newer image a change by `upgrade` is correct.
  */
 export async function requireCurrentImage(
   imageDigest: string,
@@ -49,7 +49,7 @@ export async function requireCurrentImage(
 ): Promise<Outcome | undefined> {
   const current = await mainDigest(fetchFn);
   if (current === imageDigest) return undefined;
-  return precondition(`GHCR :main is ${current}, init resolved ${imageDigest}; a newer main image appeared after init`);
+  return precondition(`GHCR :main is ${current}, runner add took ${imageDigest}; a newer main image appeared after it`);
 }
 
 /** One read of GHCR `:main`: its digest, or why the read failed. */
@@ -64,7 +64,7 @@ export async function readMain(fetchFn: typeof fetch = fetch): Promise<MainReadi
   }
 }
 
-export type InitImage = { holds: true } | { mismatch: string } | { precondition: Outcome };
+export type CommandImage = { holds: true } | { mismatch: string } | { precondition: Outcome };
 
 /** A recorded reading, or undefined when the value is not one. */
 function asReading(r: unknown): MainReading | undefined {
@@ -76,43 +76,38 @@ function asReading(r: unknown): MainReading | undefined {
 }
 
 /**
- * Judges the digest `init` pinned against GHCR `:main` read right before and right after
- * init ran: before the first image release, init must pin the newest signed main image as
- * of that moment (Proposal R8.7), and `:main` moves after each nibfin-core merge that
- * affects the image (R8.1). `around` comes from untyped facts, so it is checked here.
- * Equal readings decide the result. Readings that differ (`:main` moved while init ran) or
- * a missing or failed reading leave nothing to compare with, so they are a "precondition
- * not reached" rather than a product result.
+ * Judges the digest a command took (`setup`, `runner add` or `upgrade`) against GHCR `:main` read
+ * right before and right after it ran: before the first image release, the command must take the
+ * newest signed main image as of that moment (Proposal R8.7), and `:main` moves after each
+ * nibfin-core merge that affects the image (R8.1). `around` can come from untyped facts, so it is
+ * checked here. Equal readings decide the result. Readings that differ (`:main` moved while the
+ * command ran) or a missing or failed reading leave nothing to compare with, so they are a
+ * "precondition not reached" rather than a product result.
  */
-export function judgeInitImage(pinned: string, around: unknown): InitImage {
+export function judgeCommandImage(command: string, taken: string, around: unknown): CommandImage {
   const { before: b, after: a } = (typeof around === 'object' && around !== null ? around : {}) as {
     before?: unknown;
     after?: unknown;
   };
   const before = asReading(b);
   const after = asReading(a);
+  const unread = (what: string, next: string) => ({ precondition: precondition(`${what}; ${command} took ${taken}; ${next}`) });
   if (!before || !after)
-    return {
-      precondition: precondition(
-        `the nibfin provisioning step recorded no GHCR :main reading ${before ? 'right after' : 'right before'} init; init pinned ${pinned}; rerun the gate so provisioning reads GHCR :main around init`,
-      ),
-    };
+    return unread(
+      `no GHCR :main reading was recorded ${before ? 'right after' : 'right before'} ${command}`,
+      `rerun the gate so GHCR :main is read around ${command}`,
+    );
   if ('error' in before || 'error' in after) {
     const [when, error] = 'error' in before ? ['right before', before.error] : ['right after', (after as { error: string }).error];
-    return {
-      precondition: precondition(
-        `reading GHCR :main ${when} init failed: ${error}; init pinned ${pinned}; rerun the gate once GHCR answers`,
-      ),
-    };
+    return unread(`reading GHCR :main ${when} ${command} failed: ${error}`, 'rerun the gate once GHCR answers');
   }
   if (before.digest !== after.digest)
-    return {
-      precondition: precondition(
-        `GHCR :main moved while init ran: ${before.digest} right before, ${after.digest} right after; init pinned ${pinned}; rerun the gate when nibfin-core is not publishing a main image`,
-      ),
-    };
-  if (pinned !== before.digest)
-    return { mismatch: `init pinned ${pinned}, but GHCR :main was ${before.digest} right before and right after init` };
+    return unread(
+      `GHCR :main moved while ${command} ran: ${before.digest} right before, ${after.digest} right after`,
+      'rerun the gate when nibfin-core is not publishing a main image',
+    );
+  if (taken !== before.digest)
+    return { mismatch: `${command} took ${taken}, but GHCR :main was ${before.digest} right before and right after it` };
   return { holds: true };
 }
 
@@ -126,7 +121,7 @@ export interface CommitImage {
 export type OldCandidates = { current: CommitImage; older: { sha: string; digest: string }[] } | { reason: string };
 
 /**
- * Earlier images to pin before an upgrade (Proposal R5.55). `chain` is nibfin-core's main
+ * Earlier images to run before an upgrade (Proposal R5.38, R5.55). `chain` is nibfin-core's main
  * commits, newest first, each with its commit-tag digest. Finds the first commit whose
  * image is `dNew` and returns it with up to `max` older commits whose image differs from
  * `dNew` (each digest once), nearest first; otherwise a reason.

@@ -12,7 +12,7 @@ import {
 import type { HostRun } from '../../src/host/hoststate.ts';
 import { Check, precondition, redact, tail } from '../../scenarios/lib/check.ts';
 import { leafCommands, parseHelp, parseRemaining } from '../../scenarios/lib/gh.ts';
-import { judgeInitImage, mainDigest, readMain, requireCurrentImage } from '../../scenarios/lib/image.ts';
+import { judgeCommandImage, mainDigest, readMain, requireCurrentImage } from '../../scenarios/lib/image.ts';
 import { schemaHasField, schemaValidator } from '../../scenarios/lib/schema.ts';
 import { waitFor } from '../../scenarios/lib/wait.ts';
 import { deferredRunning } from '../../src/host/exec.ts';
@@ -41,60 +41,9 @@ import {
 import type { LoginContainer } from '../../scenarios/management/login-container.ts';
 import { LABEL_REPO } from '../../scenarios/lib/containers.ts';
 import { claudeLoggedIn, providerLogin } from '../../scenarios/dashboard/support.ts';
-import { readWorkflow } from '../../scenarios/lib/workflows.ts';
 
 const D1 = 'sha256:' + '1'.repeat(64);
 const D2 = 'sha256:' + '2'.repeat(64);
-
-test('workflow reads: top-level name and run-name, uses, image references and runs-on', () => {
-  const w = readWorkflow(`name: "Nibfin · Issue"
-run-name: Nibfin · \${{ github.event.issue.number }}
-on: issues
-jobs:
-  a:
-    name: not the top-level name
-    runs-on: [self-hosted, nibfin-42]
-    steps:
-      - uses: actions/checkout@abc
-      - run: podman run ghcr.io/taco3064/nibfin@${D1} core
-  b:
-    runs-on:
-      group: x
-      labels:
-        - nibfin-\${{ vars.ID }}
-    steps:
-      -   uses: 'taco3064/thing@main'
-`);
-  equal(w.name, 'Nibfin · Issue');
-  equal(w.runName, 'Nibfin · ${{ github.event.issue.number }}');
-  deepEqual(w.uses, ['actions/checkout@abc', 'taco3064/thing@main']);
-  deepEqual(w.images, [`ghcr.io/taco3064/nibfin@${D1}`]);
-  deepEqual(w.runsOn, ['[self-hosted, nibfin-42]', 'group: x labels: - nibfin-${{ vars.ID }}']);
-  deepEqual(readWorkflow('on: push\n'), { uses: [], images: [], runsOn: [] });
-});
-
-test('workflow reads: block-scalar name and run-name, folded or literal, end at the next top-level key', () => {
-  const folded = readWorkflow(`name: >-
-  Nibfin ·
-  Shared runner
-run-name: >-
-  \${{ inputs.issue != ''
-  && format('Nibfin · {0}#{1}', inputs.repo, inputs.issue)
-  || 'Nibfin · route' }}
-
-on: workflow_dispatch
-`);
-  equal(folded.name, 'Nibfin · Shared runner');
-  equal(
-    folded.runName,
-    "${{ inputs.issue != '' && format('Nibfin · {0}#{1}', inputs.repo, inputs.issue) || 'Nibfin · route' }}",
-  );
-  equal(readWorkflow('run-name: |\n  Nibfin\n  · run\njobs: {}\n').runName, 'Nibfin\n· run\n');
-  equal(readWorkflow('run-name: |-\n    Nibfin\n    · run\n\n# c\non: push\n').runName, 'Nibfin\n· run');
-  equal(readWorkflow('run-name: >\n  a\n  b\n\n  c\n').runName, 'a b\nc\n');
-  equal(readWorkflow('run-name: >-   # folded\n  Nibfin x\n').runName, 'Nibfin x');
-  equal(readWorkflow("run-name: '>- not a block'\n").runName, '>- not a block');
-});
 
 const HELP = `Add Runners
 
@@ -214,7 +163,7 @@ test('the GHCR :main digest is read anonymously; a moved :main is a precondition
   equal(await requireCurrentImage(D1, ghcr(D1)), undefined);
   deepEqual(await requireCurrentImage(D1, ghcr(D2)), {
     status: 'failed',
-    reason: `precondition not reached: GHCR :main is ${D2}, init resolved ${D1}; a newer main image appeared after init`,
+    reason: `precondition not reached: GHCR :main is ${D2}, runner add took ${D1}; a newer main image appeared after it`,
   });
   await rejects(mainDigest(ghcr(null)), /returned 404/);
 });
@@ -233,32 +182,32 @@ test('readMain gives the :main digest or the read error and never rejects', asyn
   );
 });
 
-test('judgeInitImage: equal readings decide; moved, missing or failed readings are a precondition', () => {
+test('judgeCommandImage: equal readings decide; moved, missing or failed readings are a precondition', () => {
   const same = (d: string) => ({ before: { digest: d }, after: { digest: d } });
-  deepEqual(judgeInitImage(D1, same(D1)), { holds: true });
-  deepEqual(judgeInitImage(D1, same(D2)), {
-    mismatch: `init pinned ${D1}, but GHCR :main was ${D2} right before and right after init`,
+  deepEqual(judgeCommandImage('setup --yes', D1, same(D1)), { holds: true });
+  deepEqual(judgeCommandImage('setup --yes', D1, same(D2)), {
+    mismatch: `setup --yes took ${D1}, but GHCR :main was ${D2} right before and right after it`,
   });
   const reason = (around: unknown) => {
-    const j = judgeInitImage(D1, around);
+    const j = judgeCommandImage('setup --yes', D1, around);
     if (!('precondition' in j)) throw new Error(`expected a precondition, got ${JSON.stringify(j)}`);
     equal(j.precondition.status, 'failed');
     return j.precondition.reason;
   };
   match(
     reason({ before: { digest: D2 }, after: { digest: D1 } }),
-    new RegExp(`^precondition not reached: GHCR :main moved while init ran: ${D2} right before, ${D1} right after; init pinned ${D1};`),
+    new RegExp(`^precondition not reached: GHCR :main moved while setup --yes ran: ${D2} right before, ${D1} right after; setup --yes took ${D1};`),
   );
   for (const around of [undefined, null, 'x', {}, { after: { digest: D1 } }, { before: { digest: 7 }, after: { digest: D1 } }])
-    match(reason(around), /^precondition not reached: the nibfin provisioning step recorded no GHCR :main reading right before init;/);
-  match(reason({ before: { digest: D1 } }), /no GHCR :main reading right after init;/);
+    match(reason(around), /^precondition not reached: no GHCR :main reading was recorded right before setup --yes;/);
+  match(reason({ before: { digest: D1 } }), /no GHCR :main reading was recorded right after setup --yes;/);
   match(
     reason({ before: { error: 'GHCR token request returned 503' }, after: { digest: D1 } }),
-    /^precondition not reached: reading GHCR :main right before init failed: GHCR token request returned 503; init pinned/,
+    /^precondition not reached: reading GHCR :main right before setup --yes failed: GHCR token request returned 503; setup --yes took/,
   );
   match(
     reason({ before: { digest: D1 }, after: { error: 'GHCR HEAD taco3064/nibfin:main returned 500' } }),
-    /right after init failed: GHCR HEAD taco3064\/nibfin:main returned 500;/,
+    /right after setup --yes failed: GHCR HEAD taco3064\/nibfin:main returned 500;/,
   );
 });
 

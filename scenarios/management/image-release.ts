@@ -1,42 +1,88 @@
 import { existsSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import type { ExecResult } from '../../src/host/exec.ts';
+import type { HostServices } from '../../src/host/services.ts';
 import type { Scenario } from '../../src/types.ts';
 import { Check, tail } from '../lib/check.ts';
 import { nibfinFacts } from '../lib/github.ts';
-import { judgeInitImage } from '../lib/image.ts';
+import { imageRef, upgradeWithToken } from '../lib/host-image.ts';
+import { judgeCommandImage, readMain, requireCurrentImage } from '../lib/image.ts';
+import { parseReadBack, readInPlace, setupWithToken, withCloudflare } from './setup.ts';
 
-export const imageDigest: Scenario = {
-  id: 'image-digest',
-  rules: ['R8.7'],
-  platforms: ['linux'],
-  requires: ['nibfin'],
-  async run(ctx) {
-    const c = new Check();
-    const { imageDigest: digest, mainAtInit } = nibfinFacts(ctx);
-    // No image release record exists yet, so init must use the newest signed main image as of
-    // init: judged against GHCR :main read around init, never against :main now.
-    const judged = judgeInitImage(digest, mainAtInit);
-    const v = await ctx.gh([
-      'attestation',
-      'verify',
-      `oci://ghcr.io/taco3064/nibfin@${digest}`,
-      '--repo',
-      'taco3064/nibfin-core',
-    ]);
-    c.that(
-      v.code === 0,
-      'R8.7',
-      `gh attestation verify of ghcr.io/taco3064/nibfin@${digest} exited ${v.code}: ${tail(v, 400)}`,
-    );
-    // :main moved while init ran, or a reading is missing: report the precondition, not a product mismatch.
-    if ('precondition' in judged)
-      return { status: 'failed', reason: [judged.precondition.reason, ...c.problems].join('; ') };
-    if ('mismatch' in judged) c.fail('R8.7', judged.mismatch);
-    return c.outcome(
-      `init pinned ${digest}, GHCR :main was ${digest} right before and right after init, and its attestation verifies against nibfin-core`,
-    );
-  },
-};
+/** What a command's output says about the image it took: its `pull image` item and, for `upgrade`, its `image:` line. */
+export function takenDigests(stdout: string): { item?: string; line?: string } {
+  const item = parseReadBack(stdout)
+    .items.map((i) => /^pull image ghcr\.io\/taco3064\/nibfin@(sha256:[0-9a-f]{64}):/.exec(i.text)?.[1])
+    .find((d) => d !== undefined);
+  const line = /^\s*image:\s*ghcr\.io\/taco3064\/nibfin@(sha256:[0-9a-f]{64})\s*$/m.exec(stdout)?.[1];
+  return { ...(item ? { item } : {}), ...(line ? { line } : {}) };
+}
+
+/**
+ * `runner add`, `setup` and `upgrade` take the same image (Proposal R8.7). No image release record
+ * exists yet, so that is the newest signed main image at the moment each runs: each is judged against
+ * GHCR `:main` read right before and right after it. `runner add` ran in the `nibfin` step, which
+ * recorded its digest and readings. The other two run here, where everything is already current, and
+ * name their digest only in their own output: `setup` only when there is nothing for it to repair,
+ * and `upgrade` only when it would not move nibfin-host to another image.
+ */
+export function imageDigest(host: Pick<HostServices, 'cloudflareEnv' | 'fetch' | 'peerGithub'>): Scenario {
+  return {
+    id: 'image-digest',
+    rules: ['R8.7'],
+    platforms: ['linux'],
+    requires: ['nibfin'],
+    async run(ctx) {
+      const c = new Check();
+      const notReached: string[] = [];
+      const { imageDigest: digest, mainAtInit } = nibfinFacts(ctx);
+      const taken = new Set<string>();
+      const judge = (command: string, d: string, around: unknown) => {
+        taken.add(d);
+        const judged = judgeCommandImage(command, d, around);
+        if ('precondition' in judged) notReached.push(judged.precondition.reason);
+        if ('mismatch' in judged) c.fail('R8.7', judged.mismatch);
+      };
+      judge('runner add', digest, mainAtInit);
+
+      /** Runs a command between two reads of `:main` and judges the digest its output names. */
+      const runAndJudge = async (command: string, withLine: boolean, run: () => Promise<ExecResult>) => {
+        const before = await readMain(host.fetch);
+        const r = await run();
+        const around = { before, after: await readMain(host.fetch) };
+        const { item, line } = takenDigests(r.stdout);
+        if (item === undefined || (withLine && line === undefined))
+          return c.fail(
+            'R8.7',
+            `the output of ${command} (exit code ${r.code}) has no ${item === undefined ? '"pull image" item' : 'image: line'} with a digest: ${tail(r)}`,
+          );
+        if (withLine && line !== item) c.fail('R8.7', `${command} names two images: ${item} in its "pull image" item and ${line} in its image: line`);
+        judge(command, item, around);
+      };
+      const commands = await withCloudflare(host, ctx, async (env, hide) => {
+        const token = env.CLOUDFLARE_API_TOKEN ?? '';
+        const inPlace = await readInPlace(host, ctx, env, { login: await ctx.ownerLogin(), id: await ctx.ownerId() });
+        if ('status' in inPlace) notReached.push(hide(inPlace.reason));
+        else await runAndJudge('setup --yes', false, () => setupWithToken(ctx, token, hide));
+        const moved = await requireCurrentImage(digest, host.fetch);
+        if (moved) notReached.push(`${moved.reason}; upgrade was not run`);
+        else await runAndJudge('upgrade --yes', true, () => upgradeWithToken(ctx, token, hide));
+        return { status: 'passed', reason: '' };
+      });
+      if (commands.status !== 'passed') notReached.push(`${commands.reason}; setup and upgrade were not run`);
+
+      for (const d of taken) {
+        const v = await ctx.gh(['attestation', 'verify', `oci://${imageRef(d)}`, '--repo', 'taco3064/nibfin-core']);
+        c.that(v.code === 0, 'R8.7', `gh attestation verify of ${imageRef(d)} exited ${v.code}: ${tail(v, 400)}`);
+      }
+      // What was not reached comes first, so it is not read as a product mismatch.
+      if (notReached.length) return { status: 'failed', reason: [...notReached, ...c.problems].join('; ') };
+      return c.outcome(
+        `runner add, setup --yes and upgrade --yes each took ${digest}, which GHCR :main was right before and right after each, and its attestation verifies against nibfin-core`,
+      );
+    },
+  };
+}
 
 /** Files named gh-nibfin (an installed extension binary) anywhere under `dir`. */
 function installedBinaries(dir: string): string[] {

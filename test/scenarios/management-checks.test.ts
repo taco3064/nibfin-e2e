@@ -36,7 +36,7 @@ import {
   periodicTriggers,
   runnerNoPeriodic,
 } from '../../scenarios/management/runner-no-periodic.ts';
-import { changedKeys, withoutProvider } from '../../scenarios/management/upgrade.ts';
+import { changedKeys } from '../../scenarios/management/upgrade.ts';
 import { poolLines } from '../../scenarios/management/wording.ts';
 import { context } from './fake.ts';
 import { setup } from './kit.ts';
@@ -241,8 +241,7 @@ test('host diffs: a .wslconfig that differs only in formatting is unchanged (Pro
   deepEqual([lost.changed, lost.added], [['[wsl2] vmidletimeout'], []]);
 });
 
-test('upgrade helpers: the provider line is dropped alone; settings changes name keys only', () => {
-  equal(withoutProvider('NIBFIN_PROVIDER=claude\nNIBFIN_MODEL=x\n'), 'NIBFIN_MODEL=x\n');
+test('upgrade helpers: settings changes name keys only', () => {
   deepEqual(changedKeys({ env: { T: 's1' }, a: 1 }, { env: { T: 's2' }, a: 1, b: 2 }), ['b', 'env']);
   deepEqual(changedKeys(undefined, undefined), []);
 });

@@ -1,36 +1,37 @@
-import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import type { Outcome, RunContext, Scenario } from '../../src/types.ts';
-import { Check, tail } from '../lib/check.ts';
+import type { ExecResult } from '../../src/host/exec.ts';
+import type { GitHub } from '../../src/host/github.ts';
+import type { HostServices } from '../../src/host/services.ts';
+import type { RunContext, Scenario, ScenarioOutcome } from '../../src/types.ts';
+import { readLiveBuild } from '../lib/app-status.ts';
+import { Check, message, precondition, tail } from '../lib/check.ts';
+import { readWorkerAccount } from '../lib/cloudflare.ts';
+import type { WorkerAccount } from '../lib/cloudflare.ts';
+import { prepareFixture } from '../lib/fixture.ts';
 import { parseHelp } from '../lib/gh.ts';
-import { nibfinFacts, openPulls, putFile, readFile, registrations, whoami } from '../lib/github.ts';
-import { describeHold, finishHold, removeHold, startHold } from '../lib/hold.ts';
-import type { Hold } from '../lib/hold.ts';
+import { nibfinFacts, openPulls, removeAdded } from '../lib/github.ts';
+import { describeHold, finishHold, readHoldJob } from '../lib/hold.ts';
+import {
+  earlierImage,
+  finishUpgrade,
+  imageRef,
+  readHostInstall,
+  runningImage,
+  settingsDuringJob,
+  upgradeDuringJob,
+  upgradeWithToken,
+  withRestoredHost,
+} from '../lib/host-image.ts';
+import type { EarlierImage, HostInstall, Started } from '../lib/host-image.ts';
+import { downProblem, hostText, readHostStatus } from '../lib/host-status.ts';
+import type { HostStatus } from '../lib/host-status.ts';
 import { requireCurrentImage } from '../lib/image.ts';
-import { setRunnerProvider } from '../lib/runner-env.ts';
-import { runnerHostOf } from '../lib/runners.ts';
-import { waitFor } from '../lib/wait.ts';
+import type { Kit, KitFor } from '../lib/kit.ts';
+import { DEADLINE, remoteWait } from '../lib/waits.ts';
+import { parseReadBack, withCloudflare, workerName, workerUrlOf } from './setup.ts';
 
-const ISSUE_WF = '.github/workflows/nibfin-issue.yml';
-
-/** Each claude Runner's `.env` (Proposal R4.18, R5.40): `${XDG_DATA_HOME:-~/.local/share}/nibfin/runners/claude-<n>/.env`. */
-export function runnerEnvFiles(dataHome = process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share')): string[] {
-  const dir = join(dataHome, 'nibfin', 'runners');
-  if (!existsSync(dir)) return [];
-  return readdirSync(dir)
-    .filter((d) => /^claude-\d+$/.test(d))
-    .map((d) => join(dir, d, '.env'))
-    .filter((f) => existsSync(f))
-    .sort();
-}
-
-export const withoutProvider = (text: string) =>
-  text
-    .split('\n')
-    .filter((l) => !/^NIBFIN_PROVIDER=/.test(l))
-    .join('\n');
+/** How long the Worker may keep reporting its old build after a deploy. */
+const LIVE_WAIT = 2 * 60_000;
 
 /** Top-level keys whose values differ; the values themselves hold the token and are never shown. */
 export function changedKeys(a: Record<string, unknown> | undefined, b: Record<string, unknown> | undefined): string[] {
@@ -38,170 +39,281 @@ export function changedKeys(a: Record<string, unknown> | undefined, b: Record<st
   return [...keys].filter((k) => !isDeepStrictEqual(a?.[k], b?.[k])).sort();
 }
 
-export const upgrade: Scenario = {
-  id: 'upgrade',
-  rules: ['R5.1', 'R5.38', 'R5.39', 'R5.40', 'R5.54', 'R6.22'],
-  platforms: ['linux'],
-  requires: ['nibfin'],
-  /**
-   * The R5.40 check leaves the Runners on `claude`, so however the checks end, every slot is put
-   * back on the scripted provider (Proposal R8.27) for the scenarios after it; a failed restore
-   * fails the scenario as run state.
-   */
-  async run(ctx) {
-    const outcome = await checks(ctx).catch((error: unknown): Outcome => ({ status: 'failed', reason: message(error) }));
-    try {
-      await setRunnerProvider(runnerHostOf(ctx), 'scripted');
-    } catch (error) {
-      const restore = `run state: putting the Runners back on scripted failed: ${message(error).replace(/^run state: /, '')}`;
-      return {
-        status: 'failed',
-        reason: outcome.status === 'failed' ? `${restore}; the scenario had also failed: ${outcome.reason}` : restore,
-      };
-    }
-    return outcome;
-  },
-};
-
-const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+/** The read-back items for permissions only a person can give: the App's own, and the installation's approval. */
+const PERMISSION_ITEM = /^(add in the App settings|approve the new permissions)\b/;
+/** GitHub's page for each of them: the App's settings, or the installed Apps. */
+const PERMISSION_LINK = /https:\/\/github\.com\/\S*settings\/(apps\/[\w-]+|installations)\b/;
 
 /**
- * Proposal R5.1, R5.38–R5.40, R5.54, R6.22: upgrade on a current and an outdated repository.
- * R5.40 strips the provider line from every Runner's `.env` and expects upgrade to write
- * `NIBFIN_PROVIDER=claude` back from the slot name.
+ * Judges how `gh nibfin upgrade --yes` ended. It must exit 0 with every item of its read-back
+ * confirmed. The one exception is an App or installation that lacks a permission of the new version:
+ * GitHub has no API for that, so `upgrade` ends with `not_applied` and must print the link to the
+ * page (Proposal R5.40). Returns those items, for the evidence; `r` must already be hidden.
  */
-async function checks(ctx: RunContext): Promise<Outcome> {
-  const c = new Check();
-  const gh = ctx.github;
-  const repo = ctx.sandbox.execution;
-  const { imageDigest, runnerCount } = nibfinFacts(ctx);
-  const me = await whoami(gh);
+export function judgeUpgradeEnd(c: Check, r: ExecResult): string[] {
+  const open = parseReadBack(r.stdout).items.filter((i) => !i.confirmed);
+  const permissions = open.filter((i) => PERMISSION_ITEM.test(i.text)).map((i) => i.text);
+  const others = open.filter((i) => !PERMISSION_ITEM.test(i.text));
+  for (const i of others) c.fail('R5.38', `the read-back of gh nibfin upgrade --yes has [not confirmed] ${i.text}`);
+  for (const text of permissions)
+    c.that(PERMISSION_LINK.test(text), 'R5.40', `gh nibfin upgrade --yes printed no GitHub link for the permission item: ${text}`);
+  const onlyPermissions = permissions.length > 0 && !others.length && /\bnot_applied\b/.test(`${r.stdout}\n${r.stderr}`);
+  c.that(r.code === 0 || onlyPermissions, 'R5.38', `gh nibfin upgrade --yes exited ${r.code}: ${tail(r)}`);
+  return permissions;
+}
 
+/** Compares nibfin-host's files with the ones before, under `rule`; `when` says which command ran between. */
+function judgeFiles(c: Check, rule: string, when: string, before: HostInstall, after: HostInstall): void {
+  for (const k of changedKeys(before.settings, after.settings))
+    c.fail(
+      rule,
+      `${when} left ${k} in nibfin-host's settings.json as ${JSON.stringify(after.settings[k]) ?? 'missing'}, expected ${JSON.stringify(before.settings[k]) ?? 'missing'}`,
+    );
+  if (after.unit === before.unit) return;
+  const [a, b] = [before.unit.split('\n'), after.unit.split('\n')];
+  const at = [...a, ...b].findIndex((_, i) => a[i] !== b[i]);
+  c.fail(
+    rule,
+    `${when} left nibfin-host's quadlet unit different: line ${at + 1} is "${b[at] ?? 'missing'}", expected "${a[at] ?? 'missing'}"`,
+  );
+}
+
+/** The open pull requests and the head of every branch of a repository. */
+interface RepoState {
+  repo: string;
+  pulls: number[];
+  heads: Record<string, string>;
+}
+
+async function repoState(gh: GitHub, repo: string): Promise<RepoState> {
+  const branches = await gh.list<{ name: string; commit: { sha: string } }>(`/repos/${repo}/branches`);
+  return {
+    repo,
+    pulls: (await openPulls(gh, repo)).map((p) => p.number),
+    heads: Object.fromEntries(branches.map((b) => [b.name, b.commit.sha])),
+  };
+}
+
+/** `upgrade` changes this machine and the Worker, and no repository. */
+function judgeRepos(c: Check, when: string, before: RepoState[], after: RepoState[]): void {
+  for (const [i, b] of before.entries()) {
+    const a = after[i] as RepoState;
+    const pulls = a.pulls.filter((n) => !b.pulls.includes(n)).map((n) => `pull request #${n}`);
+    const heads = Object.keys(a.heads)
+      .filter((name) => a.heads[name] !== b.heads[name])
+      .map((name) => `${name} at ${a.heads[name]} (before: ${b.heads[name] ?? 'no such branch'})`);
+    const added = [...pulls, ...heads];
+    c.that(!added.length, 'R5.38', `${when} must change no repository, but ${b.repo} has ${added.join(', ')}`);
+  }
+}
+
+/** What the checks compare with: everything as it was before nibfin-host was put on the earlier image. */
+interface Before {
+  found: EarlierImage;
+  host: HostInstall;
+  login: Record<string, unknown>;
+  repos: RepoState[];
+  account: WorkerAccount;
+  live: string | null;
+}
+
+interface Reads {
+  repos: () => Promise<RepoState[]>;
+  account: () => Promise<WorkerAccount>;
+  live: () => Promise<string | null>;
+}
+
+const deploymentText = (a: WorkerAccount) => (a.deployment ? `${a.deployment.id} (${a.deployment.createdOn})` : 'missing');
+
+/** The service active and connected, as one bounded wait: a redeploy of the Worker can drop the link for a moment. */
+async function connected(kit: Kit): Promise<void> {
+  let last: HostStatus | undefined;
+  try {
+    await remoteWait(kit, 'nibfin-host to be active and connected after gh nibfin upgrade', DEADLINE.runnerOnline, 10_000, async () => {
+      last = await readHostStatus(kit.ghNibfin);
+      return downProblem(last) === undefined ? true : undefined;
+    });
+  } catch (error) {
+    if (kit.signal.aborted || !last) throw error;
+    throw new Error(`${message(error)}; last read: ${hostText(last)}`, { cause: error });
+  }
+}
+
+/** Upgrades a nibfin-host that runs the earlier image and a job, then upgrades the current one again. */
+async function checks(
+  ctx: RunContext,
+  kit: Kit,
+  c: Check,
+  token: string,
+  hide: (text: string) => string,
+  dNew: string,
+  before: Before,
+  read: Reads,
+  started: Started,
+): Promise<ScenarioOutcome> {
+  const ref = imageRef(dNew);
+  const { newSha, old } = before.found;
+  const first = await upgradeDuringJob(kit, started, before.host, imageRef(old.digest), (o) => upgradeWithToken(ctx, token, hide, o));
+  const { hold } = first;
+  const unseen = await settingsDuringJob(kit, first, ref);
+  if (unseen !== undefined) c.fail('R5.40', `not exercised: upgrade was not seen waiting for a running job: ${unseen}`);
+  const conclusion = await finishHold(kit, hold);
+  c.that(conclusion === 'success', 'R5.40', `${describeHold(hold)} ended ${conclusion}; upgrade must not disturb a running job`);
+  const ended = (await readHoldJob(kit, hold)).completedAt;
+
+  const r = await finishUpgrade(kit, first.run);
+  const problemsBefore = c.problems.length;
+  const permissions = judgeUpgradeEnd(c, r);
+  const after = await readHostInstall(kit, before.host.userId);
+  c.that(
+    after.container?.image === ref,
+    'R5.38',
+    `after gh nibfin upgrade --yes nibfin-host runs ${runningImage(after)}, expected ${ref} (settings.json names ${String(after.settings.image)})`,
+  );
+  const applied = c.problems.length === problemsBefore;
+  const startedAt = after.container?.startedAt;
+  // A container that is still the one from before the upgrade was not restarted; its image is judged above.
+  if (startedAt !== first.before.container?.startedAt)
+    c.that(
+      Date.parse(startedAt ?? '') >= Date.parse(ended ?? ''),
+      'R5.40',
+      `nibfin-host must restart only when idle, but its container started at ${startedAt ?? 'an unknown time'} and ${describeHold(hold)} ended at ${ended ?? 'an unknown time'}`,
+    );
+  const upgraded = 'gh nibfin upgrade --yes';
+  judgeFiles(c, 'R5.40', upgraded, before.host, after);
+  await c.part('R5.40', () => connected(kit));
+
+  let build: string | null = null;
+  await c.part('R5.38', async () => {
+    // A failed read is repeated too, and the last one is named when the time is over.
+    let error: string | undefined;
+    const is = await remoteWait(kit, 'the Worker to report its build', LIVE_WAIT, 10_000, async () => {
+      error = undefined;
+      build = await read.live().catch((e: unknown) => ((error = message(e)), null));
+      return build === newSha ? true : undefined;
+    }).catch((e: unknown) => {
+      if (kit.signal.aborted) throw e;
+      return false;
+    });
+    c.that(is, 'R5.38', `after ${upgraded} the Worker's GET /live reports the build ${build ?? error ?? 'null'}, expected ${newSha}, the commit of ${ref}`);
+  });
+  const login = changedKeys(before.login, await ctx.claudeSettings());
+  c.that(!login.length, 'R6.22', `${upgraded} changed the login volume's settings.json keys ${login.join(', ')}`);
+  const repos = await read.repos();
+  judgeRepos(c, upgraded, before.repos, repos);
+  const account = await read.account();
+  for (const key of ['vars', 'secretNames'] as const)
+    c.that(
+      isDeepStrictEqual(account[key], before.account[key]),
+      'R5.38',
+      `${upgraded} must keep the Worker's settings, but its ${key === 'vars' ? 'variables' : 'secret names'} are ${JSON.stringify(account[key])}, before ${JSON.stringify(before.account[key])}`,
+    );
+
+  // Already current: only judged after an upgrade that applied, or one cause would show twice.
+  if (applied) {
+    const moved = await requireCurrentImage(dNew, kit.fetch);
+    if (moved) return moved;
+    const again = `a second ${upgraded}, with everything current,`;
+    const r2 = await upgradeWithToken(ctx, token, hide);
+    judgeUpgradeEnd(c, r2);
+    const now = await readHostInstall(kit, before.host.userId);
+    c.that(
+      now.container !== undefined && now.container.startedAt === startedAt,
+      'R5.38',
+      `${again} must not restart nibfin-host, whose container started at ${startedAt ?? 'an unknown time'} before it and at ${now.container?.startedAt ?? 'an unknown time'} after it`,
+    );
+    judgeFiles(c, 'R5.38', again, after, now);
+    judgeRepos(c, again, repos, await read.repos());
+    const unchanged = await read.account();
+    c.that(
+      unchanged.deployment?.id === account.deployment?.id,
+      'R5.38',
+      `${again} must not deploy the Worker, whose latest deployment was ${deploymentText(account)} before it and is ${deploymentText(unchanged)} after it; a deploy made outside this run would look the same`,
+    );
+  }
+  const worker =
+    before.live === newSha
+      ? `the Worker already reported ${newSha}, so no redeploy was seen in this run`
+      : `the Worker went from the build ${before.live ?? 'null'} to ${newSha}`;
+  return c.outcome(
+    `gh nibfin upgrade --yes moved nibfin-host from ${old.digest} to ${dNew} after ${describeHold(hold)} had ended at ${ended}, ` +
+      `put its settings and unit in line with the provider and slots kept, and kept the login settings; ${worker}; ` +
+      'no repository changed, and a second upgrade changed nothing' +
+      (permissions.length ? `; not done by upgrade, with the link printed: ${permissions.join(' | ')}` : ''),
+  );
+}
+
+/** Takes the state before, runs the checks and puts everything back. */
+async function upgradeScenario(
+  ctx: RunContext,
+  kit: Kit,
+  env: Record<string, string>,
+  hide: (text: string) => string,
+): Promise<ScenarioOutcome> {
+  const c = new Check();
+  const { imageDigest: dNew } = nibfinFacts(ctx);
   const help = parseHelp((await ctx.ghNibfin(['upgrade', '--help'])).stdout);
   const odd = help.flags.filter((f) => /version|^tag$|digest|^all($|-)/i.test(f.name)).map((f) => f.name);
   c.that(!odd.length, 'R5.39', `upgrade --help offers ${odd.map((f) => `--${f}`).join(', ')}`);
+  const stop = (out: ScenarioOutcome): ScenarioOutcome => ({ ...out, reason: [out.reason, ...c.problems].join('; ') });
 
-  const pulls = async () => (await openPulls(gh, repo)).map((p) => p.number);
-  const upgradeOnce = async (rule: string) => {
-    const pre = await requireCurrentImage(imageDigest);
-    if (pre) return pre;
-    const r = await ctx.ghNibfin(['upgrade', '--yes']);
-    c.that(r.code === 0, rule, `upgrade --yes exited ${r.code}: ${tail(r)}`);
-    return undefined;
-  };
+  await prepareFixture(kit, kit.sandbox.execution, { files: [] });
+  const moved = await requireCurrentImage(dNew, kit.fetch);
+  if (moved) return stop(moved);
 
-  const settingsBefore = await ctx.claudeSettings();
-  const envs = runnerEnvFiles();
-  if (envs.length !== runnerCount)
-    return {
-      status: 'failed',
-      reason: `precondition not reached: found ${envs.length} claude Runner .env files, expected ${runnerCount}`,
-    };
-  const originals = new Map(envs.map((f) => [f, readFileSync(f, 'utf8')]));
-  for (const [f, text] of originals) writeFileSync(f, withoutProvider(text));
-
-  const host = runnerHostOf(ctx);
-  let hold: Hold | undefined;
+  const token = env.CLOUDFLARE_API_TOKEN ?? '';
+  const owner = { login: await ctx.ownerLogin(), id: await ctx.ownerId() };
+  const credentials = { token, accountId: env.CLOUDFLARE_ACCOUNT_ID ?? '' };
+  const sandboxes = [kit.sandbox.execution, kit.sandbox.peer];
+  const account = () => readWorkerAccount(kit.fetch, credentials, workerName(owner), ctx.signal);
+  const repos = () => Promise.all(sandboxes.map((repo) => repoState(kit.github, repo)));
+  let before: Before;
+  let read: Reads;
   try {
-    hold = await startHold(host, repo, 120);
-    const before = await pulls();
-    const pre = await upgradeOnce('R5.40');
-    if (pre) return pre;
-    const opened = (await pulls()).filter((n) => !before.includes(n));
-    c.that(
-      !opened.length,
-      'R5.38',
-      `upgrade on a current repository opened PR ${opened.map((n) => `#${n}`).join(', ')}`,
-    );
-    const conclusion = await finishHold(host, hold);
-    c.that(
-      conclusion === 'success',
-      'R5.40',
-      `${describeHold(hold)} ended ${conclusion}; upgrade must not restart a Runner mid-Job`,
-    );
-    for (const f of envs)
-      c.that(
-        /^NIBFIN_PROVIDER=claude$/m.test(readFileSync(f, 'utf8')),
-        'R5.40',
-        `${f} has no NIBFIN_PROVIDER=claude after upgrade`,
-      );
-    await c.part('R5.40', async () => {
-      await waitFor(
-        () => registrations(gh, repo),
-        (rs) =>
-          rs.length === runnerCount &&
-            rs.every((r) => r.status === 'online' && r.labels.some((l) => l.name === `nibfin-${me.id}`)),
-        {
-          what: `all ${runnerCount} Runners online with nibfin-${me.id} after upgrade`,
-          deadlineMs: 2 * 60_000,
-          signal: ctx.signal,
-          intervalMs: 10_000,
-        },
-      );
-    });
-    const settingsAfter = await ctx.claudeSettings();
-    const changed = changedKeys(settingsBefore, settingsAfter);
-    c.that(!changed.length, 'R6.22', `upgrade changed the login volume's settings.json keys ${changed.join(', ')}`);
-
-    // R5.1 needs a workflow GitHub still lists after its file was deleted, and nothing here leaves
-    // one: the hold is a scripted Issue. The R5.38 and R5.54 checks still run.
-    c.fail('R5.1', 'not exercised: the hold fixture writes no workflow on the direct route (#1129)');
-
-    const file = await readFile(gh, repo, ISSUE_WF);
-    if (!file) return { status: 'failed', reason: `precondition not reached: ${repo} has no ${ISSUE_WF} on main` };
-    await putFile(
-      gh,
-      repo,
-      ISSUE_WF,
-      `${file.text.replace(/\n?$/, '\n')}# nibfin-e2e: local change\n`,
-      'nibfin-e2e: change nibfin-issue.yml',
-    );
-    const before2 = await pulls();
-    const pre2 = await upgradeOnce('R5.38');
-    if (pre2) return pre2;
-    const opened2 = (await pulls()).filter((n) => !before2.includes(n));
-    if (
-      c.that(
-        opened2.length === 1,
-        'R5.38',
-        `upgrade on an outdated nibfin-issue.yml opened ${opened2.length} PRs, expected 1`,
-      ) &&
-        opened2[0] !== undefined
-    ) {
-      const n = opened2[0];
-      const files = await gh.list<{ filename: string }>(`/repos/${repo}/pulls/${n}/files`);
-      c.that(
-        files.some((f) => f.filename === ISSUE_WF),
-        'R5.38',
-        `upgrade PR #${n} does not touch ${ISSUE_WF}`,
-      );
-      const { data: pr } = await gh.rest<{ merged_at: string | null; state: string; head: { sha: string } }>(
-        'GET',
-        `/repos/${repo}/pulls/${n}`,
-      );
-      c.that(
-        pr.state === 'open' && pr.merged_at === null,
-        'R5.54',
-        `upgrade PR #${n} is ${pr.state}${pr.merged_at ? ', merged' : ''}; the user decides to merge it`,
-      );
-      await gh.rest('PUT', `/repos/${repo}/pulls/${n}/merge`, { merge_method: 'rebase', sha: pr.head.sha });
-      const before3 = await pulls();
-      const pre3 = await upgradeOnce('R5.38');
-      if (pre3) return pre3;
-      const opened3 = (await pulls()).filter((x) => !before3.includes(x));
-      c.that(
-        !opened3.length,
-        'R5.38',
-        `upgrade right after merging its PR opened ${opened3.map((x) => `#${x}`).join(', ')}`,
-      );
-    }
-  } finally {
-    if (hold) await removeHold(host, hold);
-    // When upgrade never ran, put back the provider line this scenario removed.
-    for (const [f, text] of originals)
-      if (!/^NIBFIN_PROVIDER=/m.test(readFileSync(f, 'utf8'))) writeFileSync(f, text);
+    const login = await ctx.claudeSettings();
+    if (!login) return stop(precondition('R6.22: the login volume has no settings.json, so nothing shows that upgrade keeps it'));
+    const worker = await account();
+    if (!worker.exists) return stop(precondition(`R5.38: Cloudflare has no Worker ${workerName(owner)}; run gh nibfin setup for the test owner`));
+    const live = () => readLiveBuild(kit.fetch, { workerUrl: workerUrlOf(owner, worker.subdomain), ownerId: owner.id }, ctx.signal);
+    read = { account, repos, live };
+    const host = await readHostInstall(kit);
+    if (host.container?.image !== imageRef(dNew))
+      return stop(precondition(`R5.38: nibfin-host runs ${runningImage(host)}, expected ${imageRef(dNew)}, which runner add installed`));
+    before = { host, login, account: worker, live: await live(), repos: await repos(), found: await earlierImage(ctx, kit, dNew) };
+  } catch (error) {
+    if (ctx.signal.aborted) throw error;
+    return stop(precondition(`R5.38: the state before the upgrade: ${message(error)}`));
   }
-  return c.outcome(
-    'upgrade opened no PR when current and exactly one when nibfin-issue.yml was outdated, aligned the Runners only when idle, and kept the login settings',
+
+  const out = await withRestoredHost(kit, c, 'R5.38', before.host, (started) =>
+    checks(ctx, kit, c, token, hide, dNew, before, read, started),
   );
+  if (out.status === 'passed' || ctx.signal.aborted) return out;
+  // What upgrade wrote against R5.38 must not reach the scenarios after this one.
+  const left: string[] = [];
+  for (const { repo, pulls, heads } of before.repos)
+    left.push(
+      ...(await removeAdded(kit.github, repo, { pulls, branches: Object.keys(heads) }).catch((error: unknown) => [`${repo}: ${message(error)}`])),
+    );
+  // With a newer image than the one the checks expect, what they found can be correct behaviour.
+  const newer = await requireCurrentImage(dNew, kit.fetch).catch(() => undefined);
+  return { status: 'failed', reason: [...(newer ? [newer.reason] : []), out.reason, ...left].join('; ') };
+}
+
+/**
+ * What `gh nibfin upgrade --yes` does to the image, nibfin-host and the Worker (Proposal R5.38–R5.40,
+ * R6.22). nibfin-host is first put on an earlier signed image, and one of its jobs runs when the
+ * command starts. The Worker is never put back, because it also serves the Owner's other
+ * repositories: it must report the latest build afterwards, and whether it was behind before is only
+ * named in the evidence. Whether `upgrade` signs in to Cloudflare, and on what it decides a redeploy,
+ * is not judged here.
+ */
+export function upgrade(kitFor: KitFor, host: Pick<HostServices, 'cloudflareEnv'>): Scenario {
+  return {
+    id: 'upgrade',
+    rules: ['R5.38', 'R5.39', 'R5.40', 'R6.22'],
+    platforms: ['linux'],
+    requires: ['nibfin'],
+    run: (ctx) => withCloudflare(host, ctx, (env, hide) => upgradeScenario(ctx, kitFor(ctx), env, hide)),
+  };
 }

@@ -54,10 +54,10 @@ const late = (s: Scenario, after: string[] = []) => ordered(s, { after: [...AFTE
 // imports and lists the login volume, model, `.nibfin.json`, host memory, image and collaborator
 // ones (Issues #299 and #300), and the others are listed here. The installation and
 // management scenarios run first: they read the fresh host and the sandboxes as init left them, and
-// upgrade, which changes main's workflow, runs early so GHCR's main image has little time to move after init.
-// image-switch, which pins an earlier image on main and checks that a running Job keeps it while
-// the next Job runs the upgraded one, runs alone right after upgrade for the same reason and
-// restores main's pin before the scenarios after it. They leave their fixture Issues paused or
+// upgrade runs early so GHCR's main image has little time to move after runner add. It puts nibfin-host on an
+// earlier image and upgrades it. image-switch does the same to check that a running Job keeps its image while
+// the next Job runs the upgraded one, so it runs alone right after upgrade, and both leave
+// nibfin-host on the latest image. image-digest, which runs setup and upgrade again, comes after them. They leave their fixture Issues paused or
 // without `scope`. Then the scenarios of scenarios/index.ts, the site and the Dashboard scenarios,
 // which need earlier work in the sandboxes to have settled. The two site scenarios, which only
 // read gh-nibfin and the public Live page, are one concurrent group; the scenarios on either side
@@ -89,7 +89,6 @@ export const scenarios: Scenario[] = [
   ordered(podmanMachineDetached, { first: true, after: [...UNCHANGED_SINCE_SETUP, 'runner-always-on'] }),
   initSettings((ctx) => createKit(services, ctx)),
   initFiles((ctx) => createKit(services, ctx)),
-  imageDigest,
   extensionReleases,
   wording,
   dashboard,
@@ -99,12 +98,14 @@ export const scenarios: Scenario[] = [
   // Compares the Worker before and after its own command only. Scenarios run one at a time, so
   // upgrade, which may redeploy the Worker, never overlaps it.
   setup(services),
-  upgrade,
+  upgrade((ctx) => createKit(services, ctx), services),
   // Right after upgrade, moving with it (see above).
   ordered(
-    imageSwitch((ctx) => createKit(services, ctx)),
+    imageSwitch((ctx) => createKit(services, ctx), services),
     { rightAfter: 'upgrade' },
   ),
+  // After them, because its own upgrade would otherwise take the Worker's update away from upgrade.
+  ordered(imageDigest(services), { after: ['setup', 'upgrade', 'image-switch'] }),
   ...createScenarios(services),
   late(livePage),
   late(siteDeployOnPush),

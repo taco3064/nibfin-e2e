@@ -1,0 +1,319 @@
+import { chmodSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import type { Env, ExecResult } from '../../src/host/exec.ts';
+import { userRuntimeDir } from '../../src/host/hoststate.ts';
+import { waitForCoreLimit } from '../../src/host/ratelimit.ts';
+import type { RunContext, ScenarioOutcome } from '../../src/types.ts';
+import { message, precondition, tail } from './check.ts';
+import type { Check } from './check.ts';
+import { inspect } from './containers.ts';
+import { whoami } from './github.ts';
+import { describeHold, finishHold, readHoldJob, removeHold, startHold } from './hold.ts';
+import type { Hold, HoldJob } from './hold.ts';
+import { oldCandidates, tagDigest } from './image.ts';
+import type { CommitImage } from './image.ts';
+import type { Kit } from './kit.ts';
+import { IMAGE } from './observed-facts.ts';
+import { readSettings, setHostImage, writeSettings } from './runner-env.ts';
+import type { HostSettings } from './runner-env.ts';
+import { hostContainer, restartHost, waitForIdleRunners } from './runners.ts';
+import { DEADLINE, remoteWait } from './waits.ts';
+import { ghNibfinWithoutCloudflare } from './worker-gist.ts';
+
+/*
+ * The state before an upgrade (Proposal R5.38, R5.40, R5.55). Every product command installs only the
+ * latest image, so the harness itself puts the test owner's nibfin-host on an earlier signed one, by
+ * editing the two files gh-nibfin documents: `settings.json` and the Podman quadlet. Linux only.
+ */
+
+const CORE = 'taco3064/nibfin-core';
+/** How long the hold's job runs while `upgrade` plans, writes the settings and then waits for it. */
+const HOLD_SECONDS = 300;
+const MIN = 60_000;
+
+/** The image reference of a digest, as nibfin-host's files and its containers name it. */
+export const imageRef = (digest: string) => `${IMAGE}@${digest}`;
+
+/** The scenario's starting state was not reached, so nothing is said about the product. */
+export class NotReached extends Error {}
+
+export interface EarlierImage {
+  old: { sha: string; digest: string };
+  /** The nibfin-core commit the latest image is tagged with. */
+  newSha: string;
+}
+
+/** The nearest earlier nibfin-core main image whose attestation verifies (Proposal R8.1), and the commit of the latest one. */
+export async function earlierImage(ctx: Pick<RunContext, 'gh'>, kit: Kit, dNew: string): Promise<EarlierImage> {
+  const { data: commits } = await kit.github.rest<{ sha: string }[]>('GET', `/repos/${CORE}/commits?sha=main&per_page=100`);
+  const chain: CommitImage[] = [];
+  let picked = oldCandidates(chain, dNew);
+  for (const { sha } of commits) {
+    chain.push({ sha, digest: await tagDigest(sha, kit.fetch) });
+    picked = oldCandidates(chain, dNew);
+    if ('older' in picked && picked.older.length >= 3) break;
+  }
+  if (!('older' in picked)) throw new NotReached(`no earlier signed image of ${IMAGE}: ${picked.reason}`);
+  const tried: string[] = [];
+  for (const c of picked.older) {
+    const v = await ctx.gh(['attestation', 'verify', `oci://${imageRef(c.digest)}`, '--repo', CORE]);
+    if (v.code === 0) return { old: c, newSha: picked.current.sha };
+    tried.push(`${c.sha} → ${c.digest}: gh attestation verify exited ${v.code} (${tail(v, 300)})`);
+  }
+  throw new NotReached(`no earlier image of ${IMAGE} verifies against ${CORE}: ${tried.join('; ')}`);
+}
+
+/** The quadlet unit file of a user's nibfin-host (gh-nibfin docs, "nibfin-host"). */
+export const unitFile = (env: Env, userId: number) =>
+  join(
+    env.XDG_CONFIG_HOME?.trim() || join(env.HOME?.trim() || homedir(), '.config'),
+    'containers',
+    'systemd',
+    `${hostContainer(userId)}.container`,
+  );
+
+/** The test owner's nibfin-host at one moment: its two files and the container that runs. */
+export interface HostInstall {
+  userId: number;
+  settings: HostSettings;
+  unit: string;
+  /** Absent when the container could not be inspected. The settings can already name another image than it runs. */
+  container?: { image: string; startedAt?: string };
+}
+
+/** Reads the files and the running container of nibfin-host; never the `host-key` beside the settings. */
+export async function readHostInstall(kit: Kit, userId?: number): Promise<HostInstall> {
+  const id = userId ?? (await whoami(kit.github)).id;
+  const settings = await readSettings(kit, id);
+  if (!settings) throw new Error(`${hostContainer(id)} has no settings.json`);
+  const unit = readFileSync(unitFile(kit.env, id), 'utf8');
+  const p = await inspect(kit.exec, hostContainer(id));
+  return { userId: id, settings, unit, ...(p ? { container: { image: p.imageName, startedAt: p.startedAt } } : {}) };
+}
+
+export const runningImage = (h: HostInstall) => h.container?.image ?? 'no container that could be inspected';
+
+/**
+ * The unit on another image, with a comment line added, so that `upgrade` has to align the whole file
+ * and not only its image. Exactly one `Image=` line must be there to replace.
+ */
+export function withUnitImage(unit: string, ref: string): string {
+  const lines = unit.split('\n');
+  const at = lines.flatMap((l, i) => (/^\s*Image\s*=/.test(l) ? [i] : []));
+  if (at.length !== 1) throw new Error(`the quadlet unit has ${at.length} Image= lines, expected one`);
+  lines[at[0] as number] = `Image=${ref}`;
+  return `${lines.join('\n').replace(/\n*$/, '')}\n# nibfin-e2e: a line upgrade has to remove\n`;
+}
+
+/** Replaces the unit file whole, with the mode it had, and reads it back. Quadlet ignores the temporary file's name. */
+function writeUnit(kit: Kit, userId: number, text: string): void {
+  const file = unitFile(kit.env, userId);
+  const temporary = `${file}.e2e`;
+  try {
+    rmSync(temporary, { force: true });
+    writeFileSync(temporary, text);
+    chmodSync(temporary, statSync(file).mode & 0o777);
+    renameSync(temporary, file);
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    throw new Error(`${file} cannot be written: ${message(error)}`, { cause: error });
+  }
+  if (readFileSync(file, 'utf8') !== text) throw new Error(`${file} reads back different from what was written`);
+}
+
+/** Podman turns a changed quadlet into a service only when systemd reloads, so this comes before the restart. */
+async function reloadAndRestart(kit: Kit): Promise<void> {
+  const runtime = userRuntimeDir(kit.env);
+  const argv = ['systemctl', '--user', 'daemon-reload'];
+  const r = await kit.exec(argv, runtime === undefined ? {} : { env: { XDG_RUNTIME_DIR: runtime } });
+  if (r.code !== 0) throw new Error(`${argv.join(' ')} exited ${r.code}: ${tail(r)}`);
+  await restartHost(kit);
+}
+
+/**
+ * Puts the idle nibfin-host on `ref` and returns it as it then runs. A failure is the harness's own,
+ * not the product's, and can leave the files half changed: `withRestoredHost` puts them back.
+ */
+async function putHostOnImage(kit: Kit, original: HostInstall, ref: string): Promise<HostInstall> {
+  await waitForIdleRunners(kit);
+  // Pulled first, so the service's start does not have to.
+  const pull = await kit.exec(['podman', 'pull', ref]);
+  if (pull.code !== 0) throw new Error(`podman pull ${ref} exited ${pull.code}: ${tail(pull)}`);
+  const unit = withUnitImage(original.unit, ref);
+  await setHostImage(kit, original.userId, ref);
+  writeUnit(kit, original.userId, unit);
+  await reloadAndRestart(kit);
+  const now = await readHostInstall(kit, original.userId);
+  if (now.container?.image !== ref) throw new Error(`after the restart it runs ${runningImage(now)}`);
+  return now;
+}
+
+/** Whether both files and the running container are as in `original`. */
+const isRestored = (now: HostInstall, original: HostInstall) =>
+  isDeepStrictEqual(now.settings, original.settings) &&
+  now.unit === original.unit &&
+  now.container?.image === original.container?.image;
+
+/** Writes both files back and restarts nibfin-host. The restart is issued before anything is waited for, so an aborted scenario gets it too. */
+async function restoreHostImage(kit: Kit, original: HostInstall): Promise<void> {
+  await writeSettings(kit, original.userId, original.settings);
+  writeUnit(kit, original.userId, original.unit);
+  await reloadAndRestart(kit);
+  const now = await readHostInstall(kit, original.userId);
+  if (!isRestored(now, original))
+    throw new Error(`after the restore ${hostContainer(original.userId)} runs ${runningImage(now)}, expected ${runningImage(original)} and both files as before`);
+}
+
+/**
+ * Runs `gh nibfin upgrade --yes` with the Cloudflare API token as its only Cloudflare variable, so a
+ * redeploy needs no device login (Proposal R5.92). The output is hidden as a whole, before any part is cut.
+ */
+export async function upgradeWithToken(
+  ctx: Pick<RunContext, 'ghNibfin'>,
+  token: string,
+  hide: (text: string) => string,
+  options: { limitWaited?: boolean } = {},
+): Promise<ExecResult> {
+  const { result: r } = await ghNibfinWithoutCloudflare(ctx, ['upgrade', '--yes'], { ...options, cloudflareToken: token });
+  return { code: r.code, stdout: hide(r.stdout), stderr: hide(r.stderr) };
+}
+
+/** An `upgrade` that runs beside the scenario. */
+interface UpgradeRun {
+  /** Set once it ended: `exited <code>`, or why it could not run. */
+  ended?: string;
+  result?: ExecResult;
+}
+
+/** What the scenario started and the teardown has to end. */
+export interface Started {
+  holds: Hold[];
+  upgrade?: UpgradeRun;
+}
+
+/** Waits for the started `upgrade` to end and returns its result; one that could not run throws. */
+export async function finishUpgrade(kit: Kit, run: UpgradeRun): Promise<ExecResult> {
+  await remoteWait(kit, 'gh nibfin upgrade --yes to end', DEADLINE.quiesce, 5000, async () => run.ended);
+  if (!run.result) throw new Error(`gh nibfin upgrade --yes ${run.ended}`);
+  return run.result;
+}
+
+/** An upgrade that began with nibfin-host on an earlier image and one of its jobs running. */
+export interface UpgradeDuringJob {
+  /** nibfin-host on the earlier image, before the upgrade. */
+  before: HostInstall;
+  hold: Hold;
+  run: UpgradeRun;
+}
+
+/**
+ * Puts nibfin-host on the earlier image, starts a hold there and then `upgrade` beside it. The wait
+ * for GitHub's rate limit comes first, so that it does not use up the hold.
+ */
+export async function upgradeDuringJob(
+  kit: Kit,
+  started: Started,
+  original: HostInstall,
+  oldRef: string,
+  upgrade: (options: { limitWaited: boolean }) => Promise<ExecResult>,
+): Promise<UpgradeDuringJob> {
+  let before: HostInstall;
+  let hold: Hold;
+  try {
+    before = await putHostOnImage(kit, original, oldRef);
+    await waitForCoreLimit(kit.github, { log: kit.log, what: 'a hold and gh nibfin upgrade', sleep: kit.sleep });
+    hold = await startHold(kit, kit.sandbox.execution, HOLD_SECONDS);
+  } catch (error) {
+    if (kit.signal.aborted) throw error;
+    throw new NotReached(`${hostContainer(original.userId)} with a job on the earlier image ${oldRef}: ${message(error)}`, { cause: error });
+  }
+  started.holds.push(hold);
+  const run: UpgradeRun = {};
+  started.upgrade = run;
+  upgrade({ limitWaited: true }).then(
+    (r) => {
+      run.result = r;
+      run.ended = `exited ${r.code}`;
+    },
+    (error: unknown) => {
+      run.ended = `could not run: ${message(error)}`;
+    },
+  );
+  return { before, hold, run };
+}
+
+/**
+ * Waits until nibfin-host's settings name `ref` while the hold's job still runs: from then on
+ * `upgrade` has written its files and has to wait for the job. Returns undefined once seen, or why
+ * that situation did not happen.
+ */
+export async function settingsDuringJob(kit: Kit, { before, hold, run }: UpgradeDuringJob, ref: string): Promise<string | undefined> {
+  const what = `settings.json of ${hostContainer(before.userId)} to name ${ref} while ${describeHold(hold)} runs`;
+  const seen = await remoteWait(kit, what, hold.seconds * 1000 + 10 * MIN, 5000, async () => {
+    const { ended } = run;
+    // Read after the command's end and before the job, so the job was still running once the settings named the image.
+    const named = (await readSettings(kit, before.userId))?.image === ref;
+    // Podman stops listing a container moments before it logs the end; the next read has it.
+    const job = await readHoldJob(kit, hold).catch((): HoldJob | undefined => undefined);
+    if (job?.status === 'completed')
+      return { why: `${describeHold(hold)} ended (${job.conclusion}) at ${job.completedAt} before settings.json was seen to name ${ref}` };
+    if (job && named) return {};
+    if (!named && ended !== undefined) return { why: `gh nibfin upgrade --yes ${ended} and settings.json does not name ${ref}` };
+    return undefined;
+  });
+  return 'why' in seen ? seen.why : undefined;
+}
+
+/**
+ * Runs the checks of a scenario that puts nibfin-host on an earlier image, then ends what they
+ * started and puts nibfin-host back as `original`, whatever their outcome. The teardown steps are
+ * independent: a failed one is reported as run state, together with the checks' own failure, and
+ * the next still runs. Once the scenario is cut off every wait throws at once, so the files and the
+ * restart come first then.
+ */
+export async function withRestoredHost(
+  kit: Kit,
+  c: Check,
+  rule: string,
+  original: HostInstall,
+  checks: (started: Started) => Promise<ScenarioOutcome>,
+): Promise<ScenarioOutcome> {
+  const started: Started = { holds: [] };
+  let outcome: ScenarioOutcome;
+  try {
+    outcome = await checks(started);
+  } catch (error) {
+    const own = error instanceof NotReached ? precondition(`${rule}: ${error.message}`).reason : `${rule}: ${message(error)}`;
+    outcome = { status: 'failed', reason: [own, ...c.problems].join('; ') };
+  }
+  const problems: string[] = [];
+  const step = async (what: string, fn: () => Promise<unknown>) => {
+    try {
+      await fn();
+    } catch (error) {
+      problems.push(`${what}: ${message(error).replace(/^run state: /, '')}`);
+    }
+  };
+  const restore = (wait: boolean) =>
+    step(`putting ${hostContainer(original.userId)} back on ${runningImage(original)}`, async () => {
+      // A state that cannot be read is restored like a different one.
+      const now = await readHostInstall(kit, original.userId).catch(() => undefined);
+      if (now && isRestored(now, original)) return;
+      if (wait) await step('waiting for the Runner slots to be idle', () => waitForIdleRunners(kit));
+      await restoreHostImage(kit, original);
+    });
+  const cutOff = kit.signal.aborted;
+  if (cutOff) await restore(false);
+  for (const hold of started.holds) await step(`closing the Issue of ${describeHold(hold)}`, () => removeHold(kit, hold));
+  if (!cutOff) {
+    for (const hold of started.holds) await step(`waiting for ${describeHold(hold)}`, () => finishHold(kit, hold));
+    const run = started.upgrade;
+    if (run) await step('waiting for gh nibfin upgrade --yes', () => finishUpgrade(kit, run));
+    await restore(true);
+  }
+  if (!problems.length) return outcome;
+  const state = `run state: ${problems.join('; ')}`;
+  return { status: 'failed', reason: outcome.status === 'failed' ? `${state}; the scenario had also failed: ${outcome.reason}` : state };
+}

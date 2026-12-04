@@ -19,6 +19,10 @@ export interface FakeHostOptions {
   userId?: number;
   /** Where `nibfin/host/<id>/settings.json` lies. */
   dataHome: string;
+  /** Where `containers/systemd/nibfin-host-<id>.container` lies; without it there is no unit file. */
+  configHome?: string;
+  /** The test's clock, for the start time of the container. */
+  now?: () => number;
   /** The Worker's owner. */
   owner?: string;
   /** The Worker's address. */
@@ -92,6 +96,9 @@ export function eventLine(kind: 'start' | 'died', c: FakeContainer, extra: Recor
   });
 }
 
+/** What `podman container inspect` prints without a format, cut to the fields the harness reads of these containers. */
+const inspection = (c: { image: string; startedAt: string }) => JSON.stringify([{ ImageName: c.image, State: { StartedAt: c.startedAt } }]);
+
 /**
  * A nibfin-host and its Worker as `gh nibfin` and `systemctl` show them: the settings file is a real
  * file, status reads its slot totals from it, and each restart loads it and connects again. The
@@ -100,6 +107,13 @@ export function eventLine(kind: 'start' | 'died', c: FakeContainer, extra: Recor
 export class FakeNibfinHost {
   readonly file: string;
   readonly unit: string;
+  /** The quadlet unit file, when the fake has one. */
+  readonly quadlet: string | undefined;
+  /** The running nibfin-host container; each restart replaces it with one on the unit's image. */
+  container: { image: string; startedAt: string } | undefined;
+  /** The `Image=` the last `daemon-reload` or start read from the quadlet, which is what a restart runs. */
+  private reloaded: string | undefined;
+  private readonly now: () => number;
   owner: string;
   worker: string;
   name = 'desk-1a2b3c4d';
@@ -132,7 +146,7 @@ export class FakeNibfinHost {
   onRestart: () => void = () => this.connect();
   /** The slots the running process loaded at its last start. */
   loaded: Record<string, number> = {};
-  /** The whole settings file as each `systemctl` restart loaded it, in order. */
+  /** The whole settings file as each restart of the service loaded it, in order. */
   readonly restarts: ReturnType<FakeNibfinHost['settings']>[] = [];
   /** What the removal of the last slot does to a running Job: waits for its end, stops it, or neither. */
   lastRemoval: 'wait' | 'stop' | 'ignore' = 'wait';
@@ -171,6 +185,9 @@ export class FakeNibfinHost {
     this.file = join(opts.dataHome, 'nibfin', 'host', String(opts.userId ?? 1), 'settings.json');
     this.unit = `nibfin-host-${opts.userId ?? 1}.service`;
     this.data = opts.dataHome;
+    this.quadlet =
+      opts.configHome && join(opts.configHome, 'containers', 'systemd', `nibfin-host-${opts.userId ?? 1}.container`);
+    this.now = opts.now ?? (() => 0);
     this.owner = opts.owner ?? 'o';
     this.worker = opts.worker ?? WORKER;
   }
@@ -207,6 +224,8 @@ export class FakeNibfinHost {
   install(slots: Record<string, number>, extra: Record<string, unknown> = {}): this {
     const providers = Object.fromEntries(Object.entries(slots).map(([p, n]) => [p, { slots: n }]));
     this.save({ worker: this.worker, user: 1, name: this.name, image: this.image, providers, ...extra });
+    this.writeQuadlet(this.quadletText(this.image));
+    this.reload();
     this.start();
     return this;
   }
@@ -217,9 +236,35 @@ export class FakeNibfinHost {
   }
 
   private start() {
-    this.containersMade++;
     this.loaded = this.slots();
+    this.startContainer();
     this.connect();
+  }
+
+  /** The unit as gh-nibfin would write it for this image. */
+  quadletText = (image: string): string => `[Unit]\nDescription=nibfin-host\n\n[Container]\nImage=${image}\nContainerName=nibfin-host\n`;
+
+  writeQuadlet(text: string): void {
+    if (!this.quadlet) return;
+    mkdirSync(join(this.quadlet, '..'), { recursive: true });
+    writeFileSync(this.quadlet, text);
+  }
+
+  reload(): void {
+    if (this.quadlet && existsSync(this.quadlet)) this.reloaded = /^Image=(.*)$/m.exec(readFileSync(this.quadlet, 'utf8'))?.[1];
+  }
+
+  private startContainer() {
+    this.containersMade++;
+    this.container = { image: this.reloaded ?? this.image, startedAt: new Date(this.now()).toISOString() };
+  }
+
+  /** The service restarts: the settings are loaded and the container is replaced. */
+  restart(): void {
+    this.loaded = this.slots();
+    this.restarts.push(this.settings());
+    this.startContainer();
+    this.onRestart();
   }
 
   status(): Record<string, unknown> {
@@ -429,8 +474,8 @@ export class FakeNibfinHost {
   }
 
   /**
-   * Answers `podman events --stream=false`, `podman ps --quiet`, the host status and log commands,
-   * the podman machine commands and the reads of nibfin-host's own container.
+   * Answers `podman events --stream=false`, `podman ps`, the host status and log commands, the podman
+   * machine commands, the reads of nibfin-host's own container and the inspection of a Job container.
    */
   private podman(argv: string[]): ExecResult | undefined {
     const ok = (lines: string[]) => ({ code: 0, stdout: lines.map((l) => `${l}\n`).join(''), stderr: '' });
@@ -439,7 +484,8 @@ export class FakeNibfinHost {
       const exists = this.service === 'active';
       if (argv[2] === 'exists') return { code: exists ? 0 : 1, stdout: '', stderr: '' };
       if (!exists || argv[2] !== 'inspect') return { code: 125, stdout: '', stderr: `Error: no such container ${container}` };
-      // Two reads inspect it: one its ports, the other its id, image, state, command and mounts.
+      // Three reads inspect it: the whole inspection, its ports, and its id, image, state, command and mounts.
+      if (!argv.includes('--format')) return this.container && ok([inspection(this.container)]);
       return argv[4]?.includes('.HostConfig.') ? ok([JSON.stringify([this.network, this.portBindings])]) : this.inspect();
     }
     if (argv[1] === 'exec' && argv[2] === container && argv[3] === 'cat') {
@@ -464,6 +510,12 @@ export class FakeNibfinHost {
     }
     if (argv[1] === 'ps' && argv.includes('--quiet')) return ok(mine.filter((c) => c.endedAt === undefined).map((c) => c.id));
     if (argv.join(' ') === `podman exec ${container} nibfin host status`) return ok([JSON.stringify(this.feed())]);
+    if (argv[1] === 'ps' && argv.includes('{{.ID}} {{.Image}}'))
+      return ok(this.containers.filter((c) => c.endedAt === undefined && argv.includes(`id=${c.id}`)).map((c) => `${c.id} ${c.image ?? IMAGE}`));
+    if (argv[1] === 'container' && argv[2] === 'inspect') {
+      const job = this.containers.find((c) => c.id === argv[3] && c.endedAt === undefined);
+      return job && ok([inspection({ image: job.image ?? IMAGE, startedAt: new Date(job.startedAt).toISOString() })]);
+    }
     const log = `podman exec ${container} nibfin host log `;
     if (!argv.join(' ').startsWith(log)) return undefined;
     const text = this.logs.get(argv.at(-1) as string);
@@ -480,11 +532,9 @@ export class FakeNibfinHost {
     if (read) return read;
     if (argv.join(' ') === `systemctl --user is-active ${this.unit}`)
       return { code: this.service === 'active' ? 0 : 3, stdout: `${this.service}\n`, stderr: '' };
+    if (argv.join(' ') === 'systemctl --user daemon-reload') this.reload();
     if (argv.join(' ') !== `systemctl --user restart ${this.unit}`) return undefined;
-    this.loaded = this.slots();
-    this.restarts.push(this.settings());
-    this.containersMade++;
-    this.onRestart();
+    this.restart();
     return { code: 0, stdout: '', stderr: '' };
   }
 }

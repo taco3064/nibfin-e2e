@@ -27,7 +27,7 @@ export interface Owner {
 export const workerName = (owner: Owner) => `nibfin-${owner.id}`;
 
 /** The Worker's URL, from the subdomain Cloudflare reports and never from what `setup` or the Worker says. */
-const workerUrlOf = (owner: Owner, subdomain: string) => `https://${workerName(owner)}.${subdomain}.workers.dev`;
+export const workerUrlOf = (owner: Owner, subdomain: string) => `https://${workerName(owner)}.${subdomain}.workers.dev`;
 
 /** The account's items in `setup`'s read-back, by their fixed action and target text. */
 export const accountItems = (owner: Owner) => ({
@@ -347,18 +347,26 @@ export function hider(values: string[]): (text: string) => string {
       .replace(/[\w.+%-]+(?:@|%40)[\w-]+(?:\.[\w-]+)+/g, '<email>');
 }
 
-type Services = Pick<HostServices, 'cloudflareEnv' | 'fetch' | 'peerGithub' | 'sandboxToken'>;
+/** The test owner's Cloudflare account and App, in the state a finished `setup` leaves. */
+interface InPlace {
+  before: WorkerAccount;
+  app: ReadableApp;
+  slug: string;
+  readAccount: () => Promise<WorkerAccount>;
+}
 
-async function rerun(
-  host: Services,
-  ctx: RunContext,
+/**
+ * Reads the test owner's Worker and App and returns them only when `setup` may be rerun; otherwise the
+ * outcome that says why not (see `rerunBlocker`). Every scenario that runs `setup` calls this first.
+ */
+export async function readInPlace(
+  host: Pick<HostServices, 'fetch' | 'peerGithub'>,
+  ctx: Pick<RunContext, 'signal'>,
   env: Record<string, string>,
-  hide: (text: string) => string,
-): Promise<ScenarioOutcome> {
-  const owner: Owner = { login: await ctx.ownerLogin(), id: await ctx.ownerId() };
+  owner: Owner,
+): Promise<InPlace | ScenarioOutcome> {
   const credentials = { token: env.CLOUDFLARE_API_TOKEN ?? '', accountId: env.CLOUDFLARE_ACCOUNT_ID ?? '' };
   const readAccount = () => readWorkerAccount(host.fetch, credentials, workerName(owner), ctx.signal);
-
   let before: WorkerAccount;
   let app: AppRead | undefined;
   try {
@@ -376,9 +384,35 @@ async function rerun(
   }
   const blocked = rerunBlocker(before, app, owner);
   if (blocked) return blocked;
-  const slug = before.vars.NIBFIN_APP_SLUG as string;
-  // The App as GitHub last reported it; the guard lets only a readable App through.
-  let reported = app as ReadableApp;
+  // The guard lets only a readable App through.
+  return { before, app: app as ReadableApp, slug: before.vars.NIBFIN_APP_SLUG as string, readAccount };
+}
+
+/** Reruns `setup` with the Cloudflare API token as its only Cloudflare variable; the output is hidden as a whole. */
+export async function setupWithToken(
+  ctx: Pick<RunContext, 'ghNibfin'>,
+  token: string,
+  hide: (text: string) => string,
+): Promise<ExecResult> {
+  // The runner's own login match is not used: it was cut before anything was hidden.
+  const { result: r } = await ghNibfinWithoutCloudflare(ctx, ['setup', '--yes'], { cloudflareToken: token });
+  return { code: r.code, stdout: hide(r.stdout), stderr: hide(r.stderr) };
+}
+
+type Services = Pick<HostServices, 'cloudflareEnv' | 'fetch' | 'peerGithub' | 'sandboxToken'>;
+
+async function rerun(
+  host: Services,
+  ctx: RunContext,
+  env: Record<string, string>,
+  hide: (text: string) => string,
+): Promise<ScenarioOutcome> {
+  const owner: Owner = { login: await ctx.ownerLogin(), id: await ctx.ownerId() };
+  const inPlace = await readInPlace(host, ctx, env, owner);
+  if ('status' in inPlace) return inPlace;
+  const { before, app, slug, readAccount } = inPlace;
+  // The App as GitHub last reported it.
+  let reported = app;
 
   // Without the gist before the command, "the same gist" could not be judged after it.
   let gistBefore: WorkerGist;
@@ -389,9 +423,7 @@ async function rerun(
     return notReached(`the test owner's Worker record gist could not be read before setup: ${message(error)}`);
   }
 
-  // The runner's own login match is not used: it was cut before anything was hidden.
-  const { result: raw } = await ghNibfinWithoutCloudflare(ctx, ['setup', '--yes'], { cloudflareToken: credentials.token });
-  const r: ExecResult = { code: raw.code, stdout: hide(raw.stdout), stderr: hide(raw.stderr) };
+  const r = await setupWithToken(ctx, env.CLOUDFLARE_API_TOKEN ?? '', hide);
   const c = new Check();
   let after: WorkerAccount | undefined;
   await c.part('R5.85', async () => {
@@ -401,7 +433,7 @@ async function rerun(
   await c.part('R5.85', async () => {
     const appAfter = await readApp(host.peerGithub, slug);
     if (appAfter.status === 200) reported = appAfter;
-    judgeApp(c, app as AppRead, appAfter, slug);
+    judgeApp(c, app, appAfter, slug);
   });
   const workerUrl = workerUrlOf(owner, (after ?? before).subdomain);
   await c.part('R5.89', async () =>
@@ -447,6 +479,33 @@ async function rerun(
 }
 
 /**
+ * Runs a scenario that needs the test owner's Cloudflare variables. A missing one is a precondition
+ * naming it, and `hide` (see `hider`) is applied to every reason and error.
+ */
+export async function withCloudflare(
+  host: Pick<HostServices, 'cloudflareEnv'>,
+  ctx: RunContext,
+  run: (env: Record<string, string>, hide: (text: string) => string) => Promise<ScenarioOutcome>,
+): Promise<ScenarioOutcome> {
+  let env: Record<string, string>;
+  try {
+    env = host.cloudflareEnv('owner');
+  } catch (error) {
+    return precondition(message(error));
+  }
+  const hide = hider([...ctx.secretValues(), ...Object.values(env)]);
+  try {
+    const out = await run(env, hide);
+    return { ...out, reason: hide(out.reason) };
+  } catch (error) {
+    if (ctx.signal.aborted) throw error;
+    // Without the cause, which would carry the unhidden text along.
+    // eslint-disable-next-line preserve-caught-error
+    throw new Error(hide(message(error)));
+  }
+}
+
+/**
  * Reruns `gh nibfin setup` for the test owner, whose App and Worker the Owner's own first run
  * created, and checks that everything is in place and that nothing was changed or created. The same
  * App and Worker serve the Owner's other repositories, so this scenario itself only reads, and it
@@ -485,23 +544,6 @@ export function setup(host: Services): Scenario {
     rules: ['R5.80', 'R5.82', 'R5.83', 'R5.84', 'R5.85', 'R5.88', 'R5.89', 'R5.92'],
     platforms: ['linux'],
     requires: ['nibfin'],
-    async run(ctx) {
-      let env: Record<string, string>;
-      try {
-        env = host.cloudflareEnv('owner');
-      } catch (error) {
-        return precondition(message(error));
-      }
-      const hide = hider([...ctx.secretValues(), ...Object.values(env)]);
-      try {
-        const out = await rerun(host, ctx, env, hide);
-        return { ...out, reason: hide(out.reason) };
-      } catch (error) {
-        if (ctx.signal.aborted) throw error;
-        // Without the cause, which would carry the unhidden text along.
-        // eslint-disable-next-line preserve-caught-error
-        throw new Error(hide(message(error)));
-      }
-    },
+    run: (ctx) => withCloudflare(host, ctx, (env, hide) => rerun(host, ctx, env, hide)),
   };
 }

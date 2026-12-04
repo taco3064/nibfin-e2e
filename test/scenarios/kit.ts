@@ -68,7 +68,9 @@ export function setup(
 ) {
   const runnerCount = opts.runners ?? 2;
   const dataHome = testDataHome();
-  const nibfin = new FakeNibfinHost({ dataHome }).install({ [opts.provider ?? 'scripted']: runnerCount });
+  let clock = 0;
+  const configHome = join(dataHome, 'config');
+  const nibfin = new FakeNibfinHost({ dataHome, configHome, now: () => clock }).install({ [opts.provider ?? 'scripted']: runnerCount });
   const fake = new FakeGitHub();
   fake.trees.set(
     BASE_TREE,
@@ -87,7 +89,6 @@ export function setup(
   const exec = fakeExec((argv, o) => opts.respond?.(argv, o) ?? nibfin.respond(argv));
   const events = fakeStream();
   const logs: string[] = [];
-  let clock = 0;
   const controller = new AbortController();
   const kit: Kit = {
     github: createGitHub(() => 'tok', fake.fetch),
@@ -98,7 +99,7 @@ export function setup(
     sandbox: { execution: EXEC, peer: PEER },
     platform: 'linux',
     workDir: join(tmpdir(), 'nibfin-e2e-test-work'),
-    env: { HOME: '/tmp/none', XDG_DATA_HOME: dataHome },
+    env: { HOME: '/tmp/none', XDG_DATA_HOME: dataHome, XDG_CONFIG_HOME: configHome },
     log: (m) => logs.push(m),
     facts: (id) =>
       id === 'nibfin'
