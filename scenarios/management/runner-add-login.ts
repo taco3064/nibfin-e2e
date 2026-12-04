@@ -4,16 +4,19 @@
 // Proposal R5.34's first-login clause ("the first login is guided by runner add").
 // Proposal R6.11: while the guide is shown, the login runs the CLI's own login in an
 // interactive container from the Jobs' image; the scenario samples Podman for it.
-import { CODEX_VOLUME } from '../../src/host/config.ts';
+import { CODEX_VOLUME, IMAGE_DIGEST } from '../../src/host/config.ts';
 import type { RunContext } from '../../src/types.ts';
 import { claudeLoggedIn, defineScenario, providerLogin, statusJson } from '../dashboard/support.ts';
 import type { Secrets } from '../dashboard/support.ts';
 import { tail } from '../lib/check.ts';
+import { downProblem, hostText, readHostStatus } from '../lib/host-status.ts';
+import type { HostStatus } from '../lib/host-status.ts';
 import { mainDigest } from '../lib/image.ts';
-import { IMAGE, imageDigest } from '../lib/observed-facts.ts';
-import { registrations } from '../lib/github.ts';
-import type { Registration } from '../lib/github.ts';
+import { IMAGE } from '../lib/observed-facts.ts';
+import { runnerHostOf } from '../lib/runners.ts';
+import type { RunnerHost } from '../lib/runners.ts';
 import { listVolume } from '../lib/volume.ts';
+import { DEADLINE, remoteWait } from '../lib/waits.ts';
 import {
   describeLogin,
   loginVerdict,
@@ -27,7 +30,6 @@ import type { CurrentMain, LoginContainer } from './login-container.ts';
 import {
   guideTail,
   loginGuide,
-  statusRunners,
   SUCCESS_LINE,
   volumeContainers,
   volumeExists,
@@ -161,33 +163,58 @@ async function checkLoginContainer(
     seen: sample.seen,
     ref,
     jobImageId: image.id,
-    initDigest: image.digest,
+    hostDigest: image.digest,
     current,
     volume: CODEX_VOLUME,
     waitText: when,
   });
 }
 
-/** Every failure here is the run's state, never R5.30. */
-async function precondition(ctx: RunContext): Promise<void> {
-  const status = await statusJson(ctx);
-  const login = providerLogin(status, PROVIDER);
+/** One read of `gh nibfin status --json`: the Runner part as the shared reader checks it, and the whole output for the logins. */
+async function readStatus(host: Pick<RunnerHost, 'ghNibfin'>): Promise<{ status: HostStatus; raw: unknown }> {
+  let stdout = '';
+  const status = await readHostStatus(async (args) => {
+    const r = await host.ghNibfin(args);
+    stdout = r.stdout;
+    return r;
+  });
+  return { status, raw: JSON.parse(stdout) };
+}
+
+/** How many slots of each provider the settings give nibfin-host; a provider not listed has none. */
+const slotTotals = (status: HostStatus) => new Map((status.nibfinHost?.slots ?? []).map((s) => [s.provider, s.total]));
+
+/** What the scenario needs to know of the host before it starts. */
+export interface Before {
+  slots: Map<string, number>;
+  /** The digest of the image nibfin-host runs now; `upgrade` may have changed it since provisioning. */
+  digest: string;
+}
+
+/** Requires a serving nibfin-host without any Codex slot or login. Every failure here is the run's state, never R5.30. */
+export async function precondition(ctx: RunContext): Promise<Before> {
+  const { status, raw } = await readStatus(runnerHostOf(ctx));
+  const down = downProblem(status);
+  if (down !== undefined) throw new Error(`nibfin-host must be serving before runner add codex, but ${down}; ${hostText(status)}`);
+  const login = providerLogin(raw, PROVIDER);
   if (login !== false)
     throw new Error(
       `gh nibfin status --json reports codex ${login ? 'logged in' : 'with no login entry'}; expected codex not logged in`,
     );
-  const runners = statusRunners(status, PROVIDER);
-  if (!runners) throw new Error('gh nibfin status --json has no .host.runners.runners list to check for codex Runners');
-  if (runners.length)
-    throw new Error(`gh nibfin status --json lists ${runners.length} codex Runner(s) before runner add`);
+  const slots = slotTotals(status);
+  if (slots.get(PROVIDER)) throw new Error(`nibfin-host has ${slots.get(PROVIDER)} codex slot(s) before runner add; ${hostText(status)}`);
   if (await volumeExists(ctx, CODEX_VOLUME)) {
     const files = await listVolume(ctx.exec, CODEX_VOLUME);
     if (files.length) throw new Error(`the Codex login volume ${CODEX_VOLUME} already holds ${files.length} file(s)`);
   }
+  const image = status.nibfinHost?.image;
+  const digest = IMAGE_DIGEST.exec(image ?? '')?.[1];
+  if (digest === undefined) throw new Error(`nibfin-host runs the image ${image ?? '(none named)'}, expected ${IMAGE}@sha256:<digest>`);
+  return { slots, digest };
 }
 
 /** Removes what the attempt created and checks the run can go on; returns the problems. */
-async function cleanup(ctx: RunContext, before: Registration[], stop: () => Promise<unknown>): Promise<string[]> {
+export async function cleanup(ctx: RunContext, before: Pick<Before, 'slots'>, stop: () => Promise<unknown>): Promise<string[]> {
   const problems: string[] = [];
   const step = async (what: string, fn: () => Promise<void>) => {
     try {
@@ -196,7 +223,7 @@ async function cleanup(ctx: RunContext, before: Registration[], stop: () => Prom
       problems.push(`${what}: ${errorText(e)}`);
     }
   };
-  const { execution } = ctx.sandbox;
+  const host = runnerHostOf(ctx);
   await step('stopping runner add', async () => void (await stop()));
   await step('runner remove codex', async () => {
     const r = await ctx.ghNibfin(['runner', 'remove', PROVIDER, '--delete-login', '--yes']);
@@ -211,39 +238,36 @@ async function cleanup(ctx: RunContext, before: Registration[], stop: () => Prom
     const left = await volumeContainers(ctx, CODEX_VOLUME);
     if (left.length) await ctx.exec(['podman', 'rm', '--force', ...left]);
   });
-  const known = new Set(before.map((r) => r.id));
-  await step('deleting new registrations', async () => {
-    for (const r of await registrations(ctx.github, execution)) {
-      if (!known.has(r.id))
-        await ctx.github.rest('DELETE', `/repos/${execution}/actions/runners/${r.id}`, undefined, [404]);
-    }
-  });
-  await step('read-back', async () => {
+  await step('read-back of the volume', async () => {
     if (await volumeExists(ctx, CODEX_VOLUME)) problems.push(`${CODEX_VOLUME} still exists`);
     const containers = await volumeContainers(ctx, CODEX_VOLUME);
     if (containers.length) problems.push(`${containers.length} container(s) still mount ${CODEX_VOLUME}`);
-    const extra = (await registrations(ctx.github, execution)).filter((r) => !known.has(r.id));
-    if (extra.length)
-      problems.push(`${execution} still lists new registrations [${extra.map((r) => r.name).join(', ')}]`);
-    const status = await statusJson(ctx);
-    const codex = statusRunners(status, PROVIDER);
-    if (!codex) problems.push('gh nibfin status --json has no .host.runners.runners list to check for codex Runners');
-    else if (codex.length) problems.push(`gh nibfin status still lists ${codex.length} codex Runner(s)`);
-    // Run-state guard, as in dashboard-login-relay: later scenarios need claude's login and Runners.
-    if (!claudeLoggedIn(status)) problems.push('claude is no longer logged in');
-    const online = before.filter((r) => r.status === 'online');
-    if (online.length) {
-      let missing: string[] = [];
-      for (let i = 0; i < 6; i++) {
-        const now = new Map((await registrations(ctx.github, execution)).map((r) => [r.id, r]));
-        missing = online
-          .filter((r) => now.get(r.id)?.status !== 'online')
-          .map((r) => `${r.name} (${now.get(r.id)?.status ?? 'gone'})`);
-        if (!missing.length) break;
-        await new Promise((r) => setTimeout(r, 10_000));
-      }
-      if (missing.length) problems.push(`Runners online before are no longer online: ${missing.join(', ')}`);
+  });
+  // Later scenarios need claude's login and nibfin-host with the slots it had.
+  await step('read-back of nibfin-host', async () => {
+    let last = await readStatus(host);
+    let failed = false;
+    try {
+      // runner remove may have restarted nibfin-host.
+      await remoteWait(host, 'nibfin-host to serve again', DEADLINE.runnerOnline, 10_000, async () => {
+        if (downProblem(last.status) === undefined) return true;
+        failed = true;
+        last = await readStatus(host);
+        failed = false;
+        return downProblem(last.status) === undefined ? true : undefined;
+      });
+    } catch (e) {
+      if (failed || ctx.signal.aborted) throw e;
+      problems.push(`nibfin-host does not serve again: ${errorText(e)}; ${hostText(last.status)}`);
     }
+    const now = slotTotals(last.status);
+    if (now.get(PROVIDER)) problems.push(`nibfin-host still has ${now.get(PROVIDER)} codex slot(s)`);
+    for (const provider of new Set([...before.slots.keys(), ...now.keys()])) {
+      if (provider === PROVIDER) continue;
+      const [was, is] = [before.slots.get(provider) ?? 0, now.get(provider) ?? 0];
+      if (was !== is) problems.push(`nibfin-host has ${is} ${provider} slot(s), expected the ${was} it had before`);
+    }
+    if (!claudeLoggedIn(last.raw)) problems.push('claude is no longer logged in');
   });
   return problems;
 }
@@ -294,13 +318,11 @@ export const runnerAddLogin = defineScenario({
   // A real-AI smoke scenario (Proposal R8.27): it drives the real CLI's login guide.
   realAi: true,
   async run(ctx, secrets) {
-    let before: Registration[];
+    let before: Before;
     let image: { digest: string; id: string };
     try {
-      await precondition(ctx);
-      const digest = imageDigest(ctx);
-      image = { digest, id: await jobImageId(ctx, digest) };
-      before = await registrations(ctx.github, ctx.sandbox.execution);
+      before = await precondition(ctx);
+      image = { digest: before.digest, id: await jobImageId(ctx, before.digest) };
     } catch (e) {
       const text = errorText(e);
       throw new Error(/^run state: /.test(text) ? text : `run state: ${text}`, { cause: e });
@@ -327,6 +349,6 @@ export const runnerAddLogin = defineScenario({
       ...('failure' in check ? [check.failure] : []),
     ];
     if (failures.length) throw new Error(failures.join('; also '));
-    return `${passed}; ${'pass' in check ? check.pass : ''}; codex volume, container and registrations removed; claude Runners online and claude logged in`;
+    return `${passed}; ${'pass' in check ? check.pass : ''}; codex volume and container removed; nibfin-host serves the slots it had and claude is logged in`;
   },
 });

@@ -37,15 +37,24 @@ export function parseHelp(text: string): Help {
 }
 
 /**
- * The `remaining: <n>` read-back line of `runner remove`: the count, `undefined` when no
- * such line, or an error text when a `remaining:` line is not a whole number.
+ * The slots left per provider, as `runner remove` reads them back in its one line
+ * `remaining: map[<provider>:<n> …]`, or why there is no such line to read, quoting what was printed.
  */
-export function parseRemaining(stdout: string): { count?: number; error?: string } {
-  const lines = stdout.split(/\r?\n/).filter((l) => /^\s*remaining:/.test(l));
-  if (!lines.length) return {};
-  if (lines.length > 1) return { error: `${lines.length} remaining: lines` };
-  const m = /^\s*remaining:\s*(\d+)\s*$/.exec(lines[0] as string);
-  return m ? { count: Number(m[1]) } : { error: `malformed line "${(lines[0] as string).trim().slice(0, 80)}"` };
+export function parseRemaining(stdout: string): { counts: Record<string, number> } | { error: string } {
+  const lines = stdout.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.startsWith('remaining:'));
+  const quoted = lines.map((l) => `"${l.slice(0, 200)}"`).join(', ');
+  if (!lines.length) return { error: `no remaining: line in the output "${stdout.trim().slice(-200)}"` };
+  if (lines.length > 1) return { error: `${lines.length} remaining: lines: ${quoted}` };
+  const malformed = { error: `the malformed line ${quoted}` };
+  const body = /^remaining:\s*map\[([^\]]*)\]$/.exec(lines[0] as string)?.[1];
+  if (body === undefined) return malformed;
+  const counts = new Map<string, number>();
+  for (const item of body.split(/\s+/).filter(Boolean)) {
+    const m = /^([a-z][a-z0-9-]*):(\d+)$/.exec(item);
+    if (!m || counts.has(m[1] as string)) return malformed;
+    counts.set(m[1] as string, Number(m[2]));
+  }
+  return { counts: Object.fromEntries(counts) };
 }
 
 /** Whether a workflow run's title has the Nibfin prefix and the Issue number as a whole number (Proposal R5.5). */

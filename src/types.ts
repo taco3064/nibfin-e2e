@@ -49,10 +49,10 @@ export interface ChildOptions {
 }
 
 /**
- * Options for one `gh nibfin` command. `limitWaited` says the caller already waited for the
+ * Options for one `gh nibfin` command. `cwd` runs it there instead of in the execution clone. `limitWaited` says the caller already waited for the
  * core REST limit right before, so the command runs without its own limit read and wait.
  */
-export type GhNibfinOptions = ChildOptions & { limitWaited?: boolean };
+export type GhNibfinOptions = ChildOptions & { cwd?: string; limitWaited?: boolean };
 
 /** The host and sandboxes as scenarios see them; the host operations are Linux only. */
 export interface HostContext extends HostOperations {
@@ -64,9 +64,9 @@ export interface HostContext extends HostOperations {
    * stuck work unwinds. Teardown gets a signal that never aborts.
    */
   signal: AbortSignal;
-  /** The clone of the execution sandbox where `runner add` ran. */
+  /** The clone of the execution sandbox, where `init` ran. */
   executionDir: string;
-  /** Runs `gh nibfin …` in the execution clone, logged in with the sandbox token. */
+  /** Runs `gh nibfin …` in the execution clone (or in `cwd`), logged in with the sandbox token. */
   ghNibfin(args: string[], options?: GhNibfinOptions): Promise<ExecResult>;
   /** Runs `gh …` logged in with the sandbox token. */
   gh(args: string[], options?: ChildOptions & { cwd?: string }): Promise<ExecResult>;

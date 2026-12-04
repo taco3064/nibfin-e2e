@@ -129,11 +129,13 @@ test('help parsing: subcommands without cobra builtins, flags with defaults, wit
 });
 
 test('the remaining read-back line: present, absent, malformed', () => {
-  deepEqual(parseRemaining('plan\nremaining: 1\n'), { count: 1 });
-  deepEqual(parseRemaining('  remaining: 0'), { count: 0 });
-  deepEqual(parseRemaining('removed claude-1 [confirmed]\n'), {});
-  match(parseRemaining('remaining: one\n').error ?? '', /malformed line "remaining: one"/);
-  match(parseRemaining('remaining: 1\nremaining: 2\n').error ?? '', /2 remaining: lines/);
+  deepEqual(parseRemaining('plan\nremaining: map[claude:0 scripted:1]\r\n'), { counts: { claude: 0, scripted: 1 } });
+  deepEqual(parseRemaining('  remaining: map[]'), { counts: {} });
+  const error = (out: string) => (parseRemaining(out) as { error: string }).error;
+  equal(error('removed [confirmed]\n'), 'no remaining: line in the output "removed [confirmed]"');
+  equal(error('remaining: map[claude:1]\nremaining: map[claude:0]\n'), '2 remaining: lines: "remaining: map[claude:1]", "remaining: map[claude:0]"');
+  for (const line of ['remaining: 1', 'remaining: map[claude:x]', 'remaining: map[claude:-1]', 'remaining: map[claude:1 claude:2]', 'remaining: map[claude:1'])
+    equal(error(`${line}\n`), `the malformed line "${line}"`);
 });
 
 test('a Nibfin run title must start with Nibfin and contain the Issue number as a whole number', () => {
@@ -824,7 +826,7 @@ test("loginVerdict: a login-shaped candidate from any image other than the Jobs'
   const CUR_IMAGE = 'd'.repeat(64);
   const D3 = 'sha256:' + '3'.repeat(64);
   const ref = `ghcr.io/taco3064/nibfin@${D1}`;
-  const base = { ref, jobImageId: JOB_IMAGE, initDigest: D1, volume: 'nibfin-codex', waitText: 'within 60 s' };
+  const base = { ref, jobImageId: JOB_IMAGE, hostDigest: D1, volume: 'nibfin-codex', waitText: 'within 60 s' };
   const r611 =
     /^R6\.11: expected an interactive container from the Jobs' image ghcr\.io\/taco3064\/nibfin@sha256:1+ running the CLI's own login \(codex login \[--device-auth\]\) while the guide was shown; observed: /;
   const reasons: string[] = [];
@@ -841,7 +843,7 @@ test("loginVerdict: a login-shaped candidate from any image other than the Jobs'
   equal(rs.startsWith('run state:'), false, rs);
   match(
     rs,
-    /; observed: container 777777777777 .*: image id differs from the Jobs' image id aaaaaaaaaaaa within 60 s \(GHCR :main is sha256:2+, init resolved sha256:1+; login candidate container 777777777777 image ghcr\.io\/taco3064\/nibfin:main \(sha256:2+, id dddddddddddd\) .* is from the current :main, not from the Jobs' image ghcr\.io\/taco3064\/nibfin@sha256:1+\)$/,
+    /; observed: container 777777777777 .*: image id differs from the Jobs' image id aaaaaaaaaaaa within 60 s \(GHCR :main is sha256:2+, nibfin-host runs sha256:1+; login candidate container 777777777777 image ghcr\.io\/taco3064\/nibfin:main \(sha256:2+, id dddddddddddd\) .* is from the current :main, not from the Jobs' image ghcr\.io\/taco3064\/nibfin@sha256:1+\)$/,
   );
   // Proven by the local image id of ghcr.io/taco3064/nibfin@<current>, with a platform digest.
   const byId = login({ id: '8'.repeat(64), image: CUR_IMAGE, digest: D3 });
@@ -850,7 +852,7 @@ test("loginVerdict: a login-shaped candidate from any image other than the Jobs'
   equal(rsId.startsWith('run state:'), false, rsId);
   match(
     rsId,
-    /observed: container 888888888888 .* within 60 s \(GHCR :main is sha256:2+, init resolved sha256:1+; login candidate container 888888888888 image ghcr\.io\/taco3064\/nibfin:main \(sha256:3+, id dddddddddddd\) .* is from the current :main, not from the Jobs' image /,
+    /observed: container 888888888888 .* within 60 s \(GHCR :main is sha256:2+, nibfin-host runs sha256:1+; login candidate container 888888888888 image ghcr\.io\/taco3064\/nibfin:main \(sha256:3+, id dddddddddddd\) .* is from the current :main, not from the Jobs' image /,
   );
 
   // From neither the Jobs' image nor the current :main.
@@ -859,7 +861,7 @@ test("loginVerdict: a login-shaped candidate from any image other than the Jobs'
   match(neither, r611);
   match(
     neither,
-    /observed: container 999999999999 .*: image id differs .* within 60 s \(GHCR :main is sha256:2+, init resolved sha256:1+; no login candidate is from it\)$/,
+    /observed: container 999999999999 .*: image id differs .* within 60 s \(GHCR :main is sha256:2+, nibfin-host runs sha256:1+; no login candidate is from it\)$/,
   );
   // Current image not present locally and the digest differs: no candidate is proven from it.
   match(verdict({ seen: [byId], current: { digest: D2 } }), r611);

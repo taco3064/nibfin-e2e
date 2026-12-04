@@ -123,8 +123,8 @@ export interface LoginVerdictInput {
   /** The Jobs' `IMAGE@digest`. */
   ref: string;
   jobImageId: string;
-  /** The digest `init` resolved. */
-  initDigest: string;
+  /** The digest of the image nibfin-host runs, which its Jobs and the login use. */
+  hostDigest: string;
   /** Undefined when GHCR was not read. */
   current?: CurrentMain;
   volume: string;
@@ -141,23 +141,23 @@ export interface LoginVerdictInput {
  * cause; the observation stays in every reason.
  */
 export function loginVerdict(input: LoginVerdictInput): { failure: string } {
-  const { seen, ref, jobImageId, initDigest, current, volume, waitText } = input;
+  const { seen, ref, jobImageId, hostDigest, current, volume, waitText } = input;
   const problems = pickLogin(seen, jobImageId).problems;
   const observed = problems.length ? problems.join('; ') : `no running container mounting ${volume}`;
   const r611 = `R6.11: expected an interactive container from the Jobs' image ${ref} running the CLI's own login (codex login [--device-auth]) while the guide was shown; observed: ${observed} ${waitText}`;
   if (!current) return { failure: r611 };
   if ('error' in current)
     return { failure: `${r611} (GHCR :main could not be read to rule out a newer image: ${current.error})` };
-  if (current.digest === initDigest) return { failure: r611 };
+  if (current.digest === hostDigest) return { failure: r611 };
   const fromCurrent = (c: LoginContainer) =>
     (!!c.imageDigest && c.imageDigest === current.digest) ||
     (!!current.imageId && !!c.imageId && bareImageId(c.imageId) === bareImageId(current.imageId));
   const proven = seen.find((c) => otherImageLogin(c, jobImageId) && fromCurrent(c));
   if (!proven)
     return {
-      failure: `${r611} (GHCR :main is ${current.digest}, init resolved ${initDigest}; no login candidate is from it)`,
+      failure: `${r611} (GHCR :main is ${current.digest}, nibfin-host runs ${hostDigest}; no login candidate is from it)`,
     };
   return {
-    failure: `${r611} (GHCR :main is ${current.digest}, init resolved ${initDigest}; login candidate ${describeLogin(proven)} is from the current :main, not from the Jobs' image ${ref})`,
+    failure: `${r611} (GHCR :main is ${current.digest}, nibfin-host runs ${hostDigest}; login candidate ${describeLogin(proven)} is from the current :main, not from the Jobs' image ${ref})`,
   };
 }

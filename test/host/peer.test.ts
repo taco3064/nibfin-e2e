@@ -276,7 +276,7 @@ test('preparePeer: the collaborator signs in, adds its own nibfin-host on script
     registered: [EXEC, PRIVATE],
   });
   deepEqual(commands, [
-    { args: ['runner', 'add', 'claude', '--count', '1', '--yes'], code: 0, stdout: '', stderr: '' },
+    { args: ['runner', 'add', 'claude', '--count', '1', '--yes'], code: 0, stdout: `slots: 1\nworker: ${PEER_WORKER}\nname: desk-peer\nlink: connected\n`, stderr: '' },
     { args: ['init', '--yes'], code: 0, stdout: 'registered', stderr: '' },
     { args: ['init', '-R', PRIVATE, '--yes'], code: 0, stdout: 'registered', stderr: '' },
   ]);

@@ -5,7 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { createGitHub } from '../../src/host/github.ts';
 import type { ExecOptions, ExecResult, Stream } from '../../src/host/exec.ts';
 import type { Kit } from '../../scenarios/lib/kit.ts';
-import { FakeGitHub, cleanRepo, fakeExec } from '../host/fakes.ts';
+import type { RunContext } from '../../src/types.ts';
+import { FakeGitHub, cleanRepo, fakeExec, fakeHostContext } from '../host/fakes.ts';
 import { FakeNibfinHost } from './nibfin-host.ts';
 
 export const EXEC = 'o/exec';
@@ -123,6 +124,29 @@ export function setup(
   /** Aborts the kit's signal, as the harness budget does at its work limit. */
   const abort = (reason = 'harness budget of 190 min ran out') => controller.abort(new Error(reason));
   return { fake, kit, calls: exec.calls, events, logs, repo, abort, nibfin };
+}
+
+/**
+ * A scenario's context over the harness of `setup`, with the given facts of the `nibfin` step. It
+ * waits on the real clock, so a test with a bounded wait runs it inside `withFastClock`.
+ */
+export function contextOf(h: ReturnType<typeof setup>, nibfinFacts: Record<string, unknown> = {}): RunContext {
+  const work = testDataHome();
+  return {
+    ...fakeHostContext,
+    sandbox: h.kit.sandbox,
+    signal: h.kit.signal,
+    github: h.kit.github,
+    exec: h.kit.exec,
+    ghNibfin: h.kit.ghNibfin,
+    browserEnv: () => h.kit.env,
+    workPath: (...parts) => join(work, ...parts),
+    target: { ghNibfinCommit: 'a'.repeat(40), platform: 'linux', realAi: false },
+    log: (m) => void h.logs.push(m),
+    facts: (id) => (id === 'nibfin' ? { ...h.kit.facts(id), commands: [], hostBefore: { platform: 'linux' }, ...nibfinFacts } : undefined),
+    defer: () => {},
+    upcoming: () => [],
+  };
 }
 
 /** main's files in the fake, by path. */
