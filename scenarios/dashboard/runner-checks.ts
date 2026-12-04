@@ -1,12 +1,18 @@
 // Pure checks of the Runner view (Proposal R9.4, R9.5, R9.17, R9.18, R9.23): what it shows against
 // what `gh nibfin status --json`, nibfin-host's logs and Podman's events say. No network, no browser.
 import { redact as redactTokens } from '../lib/check.ts';
+import type { Check } from '../lib/check.ts';
 import { LIGHT_STAGES } from '../lib/containers.ts';
 import type { JobContainer } from '../lib/containers.ts';
 import { downProblem, errorLine, hostText, parseHostStatus, slotTotal, workerRecords } from '../lib/host-status.ts';
 import type { HostStatus, StatusError } from '../lib/host-status.ts';
 import { describeJob } from '../lib/issue-jobs.ts';
 import type { IssueJob } from '../lib/issue-jobs.ts';
+import { detectCloudflareLogin } from '../lib/worker-gist.ts';
+import type { WorkerRecord } from '../lib/worker-gist.ts';
+import { judgeHostSource, settingsWorker } from '../lib/worker-source.ts';
+import type { SettingsRead } from '../lib/worker-source.ts';
+import { checkWorkerOfGist } from '../management/runner-add-setup.ts';
 import { clockValues, countNear, intervalMatches, LIGHTS, quote, redact, seconds } from './checks.ts';
 
 // ---- Runner rows ---------------------------------------------------------------
@@ -304,6 +310,52 @@ export function runnerViewProblems(v: RunnerViewRead, reads: RunnerStatus[]): st
     const found = reads.map((s) => problem(v, s));
     return found.includes(undefined) ? [] : [`${rule}: ${[...new Set(found)].join(' | and against the later status: ')}`];
   });
+}
+
+// ---- The Worker without a Cloudflare login (R5.89, R5.90) -------------------------
+
+/**
+ * Judges that the Runner view and the status reads around it show the Worker in nibfin-host's settings
+ * (Proposal R5.90), and that this is the Worker the owner's gist names (R5.89).
+ */
+export function judgeViewWorker(
+  c: Check,
+  o: { text: string; reads: RunnerStatus[]; settings: SettingsRead; gist: { record: WorkerRecord } | { error: string } },
+): void {
+  const command = 'gh nibfin status --json beside the Runner view';
+  // The reads before and after the view usually have the same problem, which is then said once.
+  const before = c.problems.length;
+  for (const r of o.reads) judgeHostSource(c, command, r.status, o.settings);
+  c.problems.push(...new Set(c.problems.splice(before)));
+  const set = settingsWorker(o.settings);
+  // Only the URLs are quoted: the rest of the view can name private repositories.
+  const urls = [...new Set(o.text.match(/https:\/\/[\w.-]+\.workers\.dev/g) ?? [])];
+  if ('url' in set)
+    c.that(
+      o.text.includes(set.url.replace(/\/$/, '')),
+      'R5.90',
+      `the Runner view does not show ${set.url}, the worker in nibfin-host's settings.json; the Worker URLs it shows: ${urls.join(', ') || 'none'}`,
+    );
+  checkWorkerOfGist(c, {
+    command: 'gh nibfin dashboard',
+    worker: 'url' in set ? set.url : undefined,
+    source: "the worker in nibfin-host's settings.json",
+    gist: o.gist,
+  });
+}
+
+/**
+ * Judges that a Dashboard started without a Cloudflare credential began no Cloudflare login (Proposal
+ * R5.90): `output` is what its process printed, `pieces` and `rows` what the Runner view shows. The
+ * pieces of a busy slot's Issue are left out, because an Issue title may mention a login.
+ */
+export function judgeDashboardLogin(c: Check, o: { output: string; pieces: string[]; rows: RunnerRow[] }): void {
+  const busy = slotRows(o.rows).filter((r) => /#\d/.test(r.text));
+  const own = o.pieces.filter((p) => !/#\d/.test(p) && !busy.some((r) => r.text.includes(p)));
+  for (const [where, text] of [['the output of gh nibfin dashboard', o.output], ['the Runner view', own.join('\n')]] as const) {
+    const login = detectCloudflareLogin(text);
+    if (login) c.fail('R5.90', `${where} shows a Cloudflare login in the line "${login.line}"; the Dashboard must read the Worker without one`);
+  }
 }
 
 // ---- The guide without a Runner (R9.18) -------------------------------------------
