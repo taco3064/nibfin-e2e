@@ -1,5 +1,5 @@
 // The repo view's image check (Proposal R9.15, R9.4, R1.14): the view is judged against the
-// image `gh nibfin status -R --json` reports for the repository, compared with the digest
+// image `gh nibfin status -R --json` reports for this host's nibfin-host, compared with the digest
 // provisioning recorded, after a bounded wait for the image to be drawn. A failure names the
 // image text the view showed, the image status reported and the provisioning digest.
 import { deepEqual, equal, match, ok } from 'node:assert/strict';
@@ -19,18 +19,17 @@ const B = `sha256:${'abcdef012345'}${'1'.repeat(52)}`;
 const REF_A = `ghcr.io/taco3064/nibfin@${A}`;
 const REF_B = `ghcr.io/taco3064/nibfin@${B}`;
 
-test('statusImage reads the repository pin and never latestImage', () => {
-  deepEqual(statusImage({ latestImage: { ref: REF_B }, image: { set: 'execution', ref: REF_A, latest: false } }), {
-    ref: REF_A,
-    set: 'execution',
+test('statusImage reads the image nibfin-host runs, with the host error, and never latestImage', () => {
+  const doc = (nibfinHost: unknown, nibfin: unknown = {}) => ({ latestImage: { ref: REF_B }, nibfin, host: { nibfinHost } });
+  deepEqual(statusImage(doc({ image: REF_A })), { ref: REF_A });
+  deepEqual(statusImage(doc({ installed: null, error: { code: 'machine_stopped', message: 'not running' } })), {
+    error: 'machine_stopped: not running',
   });
-  deepEqual(statusImage({ latestImage: { ref: REF_B }, image: { set: 'execution', ref: null, latest: null } }), {
-    set: 'execution',
+  deepEqual(statusImage(doc(undefined, { hostError: { code: 'host_unreadable', message: 'no podman' } })), {
+    error: 'host_unreadable: no podman',
   });
-  deepEqual(statusImage({ image: { ref: null, latest: null, error: { code: 'workflow_unreadable', message: 'HTTP 404' } } }), {
-    error: 'workflow_unreadable: HTTP 404',
-  });
-  deepEqual(statusImage({ latestImage: { ref: REF_B } }), {});
+  deepEqual(statusImage(doc({})), {});
+  deepEqual(statusImage({ latestImage: { ref: REF_B }, image: { ref: REF_B } }), {});
   deepEqual(statusImage(null), {});
 });
 
@@ -41,17 +40,17 @@ test('digestHex12 takes the leading hex after sha256:', () => {
 });
 
 test('matching view, status and provisioning give no problems', () => {
-  deepEqual(repoImageProblems({ shown: `Image Latest image ${REF_A}`, status: { ref: REF_A, set: 'execution' }, provisioned: A }), []);
+  deepEqual(repoImageProblems({ shown: `Image Latest image ${REF_A}`, status: { ref: REF_A }, provisioned: A }), []);
 });
 
 test('a view with no image text names its image label, the status image and the provisioning digest', () => {
   const problems = repoImageProblems({
-    shown: 'Issues Image Reading the image pin… Workflows',
-    status: { ref: REF_A, set: 'execution' },
+    shown: 'Issues Image Reading the host… Workflows',
+    status: { ref: REF_A },
     provisioned: A,
   });
   equal(problems.length, 1);
-  match((problems[0] ?? ''), /the repo view shows no image or digest text found, near "Image Reading the image pin… Workflows"/);
+  match((problems[0] ?? ''), /the repo view shows no image or digest text found, near "Image Reading the host… Workflows"/);
   ok((problems[0] ?? '').includes(`status --json reports ${REF_A}`));
   ok((problems[0] ?? '').includes(`provisioning recorded ${A}`));
   equal(shownImageText('Issues only'), 'no image or digest text found');
@@ -64,25 +63,25 @@ test('a view showing another digest names that digest', () => {
 });
 
 test('a status image that differs from provisioning is named, even when the view shows it', () => {
-  const problems = repoImageProblems({ shown: `Image ${REF_B}`, status: { ref: REF_B, set: 'execution' }, provisioned: A });
-  deepEqual(problems, [`status --json reports ${REF_B} for the execution sandbox, provisioning recorded ${A}`]);
+  const problems = repoImageProblems({ shown: `Image ${REF_B}`, status: { ref: REF_B }, provisioned: A });
+  deepEqual(problems, [`status --json reports ${REF_B} for this host's nibfin-host, provisioning recorded ${A}`]);
 });
 
-test('a status with no pin falls back to the provisioning digest and names the missing pin', () => {
+test('a status with no image falls back to the provisioning digest and names the host error', () => {
   const problems = repoImageProblems({
-    shown: 'Image No valid image pin',
-    status: { set: 'execution' },
+    shown: 'Image Unknown',
+    status: { error: 'machine_stopped: not running' },
     provisioned: A,
   });
   equal(problems.length, 2);
-  match((problems[0] ?? ''), /near "Image No valid image pin"; status --json reports no image \(set execution\); provisioning recorded/);
-  match((problems[1] ?? ''), /status --json reports no image \(set execution\) for the execution sandbox/);
+  match((problems[0] ?? ''), /near "Image Unknown"; status --json reports no image \(error "machine_stopped: not running"\); provisioning recorded/);
+  match((problems[1] ?? ''), /status --json reports no image \(error "machine_stopped: not running"\) for this host's nibfin-host/);
 });
 
 test('a missing provisioning fact is named instead of matching an empty digest', () => {
   const problems = repoImageProblems({ shown: `Image ${REF_A}`, status: { ref: REF_A }, provisioned: '' });
   deepEqual(problems, [
-    `status --json reports ${REF_A} for the execution sandbox, provisioning recorded no image digest (the provisioning fact is missing)`,
+    `status --json reports ${REF_A} for this host's nibfin-host, provisioning recorded no image digest (the provisioning fact is missing)`,
   ]);
 });
 
@@ -122,7 +121,7 @@ after(async () => {
   await context?.close().catch(() => {});
 });
 
-/** A page whose Image card reads its pin, then (after `drawMs`, if given) shows `ref`. */
+/** A page whose Image card reads the host, then (after `drawMs`, if given) shows `ref`. */
 async function imageCard(ref: string, drawMs?: number): Promise<Page> {
   if (!page) throw new Error('no page');
   const draw =
@@ -130,7 +129,7 @@ async function imageCard(ref: string, drawMs?: number): Promise<Page> {
       ? ''
       : `setTimeout(() => { document.getElementById('img').innerHTML = 'Latest image <code>${ref}</code>'; }, ${drawMs});`;
   await page.setContent(
-    `<!doctype html><html><body><section><h2>Image</h2><p id="img">Reading the image pin…</p></section><script>${draw}</script></body></html>`,
+    `<!doctype html><html><body><section><h2>Image</h2><p id="img">Reading the host…</p></section><script>${draw}</script></body></html>`,
   );
   return page;
 }
@@ -141,7 +140,7 @@ test('an image drawn late is read once it is drawn, and passes', async (t) => {
   const started = Date.now();
   const shown = await repoImageRead(p, digestHex12(REF_A), 10_000);
   ok(Date.now() - started < 8000, 'the read continues as soon as the image is drawn');
-  deepEqual(repoImageProblems({ shown, status: { ref: REF_A, set: 'execution' }, provisioned: A }), []);
+  deepEqual(repoImageProblems({ shown, status: { ref: REF_A }, provisioned: A }), []);
 });
 
 test('an image never drawn ends at the bound and names what the view showed', async (t) => {
@@ -151,7 +150,7 @@ test('an image never drawn ends at the bound and names what the view showed', as
   const shown = await repoImageRead(p, digestHex12(REF_A), 1000);
   const took = Date.now() - started;
   ok(took >= 900 && took < 5000, `the wait ends at its bound (${took} ms)`);
-  const problems = repoImageProblems({ shown, status: { ref: REF_A, set: 'execution' }, provisioned: A });
+  const problems = repoImageProblems({ shown, status: { ref: REF_A }, provisioned: A });
   equal(problems.length, 1);
-  match((problems[0] ?? ''), /^the repo view shows no image or digest text found, near "Image Reading the image pin…"; status --json reports ghcr\.io\/taco3064\/nibfin@sha256:6e13d623e6a5/);
+  match((problems[0] ?? ''), /^the repo view shows no image or digest text found, near "Image Reading the host…"; status --json reports ghcr\.io\/taco3064\/nibfin@sha256:6e13d623e6a5/);
 });
