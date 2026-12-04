@@ -7,6 +7,7 @@ import { hostMemoryCheck } from './host-memory-check.ts';
 import { imageProvenance } from './image-provenance.ts';
 import { loginVolume } from './login-volume.ts';
 import { modelChoice } from './model-choice.ts';
+import { offlineRequeueSetting } from './offline-requeue-setting.ts';
 
 /**
  * The installation and management scenarios `src/registry.ts` lists before these: they read the
@@ -32,15 +33,23 @@ export const MANAGEMENT_IDS = [
  * The scenarios `createScenarios` lists, in registry order. The site, Dashboard and later login
  * scenarios `src/registry.ts` lists after them declare that they run after these too.
  */
-export const OTHER_IDS = ['login-volume', 'model-choice', 'config-rejections', 'host-memory-check', 'image-provenance'];
+export const OTHER_IDS = [
+  'login-volume',
+  'model-choice',
+  'config-rejections',
+  'offline-requeue-setting',
+  'host-memory-check',
+  'image-provenance',
+];
 
-/** The login volume, model choice, `.nibfin.json`, host memory and image scenarios. */
+/** The login volume, model choice, `.nibfin.json` (rejections and the offline limit), host memory and image scenarios. */
 export function createScenarios(host: HostServices): Scenario[] {
   const kitFor = (ctx: Parameters<typeof createKit>[1]) => createKit(host, ctx);
   return [
     loginVolume,
     modelChoice(kitFor),
     configRejections(kitFor),
+    offlineRequeueSetting(kitFor),
     hostMemoryCheck(kitFor),
     imageProvenance(kitFor),
   ].map((s) => ordered(s, { after: MANAGEMENT_IDS }));
