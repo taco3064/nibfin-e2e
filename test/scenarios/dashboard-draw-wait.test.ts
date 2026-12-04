@@ -228,7 +228,7 @@ async function repairPage(ms: number | undefined, inner: string): Promise<Page> 
 
 const header =
   '<h2>排除</h2><p>產品決策</p><p>the Issue leaves the storage format open</p>' +
-  '<a href="https://github.com/o/r/actions/runs/99">Run log</a>' +
+  '<button>Open log</button>' +
   '<a href="https://github.com/o/r/issues/7#issuecomment-4242">Record</a>';
 
 test('the 「排除」 dialog drawn after a delay passes its R9.53 header checks', async (t) => {
@@ -239,6 +239,19 @@ test('the 「排除」 dialog drawn after a delay passes its R9.53 header checks
   const out = c.outcome('shown');
   equal(out.status, 'passed', out.reason);
   match(text, /產品決策/);
+});
+
+test('the 「排除」 dialog opens the run record by any link or button named after it, never by the record comment alone', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const judged = async (way: string) => {
+    const c = new Checks();
+    await openRepair(await repairPage(0, header.replace('<button>Open log</button>', way)), c, fixture, record, 500);
+    return c.outcome('shown');
+  };
+  equal((await judged('<a href="https://github.com/o/r/actions/runs/99">Latest run</a>')).status, 'passed');
+  // A label without a link or button opens nothing.
+  for (const way of ['<span>Latest run</span>', '<a>Latest run</a>', '<a href="https://github.com/o/r/issues/7#issuecomment-4242">Run record</a>'])
+    match((await judged(way)).reason, /R9\.53: the 「排除」 dialog of #7 has no link or button that opens a run record or log/);
 });
 
 test('a dialog that never draws its header fails R9.53 at the bound, quoting the dialog text', async (t) => {
@@ -252,7 +265,7 @@ test('a dialog that never draws its header fails R9.53 at the bound, quoting the
   const out = c.outcome('shown');
   equal(out.status, 'failed');
   match(out.reason, /R9\.53: the 「排除」 dialog of #7 shows class none, not the record's product-decision; dialog: "Loading…"/);
-  match(out.reason, /R9\.53: the 「排除」 dialog of #7 has no link to a run log/);
+  match(out.reason, /R9\.53: the 「排除」 dialog of #7 has no link or button that opens a run record or log/);
   match(out.reason, /R9\.53: the 「排除」 dialog of #7 has no link to the record comment/);
 });
 

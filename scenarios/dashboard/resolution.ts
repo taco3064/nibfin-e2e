@@ -90,6 +90,8 @@ import {
 } from './support.ts';
 
 const MIN = 60_000;
+/** The name of a control that opens a run record or a job's log. */
+const RUN_RECORD = /\b(run|log)s?\b/i;
 /** How long the 「排除」 dialog may take to draw its links after it opens; the page's default action timeout. */
 const DRAW_MS = 15_000;
 const SCENARIO = 'dashboard-resolution';
@@ -863,7 +865,7 @@ async function checkShown(
  * collapsed Issue group or is a collapsed compact row, which draws no controls (see `openIssue`);
  * when the control is still missing, the R9.53 failure names whether the element was a collapsed
  * row, how opening it went, the buttons shown and the state shown. Waits up to `drawMs` for the
- * dialog to draw its run-log and record-comment links, then judges what it shows. Returns the
+ * dialog to draw its way to the run record or log and its record-comment link, then judges what it shows. Returns the
  * dialog and its text.
  */
 export async function openRepair(
@@ -897,8 +899,13 @@ export async function openRepair(
   if (disabled) throw new Error(`R9.53: the 「排除」 control of #${f.n} is disabled, so its dialog cannot be opened`);
   await control.click();
   const d = await dialog(page);
-  // The links belong to the dialog just opened, so nothing drawn before the click ends the wait.
-  const runLog = d.locator('a[href*="/actions/runs/"]');
+  // These belong to the dialog just opened, so nothing drawn before the click ends the wait. A
+  // Nibfin job has no page on GitHub (Proposal R4.59), so its run record or log may open by any link
+  // or button named after it; the link to the record comment is judged on its own.
+  const runLog = d
+    .getByRole('link', { name: RUN_RECORD })
+    .or(d.getByRole('button', { name: RUN_RECORD }))
+    .and(d.locator(':not([href*="issuecomment-"])'));
   const record = d.locator(`a[href*="issuecomment-${r.id}"]`);
   await Promise.all(
     [runLog, record].map((l) =>
@@ -927,7 +934,7 @@ export async function openRepair(
   c.check(
     'R9.53',
     (await runLog.count()) > 0,
-    `the 「排除」 dialog of #${f.n} has no link to a run log`,
+    `the 「排除」 dialog of #${f.n} has no link or button that opens a run record or log`,
   );
   c.check(
     'R9.53',
