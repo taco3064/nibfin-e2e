@@ -33,7 +33,7 @@ export interface ContainerEvent {
 }
 
 /** The stages that run no agent: nibfin-host runs them as containers of the Issue like any other stage (Proposal R5.70). */
-export const LIGHT_STAGES = ['route', 'finish'];
+export const LIGHT_STAGES: readonly string[] = ['route', 'finish'];
 
 /**
  * What the harness keeps of `podman container inspect`: an allowlisted projection only.

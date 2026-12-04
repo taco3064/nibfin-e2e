@@ -58,7 +58,7 @@ export function workerFor(status: HostStatus, owner: string): WorkerStatus {
 const byStart = (a: IssueJob, b: IssueJob) => Date.parse(a.startedAt ?? '') - Date.parse(b.startedAt ?? '');
 
 /**
- * The finished jobs of every Issue of `owner` that the Worker has a record of, oldest first. A record
+ * The finished jobs of every Issue that the Worker of `owner` has a record of, oldest first. A record
  * gets the id of the job of the same repository, Issue and stage whose time overlaps it most, each
  * used once; one Issue never has two jobs at once (Proposal R4.25), so an overlap is the same job.
  * Records that could not be read throw, so they are never taken for none. The list of nibfin-host's
@@ -112,7 +112,7 @@ export function finishedJobs(status: HostStatus, history: JobContainer[], owner:
 }
 
 /**
- * Every job of every Issue of `owner` that nibfin-host or the Worker knows, oldest first: the
+ * Every job of every Issue that nibfin-host or the Worker of `owner` knows, oldest first: the
  * `finishedJobs`, and those nibfin-host runs or holds. A job it still lists after its record was
  * written counts once, as `done`. Records or a job list that could not be read in full throw, so
  * they are never taken for none.
@@ -153,32 +153,47 @@ export interface JobsRead {
 /**
  * Reads the status and then the containers of `repos` (all of one owner) since `since` (epoch
  * milliseconds). In this order the container of every job the status lists is already in the event log.
+ * The records come from the Worker of `workerOwner`: a collaborator's Worker serves repositories of
+ * another account (Proposal R5.58), so there it is not the repositories' owner, which is the default.
  */
-async function readSources(host: Pick<RunnerHost, 'exec' | 'ghNibfin'>, repos: string[], since: number) {
+async function readSources(
+  host: Pick<RunnerHost, 'exec' | 'ghNibfin'>,
+  repos: string[],
+  since: number,
+  workerOwner?: string,
+) {
   const status = await readHostStatus(host.ghNibfin);
-  const owner = String(repos[0]).split('/')[0] as string;
+  const owner = workerOwner ?? (String(repos[0]).split('/')[0] as string);
   const history: JobContainer[] = [];
   for (const repo of repos) history.push(...(await containerHistory(host.exec, repo, since)));
   return { status, owner, history };
 }
 
-/** Reads the `finishedJobs` only, which needs no answer of nibfin-host about its running jobs: it may be restarting. */
+/**
+ * Reads the `finishedJobs` only, which needs no answer of nibfin-host about its running jobs: it may
+ * be restarting. `workerOwner` as in `readSources`.
+ */
 export async function readFinishedJobs(
   host: Pick<RunnerHost, 'exec' | 'ghNibfin'>,
   repos: string[],
   since: number,
+  workerOwner?: string,
 ): Promise<IssueJob[]> {
-  const { status, owner, history } = await readSources(host, repos, since);
+  const { status, owner, history } = await readSources(host, repos, since, workerOwner);
   return finishedJobs(status, history, owner);
 }
 
-/** Reads the `issueJobs` of `repos` and the Worker's queue; throws when the jobs could not be read in full. */
+/**
+ * Reads the `issueJobs` of `repos` and the Worker's queue; throws when the jobs could not be read in
+ * full. `workerOwner` as in `readSources`.
+ */
 export async function readIssueJobs(
   host: Pick<RunnerHost, 'exec' | 'ghNibfin'>,
   repos: string[],
   since: number,
+  workerOwner?: string,
 ): Promise<JobsRead> {
-  const { status, owner, history } = await readSources(host, repos, since);
+  const { status, owner, history } = await readSources(host, repos, since, workerOwner);
   const jobs = issueJobs(status, history, owner);
   const w = workerFor(status, owner);
   if (w.queue) return { jobs, queued: w.queue.queued };
@@ -197,7 +212,7 @@ export function describeJob(j: IssueJob): string {
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
- * The host log of a job of the test owner's nibfin-host (Proposal R4.59): the host's own step lines,
+ * The host log of a job of the nibfin-host of the account `host` belongs to (Proposal R4.59): the host's own step lines,
  * then the Job container's output. The log is kept 7 days. The text holds agent output, so a caller
  * that stores or quotes it removes secrets first.
  */
