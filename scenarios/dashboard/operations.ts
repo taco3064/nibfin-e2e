@@ -3,8 +3,11 @@
 import type { Locator, Page } from 'playwright-core';
 import type { RunContext } from '../../src/types.ts';
 import { nibfinFacts } from '../lib/github.ts';
-import { requireProvider, restoreOwnerSlots, setRunnerProvider } from '../lib/runner-env.ts';
-import { gapText, recordRunnerEvent, runnerHostOf } from '../lib/runners.ts';
+import { downProblem, hostText, providerProblem, readHostStatus, slotTotal } from '../lib/host-status.ts';
+import type { HostStatus } from '../lib/host-status.ts';
+import { requireProvider, restoreOwnerSlots, setRunnerProvider, slotsToClaude } from '../lib/runner-env.ts';
+import { gapText, recordRunnerEvent, runnerHostOf, waitForIdleRunners } from '../lib/runners.ts';
+import type { RunnerHost } from '../lib/runners.ts';
 import {
   buttonNamesFromAriaSnapshot,
   buttonsFromAriaSnapshot,
@@ -24,6 +27,7 @@ import {
 import type { SchemaInput, SnapshotButton } from './checks.ts';
 import { blockedBy, ensureFixtures, readIssue, until } from './github.ts';
 import type { Fixtures } from './github.ts';
+import { GUIDE, guideInOrder, guideSteps, guideText } from './runner-checks.ts';
 import {
   bodyText,
   bounded,
@@ -40,6 +44,7 @@ import {
   openDashboard,
   openPage,
   openRepo,
+  readLists,
   readRepoIssues,
   readRepoShown,
   selectRepo,
@@ -68,8 +73,13 @@ export const RUNNER_REMOVE = /\bremove\b/i;
 /** The Runner view's login control: the whole word `login` or `log in` anywhere in the name, also used by the login relay. */
 export const RUNNER_LOGIN = /\blog ?in\b/i;
 
-/** The repo view's operations (R9.15): Init where Nibfin is not used yet, Upgrade where it is. */
-export const REPO_OPERATION = { init: /^init\b/i, upgrade: /^upgrade\b/i } as const;
+/** The Runner view's setup control ("Set up…", "Setup"), as the whole words at the start of the name. */
+export const RUNNER_SETUP = /^set ?up\b/i;
+/** The Runner view's upgrade control. */
+export const RUNNER_UPGRADE = /^upgrade\b/i;
+
+/** The repo view's operation (R9.15): Init where Nibfin is not used yet. Upgrade belongs to the host, in the Runner view. */
+export const REPO_OPERATION = { init: /^init\b/i } as const;
 export { repoViewOf } from './support.ts';
 
 /**
@@ -783,15 +793,15 @@ async function commandSchema(ctx: RunContext, secrets: Secrets): Promise<Map<str
 }
 
 /** Opens each operation's dialog and compares its fields with the schema (R9.12, R9.13). */
-async function commandDialogs(page: Page, ctx: RunContext, schema: Map<string, SchemaInput[]>, notes: string[]) {
+async function commandDialogs(page: Page, schema: Map<string, SchemaInput[]>, notes: string[]) {
   const problems: string[] = [];
-  // A repo-view operation is opened on `repo`, a repository where the Dashboard offers it:
-  // Init on one not using Nibfin yet, Upgrade on the execution sandbox.
-  const open = async (view: 'runner' | 'repo', name: RegExp, command: string, repo = ctx.sandbox.execution) => {
-    await gotoView(page, view);
-    if (view === 'repo') await selectRepo(page, repo);
+  // Without `repo` the operation is opened from the Runner view. Init is opened in the repo view of a
+  // repository not using Nibfin yet, where the Dashboard offers it.
+  const open = async (name: RegExp, command: string, repo?: string) => {
+    await gotoView(page, repo === undefined ? 'runner' : 'repo');
+    if (repo !== undefined) await selectRepo(page, repo);
     const b =
-      view === 'repo' ? await mustRepoButton(page, name, 'R9.12', repo) : await mustButton(page, name, 'R9.12', `the ${view} view`);
+      repo === undefined ? await mustButton(page, name, 'R9.12', 'the Runner view') : await mustRepoButton(page, name, 'R9.12', repo);
     await b.click();
     const d = await dialog(page);
     const inputs = schema.get(command);
@@ -799,11 +809,13 @@ async function commandDialogs(page: Page, ctx: RunContext, schema: Map<string, S
     else problems.push(...fieldProblems(command, inputs, await dialogFields(d)));
     await closeDialog(page);
   };
-  await open('runner', RUNNER_ADD, 'runner add');
-  await open('runner', RUNNER_REMOVE, 'runner remove');
-  await open('runner', RUNNER_LOGIN, 'login');
-  await open('repo', REPO_OPERATION.init, 'init', READ_ONLY_REPO);
-  await open('repo', REPO_OPERATION.upgrade, 'upgrade');
+  // Setup is only opened: its preview would already talk to Cloudflare and GitHub.
+  await open(RUNNER_SETUP, 'setup');
+  await open(RUNNER_ADD, 'runner add');
+  await open(RUNNER_REMOVE, 'runner remove');
+  await open(RUNNER_LOGIN, 'login');
+  await open(RUNNER_UPGRADE, 'upgrade');
+  await open(REPO_OPERATION.init, 'init', READ_ONLY_REPO);
   for (const c of ['pause', 'resume', 'status']) if (!schema.has(c)) problems.push(`${c}: not in /api/commands`);
   check(await button(page, /refresh/i), 'R9.12', 'a Refresh control for status', 'none');
   check(
@@ -816,15 +828,14 @@ async function commandDialogs(page: Page, ctx: RunContext, schema: Map<string, S
 }
 
 /**
- * R9.21: Upgrade on the execution sandbox goes from Preview to its confirm step. A preview that
+ * R9.21: Upgrade, opened from the Runner view, goes from Preview to its confirm step. A preview that
  * lists every item as No change needed and offers no confirm step is noted as not judged, since
  * R9.21 leaves that case open; see {@link upgradeConfirmOrNothingToChange}. The dialog is then
  * closed without confirming, so Upgrade is never applied; what the preview shows is not judged.
  */
-async function upgradeConfirmStep(page: Page, ctx: RunContext, notes: string[]) {
-  // Upgrade, because the execution sandbox already uses Nibfin and the view offers Upgrade there.
-  await gotoView(page, 'repo');
-  await (await repoOperation(page, ctx.sandbox.execution, 'upgrade', 'R9.21')).click();
+async function upgradeConfirmStep(page: Page, notes: string[]) {
+  await gotoView(page, 'runner');
+  await (await mustButton(page, RUNNER_UPGRADE, 'R9.21', 'the Runner view')).click();
   const d = await dialog(page);
   const clicked = await clickPreview(d, 'R9.21', 'the upgrade dialog');
   const note = await upgradeConfirmOrNothingToChange(page, d, { rule: 'R9.21', what: 'upgrade', ...clicked });
@@ -889,8 +900,6 @@ async function failedPlan(page: Page, ctx: RunContext, notes: string[]) {
   notes.push(`init on ${READ_ONLY_REPO} fails with code ${code ?? '(none)'} and a next step`);
 }
 
-type Registrations = () => Promise<{ name: string; status: string }[]>;
-
 /**
  * R9.21, R9.22: removes every local Runner through the Dashboard and adds as many back. Whether
  * the cycle passed or failed, the run's end state is restored for the later scenarios (see
@@ -901,15 +910,13 @@ export async function runnerCycle(
   ctx: RunContext,
   secrets: Secrets,
   notes: string[],
-  cycle: (ctx: RunContext, secrets: Secrets, regs: Registrations, notes: string[], count: number) => Promise<void> = runnerCycleSteps,
+  cycle: (ctx: RunContext, secrets: Secrets, notes: string[], count: number) => Promise<void> = runnerCycleSteps,
 ) {
-  const regs: Registrations = () =>
-    ctx.github.list<{ name: string; status: string }>(`/repos/${ctx.sandbox.execution}/actions/runners`, 'runners');
   // As many Runners as the nibfin step added; the cycle removes them and adds the same number back.
   const count = nibfinFacts(ctx).runnerCount;
   let failure: { error: unknown } | undefined;
   try {
-    await cycle(ctx, secrets, regs, notes, count);
+    await cycle(ctx, secrets, notes, count);
   } catch (error) {
     failure = { error };
   }
@@ -988,16 +995,36 @@ async function leaveOwnerSlots(
   );
 }
 
-async function runnerCycleSteps(
-  ctx: RunContext,
-  secrets: Secrets,
-  regs: Registrations,
-  notes: string[],
-  count: number,
-) {
-  const before = await regs();
-  // The registrations read after the Dashboard's runner add; the last entry-view check looks for their names on the page.
-  let online: { name: string; status: string }[] | undefined;
+/** How long status may take to show that the Dashboard's runner remove took the last slot away. */
+const REMOVED_WAIT_MS = 120_000;
+/** How long status may take to show the added slots on a nibfin-host connected to its Worker. */
+const ADDED_WAIT_MS = 180_000;
+
+/**
+ * Prepares the slots for the Dashboard's `runner remove` (Proposal R9.21, R9.22): waits until every one
+ * is idle, so no job is cut off, and moves them from `scripted` to `claude` in the settings, because
+ * the command removes one named provider's slots and the Dashboard offers no `scripted`.
+ */
+export async function slotsForRemoval(host: RunnerHost, count: number): Promise<void> {
+  await waitForIdleRunners(host, count);
+  await slotsToClaude(host);
+}
+
+/** Why status does not show that the last slot is gone, or undefined when it does; unread slots are never taken for none. */
+export function removedProblem(status: HostStatus): string | undefined {
+  if (status.host === 'unknown' || status.nibfinHost?.installed === null) return 'the slots could not be read';
+  const left = slotTotal(status);
+  return left ? `${left} slot(s) are left` : undefined;
+}
+
+/** Why status does not show `count` claude slots on a nibfin-host that serves them, or undefined when it does. */
+export const addedProblem = (status: HostStatus, count: number): string | undefined =>
+  providerProblem(status, 'claude', count) ?? downProblem(status);
+
+async function runnerCycleSteps(ctx: RunContext, secrets: Secrets, notes: string[], count: number) {
+  const host = runnerHostOf(ctx);
+  const read = () => readHostStatus(host.ghNibfin);
+  await slotsForRemoval(host, count);
   let dash = await startDashboard(ctx, secrets);
   try {
     const { page } = await openPage(ctx);
@@ -1009,54 +1036,56 @@ async function runnerCycleSteps(
     const del = d.getByLabel(/delete.?login/i);
     if (await del.count()) await del.first().setChecked(false);
     await confirmedRun(page, d, 'R9.21', 'runner remove');
-    const after = await until(regs, (x) => !x.some((r) => before.some((b) => b.name === r.name)), 120_000);
-    check(
-      !after.some((r) => before.some((b) => b.name === r.name)),
-      'R9.22',
-      'the removed Runners gone from GitHub',
-      after.map((r) => r.name).join(', '),
-    );
   } finally {
     await dash.stop();
   }
+  const removed = await until(read, (s) => removedProblem(s) === undefined, REMOVED_WAIT_MS);
+  check(removedProblem(removed) === undefined, 'R9.22', 'no Runner slot after the Dashboard removed them', () =>
+    `${removedProblem(removed)}; ${hostText(removed)}`,
+  );
 
   dash = await startDashboard(ctx, secrets);
   try {
     const { page } = await openPage(ctx);
     const openedAt = Date.now();
     await openDashboard(page, dash);
-    const v = await waitForEntryView(page, 'runner', { openedAt, runnerNames: before.map((r) => r.name) });
+    const v = await waitForEntryView(page, 'runner', { openedAt, status: hostText(removed) });
     check(v.settled, 'R9.18', 'the Runner view first when the host has no Runner', v.observed);
-    const t = await bodyText(page);
-    check(/runner add/i.test(t) && /\binit\b/i.test(t), 'R9.18', 'a runner add → init guide', t.slice(0, 300));
+    const steps = guideSteps(await until(() => readLists(page), (lists) => guideInOrder(guideSteps(lists)), GUIDE_DRAW_MS, 500));
+    if (!guideInOrder(steps))
+      fail(
+        'R9.18',
+        `a guide with the steps ${GUIDE.join(' → ')} when the host has no Runner`,
+        `${guideText(steps)}; ${hostText(removed)}; page text: ${JSON.stringify((await bodyText(page)).slice(0, 300))}`,
+      );
     await (await mustButton(page, RUNNER_ADD, 'R9.21', 'the Runner view')).click();
     const d = await dialog(page);
     await setField(d, /provider/i, 'claude');
     await setField(d, /count/i, String(count));
     await confirmedRun(page, d, 'R9.21', 'runner add');
-    online = await until(regs, (x) => x.filter((r) => r.status === 'online').length >= count, 180_000);
-    check(
-      online.filter((r) => r.status === 'online').length === count,
-      'R9.22',
-      `${count} online Runner registrations after runner add`,
-      online.map((r) => `${r.name} ${r.status}`).join(', '),
-    );
   } finally {
     await dash.stop();
   }
+  const added = await until(read, (s) => addedProblem(s, count) === undefined, ADDED_WAIT_MS);
+  check(
+    addedProblem(added, count) === undefined,
+    'R9.22',
+    `${count} claude slots on a connected nibfin-host after the Dashboard added them`,
+    () => `${addedProblem(added, count)}; ${hostText(added)}`,
+  );
 
   dash = await startDashboard(ctx, secrets);
   try {
     const { page } = await openPage(ctx);
     const openedAt = Date.now();
     await openDashboard(page, dash);
-    const v = await waitForEntryView(page, 'person', { openedAt, runnerNames: (online ?? before).map((r) => r.name) });
+    const v = await waitForEntryView(page, 'person', { openedAt, status: hostText(added) });
     check(v.settled, 'R9.18', 'the person view first when the host has Runners', v.observed);
   } finally {
     await dash.stop();
   }
   notes.push(
-    'runner remove and add went through preview, confirm, progress and read-back; entry view follows the Runners',
+    `runner remove and add went through preview, confirm, progress and read-back; without a Runner the guide shows ${GUIDE.join(' → ')}; entry view follows the Runners`,
   );
 }
 
@@ -1070,6 +1099,8 @@ const ISSUES_DRAW_MS = 60_000;
 const TOGGLE_WAIT_MS = 15_000;
 /** How many drawn Issue elements a missing-control failure reads for their buttons. */
 const ISSUES_READ_MAX = 5;
+/** How long the Runner view may take to draw the guide's steps. */
+const GUIDE_DRAW_MS = 10_000;
 /** Bound on each read of the page for a failure's view state. */
 const VIEW_READ_MS = 2_000;
 
@@ -1186,8 +1217,8 @@ export const dashboardOperations = defineScenario({
       try {
         const { page } = await openPage(ctx);
         await openDashboard(page, dash);
-        await commandDialogs(page, ctx, schema, notes);
-        await upgradeConfirmStep(page, ctx, notes);
+        await commandDialogs(page, schema, notes);
+        await upgradeConfirmStep(page, notes);
         await failedPlan(page, ctx, notes);
       } finally {
         await dash.stop();

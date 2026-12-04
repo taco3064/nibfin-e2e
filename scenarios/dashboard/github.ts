@@ -1,8 +1,10 @@
 // GitHub-side support for the Dashboard scenarios: fixtures, the quiet-sandbox check and reads.
 import type { GitHub } from '../../src/host/github.ts';
-import type { ExecResult } from '../../src/host/exec.ts';
+import { runningJobContainers } from '../lib/containers.ts';
+import { errorLine, jobListProblem, jobText, readHostStatus, workerOfOwner } from '../lib/host-status.ts';
+import type { RunnerHost } from '../lib/runners.ts';
 import { ALL_FIXTURE_TITLES, FIXTURES, fixtureTitle, labelMismatch, quietProblems } from './checks.ts';
-import type { FixtureKey, FixtureSpec, IssueState } from './checks.ts';
+import type { FixtureKey, FixtureSpec, IssueState, QuietInput } from './checks.ts';
 
 export interface Issue extends IssueState {
   id: number;
@@ -79,10 +81,10 @@ export interface Sandboxes {
   peer: string;
 }
 
-/** Creates one Issue with its labels and Assignee in the create call, so it is never open without them. */
 /** The body of a Dashboard fixture Issue, unless the caller gives one. */
 export const FIXTURE_BODY = `Fixture for the nibfin-e2e Dashboard scenarios (nibfin-e2e #298). Created by the gate; the sandbox is reset after the run.`;
 
+/** Creates one Issue with its labels and Assignee in the create call, so it is never open without them. */
 export async function createIssue(
   gh: GitHub,
   repo: string,
@@ -154,11 +156,28 @@ export async function ensureFixtures(
 export interface QuietDeps {
   github: GitHub;
   sandboxes: Sandboxes;
-  /** Runs `podman ps --format json`. */
-  podmanPs(): Promise<ExecResult>;
-  /** How long to wait for queued and in-progress runs to finish (the fixtures' own route runs). */
-  runsTimeoutMs?: number;
-  log?(message: string): void;
+  host: Pick<RunnerHost, 'exec' | 'ghNibfin'>;
+  /** How long to wait for running, held and queued jobs to finish (the fixtures' own route jobs). */
+  jobsTimeoutMs?: number;
+}
+
+/** The running Job containers of both sandboxes, nibfin-host's jobs and the Worker's queue, as `quietProblems` takes them. */
+async function activeJobs({ sandboxes, host }: QuietDeps): Promise<Pick<QuietInput, 'containers' | 'jobs' | 'queued'>> {
+  const containers = [];
+  for (const repo of [sandboxes.execution, sandboxes.peer])
+    containers.push({ repo, ids: await runningJobContainers(host.exec, repo) });
+  const status = await readHostStatus(host.ghNibfin);
+  const unread = jobListProblem(status);
+  const owner = sandboxes.execution.split('/')[0] as string;
+  const w = workerOfOwner(status, owner);
+  const error = w ? w.queueError : (status.error ?? status.hostError);
+  return {
+    containers,
+    jobs: unread === undefined ? { list: (status.nibfinHost?.jobs ?? []).map(jobText) } : { unread },
+    queued: w?.queue?.queued ?? {
+      unread: error ? errorLine(error) : w ? 'status reports none and no error' : `status lists no Nibfin Worker of ${owner}`,
+    },
+  };
 }
 
 /**
@@ -168,35 +187,19 @@ export interface QuietDeps {
 export async function assertQuietSandboxes(deps: QuietDeps): Promise<void> {
   const { github: gh, sandboxes } = deps;
   const r = `/repos/${sandboxes.execution}`;
-  const active = async () => {
-    const runs: { id: number; name: string; status: string }[] = [];
-    for (const status of ['queued', 'in_progress']) {
-      runs.push(
-        ...(await gh.list<{ id: number; name: string; status: string }>(
-          `${r}/actions/runs?status=${status}`,
-          'workflow_runs',
-        )),
-      );
-    }
-    return runs;
-  };
-  const runs = await until(active, (x) => x.length === 0, deps.runsTimeoutMs ?? 300_000, 10_000);
-  const ps = await deps.podmanPs();
-  if (ps.code !== 0) throw new Error(`podman ps exited ${ps.code}: ${ps.stderr.trim().slice(-500)}`);
-  const containers = (JSON.parse(ps.stdout.trim() || '[]') as { Image?: string; Names?: string[] | string }[]).map(
-    (c) => ({
-      image: String(c.Image ?? ''),
-      name: Array.isArray(c.Names) ? c.Names.join(',') : String(c.Names ?? ''),
-    }),
+  const active = await until(
+    () => activeJobs(deps),
+    (a) => !quietProblems({ ...a, issues: [], pulls: [], fixtures: [] }).length,
+    deps.jobsTimeoutMs ?? 300_000,
+    10_000,
   );
   const problems = quietProblems({
-    containers,
+    ...active,
     issues: [
       { repo: sandboxes.execution, issues: await openIssues(gh, sandboxes.execution) },
       { repo: sandboxes.peer, issues: await openIssues(gh, sandboxes.peer) },
     ],
     pulls: (await gh.list<{ number: number }>(`${r}/pulls?state=open`)).map((p) => p.number),
-    runs,
     fixtures: ALL_FIXTURE_TITLES,
   });
   if (problems.length) {

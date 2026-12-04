@@ -3,15 +3,13 @@ import type { Page } from 'playwright-core';
 import type { RunContext } from '../../src/types.ts';
 import {
   afterManualRefresh,
-  BUSY_WORD,
+  clockValues,
   FIXTURE_E,
   check,
   describePauseView,
   fail,
   fixtureTitle,
-  intervalMatches,
   issueNotListed,
-  issueRef,
   liveMissDiagnosis,
   MANUAL_PAUSE_POLL_MS,
   MANUAL_PAUSE_REFRESHES,
@@ -23,37 +21,30 @@ import {
   pauseAfterManualRefresh,
   pauseAppeared,
   pausePreconditionProblem,
-  ROW_TIME,
-  RUNNER_ROW,
-  runnerBusyMissed,
-  runnerIdleMissed,
-  idleRunnerOf,
-  idleStart,
-  idleWithin,
-  jobEndOf,
-  runnerIssueMissing,
-  busyWithin,
-  judgeRunnerRows,
-  SHAPE_STAGE,
-  selectJobStart,
-  describeLeftOut,
+  quote,
+} from './checks.ts';
+import type { ManualRefresh, LiveMissReads, PauseView, Read, ShownIssue, StatusIssueRead } from './checks.ts';
+import {
+  agentContainers,
+  busyRow,
+  describeContainer,
+  describeContainers,
+  describeEJobs,
+  endedEarly,
+  firstLogLines,
+  idleRows,
+  issueRef,
   jobStartMissing,
-} from './checks.ts';
-import type {
-  ContainerStart,
-  ERun,
-  ERunRecord,
-  IdleRead,
-  IdleWait,
-  JudgeRead,
-  ManualRefresh,
-  LiveMissReads,
-  PauseView,
-  Read,
-  RunnerRead,
-  ShownIssue,
-  StatusIssueRead,
-} from './checks.ts';
+  logProblem,
+  rowsWithin,
+  RUNNER_ROW,
+  runnerExcerpt,
+  runnerIssueMissing,
+  runnerPushMissed,
+  slotRows,
+  timelineBar,
+} from './runner-checks.ts';
+import type { EJobs, JudgeRead, RunnerRead } from './runner-checks.ts';
 import {
   assertQuietSandboxes,
   FIXTURE_BODY,
@@ -67,28 +58,35 @@ import {
   until,
 } from './github.ts';
 import { tail } from '../lib/check.ts';
-import { json, runnerCount } from '../lib/github.ts';
+import { containerHistory } from '../lib/containers.ts';
+import type { JobContainer } from '../lib/containers.ts';
+import { json, labelsOf, runnerCount } from '../lib/github.ts';
+import { hostText, jobListProblem, readHostStatus } from '../lib/host-status.ts';
+import { describeJob, readFinishedJobs, readHostLog, readIssueJobs } from '../lib/issue-jobs.ts';
 import { requireProvider } from '../lib/runner-env.ts';
-import { describeRegistrations, runnerHostOf, slotServiceStates, slotsOf, withRunnerHistory } from '../lib/runners.ts';
-import type { SlotRegistration } from '../lib/runners.ts';
+import { runnerHostOf, waitForIdleRunners, withRunnerHistory } from '../lib/runners.ts';
+import type { RunnerHost } from '../lib/runners.ts';
 import { withScript } from '../lib/script.ts';
+import { remoteWait } from '../lib/waits.ts';
 import type { Issue } from './github.ts';
 import {
   bodyText,
   button,
+  closeDialog,
+  dialog,
   portClosed,
   defineScenario,
   gotoView,
   issueElement,
+  labelTexts,
   openDashboard,
   openPage,
-  podmanPs,
+  reaches,
   readRunnerRows,
   readUpdateMarker,
   sameDocument,
   selectRepo,
   startDashboard,
-  watchLocalJobStarts,
 } from './support.ts';
 import type { Secrets, View } from './support.ts';
 import { inPage, visibleText, visibleTexts } from './visible-text.ts';
@@ -226,82 +224,32 @@ async function freshView(ctx: RunContext, secrets: Secrets, view: View, repo?: s
 }
 
 /**
- * One read of the Runner view for a failed Runner check: each element the check may take as a
- * Runner row (its collapsed text and `aria-current` step text, and with `issueUrl` whether it
- * links to that Issue) or the reason it could not be read. With no row at all it adds an excerpt
- * of the view's text around the execution repository's registration names. Never throws.
+ * One read of the Runner view for a failed Runner check: each element that may be a Runner row (with
+ * `issueUrl`, whether it links to that Issue) and, when none is the row of one slot, the part of the
+ * view's text around `#n` and the state words; or the reason it could not be read. Never throws.
  */
-async function runnerRead(ctx: RunContext, p: Page, issueUrl?: string): Promise<RunnerRead> {
+async function runnerRead(p: Page, n: number, issueUrl?: string): Promise<RunnerRead> {
   const at = Date.now();
   try {
     const rows = await readRunnerRows(p, issueUrl);
-    return rows.length ? { at, rows } : { at, rows, excerpt: await runnerExcerpt(ctx, p) };
+    return slotRows(rows).length ? { at, rows } : { at, rows, excerpt: runnerExcerpt(await bodyText(p), n) };
   } catch (e) {
     return { at, rows: undefined, error: (e as Error).message };
   }
 }
 
-/**
- * The Runner view's text from the first to 300 characters past the last mention of any of the
- * execution repository's registration names, at most 2000 characters; the first 2000 characters,
- * saying why, when no name is found or the registrations cannot be listed.
- */
-async function runnerExcerpt(ctx: RunContext, p: Page): Promise<string> {
-  const MAX = 2000;
-  const text = (await bodyText(p).catch((e: Error) => `(page text unreadable: ${e.message})`)).replace(/\s+/g, ' ');
-  let names: string[];
+/** The jobs of Issue `n` that nibfin-host and its Worker know since `since`; never throws. */
+async function readEJobs(host: RunnerHost, n: number, since: number): Promise<EJobs> {
   try {
-    const regs = await ctx.github.list<SlotRegistration>(`/repos/${ctx.sandbox.execution}/actions/runners`, 'runners');
-    names = regs.map((r) => r.name).filter(Boolean);
+    const { jobs } = await readIssueJobs(host, [host.sandbox.execution], since);
+    return { issue: n, jobs: jobs.filter((j) => j.repo === host.sandbox.execution && j.issue === n) };
   } catch (e) {
-    return `(registrations not listed: ${(e as Error).message}) ${text.slice(0, MAX)}`;
+    return { issue: n, jobs: [], error: (e as Error).message };
   }
-  const hits = names.flatMap((n) => [text.indexOf(n), text.lastIndexOf(n)].filter((i) => i >= 0));
-  if (!hits.length) return `(no registration name ${names.join(', ') || '(none)'} in the view) ${text.slice(0, MAX)}`;
-  const from = Math.min(...hits);
-  return text.slice(from, Math.min(Math.max(...hits) + 300, from + MAX));
 }
 
-/** The runs created since `since` and titled with Issue `n`, each with its self-hosted job; read-only, never throws. */
-async function readERun(ctx: RunContext, n: number, since: number): Promise<ERun> {
-  const gh = ctx.github;
-  const exec = ctx.sandbox.execution;
-  try {
-    const iso = new Date(since).toISOString().replace(/\.\d{3}Z$/, 'Z');
-    const runs = await gh.list<ERunRecord & { display_title: string }>(
-      `/repos/${exec}/actions/runs?created=${encodeURIComponent(`>=${iso}`)}`,
-      'workflow_runs',
-    );
-    const out: ERunRecord[] = [];
-    for (const r of runs.filter((x) => issueRef(n).test(x.display_title))) {
-      const jobs = await gh.list<NonNullable<ERunRecord['job']> & { labels: string[] }>(
-        `/repos/${exec}/actions/runs/${r.id}/jobs`,
-        'jobs',
-      );
-      const job = jobs.find((j) => j.labels.includes('self-hosted'));
-      out.push({
-        id: r.id,
-        status: r.status,
-        conclusion: r.conclusion,
-        updated_at: r.updated_at,
-        ...(job
-          ? {
-              job: {
-                status: job.status,
-                conclusion: job.conclusion,
-                runner_name: job.runner_name,
-                started_at: job.started_at,
-                completed_at: job.completed_at,
-              },
-            }
-          : {}),
-      });
-    }
-    return { issue: n, runs: out };
-  } catch (e) {
-    return { issue: n, runs: [], error: (e as Error).message };
-  }
-}
+/** nibfin-host as status reports it now, or why that could not be read; never throws. */
+const hostNow = (host: RunnerHost) => readHostStatus(host.ghNibfin).then(hostText, (e: Error) => `unread: ${e.message}`);
 
 /** Checks `seen` at least once and until `ms` passed, without navigating; returns the elapsed ms or undefined. */
 async function seenWithin(page: Page, seen: () => Promise<boolean>, ms: number): Promise<number | undefined> {
@@ -568,59 +516,103 @@ async function remoteChange(ctx: RunContext, secrets: Secrets, markers: Record<s
   }
 }
 
-/**
- * Fixture E's body: its script (Proposal R8.26) holds Shape for 20 min, so E's one local Job stays
- * busy through the busy, run strip and refresh checks until the scenario cancels that run.
- */
-export const FIXTURE_E_BODY = withScript(FIXTURE_BODY, { 'shape-author': { delay: 20 * 60 } });
+/** How long fixture E's Shape delays: long enough for the checks of a busy Runner, after which the job ends by itself. */
+const E_DELAY_S = 8 * 60;
+/** How long E's container may take to end, from its start: the delay and what the stage does around it. */
+const E_END_MS = E_DELAY_S * 1000 + 10 * 60_000;
+/** How long E's job may take to start: the Issue's route job runs first. */
+const E_START_MS = 20 * 60_000;
+/** How long the Worker may take to have the record of E's ended job. */
+const E_RECORD_MS = 5 * 60_000;
+/** The Dashboard shows a change nibfin-host pushes within 20 s of the container event (Proposal R9.23). */
+const PUSH_MS = 20_000;
+
+/** Fixture E's body: its script (Proposal R8.26) keeps E's one local Job busy in Shape for `E_DELAY_S`. */
+export const FIXTURE_E_BODY = withScript(FIXTURE_BODY, { 'shape-author': { delay: E_DELAY_S } });
 
 /**
- * dashboard-updates' Runner precondition: at least two online claude Runners before fixture E is
- * dispatched. The failure names each registration read (id, status, labels) and, on Linux, each
- * Owner slot's local service state, so a stopped host service reads apart from a registration
- * GitHub only lists as offline; inside the podman machine VM on Windows the states are not read.
- * After an earlier scenario recorded a Runner change, the failure is run state naming that
- * change, any restore after it and the next step (`withRunnerHistory`).
+ * dashboard-updates' Runner precondition: every provisioned slot is idle and on the `scripted`
+ * provider before fixture E is created, so E's job runs its script and no AI (Proposal R8.27). The
+ * failure names nibfin-host as status reports it. After an earlier scenario recorded a Runner change,
+ * the failure is run state naming that change, any restore after it and the next step
+ * (`withRunnerHistory`).
  */
-export async function localRunnerPrecondition(ctx: RunContext): Promise<void> {
-  await withRunnerHistory(ctx.github, async () => {
-    const regs = await ctx.github.list<SlotRegistration>(`/repos/${ctx.sandbox.execution}/actions/runners`, 'runners');
-    if (regs.filter((r) => r.status === 'online').length >= 2) return;
-    let units = '';
-    if (ctx.target.platform === 'linux') {
-      const host = runnerHostOf(ctx);
-      // A failed read is named in the text; it never replaces the precondition itself.
-      units = await Promise.resolve()
-        .then(() => slotServiceStates(host.exec, host.env, slotsOf(runnerCount(ctx.facts))))
-        .then(
-          (states) => `; local units: ${[...states].map(([slot, state]) => `nibfin-runner-${slot}.service is ${state}`).join(', ')}`,
-          (error: unknown) => `; local units not read: ${error instanceof Error ? error.message : String(error)}`,
-        );
+export async function localRunnerPrecondition(host: RunnerHost): Promise<void> {
+  await withRunnerHistory(host.github, async () => {
+    try {
+      await waitForIdleRunners(host);
+      await requireProvider(host, 'scripted');
+    } catch (error) {
+      if (host.signal.aborted) throw error;
+      throw new Error(
+        `precondition: fixture E needs every Runner slot idle on scripted: ${(error as Error).message}; nothing was created and nothing is asserted about the product`,
+        { cause: error },
+      );
     }
-    throw new Error(
-      `precondition: two online claude Runners are needed before dispatch, found ${describeRegistrations(regs)}${units}; nothing was created and nothing is asserted about the product`,
-    );
   });
 }
 
-/** The single local Job for fixture E: busy, back to idle, then its timeline interval (R9.23, R9.5). */
-async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<string, string>, notes: string[]) {
+/** The container history of the execution repository since `since`. */
+const eHistory = (host: RunnerHost, since: number) => containerHistory(host.exec, host.sandbox.execution, since);
+
+/**
+ * Waits for the first agent-stage container of Issue `n`. The harness reads Podman's event log every
+ * 2 s, so the checks of the 20 s window after the start begin early in it.
+ */
+export async function waitForEStart(host: RunnerHost, n: number, since: number, timeoutMs = E_START_MS) {
+  const from = host.now();
+  let history: JobContainer[] = [];
+  const start = await remoteWait(host, `an agent-stage container of #${n}`, timeoutMs, 2000, async () => {
+    history = await eHistory(host, since);
+    return agentContainers(history, n)[0];
+  }).catch((error: unknown) => {
+    if (host.signal.aborted || !/^timed out after/.test((error as Error).message)) throw error;
+    return undefined;
+  });
+  if (start) return start;
+  return fail(
+    'R9.23',
+    `a local Nibfin Job container for fixture E (#${n}) with an agent stage to start`,
+    jobStartMissing({ issue: n, waitedMs: host.now() - from, containers: history, jobs: await readEJobs(host, n, since) }),
+  );
+}
+
+/** Waits for the end of E's container, whose `died` event gives the time. */
+async function waitForEEnd(host: RunnerHost, c: JobContainer, since: number): Promise<JobContainer & { endedAt: number }> {
+  const bound = Math.max(0, (c.startedAt ?? host.now()) + E_END_MS - host.now());
+  return remoteWait(host, `the end of E's ${describeContainer(c)}`, bound, 2000, async () => {
+    const now = (await eHistory(host, since)).find((x) => x.container === c.container);
+    return now?.endedAt === undefined ? undefined : { ...now, endedAt: now.endedAt };
+  });
+}
+
+/** A failure that does not stop the checks after it and is reported when they are done. */
+type Late = string[];
+
+/**
+ * The single local Job for fixture E, pushed by nibfin-host to the Runner view without navigation
+ * (Proposal R9.23, R9.5): busy with its local log, back to idle once the job ended by itself, then its
+ * bar on the 24-hour timeline.
+ */
+async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<string, string>, notes: string[], late: Late) {
   const gh = ctx.github;
   const exec = ctx.sandbox.execution;
-  await localRunnerPrecondition(ctx);
+  const host = runnerHostOf(ctx);
+  await localRunnerPrecondition(host);
   if (await findByTitle(gh, exec, fixtureTitle('E')))
     throw new Error(
       'precondition: fixture E already exists in this run; nothing was created and nothing is asserted about the product',
     );
-  await assertQuietSandboxes({ github: gh, sandboxes: ctx.sandbox, podmanPs: () => podmanPs(ctx), log: ctx.log });
-  // E's Job must run its script, not real AI (Proposal R8.27).
-  await withRunnerHistory(ctx.github, () => requireProvider(runnerHostOf(ctx), 'scripted'));
+  await assertQuietSandboxes({ github: gh, sandboxes: ctx.sandbox, host });
+  const total = runnerCount(ctx.facts);
 
-  const watcher = await watchLocalJobStarts(ctx);
   const dashP = await startDashboard(ctx, secrets);
   const dashR = await startDashboard(ctx, secrets);
   let E: Issue | undefined;
-  let settled = false;
+  let ended = false;
+  let since = 0;
+  /** When E's container has to have ended, once it started. */
+  let endBy: number | undefined;
   try {
     // The run strip is read in the execution repo view, which lists every open Issue
     // without native search (R5.49), so E can appear there without the search index lag.
@@ -635,484 +627,410 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
     await openDashboard(runner, dashR);
     await gotoView(runner, 'runner');
     markers.runner = await readUpdateMarker(runner);
+    check(
+      markers.runner === 'live',
+      'R9.23',
+      'the Runner view marked Live, because nibfin-host pushes its changes',
+      `marked ${markers.runner}; header: "${(await headerText(runner)).slice(0, 200)}"; status: ${await hostNow(host)}`,
+    );
 
-    const from = Date.now();
+    // A minute earlier, so a small difference between this clock and Podman's loses no event.
+    since = Date.now() - 60_000;
     E = await createIssue(gh, exec, fixtureTitle('E'), FIXTURE_E.labels, await me(gh), FIXTURE_E_BODY);
     const createdAt = Date.now();
-    // Only E's own Job container times the windows below: other Nibfin-image containers (a status
-    // container, another Issue's Job) are left out by their labels, which must name the execution
-    // repository and #E (R9.23).
     const issue = E;
-    const waitFrom = Date.now();
-    const picked = await until(
-      async () => selectJobStart(watcher.starts(), exec, issue.number, from - 5000),
-      (sel) => sel.start !== undefined,
-      20 * 60_000,
-      2000,
-    );
-    if (!picked.start) {
-      const deadlineAt = Date.now();
-      fail(
-        'R9.23',
-        'a local Nibfin Job container for fixture E (labels naming the execution repository and #E) to start',
-        jobStartMissing({
-          issue: issue.number,
-          execution: exec,
-          leftOut: picked.leftOut,
-          waitedMs: deadlineAt - waitFrom,
-          run: await readERun(ctx, issue.number, from - 5000),
-          deadlineAt,
-        }),
-      );
-    }
-    const start: ContainerStart = picked.start;
-    const jobStart = Math.min(Date.now(), start.at);
-    // Only a Runner row that holds #E: other rows, legends and E's own track may say "busy" or "Shape".
-    // Every judge reads all rows and their stages in one non-waiting read, so a row without a
-    // stage element never stalls it for the page timeout, and judges the row it just read.
-    const readRows = (p: Page) => () => readRunnerRows(p);
-    // A live Runner view learns of the Job from podman events (R9.23), so its 20 s count from
-    // the container start alone; it is watched while the repo view waits for E to be listed.
-    // When the window ends unseen, the view and E's run are read at once, so a failure shows
-    // what the page held at the deadline rather than after the repo-view checks (R1.14).
-    const runnerDeadline = jobStart + 20_000;
-    const runsSince = from - 5000;
-    // Each judge read with its start, end and the row it judged; a thrown read counts as not
-    // seen and is kept with its message, so a failure shows when each read ran and what it saw.
-    const judgeReads: JudgeRead[] = [];
-    type Missed = { ms: undefined; deadline: RunnerRead; run: ERun };
-    const atDeadline = async (): Promise<Missed> => ({
-      ms: undefined,
-      deadline: await runnerRead(ctx, runner),
-      run: await readERun(ctx, issue.number, runsSince),
+    const n = issue.number;
+    const start = await waitForEStart(host, n, since);
+    const jobStart = start.startedAt;
+    endBy = jobStart + E_END_MS;
+    const readRows = () => readRunnerRows(runner);
+    const runnerDiagnosis = async () => ({
+      last: await runnerRead(runner, n),
+      jobs: await readEJobs(host, n, since),
+      host: await hostNow(host),
     });
-    const runnerBusy: Promise<{ ms: number } | Missed> =
-      markers.runner === 'live'
-        ? busyWithin({
-            read: readRows(runner),
-            n: issue.number,
-            ms: Math.max(0, runnerDeadline - Date.now()),
-            everyMs: 1000,
-            reads: judgeReads,
-            now: Date.now,
-            sleep,
-          }).then<{ ms: number } | Missed>((ms) => (ms === undefined ? atDeadline() : { ms }))
-        : Promise.resolve({ ms: 0 });
-    const listedNow = async () => (await issueElement(repoPage, issue.title).count().catch(() => 0)) > 0;
-    // What the view showed when E is missing, naming its marker and timing (R1.14).
-    // A manual view passes what its last read showed; a Live view's Issues are read here.
-    const notListed = async (manual?: {
-      refreshes: ManualRefresh[];
-      waitedMs: number;
-      boundMs: number;
-      shown: ShownIssue[] | undefined;
-    }) =>
-      issueNotListed({
-        ...manual,
-        marker: markers.repoLocal as string,
-        markerAfter: await readUpdateMarker(repoPage).catch((e: Error) => `unreadable (${e.message})`),
-        header: await headerText(repoPage),
-        shown: manual ? manual.shown : await shownIssues(repoPage),
-        sinceCreatedMs: Date.now() - createdAt,
-        sinceJobStartMs: Date.now() - jobStart,
-      });
-    const repoLive = markers.repoLocal === 'live';
-    // One manual refresh-and-read sequence on the repo view, keeping the page it ends on.
-    const refreshRepoUntil = <T>(read: () => Promise<T>, seen: (v: T) => boolean, initial: T, attempts: number) =>
-      afterManualRefresh({
-        refresh: async () => {
-          const r = await refreshedBy(ctx, secrets, repoPage, 'repo', exec);
-          repoPage = r.page;
-          return r.method;
-        },
-        read,
-        seen,
-        initial,
-        since: createdAt,
-        boundMs: MANUAL_REFRESH_WAIT_MS,
-        everyMs: MANUAL_REFRESH_POLL_MS,
-        attempts,
-        now: Date.now,
-        sleep,
-      });
-    if (repoLive) {
-      // E reaches a Live repo view through GitHub (R9.24), without navigation.
-      const listed = await seenWithin(repoPage, listedNow, POLL_MS + TOLERANCE_MS);
-      if (listed === undefined)
-        fail(
-          'R9.24',
-          `E listed in the repo view (marked Live) within ${(POLL_MS + TOLERANCE_MS) / 1000} s, without navigation`,
-          await notListed(),
-        );
-    } else {
-      // A manual view is not expected to change without navigation (R9.8): refresh it first.
-      // The one retry uses the same method, so a Refresh control that does not re-read GitHub
-      // still fails here instead of being masked by a fresh view.
-      const outcome = await refreshRepoUntil(
-        async () => ({ listed: await listedNow(), shown: await shownIssues(repoPage) }),
-        (v) => v.listed,
-        { listed: false, shown: undefined as ShownIssue[] | undefined },
-        MANUAL_REFRESH_ATTEMPTS,
-      );
-      if (!outcome.seen)
-        fail(
-          'R9.8',
-          `E listed in the repo view (marked manual) within ${MANUAL_REFRESH_WAIT_MS / 1000} s of a manual refresh (one more refresh allowed)`,
-          await notListed({
-            refreshes: outcome.refreshes,
-            waitedMs: outcome.waitedMs,
-            boundMs: MANUAL_REFRESH_WAIT_MS,
-            shown: outcome.last.shown,
-          }),
-        );
-      const k = outcome.refreshes.length;
-      const lastRefresh = outcome.refreshes[k - 1] as ManualRefresh;
-      notes.push(
-        `repo view is manual and listed E ${Math.round((Date.now() - createdAt - lastRefresh.atMs) / 1000)} s after refresh ${k} (${lastRefresh.method})`,
-      );
-    }
-    // E was just seen, so now is E's first appearance; its strip counts 20 s from the later
-    // of the Job start and that appearance, since an unlisted Issue cannot show a strip.
-    const startedAt = Math.max(jobStart, Date.now());
-    const elementText = async (p: Page) =>
-      `${await visibleText(issueElement(p, issue.title)).catch(() => '')} ${await issueElement(p, issue.title)
-        .locator('[aria-label]')
-        .evaluateAll((els) => els.map((e) => e.getAttribute('aria-label')).join(' '))
-        .catch(() => '')}`;
-    const inProgress = async (p: Page) => /in progress|running|queued/i.test(await elementText(p));
-    let stripMs: number;
-    if (repoLive) {
-      const ms = await seenWithin(repoPage, () => inProgress(repoPage), Math.max(0, 20_000 - (Date.now() - startedAt)));
-      check(
-        ms !== undefined && (await sameDocument(repoPage)),
-        'R9.23',
-        "E's run strip to show an in-progress run within 20 s of the Job start (or of E's first appearance, if later), without navigation",
-        'not shown',
-      );
-      stripMs = ms as number;
-    } else if (await inProgress(repoPage)) {
-      stripMs = Date.now() - startedAt;
-    } else {
-      // The just-refreshed manual page may predate the run; one more refresh with the same
-      // method is allowed. Judged under R9.2 after a refresh, not as an update without navigation.
-      const strip = await refreshRepoUntil(() => inProgress(repoPage), (v) => v, false, 1);
-      if (!strip.seen) {
-        const r = strip.refreshes[0] as ManualRefresh;
-        const t = (await elementText(repoPage)).replace(/\s+/g, ' ').trim();
-        fail(
-          'R9.2',
-          "E's run strip to show an in-progress run after a manual refresh of the repo view (marked manual)",
-          `not shown after ${r.method} at +${Math.round(r.atMs / 1000)} s after E was created and ${Math.round(strip.waitedMs / 1000)} s of reads; E's element: "${t.length > 200 ? `${t.slice(0, 200)}…` : t}"`,
-        );
+    // The checks below need E's job to run. When it ended meanwhile, their failure says nothing about the product.
+    const whileBusy = async <T>(checks: () => Promise<T>): Promise<T> => {
+      const ended = async () => {
+        const at = Date.now();
+        const c = (await eHistory(host, since)).find((x) => x.container === start.container);
+        const early = c && endedEarly(c, at);
+        if (early !== undefined) throw new Error(early);
+      };
+      let value: T;
+      try {
+        value = await checks();
+      } catch (error) {
+        // An unreadable event log must not hide the check's own failure.
+        await ended().catch((e: Error) => {
+          if (e.message.startsWith('harness: ')) throw e;
+        });
+        throw error;
       }
-      stripMs = Date.now() - startedAt;
-    }
-    // The page the Runner view is read on: the live page, or a manually refreshed one.
-    let runnerPage = runner;
-    // How a manual Runner view was refreshed, for the R9.2 failure text.
-    let runnerRefresh: ManualRefresh | undefined;
-    // The row text the busy check matched: evidence of how the Dashboard names the Runner, for the idle failure.
-    let busyRowText: string | undefined;
-    if (markers.runner === 'live') {
-      const busy = await runnerBusy;
-      busyRowText = judgeReads.findLast((r) => r.matched)?.row;
-      const reloaded = busy.ms !== undefined && !(await sameDocument(runner));
-      if (busy.ms === undefined || reloaded) {
-        const missed = busy.ms === undefined ? busy : undefined;
-        const last = await runnerRead(ctx, runner);
-        const run = await readERun(ctx, issue.number, runsSince);
+      await ended();
+      return value;
+    };
+
+    // The 20 s count from the container start alone, so the Runner view is watched while the repo view
+    // waits for E to be listed. When the window ends unseen, the view, E's jobs and status are read at
+    // once, so a failure shows what the page held then and not after the repo-view checks (R1.14).
+    const busyReads: JudgeRead[] = [];
+    const busySeen = rowsWithin({
+      read: readRows,
+      judge: (rows) => busyRow(rows, n),
+      deadline: jobStart + PUSH_MS,
+      everyMs: 1000,
+      reads: busyReads,
+      now: Date.now,
+      sleep,
+    }).then(async (at) => ({ at, missed: at === undefined ? await runnerDiagnosis() : undefined }));
+    const { stripMs, repoLive } = await whileBusy(async () => {
+      const r = await eInRepoView(ctx, secrets, { issue, createdAt, jobStart, page: repoPage, marker: markers.repoLocal as string, notes });
+      repoPage = r.page;
+      return r;
+    });
+
+    await whileBusy(async () => {
+      const busy = await busySeen;
+      const reloaded = busy.at !== undefined && !(await sameDocument(runner));
+      if (busy.at === undefined || reloaded)
         fail(
           'R9.23',
-          `a Runner busy with #${issue.number}, its stage and a time within 20 s of the Job container start, without navigation`,
-          runnerBusyMissed({
-            issue: issue.number,
-            start,
-            execution: exec,
-            firstReadAt: judgeReads[0]?.startedAt,
-            lastJudgedAt: judgeReads.at(-1)?.endedAt,
-            judgeReads,
-            deadline: missed?.deadline,
-            last,
-            // The later read knows any completion time; the deadline's read stands in when it failed.
-            run: run.error !== undefined && missed ? missed.run : run,
-            deadlineAt: runnerDeadline,
+          `a Runner row busy with #${n}, its stage and a time within ${PUSH_MS / 1000} s of the Job container start, without navigation`,
+          runnerPushMissed({
+            issue: n,
+            container: start,
+            event: 'the container start',
+            eventAt: jobStart,
+            windowMs: PUSH_MS,
+            reads: busyReads,
+            ...(busy.missed ?? (await runnerDiagnosis())),
             reloaded,
           }),
         );
-      }
-    } else {
-      const r = await refreshedBy(ctx, secrets, runner, 'runner');
-      const refreshedAt = Date.now();
-      runnerPage = r.page;
-      runnerRefresh = { method: r.method, atMs: refreshedAt - createdAt };
-      // Wait for a row with everything the busy check needs, so it does not judge a half-drawn view.
-      await runnerPage
-        .locator(RUNNER_ROW)
-        .filter({ hasText: issueRef(issue.number) })
-        .filter({ hasText: BUSY_WORD })
-        .filter({ hasText: SHAPE_STAGE })
-        .filter({ hasText: ROW_TIME })
-        .last()
-        .waitFor({ state: 'attached', timeout: DRAW_MS })
-        .catch(() => {});
-      const judged = await judgeRunnerRows(readRows(runnerPage), issue.number, Date.now);
-      busyRowText = judged.row;
-      if (!judged.matched) {
-        const read = await runnerRead(ctx, runnerPage);
-        fail(
-          'R9.5',
-          `after a refresh, a Runner busy with #${issue.number}, its stage and a time`,
-          runnerBusyMissed({
-            issue: issue.number,
-            start,
-            execution: exec,
-            firstReadAt: judged.startedAt,
-            judgeReads: [judged],
-            deadline: read,
-            run: await readERun(ctx, issue.number, runsSince),
-            deadlineAt: read.at,
-            refresh: { method: r.method, atMs: refreshedAt - createdAt, sinceStartMs: refreshedAt - start.at },
-          }),
-        );
-      }
+      const status = await readHostStatus(host.ghNibfin);
+      const job = status.nibfinHost?.jobs.find((j) => j.id === start.job);
+      check(
+        job?.state === 'running' && job.issue === n && job.repo === exec,
+        'R9.5',
+        `status to list the job the Runner row shows as running (job ${start.job ?? 'unknown'} of #${n})`,
+        () => hostText(status),
+      );
+      await localLog(host, runner, n, start.job as string);
+      check(await sameDocument(runner), 'R9.23', 'no reload of the Runner view', 'the document was reloaded');
+    });
+
+    // R9.2 is judged last and reported last: its failure must not keep the checks after it from running.
+    try {
+      await whileBusy(() => sameIssueElement(host, runner, repoPage, issue, since));
+    } catch (error) {
+      const text = (error as Error).message;
+      if (!text.startsWith('R9.2:')) throw error;
+      late.push(text);
     }
 
-    // R9.2: the same Issue element in the Runner view while a Runner is busy with it.
-    // Wait a bounded time for it to be drawn on the page the busy check used, then judge once.
-    const inRunner = issueElement(runnerPage, issue.title);
-    const runnerWaitFrom = Date.now();
-    await inRunner.waitFor({ state: 'attached', timeout: DRAW_MS }).catch(() => {});
-    if (!(await inRunner.count().catch(() => 0))) {
-      const waitedMs = Date.now() - runnerWaitFrom;
+    // The job ends by itself; pause keeps E from starting another one.
+    await gh.rest('POST', `/repos/${exec}/issues/${n}/labels`, { labels: ['pause'] });
+    const end = await waitForEEnd(host, start, since);
+    ended = true;
+    const idleReads: JudgeRead[] = [];
+    const idleAt = await rowsWithin({
+      read: readRows,
+      judge: (rows) => idleRows(rows, n, total),
+      deadline: end.endedAt + PUSH_MS,
+      everyMs: 1000,
+      reads: idleReads,
+      now: Date.now,
+      sleep,
+    });
+    const reloaded = idleAt !== undefined && !(await sameDocument(runner));
+    if (idleAt === undefined || reloaded)
       fail(
-        'R9.2',
-        `E's Issue element in the Runner view while busy`,
-        runnerIssueMissing({
-          issue: issue.number,
-          title: issue.title,
-          url: issue.html_url,
-          read: await runnerRead(ctx, runnerPage, issue.html_url),
-          marker: markers.runner,
-          markerAfter: await readUpdateMarker(runnerPage).catch((e: Error) => `unreadable (${e.message})`),
-          ...(runnerRefresh ? { refresh: runnerRefresh } : {}),
-          waitedMs,
-          boundMs: DRAW_MS,
-          run: await readERun(ctx, issue.number, runsSince),
+        'R9.23',
+        `every one of the ${total} Runner rows idle and none with #${n} within ${PUSH_MS / 1000} s of the Job container end, without navigation`,
+        runnerPushMissed({
+          issue: n,
+          container: end,
+          event: 'the container end',
+          eventAt: end.endedAt,
+          windowMs: PUSH_MS,
+          reads: idleReads,
+          ...(await runnerDiagnosis()),
+          reloaded,
         }),
       );
-    }
-    const runnerFeatures = await issueFeatures(inRunner, issue);
-    const repoFeatures = await issueFeatures(issueElement(repoPage, issue.title), issue);
-    check(
-      JSON.stringify(runnerFeatures) === JSON.stringify(repoFeatures),
-      'R9.2',
-      'the same Issue element in the repo and Runner views',
-      JSON.stringify({ repoFeatures, runnerFeatures }),
-    );
-
-    // Back to idle: find E's run with a self-hosted job, pause E (no redispatch) and cancel that one run.
-    const runs = await gh.list<{ id: number; display_title: string; status: string }>(
-      `/repos/${exec}/actions/runs?status=in_progress`,
-      'workflow_runs',
-    );
-    const titled = runs.filter((r) => new RegExp(`#${issue.number}\\b`).test(r.display_title));
-    const mine: typeof titled = [];
-    let busyRunner = '';
-    for (const r of titled) {
-      const jobs = await gh.list<{ labels: string[]; runner_name: string | null }>(
-        `/repos/${exec}/actions/runs/${r.id}/jobs`,
-        'jobs',
-      );
-      const hosted = jobs.find((j) => j.labels.includes('self-hosted'));
-      if (!hosted) continue;
-      mine.push(r);
-      busyRunner ||= hosted.runner_name ?? '';
-    }
-    check(
-      mine.length === 1,
-      'R9.23',
-      `one in-progress run titled with #${issue.number} (R5.5) with a self-hosted job`,
-      runs.map((r) => `${r.id} ${r.display_title}`).join(' | ') || 'none',
-    );
-    check(busyRunner, 'R9.23', `the self-hosted job of #${issue.number} to name its Runner`, 'no runner_name yet');
-    await gh.rest('POST', `/repos/${exec}/issues/${issue.number}/labels`, { labels: ['pause'] });
-    const runId = (mine[0] as { id: number }).id;
-    await gh.rest('POST', `/repos/${exec}/actions/runs/${runId}/cancel`, undefined, [409]);
-    const cancelAt = Date.now();
-    settled = true;
-    // Only the row of the Runner that ran E, judged on the same Runner row reads as the busy
-    // check (`idleRow`): other rows, legends and the timeline may say "busy" or hold #E.
-    const idleRunner = idleRunnerOf(busyRunner);
-    const idleReads: IdleRead[] = [];
-    // E's Job end as GitHub records it (the self-hosted job's completed_at), from a fresh read of E's run.
-    let endRun: ERun | undefined;
-    let endRunAt = cancelAt;
-    const jobEnd = async () => {
-      endRun = await readERun(ctx, issue.number, runsSince);
-      endRunAt = Date.now();
-      return jobEndOf(endRun, runId);
-    };
-    // Read when the check fails, so the failure shows what the page and E's run held at its end (R1.14).
-    const idleMissed = async (
-      p: Page,
-      wait: IdleWait,
-      windowMs: number,
-      extra: Pick<Parameters<typeof runnerIdleMissed>[0], 'refresh' | 'reloaded'>,
-    ) => {
-      const last = await runnerRead(ctx, p);
-      const fresh = await readERun(ctx, issue.number, runsSince);
-      const freshAt = Date.now();
-      // An unreadable fresh read gives way to the last one that was read, if any.
-      const keep = fresh.error !== undefined && endRun !== undefined;
-      return runnerIdleMissed({
-        issue: issue.number,
-        runner: idleRunner,
-        busyRow: busyRowText,
-        wait,
-        windowMs,
-        cancelAt,
-        reads: idleReads,
-        last,
-        runId,
-        run: keep ? (endRun as ERun) : fresh,
-        runReadAt: keep ? endRunAt : freshAt,
-        ...extra,
-      });
-    };
-    let idleWait: IdleWait;
-    if (markers.runner === 'live') {
-      // The window counts from E's Job end once GitHub records it, else from the cancel request.
-      const windowMs = POLL_MS + TOLERANCE_MS;
-      idleWait = await idleWithin({
-        read: readRows(runner),
-        runner: idleRunner,
-        n: issue.number,
-        cancelAt,
-        windowMs,
-        everyMs: 1000,
-        reads: idleReads,
-        jobEnd,
-        now: Date.now,
-        sleep,
-      });
-      const reloaded = idleWait.ms !== undefined && !(await sameDocument(runner));
-      if (idleWait.ms === undefined || reloaded)
-        fail(
-          'R9.23',
-          `Runner ${busyRunner} back to idle without navigation within ${windowMs / 1000} s of E's Job end (or of the cancel, when the Job end was not known)`,
-          await idleMissed(runner, idleWait, windowMs, { reloaded }),
-        );
-    } else {
-      // A manual view is refreshed one poll interval after E's Job end, or after the cancel when
-      // GitHub has not recorded the end by then; the idle row must then be drawn within DRAW_MS.
-      await sleep(Math.max(0, cancelAt + POLL_MS - Date.now()));
-      const end = await jobEnd();
-      const refreshFrom = idleStart(end, cancelAt);
-      await sleep(Math.max(0, refreshFrom.at + POLL_MS - Date.now()));
-      const r = await refreshedBy(ctx, secrets, runner, 'runner');
-      const refreshAt = Date.now();
-      idleWait = await idleWithin({
-        read: readRows(r.page),
-        runner: idleRunner,
-        n: issue.number,
-        cancelAt: refreshAt,
-        from: 'refresh',
-        windowMs: DRAW_MS,
-        everyMs: 1000,
-        reads: idleReads,
-        now: Date.now,
-        sleep,
-      });
-      if (idleWait.ms === undefined)
-        fail(
-          'R9.5',
-          `Runner ${busyRunner} idle within ${DRAW_MS / 1000} s of a refresh made ${POLL_MS / 1000} s after E's Job end (or after the cancel, when the Job end was not known)`,
-          await idleMissed(r.page, idleWait, DRAW_MS, {
-            refresh: { method: r.method, at: refreshAt, start: refreshFrom },
-          }),
-        );
-    }
-    // Counted among E's labelled starts only; other Nibfin-image starts are named, not counted.
-    const ended = selectJobStart(watcher.starts(), exec, issue.number, from - 5000);
-    if (ended.mine.length !== 1) {
+    const history = await eHistory(host, since);
+    const mine = agentContainers(history, n);
+    if (mine.length !== 1) {
       const open = (await openIssues(gh, exec)).map((i) => `#${i.number} [${i.labels.join(', ')}]`);
       fail(
         'R9.23',
-        'exactly one local Job start, for fixture E',
-        `${ended.mine.length} starts (${ended.mine.map((s) => new Date(s.at).toISOString()).join(', ')}); open Issues: ${open.join('; ')}; Nibfin-image starts left out: ${describeLeftOut(ended.leftOut)}`,
+        'exactly one local Job with an agent stage, for fixture E',
+        `${mine.length} started: ${describeContainers(mine)}; open Issues: ${open.join('; ')}; other Job containers: ${describeContainers(history.filter((c) => !mine.some((m) => m.container === c.container)))}`,
       );
     }
     notes.push(
-      `E's Job: run strip in progress after ${Math.round(stripMs / 1000)} s${repoLive ? '' : ' (manual repo view, after a refresh)'}, Runner busy then idle ${Math.round((idleWait.ms as number) / 1000)} s after the ${idleWait.start.from}, one local Job`,
+      `E's Job: run strip in progress after ${Math.round(stripMs / 1000)} s${repoLive ? '' : ' (manual repo view, after a refresh)'}, Runner busy with its local log, then idle ${Math.round((idleAt - end.endedAt) / 1000)} s after the job ended, one local Job`,
     );
-
-    // R9.5 timeline from the job record.
-    const job = await until(
-      async () => {
-        const all: { runner_name: string | null; started_at: string; completed_at: string | null; labels: string[] }[] =
-          [];
-        for (const r of mine)
-          all.push(...(await gh.list<(typeof all)[number]>(`/repos/${exec}/actions/runs/${r.id}/jobs`, 'jobs')));
-        return all.find((j) => j.runner_name && j.labels.includes('self-hosted'));
-      },
-      (j) => Boolean(j?.completed_at),
-      5 * 60_000,
-      5000,
-    );
-    check(job?.completed_at, 'R9.5', "E's self-hosted job record with completed_at", JSON.stringify(job));
-    // A fresh page, so the check does not depend on the update path.
-    const timeline = await freshView(ctx, secrets, 'runner');
-    const rec = job as { runner_name: string; started_at: string; completed_at: string };
-    const row = timeline
-      .locator('li, [role="listitem"], [role="row"], section, article')
-      .filter({ hasText: rec.runner_name })
-      .last();
-    await row.waitFor({ state: 'attached', timeout: DRAW_MS }).catch(() => {});
-    check(await row.count(), 'R9.5', `a timeline row for Runner ${rec.runner_name}`, 'none');
-    const marks = row.locator('[title], [aria-label]');
-    await marks
-      .first()
-      .waitFor({ state: 'attached', timeout: DRAW_MS })
-      .catch(() => {});
-    const shown = await marks
-      .evaluateAll((els) => els.map((e) => `${e.getAttribute('title') ?? ''} ${e.getAttribute('aria-label') ?? ''}`));
-    check(
-      intervalMatches(shown, rec.started_at, rec.completed_at),
-      'R9.5',
-      `a busy interval ${rec.started_at} – ${rec.completed_at} (±1 min) on ${rec.runner_name}'s 24-hour timeline`,
-      shown
-        .filter((s) => s.trim())
-        .slice(0, 5)
-        .join(' | ') || 'an empty timeline',
-    );
-    notes.push(`timeline shows ${rec.runner_name}'s busy interval`);
+    await timelineOfE(ctx, secrets, host, n, since, notes);
   } finally {
     await dashP.stop();
     await dashR.stop();
-    await watcher.stop();
-    if (E && !settled) await settleE(ctx, E).catch((e: Error) => ctx.log(`settling fixture E failed: ${e.message}`));
+    if (E && !ended) await settleE(host, E, since, endBy && Math.max(60_000, endBy - Date.now())).catch((e: Error) => ctx.log(`settling fixture E failed: ${e.message}`));
   }
 }
 
-/** After a failure before E was paused: pause E and cancel its runs that hold a local Runner, so no Job outlives the scenario. */
-async function settleE(ctx: RunContext, E: Issue): Promise<void> {
-  const gh = ctx.github;
+/**
+ * E in the repo view while its job runs: listed (Proposal R9.24 when the view is Live, else R9.8 after a
+ * manual refresh), and its run strip in progress within 20 s of the later of the job start and E's first
+ * appearance (R9.23), or after a manual refresh (R9.2). Returns the page it ended on.
+ */
+async function eInRepoView(
+  ctx: RunContext,
+  secrets: Secrets,
+  o: { issue: Issue; createdAt: number; jobStart: number; page: Page; marker: string; notes: string[] },
+): Promise<{ stripMs: number; repoLive: boolean; page: Page }> {
+  const { issue, createdAt, jobStart, marker, notes } = o;
   const exec = ctx.sandbox.execution;
-  const now = await readIssue(gh, exec, E.number);
-  if (!now.labels.includes('pause'))
-    await gh.rest('POST', `/repos/${exec}/issues/${E.number}/labels`, { labels: ['pause'] });
-  for (const status of ['queued', 'in_progress']) {
-    const runs = await gh.list<{ id: number; display_title: string }>(
-      `/repos/${exec}/actions/runs?status=${status}`,
-      'workflow_runs',
+  let page = o.page;
+  const listedNow = async () => (await issueElement(page, issue.title).count().catch(() => 0)) > 0;
+  // What the view showed when E is missing, naming its marker and timing (R1.14).
+  // A manual view passes what its last read showed; a Live view's Issues are read here.
+  const notListed = async (manual?: {
+    refreshes: ManualRefresh[];
+    waitedMs: number;
+    boundMs: number;
+    shown: ShownIssue[] | undefined;
+  }) =>
+    issueNotListed({
+      ...manual,
+      marker: marker,
+      markerAfter: await readUpdateMarker(page).catch((e: Error) => `unreadable (${e.message})`),
+      header: await headerText(page),
+      shown: manual ? manual.shown : await shownIssues(page),
+      sinceCreatedMs: Date.now() - createdAt,
+      sinceJobStartMs: Date.now() - jobStart,
+    });
+  const repoLive = marker === 'live';
+  // One manual refresh-and-read sequence on the repo view, keeping the page it ends on.
+  const refreshRepoUntil = <T>(read: () => Promise<T>, seen: (v: T) => boolean, initial: T, attempts: number) =>
+    afterManualRefresh({
+      refresh: async () => {
+        const r = await refreshedBy(ctx, secrets, page, 'repo', exec);
+        page = r.page;
+        return r.method;
+      },
+      read,
+      seen,
+      initial,
+      since: createdAt,
+      boundMs: MANUAL_REFRESH_WAIT_MS,
+      everyMs: MANUAL_REFRESH_POLL_MS,
+      attempts,
+      now: Date.now,
+      sleep,
+    });
+  if (repoLive) {
+    // E reaches a Live repo view through GitHub (R9.24), without navigation.
+    const listed = await seenWithin(page, listedNow, POLL_MS + TOLERANCE_MS);
+    if (listed === undefined)
+      fail(
+        'R9.24',
+        `E listed in the repo view (marked Live) within ${(POLL_MS + TOLERANCE_MS) / 1000} s, without navigation`,
+        await notListed(),
+      );
+  } else {
+    // A manual view is not expected to change without navigation (R9.8): refresh it first.
+    // The one retry uses the same method, so a Refresh control that does not re-read GitHub
+    // still fails here instead of being masked by a fresh view.
+    const outcome = await refreshRepoUntil(
+      async () => ({ listed: await listedNow(), shown: await shownIssues(page) }),
+      (v) => v.listed,
+      { listed: false, shown: undefined as ShownIssue[] | undefined },
+      MANUAL_REFRESH_ATTEMPTS,
     );
-    for (const r of runs.filter((x) => new RegExp(`#${E.number}\\b`).test(x.display_title))) {
-      const jobs = await gh.list<{ labels: string[] }>(`/repos/${exec}/actions/runs/${r.id}/jobs`, 'jobs');
-      if (jobs.some((j) => j.labels.includes('self-hosted')) || status === 'queued')
-        await gh.rest('POST', `/repos/${exec}/actions/runs/${r.id}/cancel`, undefined, [409]);
-    }
+    if (!outcome.seen)
+      fail(
+        'R9.8',
+        `E listed in the repo view (marked manual) within ${MANUAL_REFRESH_WAIT_MS / 1000} s of a manual refresh (one more refresh allowed)`,
+        await notListed({
+          refreshes: outcome.refreshes,
+          waitedMs: outcome.waitedMs,
+          boundMs: MANUAL_REFRESH_WAIT_MS,
+          shown: outcome.last.shown,
+        }),
+      );
+    const k = outcome.refreshes.length;
+    const lastRefresh = outcome.refreshes[k - 1] as ManualRefresh;
+    notes.push(
+      `repo view is manual and listed E ${Math.round((Date.now() - createdAt - lastRefresh.atMs) / 1000)} s after refresh ${k} (${lastRefresh.method})`,
+    );
   }
-  ctx.log(`fixture E (#${E.number}) paused and its runs cancelled after the scenario stopped early`);
+  // E was just seen, so now is E's first appearance; its strip counts 20 s from the later
+  // of the Job start and that appearance, since an unlisted Issue cannot show a strip.
+  const startedAt = Math.max(jobStart, Date.now());
+  const elementText = async (p: Page) =>
+    `${await visibleText(issueElement(p, issue.title)).catch(() => '')} ${await issueElement(p, issue.title)
+      .locator('[aria-label]')
+      .evaluateAll((els) => els.map((e) => e.getAttribute('aria-label')).join(' '))
+      .catch(() => '')}`;
+  const inProgress = async (p: Page) => /in progress|running|queued/i.test(await elementText(p));
+  let stripMs: number;
+  if (repoLive) {
+    const ms = await seenWithin(page, () => inProgress(page), Math.max(0, 20_000 - (Date.now() - startedAt)));
+    check(
+      ms !== undefined && (await sameDocument(page)),
+      'R9.23',
+      "E's run strip to show an in-progress run within 20 s of the Job start (or of E's first appearance, if later), without navigation",
+      'not shown',
+    );
+    stripMs = ms as number;
+  } else if (await inProgress(page)) {
+    stripMs = Date.now() - startedAt;
+  } else {
+    // The just-refreshed manual page may predate the run; one more refresh with the same
+    // method is allowed. Judged under R9.2 after a refresh, not as an update without navigation.
+    const strip = await refreshRepoUntil(() => inProgress(page), (v) => v, false, 1);
+    if (!strip.seen) {
+      const r = strip.refreshes[0] as ManualRefresh;
+      const t = (await elementText(page)).replace(/\s+/g, ' ').trim();
+      fail(
+        'R9.2',
+        "E's run strip to show an in-progress run after a manual refresh of the repo view (marked manual)",
+        `not shown after ${r.method} at +${Math.round(r.atMs / 1000)} s after E was created and ${Math.round(strip.waitedMs / 1000)} s of reads; E's element: "${t.length > 200 ? `${t.slice(0, 200)}…` : t}"`,
+      );
+    }
+    stripMs = Date.now() - startedAt;
+  }
+  return { stripMs, repoLive, page };
+}
+
+/** How long the log dialog may take to show the log, and nibfin-host to have its first line. */
+const LOG_MS = 30_000;
+
+/**
+ * The local log of a running job (Proposal R9.5, R4.59), opened from the job's own Runner row: the
+ * dialog must show the first lines nibfin-host's log command returned for the same job id just before.
+ */
+async function localLog(host: RunnerHost, page: Page, n: number, jobId: string): Promise<void> {
+  const expected = await until(async () => firstLogLines(await readHostLog(host, jobId)), Boolean, LOG_MS, 2000);
+  if (!expected)
+    throw new Error(
+      `R9.5: the local log of job ${jobId} could not be judged: nibfin-host's log command returned no whole line in ${LOG_MS / 1000} s`,
+    );
+  const row = page.locator(RUNNER_ROW).filter({ hasText: issueRef(n) }).filter({ hasText: /\bbusy\b/i }).last();
+  const open = row.getByRole('button', { name: /\blog\b/i }).or(row.getByRole('link', { name: /\blog\b/i })).first();
+  if (!(await reaches(open, 'visible', DRAW_MS)))
+    fail('R9.5', `a control that opens the local log on the Runner row busy with #${n}`, `none; the row: "${await visibleText(row).catch(() => 'not found')}"`);
+  await open.click();
+  const d = await dialog(page);
+  const shown = await until(
+    () => visibleText(d).catch((e: Error) => `(unreadable: ${e.message})`),
+    (t) => logProblem(expected, t) === undefined,
+    LOG_MS,
+    500,
+  );
+  const problem = logProblem(expected, shown);
+  if (problem !== undefined) fail('R9.5', `the local log of job ${jobId} (#${n}) in its dialog`, problem);
+  await closeDialog(page);
+}
+
+/** The same Issue element for E in the Runner view, while a Runner is busy with it, as in the repo view (Proposal R9.2). */
+async function sameIssueElement(host: RunnerHost, runner: Page, repoPage: Page, issue: Issue, since: number): Promise<void> {
+  const inRunner = issueElement(runner, issue.title);
+  const from = Date.now();
+  if (!(await reaches(inRunner.first(), 'attached', DRAW_MS))) {
+    const waitedMs = Date.now() - from;
+    fail(
+      'R9.2',
+      "E's Issue element in the Runner view while busy",
+      runnerIssueMissing({
+        issue: issue.number,
+        title: issue.title,
+        url: issue.html_url,
+        read: await runnerRead(runner, issue.number, issue.html_url),
+        waitedMs,
+        boundMs: DRAW_MS,
+        jobs: await readEJobs(host, issue.number, since),
+      }),
+    );
+  }
+  const runnerFeatures = await issueFeatures(inRunner, issue);
+  const repoFeatures = await issueFeatures(issueElement(repoPage, issue.title), issue);
+  check(
+    JSON.stringify(runnerFeatures) === JSON.stringify(repoFeatures),
+    'R9.2',
+    'the same Issue element in the repo and Runner views',
+    JSON.stringify({ repoFeatures, runnerFeatures }),
+  );
+}
+
+/** E's finished job on the 24-hour timeline of a fresh Runner view, from the Worker's record (Proposal R9.5, R4.58). */
+async function timelineOfE(ctx: RunContext, secrets: Secrets, host: RunnerHost, n: number, since: number, notes: string[]) {
+  const exec = ctx.sandbox.execution;
+  let unread: string | undefined;
+  const record = await until(
+    async () => {
+      try {
+        unread = undefined;
+        const jobs = await readFinishedJobs(host, [exec], since);
+        return jobs.find((j) => j.repo === exec && j.issue === n && j.stage === 'shape');
+      } catch (error) {
+        unread = (error as Error).message;
+        return undefined;
+      }
+    },
+    (j) => j !== undefined,
+    E_RECORD_MS,
+    5000,
+  );
+  if (!record)
+    fail(
+      'R9.5',
+      `the Worker's record of E's Shape job within ${E_RECORD_MS / 1000} s of its end, to find it on the timeline`,
+      unread ?? describeEJobs(await readEJobs(host, n, since)),
+    );
+  // A fresh page, so the check does not depend on the update path.
+  const page = await freshView(ctx, secrets, 'runner');
+  const labels = await until(
+    () => labelTexts(page.locator('body')),
+    (l) => timelineBar(l, record) !== undefined,
+    DRAW_MS,
+    500,
+  );
+  const bar = timelineBar(labels, record);
+  if (bar === undefined)
+    fail(
+      'R9.5',
+      `a bar of the 24-hour timeline that names #${n} and Shape with ${record.startedAt} – ${record.endedAt} (±1 min)`,
+      `${labels.filter((l) => clockValues(l).length >= 2).slice(0, 8).map((l) => quote(l)).join(' | ') || 'no label with two times'}; the record: ${describeJob(record)}; status: ${await hostNow(host)}`,
+    );
+  notes.push(
+    `the timeline shows E's job (${bar}); which Runner a bar belongs to and the log of a finished job were not judged, because the Worker's records name neither a Runner nor a job id`,
+  );
+}
+
+/**
+ * After a failure while E's job could still run or start: adds `pause` to E and waits until no
+ * container of E runs and nibfin-host lists no job of it, so no Job outlives the scenario.
+ */
+export async function settleE(host: RunnerHost, E: Pick<Issue, 'number'>, since: number, boundMs = E_END_MS): Promise<void> {
+  const exec = host.sandbox.execution;
+  const labels = await labelsOf(host.github, exec, E.number);
+  if (!labels.includes('pause')) await host.github.rest('POST', `/repos/${exec}/issues/${E.number}/labels`, { labels: ['pause'] });
+  let last = 'nothing was read';
+  try {
+    await remoteWait(host, `every job of fixture E (#${E.number}) to end`, boundMs, 10_000, async () => {
+      const running = (await eHistory(host, since)).filter((c) => c.issue === E.number && c.endedAt === undefined);
+      const status = await readHostStatus(host.ghNibfin);
+      const jobs = (status.nibfinHost?.jobs ?? []).filter((j) => j.repo === exec && j.issue === E.number && j.state !== 'held');
+      last = `containers without an end: ${describeContainers(running)}; ${hostText(status)}`;
+      return running.length || jobs.length || jobListProblem(status) !== undefined ? undefined : true;
+    });
+  } catch (error) {
+    throw new Error(`${(error as Error).message}; last read: ${last}`, { cause: error });
+  }
+  host.log(`fixture E (#${E.number}) was paused and its jobs ended after the scenario stopped early`);
 }
 
 async function failures(ctx: RunContext, secrets: Secrets, markers: Record<string, string>, notes: string[]) {
@@ -1247,9 +1165,16 @@ export const dashboardUpdates = defineScenario({
   async run(ctx, secrets) {
     const notes: string[] = [];
     const markers: Record<string, string> = {};
-    await remoteChange(ctx, secrets, markers, notes);
-    await localJob(ctx, secrets, markers, notes);
-    await failures(ctx, secrets, markers, notes);
+    const late: Late = [];
+    try {
+      await remoteChange(ctx, secrets, markers, notes);
+      await localJob(ctx, secrets, markers, notes, late);
+      await failures(ctx, secrets, markers, notes);
+    } catch (error) {
+      if (!late.length) throw error;
+      throw new Error(`${(error as Error).message}; a check before it had failed too: ${late.join('; ')}`, { cause: error });
+    }
+    if (late.length) throw new Error(`${late.join('; ')}; the checks after it passed: ${notes.join('; ')}`);
     notes.unshift(
       `markers: ${Object.entries(markers)
         .map(([k, v]) => `${k} ${v}`)

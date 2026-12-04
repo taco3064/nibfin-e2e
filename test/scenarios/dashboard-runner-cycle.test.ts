@@ -3,8 +3,9 @@
 // does a failure of dashboard-operations before its runner cycle (Proposal R8.19).
 import { deepEqual, equal, match, rejects } from 'node:assert/strict';
 import { afterEach, beforeEach, test } from 'node:test';
-import { beforeRunnerCycle, runnerCycle } from '../../scenarios/dashboard/operations.ts';
-import { runnerEvents } from '../../scenarios/lib/runners.ts';
+import { addedProblem, beforeRunnerCycle, removedProblem, runnerCycle, slotsForRemoval } from '../../scenarios/dashboard/operations.ts';
+import { parseHostStatus } from '../../scenarios/lib/host-status.ts';
+import { runnerEvents, runnerHostOf } from '../../scenarios/lib/runners.ts';
 import type { RunContext } from '../../src/types.ts';
 import { fakeHostContext, installFastClock } from '../host/fakes.ts';
 import { testDataHome } from './kit.ts';
@@ -57,9 +58,9 @@ test('a failed runner cycle still leaves every Runner on the scripted provider, 
   const h = cycleHost();
   await rejects(
     runnerCycle(h.ctx, { add: () => {} }, [], async () => {
-      throw new Error('R9.22: the removed Runners are still on GitHub');
+      throw new Error('R9.22: 2 slot(s) are left');
     }),
-    /^Error: R9\.22: the removed Runners are still on GitHub$/,
+    /^Error: R9\.22: 2 slot\(s\) are left$/,
   );
   deepEqual(h.nibfin.loaded, { claude: 0, scripted: 2 });
   deepEqual(h.calls, [RESTART]);
@@ -108,6 +109,28 @@ test('a runner cycle whose restore fails records the failure with the message it
     /^run state: restoring the Runners on the scripted provider after the runner cycle: restoring the Owner's 2 Runner slots \(missing: claude-2; .*\): gh nibfin runner add claude --count 2 --yes exited 1: stderr: runner add refused; stdout: no output$/,
   );
   deepEqual(runnerEvents(h.ctx.github), [{ kind: 'restore-failed', text: thrown.message }]);
+});
+
+test('the cycle moves idle scripted slots to claude without a restart, so runner remove claude leaves no slot', async () => {
+  const h = cycleHost({ scripted: 2 });
+  await slotsForRemoval(runnerHostOf(h.ctx), 2);
+  deepEqual(h.calls, [], 'no restart: runner remove itself makes nibfin-host read its settings');
+  equal(removedProblem(parseHostStatus(JSON.stringify(h.nibfin.status()))), '2 slot(s) are left');
+  await h.ctx.ghNibfin(['runner', 'remove', 'claude', '--yes']);
+  equal(removedProblem(parseHostStatus(JSON.stringify(h.nibfin.status()))), undefined);
+  match(addedProblem(parseHostStatus(JSON.stringify(h.nibfin.status())), 2) ?? '', /not 2 claude/);
+  await h.ctx.ghNibfin(['runner', 'add', 'claude', '--count', '2', '--yes']);
+  equal(addedProblem(parseHostStatus(JSON.stringify(h.nibfin.status())), 2), undefined);
+  h.nibfin.link = { state: 'connecting' };
+  match(addedProblem(parseHostStatus(JSON.stringify(h.nibfin.status())), 2) ?? '', /connecting/);
+});
+
+test('slots status could not read are never taken for removed ones', () => {
+  const status = new FakeNibfinHost({ dataHome: testDataHome() }).install({ claude: 2 }).status() as {
+    host: { nibfinHost: { installed: boolean | null } };
+  };
+  status.host.nibfinHost.installed = null;
+  equal(removedProblem(parseHostStatus(JSON.stringify(status))), 'the slots could not be read');
 });
 
 const dialogFailure = () => new Error('R9.21: the preview shows no transition for item 2');

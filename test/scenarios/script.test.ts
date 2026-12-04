@@ -38,8 +38,8 @@ test('image-switch holds Shape for 20 min, past the 10-min upgrade-PR wait and t
   deepEqual(scriptOf(IMAGE_SWITCH_BODY), { 'shape-author': { delay: 1200 } });
 });
 
-test('fixture E holds Shape for 20 min, so its Job stays busy until the scenario cancels it', () => {
-  deepEqual(scriptOf(FIXTURE_E_BODY), { 'shape-author': { delay: 1200 } });
+test('fixture E holds Shape for 8 min, so its Job stays busy through the checks and then ends by itself', () => {
+  deepEqual(scriptOf(FIXTURE_E_BODY), { 'shape-author': { delay: 480 } });
 });
 
 test('the decision fixtures stop Shape blocked, ask the decision with two options and amend the body without a script', () => {

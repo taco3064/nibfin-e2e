@@ -12,6 +12,8 @@ import {
   RUNNER_ADD,
   RUNNER_LOGIN,
   RUNNER_REMOVE,
+  RUNNER_SETUP,
+  RUNNER_UPGRADE,
   repoViewOf,
 } from '../../scenarios/dashboard/operations.ts';
 
@@ -34,8 +36,10 @@ test('the Runner login matcher accepts login or log in as a whole word anywhere 
 test('the repo-view operation matchers take Init and Upgrade at the start of the name', () => {
   for (const name of ['Init', 'init', 'Init repository']) ok(REPO_OPERATION.init.test(name), name);
   for (const name of ['Initialized', 'Re-init', 'Upgrade']) ok(!REPO_OPERATION.init.test(name), name);
-  for (const name of ['Upgrade', 'upgrade image']) ok(REPO_OPERATION.upgrade.test(name), name);
-  for (const name of ['Upgraded', 'Init']) ok(!REPO_OPERATION.upgrade.test(name), name);
+  for (const name of ['Upgrade', 'Upgrade…']) ok(RUNNER_UPGRADE.test(name), name);
+  for (const name of ['Upgraded', 'Init']) ok(!RUNNER_UPGRADE.test(name), name);
+  for (const name of ['Set up…', 'Setup', 'set up']) ok(RUNNER_SETUP.test(name), name);
+  for (const name of ['Settings', 'Sets upgrades', 'Upgrade…']) ok(!RUNNER_SETUP.test(name), name);
 });
 
 test('a repo-view lookup names the repository selected', () => {
@@ -88,14 +92,14 @@ test('the missing-button message of a repo view names the open repository and it
   const prefix = 'R9.12: expected a /^upgrade\\b/i button in the repo view of o/sandbox; observed none';
   const where = repoViewOf('o/sandbox');
   equal(
-    missingButtonMessage('R9.12', REPO_OPERATION.upgrade, where, ['Init'], { open: 'o/new', notInNibfin: 'Not in Nibfin' }),
+    missingButtonMessage('R9.12', RUNNER_UPGRADE, where, ['Init'], { open: 'o/new', notInNibfin: 'Not in Nibfin' }),
     `${prefix}; the view shows o/new as the open repository, marked as not using Nibfin ("Not in Nibfin"); buttons shown: "Init"`,
   );
   equal(
-    missingButtonMessage('R9.12', REPO_OPERATION.upgrade, where, [], {}),
+    missingButtonMessage('R9.12', RUNNER_UPGRADE, where, [], {}),
     `${prefix}; no open repository could be read, with no not-using-Nibfin marker; no buttons shown`,
   );
-  equal(missingButtonMessage('R9.12', REPO_OPERATION.upgrade, where, []), `${prefix}; no buttons shown`);
+  equal(missingButtonMessage('R9.12', RUNNER_UPGRADE, where, []), `${prefix}; no buttons shown`);
 });
 
 test('the open repository is read from the collapsed picker text', () => {
