@@ -2,8 +2,9 @@ import { mkdirSync, rmSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseIni, readHostState, readTask, userRuntimeDir } from '../../src/host/hoststate.ts';
 import type { HostRun, LinuxHostState, WindowsHostState } from '../../src/host/hoststate.ts';
+import type { ExecResult } from '../../src/host/exec.ts';
 import type { RunContext, Scenario } from '../../src/types.ts';
-import { Check, outcomeOf, tail } from '../lib/check.ts';
+import { Check, message, outcomeOf, tail } from '../lib/check.ts';
 import { parseHelp } from '../lib/gh.ts';
 import { nibfinFacts, whoami } from '../lib/github.ts';
 import { downProblem, errorLine, hostText, readHostStatus, sameUrl, slotTotal, workerAt } from '../lib/host-status.ts';
@@ -13,7 +14,8 @@ import { hostUnit, latestProviderRestart, runnerHostOf } from '../lib/runners.ts
 import type { RunnerHost } from '../lib/runners.ts';
 import { startTask } from '../lib/start-task.ts';
 import { DEADLINE, remoteWait } from '../lib/waits.ts';
-import { readWorkerGist } from '../lib/worker-gist.ts';
+import { detectCloudflareLogin, readWorkerGist } from '../lib/worker-gist.ts';
+import type { WorkerRecord } from '../lib/worker-gist.ts';
 
 export const hostRun =
   (ctx: RunContext): HostRun =>
@@ -148,6 +150,41 @@ async function checkPorts(c: Check, host: RunnerHost, userId: number): Promise<s
   return undefined;
 }
 
+/**
+ * Judges that the output of a `runner add` or `runner remove` shows no Cloudflare login (Proposal
+ * R5.89). Not for `--help`, whose text says that no Cloudflare sign-in is needed.
+ */
+export function checkNoCloudflareLogin(c: Check, command: string, result: ExecResult): void {
+  const login = detectCloudflareLogin(`${result.stdout}\n${result.stderr}`);
+  if (login)
+    c.fail('R5.89', `${command} shows a Cloudflare login in the line "${login.line}"; it must find the Worker without one: ${tail(result)}`);
+}
+
+/**
+ * Judges that nibfin-host's Worker is the one the owner's gist names (Proposal R5.89). `worker` is
+ * the URL that was read and `source` where; `gist` is the record the harness read from GitHub itself,
+ * or that read's error. It cannot tell which of the two places the command took the URL from.
+ */
+export function checkWorkerOfGist(
+  c: Check,
+  o: { command: string; worker: string | undefined; source?: string; gist: { record: WorkerRecord } | { error: string } },
+): void {
+  const { command, worker, source = 'host.nibfinHost.worker of gh nibfin status --json', gist } = o;
+  if ('error' in gist) {
+    c.fail('R5.89', `the Worker of ${command} cannot be compared with the owner's gist: ${gist.error}`);
+    return;
+  }
+  const { workerUrl, problems } = gist.record;
+  if (!workerUrl) c.fail('R5.89', `the Worker of ${command} cannot be compared: the owner's gist names no Worker: ${problems.join(', ')}`);
+  else if (!worker) c.fail('R5.89', `${command}: ${source} names no Worker, but workerUrl in the owner's gist is ${workerUrl}`);
+  else
+    c.that(
+      sameUrl(worker, workerUrl),
+      'R5.89',
+      `${command}: ${source} is ${worker}, but workerUrl in the owner's gist is ${workerUrl}`,
+    );
+}
+
 /** Finds a program on the host PATH (argv-only `which`). */
 async function which(ctx: RunContext, program: string): Promise<string> {
   const r = await ctx.exec(['which', program]);
@@ -158,7 +195,7 @@ async function which(ctx: RunContext, program: string): Promise<string> {
 
 export const runnerAddSetup: Scenario = {
   id: 'runner-add-setup',
-  rules: ['R5.25', 'R5.26', 'R5.27', 'R5.28', 'R5.29', 'R5.13', 'R5.15', 'R6.33'],
+  rules: ['R5.25', 'R5.26', 'R5.27', 'R5.28', 'R5.29', 'R5.13', 'R5.15', 'R5.89', 'R6.33'],
   platforms: ['linux', 'windows'],
   requires: ['nibfin'],
   async run(ctx) {
@@ -205,14 +242,28 @@ export const runnerAddSetup: Scenario = {
       'R5.29',
       `runner add exited ${add?.code ?? 'without a recorded code'} in ${facts.runnerAddDir ?? 'a directory that was not recorded'}; it must register the host from a directory outside any Repository`,
     );
-    await c.part('R5.29', async () => {
-      const { record } = await readWorkerGist(ctx.github);
+    const gist = await readWorkerGist(ctx.github).then(
+      ({ record }) => ({ record }),
+      (error: unknown) => ({ error: message(error) }),
+    );
+    if ('error' in gist) c.fail('R5.29', gist.error);
+    else {
+      const { record } = gist;
       c.that(
         record.workerUrl !== undefined && sameUrl(record.workerUrl, h?.worker),
         'R5.29',
         `nibfin-host uses the Worker ${h?.worker ?? '(none named)'}, but the account's record gist names ${record.workerUrl ?? 'none'}${record.problems.length ? ` (${record.problems.join('; ')})` : ''}`,
       );
-    });
+    }
+    // The nibfin step ran this command with every Cloudflare variable empty and recorded its output.
+    const addCmd = `runner add claude --count ${n} --yes`;
+    if (add?.args.join(' ') !== addCmd)
+      c.fail('R5.89', `the nibfin step recorded no output of ${addCmd}, so whether it needed a Cloudflare login is unknown; its first command: ${add?.args.join(' ') ?? 'none'}`);
+    else {
+      c.that(add.code === 0, 'R5.89', `${addCmd}, run with no Cloudflare credential, exited ${add.code}: ${tail(add)}`);
+      checkNoCloudflareLogin(c, addCmd, add);
+    }
+    checkWorkerOfGist(c, { command: addCmd, worker: h?.worker, gist });
 
     await c.part('R6.33', async () => {
       const entry = await checkPorts(c, host, me.id);
@@ -314,7 +365,7 @@ export const runnerAddSetup: Scenario = {
     return outcomeOf(
       c,
       notReached,
-      `runner add in ${facts.runnerAddDir} installed nibfin-host ${h?.name}, which is connected to the account's Worker ${h?.worker} with ${n} slots and no published or listening port; always-on setup applied on ${ctx.target.platform}`,
+      `runner add in ${facts.runnerAddDir} installed nibfin-host ${h?.name}, which is connected to the account's Worker ${h?.worker} with ${n} slots and no published or listening port; it needed no Cloudflare login and the Worker is the one the owner's gist names; always-on setup applied on ${ctx.target.platform}`,
     );
   },
 };

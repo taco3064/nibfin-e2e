@@ -19,7 +19,8 @@ import { tryExec } from '../lib/vm.ts';
 import { sleep } from '../lib/wait.ts';
 import { readWorkerLive } from '../lib/worker-live.ts';
 import type { LiveHosts } from '../lib/worker-live.ts';
-import { hostRun, newTasks, workerListing, wslconfigChanges } from './runner-add-setup.ts';
+import { ghNibfinWithoutCloudflare, readWorkerGist } from '../lib/worker-gist.ts';
+import { checkNoCloudflareLogin, checkWorkerOfGist, hostRun, newTasks, workerListing, wslconfigChanges } from './runner-add-setup.ts';
 
 /**
  * How long the hold's Job runs. It must still run when the second removal starts, so it spans the
@@ -318,7 +319,7 @@ export function holdAcrossRemove(o: {
 
 export const runnerRemove: Scenario = {
   id: 'runner-remove',
-  rules: ['R5.31', 'R5.32', 'R5.16', 'R6.23', 'R6.33'],
+  rules: ['R5.31', 'R5.32', 'R5.16', 'R5.89', 'R6.23', 'R6.33'],
   platforms: ['linux', 'windows'],
   requires: ['nibfin'],
   async run(ctx) {
@@ -352,7 +353,12 @@ export const runnerRemove: Scenario = {
     const notReached: string[] = [];
     let retriedNote = '';
     const deps: RemoveDeps = {
-      ghNibfin: (args, opts) => ctx.ghNibfin(args, opts),
+      // Every try runs with no Cloudflare credential and is judged, also one that fails (R5.89).
+      ghNibfin: async (args, opts) => {
+        const { result } = await ghNibfinWithoutCloudflare(ctx, args, opts);
+        checkNoCloudflareLogin(c, args.join(' '), result);
+        return result;
+      },
       readLimit: () => readCoreLimit(gh),
       waitForLimit: () => waitForCoreLimit(gh, { log: ctx.log, what: 'running gh nibfin runner remove again' }),
       sleep,
@@ -361,6 +367,11 @@ export const runnerRemove: Scenario = {
     const host = runnerHostOf(ctx);
     const { id } = await whoami(gh);
     await withRunnerHistory(gh, () => waitForIdleRunners(host));
+    // Read before the hold, so it takes no time from the held Job. An error is judged with the Worker below.
+    const gist = await readWorkerGist(gh).then(
+      ({ record }) => ({ record }),
+      (error: unknown) => ({ error: message(error) }),
+    );
     // The only limit wait for both removals happens here, before the hold's Job starts: a wait
     // between the Job's start and a removal could outlast the Job and leave every slot idle
     // (R5.32). 1000 calls, twice the per-command default, leave room for the hold's Issue and its
@@ -430,9 +441,12 @@ export const runnerRemove: Scenario = {
       let listing: ReturnType<typeof workerListing>;
       try {
         const status = await readHostStatus(host.ghNibfin);
+        checkWorkerOfGist(c, { command: allCmd, worker: status.nibfinHost?.worker, gist });
         worker = status.nibfinHost?.worker ?? worker;
         listing = workerListing(status);
       } catch (error) {
+        const source = 'the Worker the nibfin step recorded (status could not be read before this command)';
+        checkWorkerOfGist(c, { command: allCmd, worker, source, gist });
         listing = { text: `the Worker's hosts could not be read: ${message(error)}` };
       }
       const readLive = async (): Promise<LiveRead> => {
@@ -558,7 +572,7 @@ export const runnerRemove: Scenario = {
     return outcomeOf(
       c,
       notReached,
-      `runner remove took the ${facts.runnerCount - 1} idle slot(s) first, waited for the busy one, read back 1 then 0, stopped nibfin-host, revoked its host key and deleted the login volume${extra}${retriedNote}`,
+      `runner remove took the ${facts.runnerCount - 1} idle slot(s) first, waited for the busy one, read back 1 then 0, stopped nibfin-host, revoked its host key at the Worker the owner's gist names and deleted the login volume, with no Cloudflare login${extra}${retriedNote}`,
     );
   },
 };
