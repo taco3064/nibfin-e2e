@@ -495,6 +495,11 @@ text only, and the Dashboard's responses are never mocked or intercepted.
   provider and the Dashboard offers no `scripted`. It removes them through the
   Dashboard, checks the setup guide, adds the provisioned count again and reads each
   step back from `gh nibfin status --json`. Then the slots go back to `scripted`.
+- `dashboard-views` starts its main Dashboard with every Cloudflare variable empty. The page must
+  show the Worker in nibfin-host's `settings.json`, which is also the one in the owner's gist, with
+  its connection, queue and job records, and neither the page nor the process may show a Cloudflare
+  login (R5.89, R5.90). The Dashboard on a machine without nibfin-host is not exercised: a second one
+  would disturb the shared host's Dashboard.
 
 ## Coverage map
 
@@ -520,10 +525,10 @@ reused). A selected rule with no entry is a coverage gap that files a `request`
    `requires` (usually `nibfin`), and `run`. Use only public interfaces; never
    import Core or gh-nibfin source. Its context gives:
    - `ghNibfin(args, {input, env})`: runs `gh nibfin` in the execution clone;
-     `startGhNibfin(args, {path})` and `start(argv)` run long-lived children
-     (for example the Dashboard) with `waitFor` and `stop`;
+     `startGhNibfin(args, {path, env})` and `start(argv)` run long-lived children
+     (for example the Dashboard) with `waitFor` and `stop`; `path` replaces the child's `PATH`;
    - `gh(args, {env})` (with the sandbox token) and
-     `exec(argv, {input, cwd, env})` (no token) for other host commands. `env` adds variables after the
+     `exec(argv, {input, cwd, env})` (no token) for other host commands. Everywhere `env` adds variables after the
      credential filter and refuses `GH_TOKEN` and `E2E_*`;
    - `github`, `sandbox` names, `workDir()` and `workPath(...)` (under
      `.e2e-work/`; the gh-nibfin clone is `workPath('gh-nibfin')`),
@@ -686,6 +691,18 @@ and as text, and compares them with what else shows the same facts:
 | R5.46 | The Worker's registrations in the same output, and `GET /repos/{owner}/{repo}` with the same login |
 | R5.49 | The fixture Issues, and the newest of the Worker's records of the Repository |
 | R5.50 | The sandboxes, registered without a Nibfin workflow file, and a public Repository of their owner that is not registered, chosen at run time |
+| R5.89 | The Worker URL in the owner's gist, read from GitHub: with nibfin-host it is `host.nibfinHost.worker`, without one `nibfin.workers` lists it |
+| R5.90 | With nibfin-host, the Worker URL in `settings.json`, whose job records must be read. Without one, only data that needs no host key, and the guide to `runner add`. No output shows a Cloudflare login |
+
+Every `status` of the scenario runs with each Cloudflare variable empty. The search for a Cloudflare
+login leaves out Issue titles, because a title may mention one and may be private.
+
+For the part without nibfin-host, two more `status` calls run with their own `XDG_DATA_HOME` under
+`.e2e-work/no-host/` (`status-no-host.ts`). nibfin-host's files lie below that variable, so `status`
+finds none, while the Owner's nibfin-host, its settings and the `gh` login stay as they are. `gh` also
+keeps its extensions there, so the built gh-nibfin is linked into it. Rootless Podman keeps its storage
+there too, so a `podman` script in front on `PATH` puts the host's own value back before it runs the
+real one. When `status` still reports a host, or cannot tell, this part fails as `not exercised`.
 
 Three things it cannot show: it never unregisters a sandbox, as `gh nibfin` has no command for that;
 the Worker's queue count is required but cannot be checked, as nothing else shows it; and private
