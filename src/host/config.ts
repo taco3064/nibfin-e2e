@@ -12,8 +12,8 @@ export const KNOWN_VISIBILITY: Record<keyof typeof SANDBOX, Visibility> = { exec
 
 export const GH_NIBFIN_REPO = 'https://github.com/taco3064/gh-nibfin.git';
 
-/** The Nibfin image `init` pins in the workflows it writes. */
-export const IMAGE_DIGEST = /ghcr\.io\/taco3064\/nibfin@(sha256:[0-9a-f]{64})/g;
+/** The image nibfin-host runs, pinned by digest, as `gh nibfin status --json` reports it. */
+export const IMAGE_DIGEST = /^ghcr\.io\/taco3064\/nibfin@(sha256:[0-9a-f]{64})$/;
 
 /** Pinned Podman for Windows hosts. */
 export const PODMAN_MSI = {
@@ -50,7 +50,18 @@ export const RUNNER_REQUEST_TITLE = 'Nibfin runner request';
 export const HOOK_ACCEPTED = /Nibfin hook: accepted ([\w.-]+\/[\w.-]+)@([0-9a-f]{40}), image (sha256:[0-9a-f]{64})/;
 export const HOOK_REFUSED = /Nibfin hook: refused: ([^\r\n]*)/;
 
-export type SecretName = 'E2E_SANDBOX_TOKEN' | 'E2E_CLAUDE_TOKEN' | 'NIBFIN_GITHUB_TOKEN' | 'E2E_PEER_GITHUB_TOKEN';
+/**
+ * The test environment's Cloudflare variables, named like the Actions Secrets that hold them: the
+ * test owner's API token and account id, and the collaborator's API token.
+ */
+export const CLOUDFLARE_VARIABLES = ['CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ACCOUNT_ID', 'CLOUDFLARE_API_TOKEN_PEER'] as const;
+
+export type SecretName =
+  | 'E2E_SANDBOX_TOKEN'
+  | 'E2E_CLAUDE_TOKEN'
+  | 'NIBFIN_GITHUB_TOKEN'
+  | 'E2E_PEER_GITHUB_TOKEN'
+  | (typeof CLOUDFLARE_VARIABLES)[number];
 
 /** Reads a required variable; the error names the variable, never a value. */
 export function requireEnv(env: Env, name: SecretName): string {

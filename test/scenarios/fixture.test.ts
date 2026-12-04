@@ -1,4 +1,5 @@
 import { deepEqual, equal, match, ok, rejects } from 'node:assert/strict';
+import { rmSync } from 'node:fs';
 import { test } from 'node:test';
 import {
   approvalRuleset,
@@ -14,7 +15,6 @@ import { project } from '../../scenarios/lib/containers.ts';
 import type { Projection } from '../../scenarios/lib/containers.ts';
 import type { FixtureState } from '../../scenarios/lib/fixture.ts';
 import {
-  localRunners,
   recordRunnerEvent,
   registrationUser,
   runnerSlot,
@@ -24,9 +24,10 @@ import {
 } from '../../scenarios/lib/runners.ts';
 import type { RunnerEvent } from '../../scenarios/lib/runners.ts';
 import { DEADLINE } from '../../scenarios/lib/waits.ts';
+import type { ExecResult } from '../../src/host/exec.ts';
 import { createGitHub } from '../../src/host/github.ts';
 import type { FakeRuleset } from '../host/fakes.ts';
-import { EXEC, PEER, BASE_TREE, mainFiles, runner, setup } from './kit.ts';
+import { EXEC, PEER, BASE_TREE, mainFiles, setup } from './kit.ts';
 
 test('runnerSlot reads the slot from the registration suffix only', () => {
   equal(runnerSlot('myhost-1a2b3c4d-claude-1'), 'claude-1');
@@ -56,52 +57,13 @@ test('slotsOf lists claude-1 to claude-<count>', () => {
   deepEqual(slotsOf(4), ['claude-1', 'claude-2', 'claude-3', 'claude-4']);
 });
 
-test('localRunners resolves host-style names to both slots and fails on any other set, listing what it saw', async () => {
-  const h = setup();
-  deepEqual(
-    (await localRunners(h.kit.github, EXEC, 2)).map((r) => [r.slot, r.name]),
-    [
-      ['claude-1', 'myhost-1a2b3c4d-claude-1'],
-      ['claude-2', 'myhost-1a2b3c4d-claude-2'],
-    ],
-  );
-  const sets = {
-    missing: [runner(1, 'claude-1')],
-    third: [runner(1, 'claude-1'), runner(2, 'claude-2'), runner(3, 'claude-3')],
-    duplicated: [runner(1, 'claude-1'), { ...runner(2, 'claude-1'), name: 'otherhost-99999999-claude-1' }],
-    unmatched: [runner(1, 'claude-1'), { id: 2, name: 'claude-2', status: 'online', busy: false }],
-  };
-  for (const [what, list] of Object.entries(sets)) {
-    h.repo(EXEC).runners = list;
-    const err = await localRunners(h.kit.github, EXEC, 2).catch((e: Error) => e.message);
-    match(String(err), /expected exactly 2 runner registrations ending in -claude-1, -claude-2; saw /, what);
-    for (const r of list) ok(String(err).includes(r.name), `${what}: lists ${r.name}`);
-  }
-});
-
-test('localRunners with a count of four expects claude-1 to claude-4, in slot order', async () => {
+test('prepareFixture waits for every Runner slot the nibfin step added, not only two', async () => {
   const h = setup({ runners: 4 });
-  h.repo(EXEC).runners.reverse();
-  deepEqual(
-    (await localRunners(h.kit.github, EXEC, 4)).map((r) => r.slot),
-    ['claude-1', 'claude-2', 'claude-3', 'claude-4'],
-  );
-  const err = await localRunners(h.kit.github, EXEC, 2).catch((e: Error) => e.message);
-  match(String(err), /expected exactly 2 runner registrations ending in -claude-1, -claude-2; saw .*claude-4/);
-  h.repo(EXEC).runners = [runner(1, 'claude-1'), runner(2, 'claude-2'), runner(3, 'claude-3')];
-  match(
-    String(await localRunners(h.kit.github, EXEC, 4).catch((e: Error) => e.message)),
-    /expected exactly 4 runner registrations ending in -claude-1, -claude-2, -claude-3, -claude-4; saw /,
-  );
-});
-
-test('prepareFixture waits for every Runner the nibfin step added, not only two', async () => {
-  const h = setup({ runners: 4 });
-  h.repo(EXEC).runners[3] = runner(4, 'claude-4', { busy: true });
+  h.nibfin.busy = { scripted: 1 };
   const err = await prepareFixture(h.kit, EXEC, { files: [{ path: 'a.txt', content: 'a\n' }] }).catch(
     (e: Error) => e.message,
   );
-  match(String(err), /^Runners not online and idle: claude-4 \(registration myhost-1a2b3c4d-claude-4\) is online and busy/);
+  match(String(err), /^the 4 Runner slots are not idle \(after waiting 900 s\): busy: 1 of 4 scripted; last read: nibfin-host desk-1a2b3c4d: service active, link connected since /);
   deepEqual(h.fake.writes, []);
 });
 
@@ -166,64 +128,75 @@ test('setSlotServices fails naming a unit whose command failed or that reads bac
   );
 });
 
-const runnerReads = (h: ReturnType<typeof setup>) =>
-  h.fake.reads.filter((r) => r === `/repos/${EXEC}/actions/runners`).length;
+const statusReads = (h: ReturnType<typeof setup>) => h.calls.filter((c) => c.argv.join(' ') === 'gh nibfin status --json').length;
 
-test('a busy or offline Runner that becomes online and idle within the quiesce deadline lets prepareFixture continue', async () => {
-  for (const state of [{ busy: true }, { status: 'offline' }]) {
+type Host = ReturnType<typeof setup>['nibfin'];
+const JOB = { id: 'j-1', repo: EXEC, issue: 7, stage: 'shape', provider: 'scripted', state: 'running', startedAt: '2026-11-30T03:00:00Z' };
+/** Each way the slots are not idle, how it ends and what the failure says. */
+const NOT_IDLE: { make: (n: Host) => void; end: (n: Host) => void; says: RegExp }[] = [
+  { make: (n) => (n.busy = { scripted: 1 }), end: (n) => (n.busy = {}), says: /busy: 1 of 2 scripted/ },
+  { make: (n) => (n.link = { state: 'connecting' }), end: (n) => n.connect(), says: /its link to the Worker is connecting/ },
+  { make: (n) => (n.service = 'failed'), end: (n) => n.connect(), says: /its service is failed/ },
+  // A light stage or a held job takes no slot, but is still work on this host.
+  { make: (n) => (n.jobs = [{ ...JOB, state: 'held', code: 'WORKER_UNREACHABLE' }]), end: (n) => (n.jobs = []), says: /jobs: shape of o\/exec#7 \(job j-1, scripted, held with WORKER_UNREACHABLE, started / },
+  { make: (n) => (n.error = { code: 'podman_failed', message: '1 job left out' }), end: (n) => (n.error = undefined), says: /it reports podman_failed: 1 job left out/ },
+];
+
+test('slots that become idle within the quiesce deadline let prepareFixture continue', async () => {
+  for (const c of NOT_IDLE) {
     const h = setup();
-    h.repo(EXEC).runners = [runner(1, 'claude-1'), runner(2, 'claude-2', state)];
+    c.make(h.nibfin);
     let sleeps = 0;
     const kit = {
       ...h.kit,
       sleep: async (ms: number) => {
         await h.kit.sleep(ms);
-        if (++sleeps === 3) h.repo(EXEC).runners = [runner(1, 'claude-1'), runner(2, 'claude-2')];
+        if (++sleeps === 3) c.end(h.nibfin);
       },
     };
     await prepareFixture(kit, EXEC, { files: [{ path: 'a.txt', content: 'a\n' }] });
     // Four reads while waiting, then one for the provider check (R8.27).
-    equal(runnerReads(h), 5, JSON.stringify(state));
+    equal(statusReads(h), 5, String(c.says));
     ok(h.fake.writes.length > 0);
-    ok(
-      h.logs.some((l) => /waiting for the Runners: .*claude-2 \(registration myhost-1a2b3c4d-claude-2\)/.test(l)),
-      h.logs.join('\n'),
-    );
+    match(h.logs.find((l) => l.startsWith('waiting for the Runner slots to be idle: ')) ?? '', c.says);
   }
 });
 
-test('a Runner still busy or offline when the quiesce deadline ends fails before any write, naming its slot, registration and the time waited', async () => {
-  for (const state of [{ busy: true }, { status: 'offline' }]) {
+test('slots still not idle when the quiesce deadline ends fail before any write, naming why, the last state and the time waited', async () => {
+  for (const c of NOT_IDLE) {
     const h = setup();
-    h.repo(EXEC).runners = [runner(1, 'claude-1'), runner(2, 'claude-2', state)];
-    const err = await prepareFixture(h.kit, EXEC, { files: [{ path: 'a.txt', content: 'a\n' }] }).catch(
-      (e: Error) => e.message,
+    c.make(h.nibfin);
+    const err = String(
+      await prepareFixture(h.kit, EXEC, { files: [{ path: 'a.txt', content: 'a\n' }] }).catch((e: Error) => e.message),
     );
-    match(
-      String(err),
-      /^Runners not online and idle: claude-2 \(registration myhost-1a2b3c4d-claude-2\) is (offline|online and busy) \(after waiting 900 s\)$/,
-    );
+    match(err, /^the 2 Runner slots are not idle \(after waiting 900 s\): .*; last read: nibfin-host desk-1a2b3c4d: /);
+    match(err, c.says);
     equal(h.kit.now(), DEADLINE.quiesce);
-    ok(runnerReads(h) > 1);
     deepEqual(h.fake.writes, []);
   }
 });
 
-test('a wrong set of Runner registrations fails prepareFixture at once, without waiting or writing', async () => {
-  const h = setup();
-  h.repo(EXEC).runners = [runner(1, 'claude-1')];
+test('a machine without nibfin-host, or a failed status command, fails prepareFixture at once', async () => {
+  const gone = setup();
+  rmSync(gone.nibfin.file);
   await rejects(
-    prepareFixture(h.kit, EXEC, { files: [{ path: 'a.txt', content: 'a\n' }] }),
-    /expected exactly 2 runner registrations ending in -claude-1, -claude-2/,
+    prepareFixture(gone.kit, EXEC, { files: [] }),
+    /^Error: the Runner slots cannot be idle: nibfin-host is not installed \(path worker, host absent\)$/,
   );
-  equal(runnerReads(h), 1);
-  equal(h.kit.now(), 0);
-  deepEqual(h.fake.writes, []);
+  const failed = setup({ respond: (argv) => (argv[2] === 'status' ? { code: 1, stdout: 'out end', stderr: 'scope_missing: gist' } : undefined) });
+  await rejects(
+    prepareFixture(failed.kit, EXEC, { files: [] }),
+    /^Error: gh nibfin status --json exited 1: stderr: scope_missing: gist; stdout: out end$/,
+  );
+  for (const h of [gone, failed]) {
+    equal(h.kit.now(), 0);
+    deepEqual(h.fake.writes, []);
+  }
 });
 
 test('an abort during the Runner wait ends it with the abort reason and no write', async () => {
   const h = setup();
-  h.repo(EXEC).runners = [runner(1, 'claude-1'), runner(2, 'claude-2', { busy: true })];
+  h.nibfin.busy = { scripted: 1 };
   let sleeps = 0;
   const kit = {
     ...h.kit,
@@ -340,11 +313,13 @@ test('the private peer: an "Upgrade to GitHub Pro" rules API means none; other 4
   );
 });
 
-test('preparing the peer reads the Runners from the execution sandbox only', async () => {
-  const h = setup({ peerRulesets: 'upgrade' });
-  await prepareFixture(h.kit, PEER, { files: [] });
-  ok(h.fake.reads.includes(`/repos/${EXEC}/actions/runners`));
-  equal(h.fake.reads.includes(`/repos/${PEER}/actions/runners`), false);
+test('preparing either sandbox reads the slots from nibfin-host and no runner registration', async () => {
+  for (const repo of [EXEC, PEER]) {
+    const h = setup({ peerRulesets: 'upgrade' });
+    await prepareFixture(h.kit, repo, { files: [] });
+    equal(statusReads(h), 2);
+    equal(h.fake.reads.some((r) => r.includes('/actions/runners')), false);
+  }
 });
 
 test('clearLibraryVariables removes only the library variables, writes nothing when none is set, and reports what stays', async () => {
@@ -450,7 +425,7 @@ const LOST: RunnerEvent = {
   text: 'claude-1 after the public runner add in collaborator-register: replaced by another id with its name; was host-1-claude-1 (id 1)',
 };
 const RESTORED: RunnerEvent = { kind: 'restored', text: "the Owner's slots were restored after collaborator-private: missing: claude-1" };
-const PRECONDITION = 'o/exec: expected exactly 2 runner registrations ending in -claude-1, -claude-2; saw x-claude-2 (online)';
+const PRECONDITION = 'the 2 Runner slots are not idle (after waiting 900 s): it has 1 slot(s), expected 2';
 
 /** What `withRunnerHistory` throws for a failing precondition after `events` were recorded in the run. */
 async function historyError(events: RunnerEvent[], original: Error = new Error(PRECONDITION)): Promise<Error> {
@@ -469,7 +444,7 @@ test('a later Runner precondition failure after an unrestored loss starts as run
   const err = await historyError([LOST], original);
   match(
     err.message,
-    /^run state: an earlier scenario changed the Owner's Runners and no successful restore was recorded after it, so this scenario's checks were not reached: claude-1 after the public runner add in collaborator-register: replaced .*; next step: fix the cause named there \(the next run starts from the reset sandboxes, Proposal R8\.19\); this scenario's precondition: o\/exec: expected exactly 2 runner registrations .*saw x-claude-2 \(online\)$/,
+    /^run state: an earlier scenario changed the Owner's Runners and no successful restore was recorded after it, so this scenario's checks were not reached: claude-1 after the public runner add in collaborator-register: replaced .*; next step: fix the cause named there \(the next run starts from the reset sandboxes, Proposal R8\.19\); this scenario's precondition: the 2 Runner slots are not idle .*it has 1 slot\(s\), expected 2$/,
   );
   equal(err.cause, original);
 });
@@ -478,7 +453,7 @@ test('a later Runner precondition failure after a restored loss is still run sta
   const err = await historyError([LOST, RESTORED]);
   match(
     err.message,
-    /^run state: an earlier scenario changed the Owner's Runners \(claude-1 after the public runner add in collaborator-register: [^)]*\(id 1\)\); a restore was recorded after it \(the Owner's slots were restored after collaborator-private: missing: claude-1\), yet this scenario's Runner precondition still fails, so its checks were not reached; next step: check the Runner set the restore left and the cause named in the earlier scenario; this scenario's precondition: o\/exec: expected exactly 2 /,
+    /^run state: an earlier scenario changed the Owner's Runners \(claude-1 after the public runner add in collaborator-register: [^)]*\(id 1\)\); a restore was recorded after it \(the Owner's slots were restored after collaborator-private: missing: claude-1\), yet this scenario's Runner precondition still fails, so its checks were not reached; next step: check the Runner set the restore left and the cause named in the earlier scenario; this scenario's precondition: the 2 Runner slots are not idle /,
   );
   ok(err.message.endsWith(PRECONDITION), err.message);
 });
@@ -500,34 +475,27 @@ test('with no loss or failed restore recorded the precondition error is rethrown
 
 test('prepareFixture after a recorded loss names the earlier scenario and step when a slot is missing', async () => {
   const h = setup();
-  h.repo(EXEC).runners = [runner(2, 'claude-2')];
+  h.nibfin.install({ scripted: 1 });
   recordRunnerEvent(h.kit.github, LOST);
   await rejects(
     prepareFixture(h.kit, EXEC, { files: [{ path: 'a.txt', content: 'a\n' }] }),
-    /^Error: run state: an earlier scenario changed the Owner's Runners and no successful restore was recorded after it, so this scenario's checks were not reached: claude-1 after the public runner add in collaborator-register: .*this scenario's precondition: o\/exec: expected exactly 2 runner registrations ending in -claude-1, -claude-2/,
+    /^Error: run state: an earlier scenario changed the Owner's Runners and no successful restore was recorded after it, so this scenario's checks were not reached: claude-1 after the public runner add in collaborator-register: .*this scenario's precondition: the 2 Runner slots are not idle \(after waiting 900 s\): it has 1 slot\(s\), expected 2;/,
   );
   deepEqual(h.fake.writes, []);
 });
 
-/** An inspect document for a Job container, with only the fields the projection reads. */
-const inspectDoc = (o: { issue?: string; runId?: string; runRepo?: string; startedAt?: string }) =>
-  JSON.stringify([
+/** An inspect document for a Job container of nibfin-host, with only the fields the projection reads. */
+const inspectDoc = (o: { issue?: string; job?: string; stage?: string; provider?: string; startedAt?: string }) => {
+  const labels: Record<string, string> = { 'io.github.taco3064.nibfin.repo': EXEC };
+  for (const k of ['issue', 'job', 'stage', 'provider'] as const) if (o[k]) labels[`io.github.taco3064.nibfin.${k}`] = o[k];
+  return JSON.stringify([
     {
       ImageName: 'ghcr.io/taco3064/nibfin@sha256:abc',
-      Config: {
-        Env: [
-          'NIBFIN_GITHUB_TOKEN=sandbox-token-value',
-          ...(o.runId ? [`NIBFIN_RUN_ID=${o.runId}`] : []),
-          ...(o.runRepo ? [`NIBFIN_RUN_REPO=${o.runRepo}`] : []),
-        ],
-        Labels: {
-          'io.github.taco3064.nibfin.repo': EXEC,
-          ...(o.issue ? { 'io.github.taco3064.nibfin.issue': o.issue } : {}),
-        },
-      },
+      Config: { Env: ['NIBFIN_GITHUB_TOKEN=sandbox-token-value'], Labels: labels },
       State: o.startedAt ? { StartedAt: o.startedAt } : {},
     },
   ]);
+};
 
 const tick = async (h: ReturnType<typeof setup>) => {
   for (let i = 0; i < 50 && !h.calls.some((c) => c.argv[1] === 'ps'); i++) await new Promise((r) => setImmediate(r));
@@ -544,8 +512,8 @@ test('the quiesce cancels the unfinished runs before it lists and waits for Job 
   });
   h.repo(EXEC).issues.push({ number: 4, node_id: 'I4', state: 'open' });
   h.repo(EXEC).runs.push(
-    { id: 11, name: 'Nibfin · o/exec#4 · route', status: 'queued' },
-    { id: 12, name: 'Nibfin · o/exec#4 · shape', status: 'in_progress' },
+    { id: 11, name: 'CI one', status: 'queued' },
+    { id: 12, name: 'CI two', status: 'in_progress' },
     { id: 13, name: 'CI', status: 'completed' },
   );
   // Run 12 finishes while run 11's cancel is sent, so its own cancel answers 409.
@@ -566,10 +534,10 @@ test('the quiesce cancels the unfinished runs before it lists and waits for Job 
   );
   ok((writesAtPs ?? []).indexOf(`PATCH /repos/${EXEC}/issues/4`) < (writesAtPs ?? []).indexOf(cancels[0] as string));
   ok(!h.fake.writes.some((w) => w.includes('/runs/13/') || w.includes('force-cancel')));
-  ok(h.logs.includes(`${EXEC}: cancel requested for workflow run 11 (Nibfin · o/exec#4 · route, queued)`), h.logs.join('\n'));
+  ok(h.logs.includes(`${EXEC}: cancel requested for workflow run 11 (CI one, queued)`), h.logs.join('\n'));
   ok(
     h.logs.some((l) =>
-      l.startsWith(`${EXEC}: cancel requested for workflow run 12 (Nibfin · o/exec#4 · shape, in_progress); GitHub answered 409: `),
+      l.startsWith(`${EXEC}: cancel requested for workflow run 12 (CI two, in_progress); GitHub answered 409: `),
     ),
     h.logs.join('\n'),
   );
@@ -589,253 +557,95 @@ test('a cancel GitHub answers with a status other than 409 fails the quiesce wit
   h.fake.onCancel = (repo, id) => {
     if (id === 11) repo.runs = repo.runs.filter((r) => r.id !== 12);
   };
-  await rejects(quiesceContainers(h.kit, EXEC, 50, 10), /POST \/repos\/o\/exec\/actions\/runs\/12\/cancel returned 404: Not Found/);
+  await rejects(quiesceContainers(h.kit, EXEC, 50), /POST \/repos\/o\/exec\/actions\/runs\/12\/cancel returned 404: Not Found/);
   equal(h.calls.some((c) => c.argv[1] === 'ps'), false);
 });
 
-test('containers that end before the force interval get no force-cancel', async () => {
-  const h = setup({ respond: (argv) => (argv[1] === 'ps' ? { stdout: 'abc123\n' } : undefined) });
-  h.repo(EXEC).runs.push({ id: 11, name: 'Nibfin · o/exec#4 · shape', status: 'in_progress' });
-  const done = quiesceContainers(h.kit, EXEC, 5_000, 2_000);
-  await tick(h);
-  h.events.emit(JSON.stringify({ Status: 'died', ID: 'abc123', Type: 'container' }));
-  await done;
-  deepEqual(h.fake.writes, [`POST /repos/${EXEC}/actions/runs/11/cancel`]);
-});
-
-test('at the deadline the quiesce force-cancels once the runs that ignored the cancel and names each remaining container', async () => {
-  const started = Date.parse('2026-11-29T10:00:00.000000000Z');
-  const h = setup({
-    respond: (argv) => {
-      if (argv[1] === 'ps') return { stdout: 'abc123abc123abc123\ndef456\nfff789\nccc000\n' };
-      if (argv[1] !== 'container') return undefined;
-      const id = argv.at(-1);
-      if (id === 'abc123abc123abc123')
-        return {
-          stdout: inspectDoc({ issue: '7', runId: '11', runRepo: EXEC, startedAt: '2026-11-29T10:00:00.123456789Z' }),
-        };
-      if (id === 'fff789') return { stdout: inspectDoc({ runId: '99', runRepo: EXEC }) };
-      if (id === 'ccc000') return { stdout: inspectDoc({ issue: '8', runId: '11; rm', runRepo: EXEC }) };
-      return { code: 125, stderr: 'no such container' };
-    },
-  });
-  h.repo(EXEC).runs.push(
-    { id: 11, name: 'Nibfin · o/exec#7 · shape sandbox-token-value', status: 'in_progress' },
-    { id: 12, name: 'Nibfin · o/exec#7 · route', status: 'queued' },
-  );
-  // Run 12 obeys the plain cancel; run 11 ignores it.
-  h.fake.onCancel = (repo, id, force) => {
-    if (id === 12 && !force) (repo.runs.find((r) => r.id === 12) as { status: string }).status = 'completed';
-  };
-  const kit = { ...h.kit, now: () => started + (17 * 60 + 3) * 1000 };
-  const err = await quiesceContainers(kit, EXEC, 60, 20).catch((e: Error) => e.message);
-  deepEqual(
-    h.fake.writes.filter((w) => w.includes('/actions/runs/')),
-    [
-      `POST /repos/${EXEC}/actions/runs/12/cancel`,
-      `POST /repos/${EXEC}/actions/runs/11/cancel`,
-      `POST /repos/${EXEC}/actions/runs/11/force-cancel`,
-    ],
-  );
-  ok(h.logs.includes(`${EXEC}: force-cancel requested for workflow run 11 (Nibfin · o/exec#7 · shape sandbox-token-value, in_progress)`));
-  const msg = String(err);
-  ok(msg.startsWith(`timed out after 0 s waiting for the earlier Job containers of ${EXEC} to end (4 container(s)): `), msg);
-  ok(
-    msg.includes(`abc123abc123: Issue #7, run 11 of ${EXEC}, "Nibfin · o/exec#7 · shape [secret value removed by nibfin-e2e]" (in_progress), running 17 min 03 s`),
-    msg,
-  );
-  ok(msg.includes('def456: already gone when inspected'), msg);
-  match(msg, new RegExp(`fff789: Issue unread, run 99 of ${EXEC}, run name and status unread: .*404.*, running time unread`));
-  ok(msg.includes('ccc000: Issue #8, run 11; rm of o/exec, run name and status unread: the container names no valid run id and repository'), msg);
-  ok(msg.endsWith('; cancel requested for runs 12, 11; force-cancel for 11'), msg);
-  equal(msg.includes('sandbox-token-value'), false);
-  equal(h.events.open, 0);
-});
-
-/**
- * A podman whose `ps` lists `ids` until each one's `podman rm` was called (a removal in `stays`
- * leaves its container listed), with `inspect` giving each id's document from `docs`.
- */
-function removalPodman(
-  ids: string[],
-  docs: Record<string, Partial<{ stdout: string; code: number; stderr: string }>>,
-  rm: (id: string) => Partial<{ stdout: string; code: number; stderr: string }> = () => ({ stdout: '' }),
-  stays: string[] = [],
-) {
-  const removed = new Set<string>();
-  return (argv: string[]) => {
-    if (argv[1] === 'ps') return { stdout: ids.filter((id) => !removed.has(id)).map((id) => `${id}\n`).join('') };
-    if (argv[1] === 'rm') {
+/** A podman that lists `docs`' containers, inspects each as given and answers `stop` by `stop(id)`. */
+const podman =
+  (docs: Record<string, Partial<ExecResult>>, stop: (id: string) => Partial<ExecResult> = () => ({})) =>
+    (argv: string[]) => {
       const id = argv.at(-1) as string;
-      if (!stays.includes(id)) removed.add(id);
-      return rm(id);
-    }
-    if (argv[1] === 'container') return docs[argv.at(-1) as string] ?? { code: 125, stderr: 'no such container' };
-    return undefined;
-  };
-}
+      if (argv[1] === 'ps') return { stdout: Object.keys(docs).map((x) => `${x}\n`).join('') };
+      if (argv[1] === 'container') return docs[id];
+      return argv[1] === 'stop' ? stop(id) : undefined;
+    };
+const ended = (h: ReturnType<typeof setup>, ...ids: string[]) => {
+  for (const ID of ids) h.events.emit(JSON.stringify({ Status: 'died', ID, Type: 'container' }));
+};
+const podmanWrites = (h: ReturnType<typeof setup>) =>
+  h.calls.map((c) => c.argv.join(' ')).filter((c) => /^podman (stop|rm|kill)/.test(c));
 
-const rmCalls = (h: ReturnType<typeof setup>) => h.calls.filter((c) => c.argv[1] === 'rm').map((c) => c.argv.join(' '));
-
-test('a Job container whose run is completed is removed, logged with its Issue, run, stage and running time, and the quiesce returns', async () => {
+test('the quiesce stops the agent stages only, logs each, and waits for the light stages too', async () => {
   const started = Date.parse('2026-11-29T10:00:00Z');
   const h = setup({
-    respond: removalPodman(['abc123abc123abc123'], {
-      abc123abc123abc123: {
-        stdout: inspectDoc({ issue: '1296', runId: '46', runRepo: EXEC, startedAt: '2026-11-29T10:00:00Z' }),
-      },
+    respond: podman({
+      abc123abc123abc123: { stdout: inspectDoc({ issue: '7', job: 'j-7', stage: 'deliver sandbox-token-value', provider: 'scripted', startedAt: '2026-11-29T10:00:00Z' }) },
+      def456: { stdout: inspectDoc({ issue: '8', job: 'j-8', stage: 'route' }) },
+      fff789: { code: 125, stderr: 'no such container' },
     }),
   });
-  h.repo(EXEC).runs.push({ id: 46, name: 'Nibfin · o/exec#1296 · shape sandbox-token-value', status: 'completed' });
+  let returned = false;
   const kit = { ...h.kit, now: () => started + (30 * 60 + 44) * 1000 };
-  // No `died` event is emitted: the read-back alone decides that the container ended.
-  await quiesceContainers(kit, EXEC, 60_000, 20_000);
-  deepEqual(rmCalls(h), ['podman rm --force abc123abc123abc123']);
-  equal(h.calls.filter((c) => c.argv[1] === 'ps').length, 2);
-  ok(
-    h.logs.includes(
-      `${EXEC}: ended Job container abc123abc123: Issue #1296, run 46 of ${EXEC}, "Nibfin · o/exec#1296 · shape [secret value removed by nibfin-e2e]" (completed), running 30 min 44 s with podman rm --force, its run being completed`,
-    ),
-    h.logs.join('\n'),
-  );
-  ok(!h.logs.some((l) => l.includes('waiting for')), h.logs.join('\n'));
-  ok(!h.logs.join('\n').includes('sandbox-token-value'));
+  const done = quiesceContainers(kit, EXEC, 5_000).then(() => (returned = true));
+  for (let i = 0; i < 200 && !h.logs.some((l) => l.includes('waiting for')); i++) await new Promise((r) => setImmediate(r));
+  deepEqual(podmanWrites(h), ['podman stop abc123abc123abc123']);
+  deepEqual(h.logs, [
+    `${EXEC}: stopped Job container abc123abc123: Issue #7, job j-7, stage deliver [secret value removed by nibfin-e2e], running 30 min 44 s with podman stop`,
+    `${EXEC}: waiting for 3 Job container(s) to end`,
+  ]);
+  ended(h, 'abc123abc123abc123', 'fff789');
+  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+  equal(returned, false, 'the route container has not ended yet');
+  ended(h, 'def456');
+  await done;
   equal(h.events.open, 0);
 });
 
-test('only the completed run\'s container is removed; the unfinished one is still waited for', async () => {
+test('at the deadline the quiesce names each remaining container with its job, stage, running time and failed stop', async () => {
+  const started = Date.parse('2026-11-29T10:00:00Z');
   const h = setup({
-    respond: removalPodman(['aaa111', 'bbb222'], {
-      aaa111: { stdout: inspectDoc({ issue: '3', runId: '31', runRepo: EXEC }) },
-      bbb222: { stdout: inspectDoc({ issue: '4', runId: '32', runRepo: EXEC }) },
-    }),
-  });
-  h.repo(EXEC).runs.push(
-    { id: 31, name: 'Nibfin · o/exec#3 · deliver', status: 'completed' },
-    { id: 32, name: 'Nibfin · o/exec#4 · shape', status: 'in_progress' },
-  );
-  const done = quiesceContainers(h.kit, EXEC, 5_000, 2_000);
-  for (let i = 0; i < 200 && !h.logs.some((l) => l.includes('waiting for')); i++) await new Promise((r) => setImmediate(r));
-  h.events.emit(JSON.stringify({ Status: 'died', ID: 'bbb222', Type: 'container' }));
-  await done;
-  deepEqual(rmCalls(h), ['podman rm --force aaa111']);
-  ok(h.logs.includes(`${EXEC}: waiting for 1 Job container(s) to end`), h.logs.join('\n'));
-});
-
-test('an unfinished run\'s container is not removed and still times out with the existing message', async () => {
-  const h = setup({
-    respond: removalPodman(['abc123'], { abc123: { stdout: inspectDoc({ issue: '7', runId: '11', runRepo: EXEC }) } }),
-  });
-  h.repo(EXEC).runs.push({ id: 11, name: 'Nibfin · o/exec#7 · shape', status: 'in_progress' });
-  const err = await quiesceContainers(h.kit, EXEC, 60, 20).catch((e: Error) => e.message);
-  deepEqual(rmCalls(h), []);
-  const msg = String(err);
-  ok(msg.startsWith(`timed out after 0 s waiting for the earlier Job containers of ${EXEC} to end (1 container(s)): abc123: Issue #7, run 11 of ${EXEC}, "Nibfin · o/exec#7 · shape" (in_progress), running time unread; `), msg);
-  ok(msg.endsWith('; cancel requested for runs 11; force-cancel for 11'), msg);
-  ok(!msg.includes('podman rm'), msg);
-});
-
-test('a container whose run cannot be read, or whose inspect gives no projection, is not removed and is still waited for', async () => {
-  const h = setup({
-    respond: removalPodman(['fff789', 'eee000', 'ddd111'], {
-      fff789: { stdout: inspectDoc({ issue: '5', runId: '99', runRepo: EXEC }) },
-      eee000: { stdout: inspectDoc({ issue: '6' }) },
-      ddd111: { stdout: 'not json' },
-    }),
-  });
-  const err = await quiesceContainers(h.kit, EXEC, 60, 20).catch((e: Error) => e.message);
-  deepEqual(rmCalls(h), []);
-  const msg = String(err);
-  ok(msg.includes('(3 container(s))'), msg);
-  match(msg, /fff789: Issue #5, run 99 of o\/exec, run name and status unread: .*404/);
-  ok(msg.includes('eee000: Issue #6, run unread, run name and status unread: the container names no run'), msg);
-  ok(msg.includes('ddd111: already gone when inspected'), msg);
-});
-
-test('a removal that leaves the container running is named in the timeout with the podman error', async () => {
-  const h = setup({
-    respond: removalPodman(
-      ['abc123', 'bcd234'],
+    respond: podman(
       {
-        abc123: { stdout: inspectDoc({ issue: '7', runId: '11', runRepo: EXEC }) },
-        bcd234: { stdout: inspectDoc({ issue: '8', runId: '12', runRepo: EXEC }) },
+        abc123: { stdout: inspectDoc({ issue: '7', job: 'j-7', stage: 'shape', provider: 'scripted', startedAt: '2026-11-29T10:00:00.123456789Z' }) },
+        def456: { stdout: inspectDoc({ issue: '8', job: 'j-8', stage: 'finish' }) },
+        ccc000: { code: 125, stderr: 'no such container' },
       },
-      (id) => (id === 'abc123' ? { code: 2, stderr: 'Error: cannot remove container abc123: device busy\n' } : { stdout: '' }),
-      ['abc123', 'bcd234'],
+      () => ({ code: 125, stderr: 'Error: cannot stop: sandbox-token-value\n' }),
     ),
   });
-  h.repo(EXEC).runs.push(
-    { id: 11, name: 'Nibfin · o/exec#7 · shape', status: 'completed' },
-    { id: 12, name: 'Nibfin · o/exec#8 · route', status: 'completed' },
-  );
-  const err = await quiesceContainers(h.kit, EXEC, 60, 20).catch((e: Error) => e.message);
-  // Removed once after the list and once more before the force-cancel.
-  deepEqual(rmCalls(h), [
-    'podman rm --force abc123',
-    'podman rm --force bcd234',
-    'podman rm --force abc123',
-    'podman rm --force bcd234',
-  ]);
-  const msg = String(err);
-  ok(msg.startsWith(`timed out after 0 s waiting for the earlier Job containers of ${EXEC} to end (2 container(s)): `), msg);
-  ok(
-    msg.includes(
-      `abc123: Issue #7, run 11 of ${EXEC}, "Nibfin · o/exec#7 · shape" (completed), running time unread, podman rm --force failed: exited 2: Error: cannot remove container abc123: device busy`,
-    ),
+  h.repo(EXEC).runs.push({ id: 11, name: 'CI', status: 'in_progress' });
+  const kit = { ...h.kit, now: () => started + (17 * 60 + 3) * 1000 };
+  const msg = String(await quiesceContainers(kit, EXEC, 60).catch((e: Error) => e.message));
+  equal(
     msg,
+    `timed out after 0 s waiting for the earlier Job containers of ${EXEC} to end (3 container(s)): ` +
+      'abc123: Issue #7, job j-7, stage shape, running 17 min 03 s, podman stop failed: exited 125: Error: cannot stop: [secret value removed by nibfin-e2e]; ' +
+      'def456: Issue #8, job j-8, stage finish, running time unread; ccc000: already gone when inspected; cancel requested for runs 11',
   );
-  ok(msg.includes('bcd234: Issue #8, run 12 of o/exec, "Nibfin · o/exec#8 · route" (completed), running time unread, podman rm --force failed: exited 0 but the container is still running'), msg);
-  ok(msg.endsWith('; cancel requested for runs none; force-cancel for none'), msg);
-  ok(!h.logs.some((l) => l.includes('ended Job container')), h.logs.join('\n'));
-});
-
-test('a container already gone at removal ("no such container") counts as ended and gives no error', async () => {
-  const h = setup({
-    respond: removalPodman(['abc123'], { abc123: { stdout: inspectDoc({ issue: '7', runId: '11', runRepo: EXEC }) } }, () => ({
-      code: 1,
-      stderr: 'Error: no such container abc123\n',
-    })),
-  });
-  h.repo(EXEC).runs.push({ id: 11, name: 'Nibfin · o/exec#7 · shape', status: 'completed' });
-  await quiesceContainers(h.kit, EXEC, 60, 20);
-  deepEqual(rmCalls(h), ['podman rm --force abc123']);
-  ok(h.logs.some((l) => l.startsWith(`${EXEC}: ended Job container abc123: Issue #7, run 11 of ${EXEC}`)), h.logs.join('\n'));
-});
-
-test('a failed read-back after the removal keeps the container and names the podman ps error at the deadline', async () => {
-  let ps = 0;
-  const h = setup({
-    respond: (argv) => {
-      if (argv[1] === 'ps') return ++ps === 1 ? { stdout: 'abc123\n' } : { code: 125, stderr: 'cannot connect to Podman' };
-      if (argv[1] === 'container') return { stdout: inspectDoc({ issue: '7', runId: '11', runRepo: EXEC }) };
-      return undefined;
-    },
-  });
-  h.repo(EXEC).runs.push({ id: 11, name: 'Nibfin · o/exec#7 · shape', status: 'completed' });
-  const msg = String(await quiesceContainers(h.kit, EXEC, 60, 20).catch((e: Error) => e.message));
-  ok(msg.includes('(1 container(s))'), msg);
-  ok(msg.includes('podman rm --force failed: the read-back failed: podman ps exited 125: cannot connect to Podman'), msg);
+  deepEqual(h.fake.writes, [`POST /repos/${EXEC}/actions/runs/11/cancel`]);
+  equal(h.logs.some((l) => l.includes('stopped Job container')), false);
+  equal(h.events.open, 0);
 });
 
 test('describeRemaining marks every field it cannot read as unread', () => {
   equal(
-    describeRemaining({ id: '0123456789abcdef', projection: project([{}]), run: { error: 'the container names no run' } }, 0),
-    '0123456789ab: Issue unread, run unread, run name and status unread: the container names no run, running time unread',
+    describeRemaining({ id: '0123456789abcdef', projection: project([{}]) }, 0),
+    '0123456789ab: Issue unread, job unread, stage unread, running time unread',
   );
   equal(
     describeRemaining(
       {
         id: 'abc',
-        projection: { ...(project([{}]) as Projection), issue: '3', runId: '5', runRepo: 'o/r', startedAt: '1970-01-01T00:00:00Z' },
-        run: { name: 'Nibfin · o/r#3 · deliver', status: 'in_progress' },
+        projection: { ...(project([{}]) as Projection), issue: '3', job: 'j', stage: 'deliver', startedAt: '1970-01-01T00:00:00Z' },
       },
       2 * 3600_000 + 5_000,
     ),
-    'abc: Issue #3, run 5 of o/r, "Nibfin · o/r#3 · deliver" (in_progress), running 2 h 00 min 05 s',
+    'abc: Issue #3, job j, stage deliver, running 2 h 00 min 05 s',
   );
   equal(
-    quiesceTimeout('o/r', 900_000, [], [], [], 0),
-    'timed out after 900 s waiting for the earlier Job containers of o/r to end (0 container(s)): ; cancel requested for runs none; force-cancel for none',
+    quiesceTimeout('o/r', 900_000, [], [], 0),
+    'timed out after 900 s waiting for the earlier Job containers of o/r to end (0 container(s)): ; cancel requested for runs none',
   );
 });
 

@@ -39,18 +39,6 @@ export interface FakeRepo {
   mainFiles: Set<string>;
   /** Workflow runs; `completed` runs answer a cancel with 409. */
   runs: FakeRun[];
-  /** Check runs by commit sha, oldest first; a test may change them between polls. */
-  checkRuns?: Map<string, FakeCheckRun[]>;
-  /** Commit statuses by commit sha, the latest per context. */
-  statuses?: Map<string, { context: string; state: string }[]>;
-}
-
-export interface FakeCheckRun {
-  id: number;
-  name: string;
-  status: string;
-  conclusion: string | null;
-  app_id?: number;
 }
 
 /** Whether the ruleset entry is enforced: `active`, or no `enforcement` (as before enforcement was modelled). */
@@ -149,26 +137,9 @@ export class FakeGitHub {
   trees = new Map<string, Map<string, { mode: string; content: string }>>();
   /** Every GET path, decoded, and "POST /graphql" for each GraphQL query (not a mutation). */
   reads: string[] = [];
-  /** Called on each accepted cancel or force-cancel, for example to finish the run and free its runner. */
-  onCancel?: (repo: FakeRepo, runId: number, force: boolean) => void;
-  /**
-   * When it returns true, DELETE of the runner answers GitHub's "currently running a job" 422
-   * even though the runner is listed idle, as GitHub does while it still counts a job on it.
-   */
-  refuseRunnerDelete?: (repo: FakeRepo, runner: FakeRepo['runners'][number]) => boolean;
+  /** Called on each accepted cancel, for example to finish the run. */
+  onCancel?: (repo: FakeRepo, runId: number) => void;
   private n = 0;
-
-  /** The required checks of enforced rulesets that have not passed on `sha`. */
-  private unpassedChecks(repo: FakeRepo, sha: string): string[] {
-    if (!Array.isArray(repo.rulesets)) return [];
-    const contexts = repo.rulesets
-      .filter(enforcing)
-      .flatMap((r) => r.rules ?? [])
-      .filter((rule) => rule.type === 'required_status_checks')
-      .flatMap((rule) => (rule.parameters?.required_status_checks as { context: string }[] | undefined) ?? [])
-      .map((c) => c.context);
-    return contexts.filter((c) => !checkPassed(repo, sha, c));
-  }
 
   fetch: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
@@ -251,6 +222,7 @@ export class FakeGitHub {
             },
           };
     }
+    if (path === '/user') return { status: 200, data: { login: 'owner', id: 1 } };
     const m = /^\/repos\/([^/]+\/[^/]+)(\/.*)?$/.exec(path);
     const repo = m && this.repos.get(m[1] as string);
     if (!m || !repo) return { status: 404, data: { message: 'Not Found' } };
@@ -346,23 +318,6 @@ export class FakeGitHub {
           .find((p) => p.number === Number(x?.[1]))
           ?.files?.map(({ filename, status }) => ({ filename, status })) ?? [],
       );
-    }
-    if ((x = /^\/pulls\/(\d+)\/merge$/.exec(rest))) {
-      const pr = repo.pulls.find((p) => p.number === Number(x?.[1]));
-      if (!pr || body?.merge_method !== 'rebase' || body.sha !== pr.head.sha)
-        return { status: 405, data: { message: 'not mergeable' } };
-      const missing = this.unpassedChecks(repo, pr.head.sha);
-      if (missing.length)
-        return {
-          status: 405,
-          data: { message: `Repository rule violations found. Required status check "${missing[0]}" is expected.` },
-        };
-      pr.state = 'closed';
-      for (const f of pr.files ?? []) repo.mainFiles.add(f.filename);
-      const merged = `merge${pr.number}`;
-      repo.commits.set(merged, { tree: `tree-${merged}`, parents: [repo.branches.get('main') ?? ''] });
-      repo.branches.set('main', merged);
-      return ok({ merged: true });
     }
     if ((x = /^\/contents\/(.+)$/.exec(rest))) {
       const file = x[1] as string;
@@ -472,15 +427,6 @@ export class FakeGitHub {
     if (rest === '/keys') return ok(repo.keys);
     if ((x = /^\/keys\/(\d+)$/.exec(rest))) return del(repo.keys, (k) => k.id === Number(x?.[1]));
     if (rest === '/actions/runners') return ok({ runners: repo.runners }, 'runners');
-    if ((x = /^\/actions\/runners\/(\d+)$/.exec(rest))) {
-      const runner = repo.runners.find((r) => r.id === Number(x?.[1]));
-      if (method === 'DELETE' && runner && (runner.busy || this.refuseRunnerDelete?.(repo, runner)))
-        return {
-          status: 422,
-          data: { message: `Bad request - Runner ${runner.name} is currently running a job and cannot be deleted.` },
-        };
-      return del(repo.runners, (r) => r.id === Number(x?.[1]));
-    }
     if (rest === '/actions/runs') {
       const status = q.get('status');
       return ok(
@@ -492,12 +438,12 @@ export class FakeGitHub {
         'workflow_runs',
       );
     }
-    if ((x = /^\/actions\/runs\/(\d+)\/(cancel|force-cancel)$/.exec(rest)) && method === 'POST') {
+    if ((x = /^\/actions\/runs\/(\d+)\/cancel$/.exec(rest)) && method === 'POST') {
       const run = repo.runs.find((r) => r.id === Number(x?.[1]));
       if (!run) return { status: 404, data: { message: 'Not Found' } };
       if (run.status === 'completed')
         return { status: 409, data: { message: 'Cannot cancel a workflow run that is completed.' } };
-      this.onCancel?.(repo, run.id, x[2] === 'force-cancel');
+      this.onCancel?.(repo, run.id);
       return { status: 202, data: {} };
     }
     if ((x = /^\/actions\/runs\/(\d+)$/.exec(rest)) && method === 'GET') {
@@ -527,18 +473,6 @@ export class FakeGitHub {
           })),
         ),
       );
-    }
-    if ((x = /^\/commits\/([^/]+)\/check-runs$/.exec(rest)) && method === 'GET') {
-      const name = q.get('check_name');
-      const app = q.get('app_id');
-      const runs = (repo.checkRuns?.get(x[1] as string) ?? []).filter(
-        (c) => (!name || c.name === name) && (!app || c.app_id === Number(app)),
-      );
-      return ok({ check_runs: runs }, 'check_runs');
-    }
-    if ((x = /^\/commits\/([^/]+)\/status$/.exec(rest)) && method === 'GET') {
-      const statuses = repo.statuses?.get(x[1] as string) ?? [];
-      return ok({ statuses });
     }
     if (rest === '/rulesets') {
       if (repo.rulesets === 'upgrade')
@@ -572,13 +506,6 @@ export class FakeGitHub {
     }
     return { status: 404, data: { message: `fake: no route ${method} ${rest}` } };
   }
-}
-
-/** Whether a check run or commit status for `context` on `sha` has passed, as GitHub judges a required check. */
-function checkPassed(repo: FakeRepo, sha: string, context: string): boolean {
-  const run = (repo.checkRuns?.get(sha) ?? []).filter((c) => c.name === context).at(-1);
-  if (run?.status === 'completed' && ['success', 'neutral', 'skipped'].includes(run.conclusion ?? '')) return true;
-  return (repo.statuses?.get(sha) ?? []).some((s) => s.context === context && s.state === 'success');
 }
 
 /** The tree sha the fake gives: git's own for regular files only, otherwise a stable stand-in. */

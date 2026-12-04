@@ -1,5 +1,5 @@
 import { deepEqual, equal, match, ok } from 'node:assert/strict';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -76,7 +76,7 @@ async function simulate(probe = PROBE, opts: SimOptions = {}) {
   const h = setup({
     respond: (argv, o) => {
       if (argv[0] === 'systemctl' && argv[2] === 'restart')
-        return ++restarts >= (opts.failRestartFrom ?? Infinity) ? { code: 1, stderr: 'Unit not found' } : {};
+        return ++restarts >= (opts.failRestartFrom ?? Infinity) ? { code: 1, stderr: 'Unit not found' } : undefined;
       const script = argv.at(-1) ?? '';
       if (script.startsWith('umask')) return ((settings = JSON.parse(o.input ?? '{}')), {});
       if (script.startsWith('stat')) return { stdout: `0 755\n0 600\n${JSON.stringify(settings)}` };
@@ -138,7 +138,7 @@ async function simulate(probe = PROBE, opts: SimOptions = {}) {
   const done = runObservedJob(h.kit, { realAi: opts.realAi });
 
   await until(() => repo.issues.length > 0 && h.events.open > 0);
-  const providerAtOpen = readFileSync(join(h.dataHome, 'nibfin', 'runners', 'claude-1', '.env'), 'utf8');
+  const slotsAtOpen = { ...h.nibfin.loaded };
   const issue = repo.issues[0] as (typeof repo.issues)[number];
   equal(settings.enableAllProjectMcpServers, undefined);
   h.events.emit('{"ID":"c1","Status":"start"}');
@@ -166,7 +166,7 @@ async function simulate(probe = PROBE, opts: SimOptions = {}) {
   h.events.emit('{"ID":"c2","Status":"died"}');
   h.events.emit('{"ID":"c3","Status":"start"}');
   h.events.emit('{"ID":"c3","Status":"died"}');
-  return { h, out: await done, issue, providerAtOpen };
+  return { h, out: await done, issue, slotsAtOpen };
 }
 
 function ctxWith(facts: ObservedFacts): RunContext {
@@ -316,7 +316,7 @@ test('only a Nibfin comment saying an approving review is missing counts', () =>
 
 test('observed-job runs on the scripted provider; with real AI it switches every slot to Claude for its Jobs and back after', async () => {
   const scripted = await simulate();
-  match(scripted.providerAtOpen, /^NIBFIN_PROVIDER=scripted$/m);
+  deepEqual(scripted.slotsAtOpen, { scripted: 2 });
   // The facts name the provider the Jobs ran on, for the scenarios that read it.
   equal((scripted.out.facts as unknown as ObservedFacts).provider, 'scripted');
   equal(
@@ -328,26 +328,24 @@ test('observed-job runs on the scripted provider; with real AI it switches every
 
   const real = await simulate(PROBE, { realAi: true });
   equal(real.out.status, 'passed', real.out.reason);
-  match(real.providerAtOpen, /^NIBFIN_PROVIDER=claude$/m);
+  deepEqual(real.slotsAtOpen, { scripted: 0, claude: 2 });
   equal((real.out.facts as unknown as ObservedFacts).provider, 'claude');
-  for (const slot of ['claude-1', 'claude-2'])
-    match(readFileSync(join(real.h.dataHome, 'nibfin', 'runners', slot, '.env'), 'utf8'), /^NIBFIN_PROVIDER=scripted$/m);
-  equal(real.h.calls.filter((c) => c.argv[0] === 'systemctl' && c.argv[2] === 'restart').length, 4);
+  deepEqual(real.h.nibfin.loaded, { scripted: 2, claude: 0 });
+  equal(real.h.calls.filter((c) => c.argv[0] === 'systemctl' && c.argv[2] === 'restart').length, 2);
   // The switch back to scripted is the harness's last Runner restart before the scenarios.
   const restart = (real.out.facts as unknown as ObservedFacts).providerRestart;
   equal(restart?.provider, 'scripted');
   deepEqual(restart?.slots, ['claude-1', 'claude-2']);
-  equal(Date.parse(restart?.settledAt ?? '') - Date.parse(restart?.restartedAt ?? '') >= 10_000, true);
   // It is the later of the step's two switches, as the log names them.
   const at = (provider: string) =>
-    new RegExp(`run with NIBFIN_PROVIDER=${provider} \\(restarted at (\\S+),`).exec(real.h.logs.join('\n'))?.[1] ?? '';
+    new RegExp(`slots run on ${provider} \\(nibfin-host restarted at (\\S+),`).exec(real.h.logs.join('\n'))?.[1] ?? '';
   equal(restart?.restartedAt, at('scripted'));
-  equal(Date.parse(at('scripted')) > Date.parse(at('claude')), true);
+  equal(Date.parse(at('scripted')) >= Date.parse(at('claude')), true);
 });
 
 test('observed-job with real AI fails when the Runners cannot be put back on scripted', async () => {
-  const { out } = await simulate(PROBE, { realAi: true, failRestartFrom: 3 });
+  const { out } = await simulate(PROBE, { realAi: true, failRestartFrom: 2 });
   equal(out.status, 'failed');
-  match(out.reason, /^putting the Runners back on scripted failed: restarting nibfin-runner-claude-1\.service exited 1: Unit not found$/);
+  match(out.reason, /^putting the Runners back on scripted failed: systemctl --user restart nibfin-host-1\.service exited 1: Unit not found$/);
   equal((out.facts as unknown as ObservedFacts | undefined)?.providerRestart, undefined);
 });

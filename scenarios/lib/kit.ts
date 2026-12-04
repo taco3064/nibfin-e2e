@@ -1,11 +1,11 @@
 import { untilAborted } from '../../src/abort.ts';
 import { createStream } from '../../src/host/exec.ts';
-import type { Env, Exec, Stream } from '../../src/host/exec.ts';
+import type { Env, Exec, ExecResult, Stream } from '../../src/host/exec.ts';
 import type { GitHub } from '../../src/host/github.ts';
 import type { HostServices } from '../../src/host/services.ts';
 import type { Platform, RunContext } from '../../src/types.ts';
 
-/** main's head right after `init`'s PR merged, recorded by the `nibfin` step. */
+/** main's head at `init`, which writes no file to the Repository (Proposal R5.35), recorded by the `nibfin` step. */
 export interface Baseline {
   commit: string;
   tree: string;
@@ -15,6 +15,8 @@ export interface Baseline {
 export interface Kit {
   github: GitHub;
   exec: Exec;
+  /** `gh nibfin …` as the test owner, in the clone of the execution sandbox. */
+  ghNibfin: (args: string[]) => Promise<ExecResult>;
   stream: Stream;
   /** Unauthenticated fetch for the registry. */
   fetch: typeof fetch;
@@ -41,6 +43,7 @@ export function createKit(host: HostServices, ctx: RunContext): Kit {
   return {
     github: ctx.github,
     exec: host.exec,
+    ghNibfin: (args) => ctx.ghNibfin(args),
     stream: createStream(host.env, ctx.log),
     fetch: host.fetch,
     sandbox: ctx.sandbox,
@@ -51,7 +54,14 @@ export function createKit(host: HostServices, ctx: RunContext): Kit {
     facts: ctx.facts,
     ghToken: () => host.sandboxToken(),
     secrets: () =>
-      [host.env.E2E_SANDBOX_TOKEN, host.env.E2E_CLAUDE_TOKEN].map((s) => s?.trim()).filter((s): s is string => !!s),
+      [
+        host.env.E2E_SANDBOX_TOKEN,
+        host.env.E2E_CLAUDE_TOKEN,
+        host.env.CLOUDFLARE_API_TOKEN,
+        host.env.CLOUDFLARE_API_TOKEN_PEER,
+      ]
+        .map((s) => s?.trim())
+        .filter((s): s is string => !!s),
     now: () => Date.now(),
     sleep: (ms) => untilAborted(new Promise((r) => setTimeout(r, ms)), ctx.signal),
     signal: ctx.signal,

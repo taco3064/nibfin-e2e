@@ -14,8 +14,6 @@ async function run(mainAtInit: unknown, opts: { pin?: string; gh?: RunContext['g
   const base = ctxFor({
     nibfin: {
       commands: [],
-      executionPr: 5,
-      peerPr: 3,
       hostBefore: {},
       runnerCount: 4,
       imageDigest: opts.pin ?? PIN,

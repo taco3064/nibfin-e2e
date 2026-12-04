@@ -46,13 +46,17 @@ Every sandbox Runner normally runs the test-only `scripted` provider (Proposal R
 R8.27): no AI is called, and each agent role does what the fixture Issue's
 ` ```nibfin-script ` block says (`scenarios/lib/script.ts`, format per nibfin-core
 `src/stages/README.md`, "Scripted provider"), or its default, which completes the Issue.
-Only a Runner's own `.env` selects the provider (R4.17) and gh-nibfin offers no
-`scripted` option, so the harness writes `NIBFIN_PROVIDER=scripted` into each slot's `.env`
-itself, keeping every other line, restarts the slot and reads the line back (on Windows
-inside the podman machine VM). Only the provider value is ever shown. `prepareFixture`,
-dashboard-updates and dashboard-resolution check every local Runner's provider before
-they file a fixture and stop with `run state: Runner <slot>'s .env has NIBFIN_PROVIDER=…,
-expected scripted (Proposal R8.27)`, so no fixture Job runs on real AI by accident.
+A Runner is an agent slot of nibfin-host (R5.79), and only nibfin-host's own settings select
+the provider (R4.17). gh-nibfin offers no `scripted` option, so the harness writes the slot
+counts (`providers.<p>.slots`) in the test owner's `settings.json` itself: all slots on one
+provider, 0 on every other, with each other setting kept. The file is
+`${XDG_DATA_HOME:-~/.local/share}/nibfin/host/<GitHub user id>/settings.json`, on Windows
+inside the podman machine VM. nibfin-host reads it only at its start, so the harness then
+restarts `nibfin-host-<id>.service` and waits until `gh nibfin status --json` shows its link to
+the Worker connected since another time than before. `prepareFixture`, dashboard-updates and
+dashboard-resolution check the provider of all slots before they file a fixture and stop with
+`run state: the Runner slots are …; expected scripted (Proposal R8.27)` and the host's state, so
+no fixture Job runs on real AI by accident.
 
 Fixtures that need a known result carry a script: image-switch holds Shape for 20 min so
 the old-image Job outlives the upgrade PR and its merge, dashboard-updates' fixture E holds
@@ -64,7 +68,7 @@ Real-AI smoke scenarios carry `realAi: true` because their rules need the real C
 model-choice (the model from the CLI's `init` event and the agent run's probe line),
 login-volume (the CLI home the observed Shape's agent probes), and runner-add-login,
 login-command and dashboard-login-relay (the real CLI login guide). They run only with
-`--all --real-ai`; then observed-job and model-choice switch the Runners they use to
+`--all --real-ai`; then observed-job and model-choice switch the Runner slots to
 `claude` for their Jobs and back to `scripted` afterwards. `--real-ai` is a usage error
 with any other selection: retests and rule or section runs never use real AI. Without it
 those scenarios are left out, and the rules only they cover (R5.30, R5.34, R6.11, R6.12,
@@ -300,8 +304,8 @@ through another step), in this order:
 | `gh-nibfin`    | Clones gh-nibfin at `--gh-nibfin-commit`, builds `dashboard/` then the binary, and installs it with `gh extension install .`                                                                                                                                                                                                                                                                                                     |
 | `podman`       | Linux: checks Podman. Windows: installs the pinned Podman MSI (sha256 checked) and runs `podman machine init`; `runner add` starts the machine                                                                                                                                                                                                                                                                                   |
 | `claude-login` | Writes the Claude token into `env` of `settings.json` in the `nibfin-home-claude` volume, keeping every other key                                                                                                                                                                                                                                                                                                                |
-| `sandboxes`    | Refuses to start while a runner registration is online on the execution sandbox, then resets both sandboxes and reads them back                                                                                                                                                                                                                                                                                                  |
-| `nibfin`       | In a clone of the execution sandbox: records the host state (`hostBefore`; on Windows it first adds a `[wsl2]` section with the default `nestedVirtualization=true` when `.wslconfig` has none), then `gh nibfin runner add claude --count <n>` (4 on Linux, 2 on Windows, recorded as `runnerCount`), sets every slot to `NIBFIN_PROVIDER=scripted` and restarts it (recorded as `provider`), `init` on execution then peer; reads the image digest from the init PR, rebase-merges both init PRs and records each sandbox's `main` head and tree as its baseline               |
+| `sandboxes`    | Needs `gh-nibfin`. Refuses, before any write, when `gh nibfin status --json` finds no Nibfin Worker of the sandbox owner or when another host stays online on it for 5 minutes; then resets both sandboxes and reads them back |
+| `nibfin`       | In a clone of the execution sandbox: records the host state (`hostBefore`; on Windows it first adds a `[wsl2]` section with the default `nestedVirtualization=true` when `.wslconfig` has none), then `gh nibfin runner add claude --count <n>` (4 on Linux, 2 on Windows, recorded as `runnerCount`), which installs nibfin-host and registers it with the owner's Worker; reads the image digest from `status --json`; puts every slot on `scripted` (recorded as `provider` and `providerRestart`); `init` on execution then peer. It then checks that the Worker lists both sandboxes (`registered`) and that `init` left no pull request and no commit (R5.35), and records each sandbox's `main` head and tree as its baseline and the host as `nibfinHost` |
 | `observed-job` | Runs one fixture on the execution sandbox through Shape, Deliver and Review (on the `scripted` defaults; with `--real-ai` on Claude) and records what its Jobs ran with (container projection, probe output, log facts, login volume facts, how the PR ended) for the scenarios that read it                                                                                                                                                                                        |
 | `collaborator` | Linux only. Checks that the second account is a write (not admin) collaborator on the execution sandbox; creates the OS user `e2epeer` (subordinate ids, linger and its user manager); installs the built gh-nibfin for it; clones the execution sandbox into its home; writes its `nibfin-home-claude` volume; generates an ed25519 key as `e2epeer` and adds the public half to the second account as `nibfin-e2e-peer-<time>` |
 
@@ -313,13 +317,23 @@ something fails that scenario.
 
 After the scenarios, teardown runs for every step that ran, in reverse order:
 the collaborator's `runner remove` and the deletion of every
-`nibfin-e2e-peer-*` SSH key from the second account (read back), the Owner's
-`runner remove` (skipped when `status --json` lists no claude Runner, as after
-the `runner-remove` scenario), then a second reset of both sandboxes, read back
-to show nothing is left. It needs these environment variables:
+`nibfin-e2e-peer-*` SSH key from the second account (read back), then the Owner's
+nibfin-host, then a second reset of both sandboxes, read back to show nothing is left.
+nibfin-host ends in three parts: the slots go back to `claude` in `settings.json` without a
+restart (`runner remove claude` answers `no_runners` for slots on `scripted` and would leave
+nibfin-host and its key), the open Issues are closed and the work left on both sandboxes is
+ended (up to 5 minutes each), and `runner remove claude` stops nibfin-host and revokes its key.
+A problem in the first two is added to the reason and the removal still runs. The second reset
+first waits up to 6 minutes for this host's slots to be idle, and fails with the last state read
+when they are not.
 
-- `E2E_SANDBOX_TOKEN`: fine-grained token for both sandboxes. The harness sends it
-  only in its own GitHub API calls and as `GH_TOKEN` to `gh`.
+Provisioning never runs `gh nibfin setup`: the Owner ran it once, and the sandboxes are covered
+by the Owner's own App and Worker. The harness needs these environment variables:
+
+- `E2E_SANDBOX_TOKEN`: fine-grained token for both sandboxes. It also needs the account
+  permission **Gists**: gh-nibfin finds the Worker through the record `setup` left in a secret
+  gist (Proposal R5.89), and without it the `sandboxes` step fails with `worker_missing`. The
+  harness sends the token only in its own GitHub API calls and as `GH_TOKEN` to `gh`.
 - `E2E_CLAUDE_TOKEN`: the output of `claude setup-token`. It reaches the login
   volumes (the Owner's and `e2epeer`'s) only through a helper container's stdin.
 - `E2E_PEER_GITHUB_TOKEN`: classic token (`repo`, `admin:public_key`) of the
@@ -330,23 +344,44 @@ to show nothing is left. It needs these environment variables:
   wrapper, never as an argument. Only the collaborator scenarios and
   `review-events` need it.
 
+The test environment's Cloudflare credentials are Actions Secrets of this repository, read from
+variables of the same names:
+
+| Secret                      | Account          | What it is for                                                                                        |
+| --------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------- |
+| `CLOUDFLARE_API_TOKEN`      | the test owner   | The Cloudflare sign-in of `gh nibfin upgrade` and of a `setup` rerun without a person (Proposal R5.92) |
+| `CLOUDFLARE_ACCOUNT_ID`     | the test owner   | The Cloudflare account of the test owner's Worker                                                     |
+| `CLOUDFLARE_API_TOKEN_PEER` | the collaborator | The same sign-in for the collaborator's own Worker                                                    |
+
+`runner add`, `init` and `status` need none of them (R5.36, R5.89, R5.90), so provisioning reads
+none. A scenario's host gets them for one command with `cloudflareEnv('owner')` or
+`cloudflareEnv('peer')` (`src/host/services.ts`), which fails naming a missing variable only when
+it is called. Passing the Secrets to the gate's jobs changes `.github/workflows/`, which is a
+separate maintenance change.
+
 Commands as `e2epeer` run through `sudo -u e2epeer -H` (passwordless on hosted
 Linux runners), so they get none of the harness's environment. The harness reads
 only public key files and file modes in `e2epeer`'s home, never a private key.
 
-No other child process gets any `E2E_*` variable. Clones and builds go under
+No other child process gets any `E2E_*` variable, and none inherits the
+Cloudflare variables. Clones and builds go under
 `.e2e-work/`, which is deleted at the start of a run and ignored by Git and lint.
 
 The sandboxes are fixed: `taco3064/nibfin-e2e-sandbox` (execution, public) and
 `taco3064/nibfin-e2e-sandbox-peer` (private). A reset makes `main`'s tree equal
 `sandbox-template/` (with a fast-forward commit), leaves `main` as the only
 branch, and deletes every Issue, label, Actions secret and variable, deploy key,
-runner registration, ruleset and tag. It closes open pull requests and resets the merge
-and pull request settings and the visibility. Collaborators are not touched.
+ruleset and tag. It closes open pull requests, cancels unfinished workflow runs and resets the
+merge and pull request settings and the visibility. Collaborators, the registration with the
+Nibfin Worker and the App installation are not touched.
 
 **Only one host at a time may use the sandboxes.** A matrix of hosts must run its
-legs one after another (`strategy.max-parallel: 1`). The online-runner check
-catches only some overlaps; it does not make concurrent hosts safe.
+legs one after another (`strategy.max-parallel: 1`). Before the first reset the `sandboxes` step
+reads which hosts the owner's Worker has online. The Worker may still count a host whose VM just
+ended, so it reads again for up to 5 minutes and then refuses with nothing reset. A host list
+that cannot be read is an error, never taken for none; on a machine used before, that happens
+while the `settings.json` of a removed nibfin-host is left without its key, so delete that file
+first. The check catches only some overlaps; it does not make concurrent hosts safe.
 
 ## Dashboard and site scenarios
 
@@ -409,7 +444,7 @@ reused). A selected rule with no entry is a coverage gap that files a `request`
      `.e2e-work/`; the gh-nibfin clone is `workPath('gh-nibfin')`),
      `browserEnv()` for a browser, and `claudeSettings()` (the login volume's
      settings.json, compared in memory only);
-   - `facts('nibfin')`: the command results, init PR numbers, image digest and
+   - `facts('nibfin')`: the command results, nibfin-host, the registered sandboxes, image digest and
      `hostBefore`, the host state read just before `runner add` (Linux: user
      unit files, linger and `/etc/systemd/system`; without a running user
      manager the units are the globally enabled ones plus the user's own
@@ -452,21 +487,24 @@ reused). A selected rule with no entry is a coverage gap that files a `request`
 Scenarios that run fixture Issues use the shared library in `scenarios/lib/`:
 
 - `prepareFixture(kit, repo, {files, variables, ruleset, provider})` (`fixture.ts`) is the
-  first call of every fixture. It closes open Issues, waits on `podman events`
-  for running Job containers to end, and requires every Runner the `nibfin` step added online and idle
+  first call of every fixture. It closes open Issues, stops the agent stages still running with
+  `podman stop` (nibfin-host then reports and acknowledges the job), waits on `podman events`
+  for every Job container to end, and requires every Runner slot the `nibfin` step added idle on a
+  connected nibfin-host with no running or held job,
   and on `provider` (`scripted` unless given; `requireProvider`, `runner-env.ts`);
   then it sets the library variables (`NIBFIN_MODEL`, `NIBFIN_CONTAINER_LIMITS`,
   `NIBFIN_MEMORY`) and deletes every `e2e-` ruleset; then it makes `main`'s tree
   the recorded baseline plus exactly `files` (fast-forward only); only then does
   it create the fixture ruleset. A scenario's result so never depends on what ran
   before it. The private peer has no rulesets (Proposal R3.55).
-- Runners are identified by slot (`claude-1` … `claude-<n>`, `slotsOf(n)`) with
-  `runnerSlot(registrationName)` (`runners.ts`), never by a literal registration
-  name: gh-nibfin names registrations `<hostname>-<hostid>-<slot>`. Runner
-  checks always read the execution sandbox, where the Runners register.
-  `setRunnerProvider(host, provider, slots)` (`runner-env.ts`) waits for those Runners to be idle,
-  sets their `.env` provider line, reads it back and restarts them; a Kit is a host, and a
-  scenario's `RunContext` becomes one through `runnerHostOf` (`runners.ts`).
+- Runner slots are read from `gh nibfin status --json` (`host-status.ts`): `readHostStatus` checks
+  the fields it returns, and `hostText` puts nibfin-host's state into every failure. nibfin-host
+  only counts its slots; `slotsOf(n)` (`claude-1` … `claude-<n>`) are ordinals for messages.
+  `setRunnerProvider(host, provider)` (`runner-env.ts`) waits for the slots to be idle, moves them
+  all to the provider, reads the settings back and restarts nibfin-host; a Kit is a host, and a
+  scenario's `RunContext` becomes one through `runnerHostOf` (`runners.ts`). The helpers that read
+  GitHub runner registrations, per-slot services or `.env` files serve only scenarios not yet
+  rewritten for nibfin-host.
 - `withScript(body, script)` (`script.ts`) appends the fixture's ` ```nibfin-script ` block, the
   known results the scripted provider gives each agent role.
 - `watchJobContainers` (`containers.ts`) follows the Job containers of an Issue
@@ -478,9 +516,9 @@ Scenarios that run fixture Issues use the shared library in `scenarios/lib/`:
 - `e2e/probe.sh` (`probe.ts`) is committed by fixtures whose Skill text asks the
   agent to paste its output; it prints names, versions and booleans only.
 - Every local wait is event-driven; the deadlines are in `waits.ts`. The only
-  re-reads are for GitHub state no local event reports: the finish Job on a
+  re-reads are for state no local event reports: the finish Job on a
   GitHub-hosted runner, a Job's log becoming available after its container
-  ended, and a restarted Runner's registration showing online.
+  ended, and nibfin-host's slots and Worker link in `gh nibfin status --json`.
 
 `npm run verify` fails when the map and the registry disagree.
 
@@ -515,8 +553,8 @@ on them through this kit:
 ### Run order
 
 The installation and management scenarios (`scenarios/management/`) run
-first, on the fresh host and the init PRs; `upgrade` runs early so GHCR's main
-image has little time to move after `init`. `runner-always-on` follows `host-requirements`, `runner-location` and `runner-no-periodic` and adds a 5-minute idle
+first, on the fresh host and the newly registered sandboxes; `upgrade` runs early so GHCR's main
+image has little time to move after `runner add`. `runner-always-on` follows `host-requirements`, `runner-location` and `runner-no-periodic` and adds a 5-minute idle
 wait with no command running (Proposal R5.11). Their fixture Issues are left paused or without `scope`. Then come the Issue #299 and site scenarios, then the
 Dashboard scenarios. `runner-add-login` runs alone after them: it starts a Codex
 login through `runner add codex`, abandons it at the guide (Proposal R5.30) and

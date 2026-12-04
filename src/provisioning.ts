@@ -17,35 +17,35 @@ import {
   userRuntimeDir,
 } from './host/hoststate.ts';
 import type { HostRun, HostState, TaskDetail } from './host/hoststate.ts';
-import { GitHubError } from './host/github.ts';
-import type { GitHub } from './host/github.ts';
 import { writeClaudeLogin } from './host/login.ts';
 import { preparePeer, teardownPeer } from './host/peer.ts';
 import type { PeerFacts } from './host/peer.ts';
 import { preparePodman, startPodmanMachine } from './host/podman.ts';
-import {
-  branchRules,
-  describeRulesets,
-  mainHead,
-  onlineRunners,
-  readTemplate,
-  requiredChecks,
-  resetSandbox,
-  rulesets,
-} from './host/sandbox.ts';
-import type { RequiredCheck } from './host/sandbox.ts';
+import { waitForCoreLimit } from './host/ratelimit.ts';
+import { mainHead, readTemplate, resetSandbox } from './host/sandbox.ts';
 import type { HostServices } from './host/services.ts';
 import type { Platform, ProvisioningStep, RunContext, StepOutcome } from './types.ts';
+import { quiesceSandbox } from '../scenarios/lib/fixture.ts';
+import {
+  errorLine,
+  hostText,
+  listsRepo,
+  otherHostsOnline,
+  readHostStatus,
+  restProblem,
+  workerOfOwner,
+} from '../scenarios/lib/host-status.ts';
+import type { HostStatus } from '../scenarios/lib/host-status.ts';
+import { openPulls } from '../scenarios/lib/github.ts';
 import { readMain } from '../scenarios/lib/image.ts';
 import type { MainReading } from '../scenarios/lib/image.ts';
 import { createKit } from '../scenarios/lib/kit.ts';
 import type { Kit } from '../scenarios/lib/kit.ts';
-import { DEADLINE, remoteWait } from '../scenarios/lib/waits.ts';
+import { remoteWait } from '../scenarios/lib/waits.ts';
 import { runObservedJob } from '../scenarios/lib/observed.ts';
 import type { StartTaskRecord, TaskSeen } from '../scenarios/lib/github.ts';
 import { startTask } from '../scenarios/lib/start-task.ts';
-import { requireProvider, setRunnerProvider } from '../scenarios/lib/runner-env.ts';
-import { slotsOf } from '../scenarios/lib/runners.ts';
+import { removeClaudeSlots, requireProvider, setRunnerProvider, slotsToClaude } from '../scenarios/lib/runner-env.ts';
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -86,8 +86,9 @@ export async function recordStartTask(
 export const OUTPUT_BUDGET = MAX_REASON - 500;
 
 /**
- * How many Runners the `nibfin` step adds on each platform: `claude-<n>` slots, which it then
- * switches to the scripted provider. The Linux leg runs on a 4 vCPU, 16 GB GitHub-hosted host,
+ * How many Runners, nibfin-host's agent slots, the `nibfin` step adds on each platform (Proposal
+ * R5.79); it then switches them to the scripted provider. The Linux leg runs on a 4 vCPU, 16 GB
+ * GitHub-hosted host,
  * so four Jobs fit at once; the Windows leg keeps two (macOS host provisioning is not supported
  * yet and keeps two as well). Scenarios read the count from the step's `runnerCount` fact.
  */
@@ -121,182 +122,94 @@ async function resetBoth(host: HostServices, ctx: RunContext): Promise<string> {
   return `${SANDBOX.execution} (public) and ${SANDBOX.peer} (private) reset and read back clean`;
 }
 
-/** Whether `status --json` lists a local claude Runner; undefined when the output cannot tell. */
-export function claudeRunnersLeft(stdout: string): boolean | undefined {
-  let v: unknown;
-  try {
-    v = JSON.parse(stdout);
-  } catch {
-    return undefined;
-  }
-  const runners = (v as { host?: { runners?: { runners?: unknown } } } | null)?.host?.runners?.runners;
-  if (runners === null) return false;
-  if (!Array.isArray(runners)) return undefined;
-  return runners.some((r) => (r as { provider?: unknown } | null)?.provider === 'claude');
-}
+/** The account whose Nibfin Worker the sandboxes are registered with. */
+const OWNER = SANDBOX.execution.split('/')[0] as string;
 
-export interface InitPr {
-  number: number;
-  headSha: string;
-  workflows: string[];
-  digests: string[];
-}
-
-/** The single open pull request `init` opened, its workflow files and the image digests they pin. */
-export async function readInitPr(gh: GitHub, repo: string): Promise<InitPr> {
-  const r = `/repos/${repo}`;
-  const pulls = await gh.list<{ number: number; head: { sha: string } }>(`${r}/pulls?state=open`);
-  const [pr] = pulls;
-  if (pulls.length !== 1 || !pr)
-    throw new Error(`${repo}: expected exactly one open pull request after init, found ${pulls.length}`);
-  const files = await gh.list<{ filename: string; status: string }>(`${r}/pulls/${pr.number}/files`);
-  const workflows = files
-    .filter((f) => f.status !== 'removed' && f.filename.startsWith('.github/workflows/'))
-    .map((f) => f.filename);
-  const digests = new Set<string>();
-  for (const path of workflows) {
-    const { data } = await gh.rest<{ content: string }>(
-      'GET',
-      `${r}/contents/${path.split('/').map(encodeURIComponent).join('/')}?ref=${pr.head.sha}`,
-    );
-    const text = Buffer.from(data.content, 'base64').toString('utf8');
-    for (const m of text.matchAll(IMAGE_DIGEST)) digests.add(m[1] as string);
-  }
-  return { number: pr.number, headSha: pr.head.sha, workflows, digests: [...digests].sort() };
-}
-
-/** How often the init merge reads the required checks again while it waits. */
-export const CHECK_POLL_MS = 15_000;
-
-/** One required check as last read on the PR head. */
-export interface CheckState {
-  check: RequiredCheck;
-  state: 'passed' | 'failed' | 'pending';
-  /** `<status>/<conclusion>` of the latest check run, a commit status, or `no check run`. */
-  seen: string;
-}
-
-const PASSING_CONCLUSIONS = ['success', 'neutral', 'skipped'];
-
-interface CheckRun {
-  id: number;
-  status: string;
-  conclusion: string | null;
-}
-
-/** Reads each required check on `sha`: its latest check run (by the integration when given) and its commit status. */
-export async function readChecks(gh: GitHub, repo: string, sha: string, checks: RequiredCheck[]): Promise<CheckState[]> {
-  const r = `/repos/${repo}/commits/${sha}`;
-  const { data: combined } = await gh.rest<{ statuses?: { context: string; state: string }[] }>('GET', `${r}/status`);
-  const out: CheckState[] = [];
-  for (const check of checks) {
-    const app = check.integration_id === undefined ? '' : `&app_id=${check.integration_id}`;
-    const { data } = await gh.rest<{ check_runs?: CheckRun[] }>(
-      'GET',
-      `${r}/check-runs?check_name=${encodeURIComponent(check.context)}&filter=latest&per_page=100${app}`,
-    );
-    const run = (data?.check_runs ?? []).reduce<CheckRun | undefined>((a, b) => (a && a.id > b.id ? a : b), undefined);
-    const status = combined?.statuses?.find((s) => s.context === check.context)?.state;
-    const parts: string[] = [];
-    if (run) parts.push(`${run.status}/${run.conclusion ?? 'none'}`);
-    if (status) parts.push(`commit status ${status}`);
-    const runPassed = run?.status === 'completed' && PASSING_CONCLUSIONS.includes(run.conclusion ?? '');
-    const runFailed = run?.status === 'completed' && !runPassed;
-    const state =
-      runPassed || status === 'success'
-        ? 'passed'
-        : runFailed || status === 'failure' || status === 'error'
-          ? 'failed'
-          : 'pending';
-    out.push({ check, state, seen: parts.length ? parts.join(', ') : 'no check run' });
-  }
-  return out;
-}
-
-const listChecks = (states: CheckState[]) => states.map((s) => `${s.check.context}: ${s.seen}`).join('; ');
+/** How long the guard gives another host to go offline: the Worker may still count one whose VM just ended. */
+export const GUARD_WAIT_MS = 5 * 60_000;
+/** How long the sandboxes' teardown waits for this host's slots to be idle before it resets. */
+export const REST_WAIT_MS = 6 * 60_000;
+/** How long the `nibfin` teardown waits for one sandbox's Job containers: `runner remove` waits without a limit. */
+const TEARDOWN_QUIESCE_MS = 5 * 60_000;
+const STATUS_POLL_MS = 15_000;
 
 /**
- * Rebase-merges the init PR as the Owner would (Proposal R5.54) and reads back its workflows
- * on main. When the rules covering main require status checks (init's default-branch ruleset,
- * Proposal R5.76), it first waits up to DEADLINE.initChecks for every one of them to pass on the
- * PR head, as Core does (R3.25); a failed check ends the wait at once. With none required (the
- * private peer, R3.55 and R5.78, or no CI job found, R5.77) it merges at once.
+ * Why the sandboxes must not be reset now, or undefined when they may be (Proposal R8.19: one host
+ * at a time). It reads `gh nibfin status --json` before the clone of the sandbox exists, so outside
+ * any repository, and needs the test owner's Nibfin Worker, which `setup` recorded. While the
+ * Worker has another host online it reads again, up to GUARD_WAIT_MS. A host list or count that
+ * cannot be read throws. Nothing is written.
  */
-export async function mergeInitPr(
-  gh: GitHub,
-  wait: Pick<Kit, 'now' | 'sleep' | 'signal'>,
-  repo: string,
-  pr: InitPr,
-): Promise<void> {
-  const r = `/repos/${repo}`;
-  const rules = await branchRules(gh, repo);
-  const checks = requiredChecks(rules);
-  const known = rules.length ? await rulesets(gh, repo) : [];
-  const body = { merge_method: 'rebase', sha: pr.headSha };
-  const mergePath = `${r}/pulls/${pr.number}/merge`;
-  const merge = async (allow: number[]): Promise<{ status: number; message: string }> => {
-    try {
-      const got = await gh.rest<{ message?: unknown } | undefined>('PUT', mergePath, body, allow);
-      return { status: got.status, message: String(got.data?.message ?? '') };
-    } catch (error) {
-      if (!(error instanceof GitHubError)) throw error;
-      throw new Error(
-        `${repo}: merging init PR #${pr.number} (head ${pr.headSha}, method rebase) was refused: ${error.message}; ${describeRulesets(rules, known)}`,
-        { cause: error },
-      );
-    }
+async function guardProblem(host: HostServices, wait: Pick<Kit, 'now' | 'sleep' | 'signal'>): Promise<string | undefined> {
+  const status = async () => {
+    await waitForCoreLimit(host.github, { log: host.log, what: 'gh nibfin status' });
+    return readHostStatus((args) => host.exec(['gh', 'nibfin', ...args], { ghToken: host.sandboxToken() }));
   };
-
-  if (!checks.length) {
-    await merge([]);
-  } else {
-    const ids = [...new Set(checks.map((c) => c.ruleset_id))];
-    const named = ids
-      .map((id) => `ruleset ${known.find((k) => k.id === id)?.name ?? 'name unread'} (${id})`)
-      .join(', ');
-    let last: CheckState[] = [];
-    let lastRefusal = '';
-    try {
-      await remoteWait(wait, `required checks of ${named}`, DEADLINE.initChecks, CHECK_POLL_MS, async () => {
-        last = await readChecks(gh, repo, pr.headSha, checks);
-        if (last.some((s) => s.state === 'failed'))
-          throw new Error(
-            `${repo}: init PR #${pr.number} was not merged: a required check of ${named} failed: ${listChecks(last)}`,
-          );
-        if (last.some((s) => s.state === 'pending')) return undefined;
-        // GitHub may report the PR mergeable a moment after the checks complete; a 405 changes nothing.
-        const got = await merge([405]);
-        if (got.status === 405) {
-          lastRefusal = got.message;
-          return undefined;
-        }
-        return true;
-      });
-    } catch (error) {
-      if (error instanceof Error && error.message.startsWith('timed out after '))
-        throw new Error(
-          `${repo}: init PR #${pr.number} was not merged: ${error.message}: ${listChecks(last)}${lastRefusal ? `; the last merge attempt was refused with 405: ${lastRefusal}; ${describeRulesets(rules, known)}` : ''}`,
-          { cause: error },
-        );
-      throw error;
-    }
-  }
-  for (const path of pr.workflows) {
-    const got = await gh.rest(
-      'GET',
-      `${r}/contents/${path.split('/').map(encodeURIComponent).join('/')}?ref=main`,
-      undefined,
-      [404],
+  const first = await status();
+  if (first.path !== 'worker' || !workerOfOwner(first, OWNER)) {
+    const seen = first.workers.map((w) => `${w.url} of ${w.owner ?? 'an unknown owner'}`).join(', ') || 'none';
+    return (
+      `gh nibfin status --json finds no Nibfin Worker of ${OWNER}: ${first.error ? errorLine(first.error) : 'it reports no error'} (path ${first.path}, Workers listed: ${seen}); nothing was reset. ` +
+      `Check that ${OWNER} has run gh nibfin setup, and that E2E_SANDBOX_TOKEN has the account permission Gists, with which gh nibfin reads the Worker record setup left in a secret gist`
     );
-    if (got.status === 404) throw new Error(`${repo}: ${path} is not on main after merging #${pr.number}`);
+  }
+  const start = wait.now();
+  let others = otherHostsOnline(first, OWNER);
+  while (others !== undefined && wait.now() - start < GUARD_WAIT_MS) {
+    host.log(`the sandboxes are not reset yet: ${others}`);
+    await wait.sleep(STATUS_POLL_MS);
+    others = otherHostsOnline(await status(), OWNER);
+  }
+  return others === undefined
+    ? undefined
+    : `another host appears to be using the sandboxes: ${others} after waiting ${Math.round((wait.now() - start) / 1000)} s; ` +
+        'nothing was reset. Only one host may use the sandboxes at a time, so matrix legs must run one after another';
+}
+
+/** Waits until this host can run no more Nibfin work on the sandboxes (`restProblem`); a timeout names the last state read. */
+async function waitForRest(kit: Kit): Promise<void> {
+  let last: HostStatus | undefined;
+  let fatal: unknown;
+  try {
+    await remoteWait(kit, "this host's Runner slots to be idle", REST_WAIT_MS, STATUS_POLL_MS, async () => {
+      try {
+        last = await readHostStatus(kit.ghNibfin);
+      } catch (error) {
+        fatal = error;
+        throw error;
+      }
+      return restProblem(last) === undefined ? true : undefined;
+    });
+  } catch (error) {
+    if (error === fatal || last === undefined) throw error;
+    throw new Error(`${message(error)}; the sandboxes were not reset: ${restProblem(last) ?? 'idle'}; last read: ${hostText(last)}`, {
+      cause: error,
+    });
   }
 }
 
-/** main's head commit and tree right after the init PR merged. */
-async function baseline(gh: GitHub, repo: string): Promise<{ commit: string; tree: string }> {
-  const head = await mainHead(gh, repo);
-  if (!head) throw new Error(`${repo}: branch main does not exist after merging the init PR`);
-  return head;
+const sameUrl = (a: string, b: string | undefined) => a.replace(/\/$/, '') === b?.replace(/\/$/, '');
+
+/**
+ * Reads back what `init` left on both sandboxes (Proposal R5.35): the Worker this host's nibfin-host
+ * names lists them, neither has an open pull request, and main is still at the head read before
+ * `init`. Returns the sandboxes listed; a difference throws naming the Repository and what was found.
+ */
+async function readInit(kit: Kit, status: HostStatus, heads: Map<string, string>): Promise<string[]> {
+  const url = status.nibfinHost?.worker;
+  const worker = status.workers.find((w) => sameUrl(w.url, url));
+  if (!worker) throw new Error(`after init, gh nibfin status --json does not list the Worker of nibfin-host (${url ?? 'none named'})`);
+  if (worker.reposError) throw new Error(`after init, the repositories registered with ${worker.url} could not be read: ${errorLine(worker.reposError)}`);
+  for (const [repo, head] of heads) {
+    if (!listsRepo(worker, repo))
+      throw new Error(`${repo}: not registered with ${worker.url} after init; it lists ${worker.repos.join(', ') || 'no repository'}`);
+    const pulls = await openPulls(kit.github, repo);
+    if (pulls.length)
+      throw new Error(`${repo}: init must write no file, but pull request(s) ${pulls.map((p) => `#${p.number} (${p.head.ref})`).join(', ')} are open after it`);
+    const now = (await mainHead(kit.github, repo))?.commit;
+    if (now !== head) throw new Error(`${repo}: init must write no file, but main moved from ${head} to ${String(now)}`);
+  }
+  return [...heads.keys()];
 }
 
 /**
@@ -349,17 +262,10 @@ export function createProvisioning(host: HostServices): ProvisioningStep[] {
     },
     {
       id: 'sandboxes',
+      requires: ['gh-nibfin'],
       async run(ctx): Promise<StepOutcome> {
-        const online = await onlineRunners(host.github, SANDBOX.execution);
-        if (online.length) {
-          return {
-            status: 'failed',
-            reason:
-              `another host appears to be using the sandboxes: runner registrations ${online.join(', ')} are online on ${SANDBOX.execution}; ` +
-              'nothing was reset. Only one host may use the sandboxes at a time, so matrix legs must run one after another',
-            facts: { guard: 'refused' },
-          };
-        }
+        const problem = await guardProblem(host, createKit(host, ctx));
+        if (problem !== undefined) return { status: 'failed', reason: problem, facts: { guard: 'refused' } };
         try {
           return { status: 'passed', reason: await resetBoth(host, ctx), facts: { guard: 'passed' } };
         } catch (error) {
@@ -369,6 +275,8 @@ export function createProvisioning(host: HostServices): ProvisioningStep[] {
       async teardown(ctx) {
         if (ctx.facts('sandboxes')?.guard !== 'passed')
           return { status: 'passed', reason: 'this host did not reset the sandboxes; nothing to clean' };
+        // At the start of a run the guard showed that no host is connected, so only this run's own host can be at work.
+        if (ctx.facts('nibfin')?.runnerAdd === true) await waitForRest(createKit(host, ctx));
         return { status: 'passed', reason: await resetBoth(host, ctx) };
       },
     },
@@ -400,7 +308,14 @@ export function createProvisioning(host: HostServices): ProvisioningStep[] {
           const count = RUNNER_COUNT[ctx.target.platform];
           facts.runnerCount = count;
           facts.runnerAdd = true;
+          // GHCR :main right before and right after runner add, which chooses the image nibfin-host
+          // runs, so image-digest judges the newest main image as of then (Proposal R8.7) even when
+          // :main moves later in the run (R8.1). A failed read is recorded as its error and never
+          // fails this step.
+          const mainAtInit: { before: MainReading; after?: MainReading } = { before: await readMain(host.fetch) };
+          facts.mainAtInit = mainAtInit;
           await nibfin(['runner', 'add', 'claude', '--count', String(count), '--yes']);
+          mainAtInit.after = await readMain(host.fetch);
           // What runner add left on Windows, so runner-remove can tell which start task it must see removed.
           if (before.platform === 'windows')
             facts.startTask = await recordStartTask(
@@ -411,42 +326,42 @@ export function createProvisioning(host: HostServices): ProvisioningStep[] {
               (t) => readTask(run, t),
               before.tasks,
             );
-          // Every sandbox Runner runs the test-only scripted provider (Proposal R8.26, R8.27):
-          // runner add wrote claude, and only the Runner's own .env selects a provider (R4.17).
-          // No Issue exists yet, so every Runner is idle.
           const kit = createKit(host, ctx);
-          // When the switch was issued and when the Runners settled, so later checks can name the restart.
-          facts.providerRestart = await setRunnerProvider(kit, 'scripted', slotsOf(count), count);
+          const readHost = async () => {
+            const status = await readHostStatus(kit.ghNibfin);
+            const h = status.nibfinHost;
+            facts.nibfinHost = { name: h?.name, worker: h?.worker, image: h?.image, service: h?.service, slots: h?.slots ?? [] };
+            return status;
+          };
+          const added = await readHost();
+          const digest = IMAGE_DIGEST.exec(added.nibfinHost?.image ?? '')?.[1];
+          if (digest === undefined)
+            throw new Error(
+              `after runner add, nibfin-host runs the image ${added.nibfinHost?.image ?? 'none'}, expected ghcr.io/taco3064/nibfin@sha256:<digest>; ${hostText(added)}`,
+            );
+          facts.imageDigest = digest;
+          // Every sandbox Runner runs the test-only scripted provider (Proposal R8.26, R8.27):
+          // runner add gave the slots to claude, and only nibfin-host's settings select a provider
+          // (R4.17). When the switch was issued and settled is kept, so later checks can name the restart.
+          facts.providerRestart = await setRunnerProvider(kit, 'scripted', count);
           await requireProvider(kit, 'scripted', count);
           facts.provider = 'scripted';
-          // GHCR :main right before and right after init, so image-digest judges the newest
-          // main image as of init (Proposal R8.7) even when :main moves later in the run (R8.1).
-          // A failed read is recorded as its error and never fails this step.
-          const mainAtInit: { before: MainReading; after?: MainReading } = { before: await readMain(host.fetch) };
-          facts.mainAtInit = mainAtInit;
-          await nibfin(['init', '--yes']);
-          mainAtInit.after = await readMain(host.fetch);
-          await nibfin(['init', '-R', SANDBOX.peer, '--yes']);
-          const execution = await readInitPr(host.github, SANDBOX.execution);
-          const peer = await readInitPr(host.github, SANDBOX.peer);
-          facts.executionPr = execution.number;
-          facts.peerPr = peer.number;
-          const [digest] = execution.digests;
-          if (execution.digests.length !== 1 || digest === undefined) {
-            throw new Error(
-              `${SANDBOX.execution}: init PR #${execution.number} pins ${execution.digests.length ? `conflicting image digests ${execution.digests.join(', ')}` : 'no ghcr.io/taco3064/nibfin@sha256 image'}`,
-            );
+          const baselines = new Map<string, { commit: string; tree: string }>();
+          for (const repo of [SANDBOX.execution, SANDBOX.peer]) {
+            const head = await mainHead(host.github, repo);
+            if (!head) throw new Error(`${repo}: branch main does not exist before init`);
+            baselines.set(repo, head);
           }
-          facts.imageDigest = digest;
-          await mergeInitPr(host.github, kit, SANDBOX.execution, execution);
-          await mergeInitPr(host.github, kit, SANDBOX.peer, peer);
-          // Nothing else writes main between the merges and this read: no Issue exists yet.
-          // Fixtures start from these trees (scenarios/lib/fixture.ts).
-          facts.executionBaseline = await baseline(host.github, SANDBOX.execution);
-          facts.peerBaseline = await baseline(host.github, SANDBOX.peer);
+          await nibfin(['init', '--yes']);
+          await nibfin(['init', '-R', SANDBOX.peer, '--yes']);
+          const status = await readHost();
+          facts.registered = await readInit(kit, status, new Map([...baselines].map(([repo, b]) => [repo, b.commit])));
+          // main is as init found it. Fixtures start from these trees (scenarios/lib/fixture.ts).
+          facts.executionBaseline = baselines.get(SANDBOX.execution);
+          facts.peerBaseline = baselines.get(SANDBOX.peer);
           return {
             status: 'passed',
-            reason: `${count} Runners added on the scripted provider; init PRs #${execution.number} and #${peer.number} merged; image ${digest}`,
+            reason: `${count} Runners added on the scripted provider of nibfin-host ${status.nibfinHost?.name ?? ''}; ${SANDBOX.execution} and ${SANDBOX.peer} registered with ${status.nibfinHost?.worker ?? ''}; image ${digest}`,
             facts,
           };
         } catch (error) {
@@ -456,13 +371,21 @@ export function createProvisioning(host: HostServices): ProvisioningStep[] {
       async teardown(ctx) {
         if (ctx.facts('nibfin')?.runnerAdd !== true)
           return { status: 'passed', reason: 'runner add did not run; nothing to remove' };
-        // A scenario may already have removed every Runner (runner-remove); then runner remove has nothing to do.
-        const status = await ctx.ghNibfin(['status', '--json']);
-        if (status.code === 0 && claudeRunnersLeft(status.stdout) === false)
-          return { status: 'passed', reason: 'no local Runners left' };
-        const r = await ctx.ghNibfin(['runner', 'remove', 'claude', '--yes']);
-        if (r.code !== 0)
-          return { status: 'failed', reason: `gh nibfin runner remove claude --yes exited ${r.code}: ${outputOf(r)}` };
+        const kit = createKit(host, ctx);
+        const problems: string[] = [];
+        const step = async (what: string, fn: () => Promise<void>) => {
+          try {
+            await fn();
+          } catch (error) {
+            problems.push(`${what}: ${message(error)}`);
+          }
+        };
+        await step("putting the slots back on claude in nibfin-host's settings", () => slotsToClaude(kit));
+        for (const repo of [SANDBOX.execution, SANDBOX.peer])
+          await step(`ending the work left on ${repo}`, () => quiesceSandbox(kit, repo, TEARDOWN_QUIESCE_MS));
+        // Whatever failed before it, the removal still runs: it is what ends nibfin-host and its key.
+        await step('removing the Runners', () => removeClaudeSlots(kit));
+        if (problems.length) return { status: 'failed', reason: problems.join('; ') };
         return { status: 'passed', reason: 'local Runners removed' };
       },
     },

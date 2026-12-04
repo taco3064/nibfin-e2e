@@ -23,7 +23,12 @@ export function createHostOperations(host: HostServices): HostOperations {
   return {
     secretValues() {
       const out: string[] = [];
-      for (const name of ['E2E_SANDBOX_TOKEN', 'E2E_CLAUDE_TOKEN'] as const) {
+      for (const name of [
+        'E2E_SANDBOX_TOKEN',
+        'E2E_CLAUDE_TOKEN',
+        'CLOUDFLARE_API_TOKEN',
+        'CLOUDFLARE_API_TOKEN_PEER',
+      ] as const) {
         const v = host.env[name]?.trim();
         if (v) out.push(v);
       }

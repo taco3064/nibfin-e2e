@@ -27,6 +27,12 @@ export interface HostServices {
   /** GitHub REST as the collaborator account (`E2E_PEER_GITHUB_TOKEN`): its own SSH keys and the `review-events` PR reviews. */
   peerGithub: GitHub;
   peerToken(): string;
+  /**
+   * The Cloudflare variables for one command that signs in to Cloudflare without a person
+   * (Proposal R5.92), as the test owner or the collaborator. Pass them as that command's `env`;
+   * no other child gets them. A missing variable throws naming it, and only when this is called.
+   */
+  cloudflareEnv(account: 'owner' | 'peer'): Record<string, string>;
   /** The harness log (stderr): one line per message, never a credential. */
   log(message: string): void;
   /** Set by the `collaborator` step once the peer user is ready. */
@@ -62,6 +68,14 @@ export function createServices(
     sandboxToken,
     peerGithub: createGitHub(peerToken, fetch, undefined, { log }, { log }),
     peerToken,
+    // The account id is the test owner's; the collaborator's token reaches only its own account.
+    cloudflareEnv: (account): Record<string, string> =>
+      account === 'owner'
+        ? {
+            CLOUDFLARE_API_TOKEN: requireEnv(env, 'CLOUDFLARE_API_TOKEN'),
+            CLOUDFLARE_ACCOUNT_ID: requireEnv(env, 'CLOUDFLARE_ACCOUNT_ID'),
+          }
+        : { CLOUDFLARE_API_TOKEN: requireEnv(env, 'CLOUDFLARE_API_TOKEN_PEER') },
     log,
   };
 }

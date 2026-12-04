@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { join } from 'node:path';
+import { CLOUDFLARE_VARIABLES } from './config.ts';
 
 export type Env = Record<string, string | undefined>;
 
@@ -34,8 +35,9 @@ export function envKey(env: Env, name: string, platform = process.platform): str
 
 /**
  * The environment a child gets: the host environment without any `E2E_*` secret, without
- * the Owner's `NIBFIN_GITHUB_TOKEN` and without an inherited `GH_TOKEN`; `GH_TOKEN` is set
- * only when the caller passes one.
+ * the Owner's `NIBFIN_GITHUB_TOKEN`, without the test environment's Cloudflare variables and
+ * without an inherited `GH_TOKEN`. `GH_TOKEN` is set only when the caller passes one, and a
+ * Cloudflare variable only when `extra` names it for this one command.
  */
 export function childEnv(
   env: Env,
@@ -47,6 +49,7 @@ export function childEnv(
   for (const [k, v] of Object.entries(env)) {
     const upper = k.toUpperCase();
     if (upper.startsWith('E2E_') || upper === 'GH_TOKEN' || upper === 'NIBFIN_GITHUB_TOKEN') continue;
+    if ((CLOUDFLARE_VARIABLES as readonly string[]).includes(upper)) continue;
     out[k] = v;
   }
   for (const [k, v] of Object.entries(extra)) {
