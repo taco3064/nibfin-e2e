@@ -817,6 +817,60 @@ GitHub lists as public for their owner and, once GitHub has reported it as publi
 registered, that fallback Repository. `hideRepos` (`status-view-checks.ts`) replaces any other name
 with `<owner>/another-repository` and keeps the code, HTTP status, message, stage and job id.
 
+### The `status-jobs` scenario
+
+`status-jobs` (`scenarios/management/status-jobs.ts`, Linux) checks that `gh nibfin status` lists each
+queued and running job with its Repository, Issue, stage, host and waiting reason, also a job left on
+an offline host (Proposal R5.43). `status-views` measures while every slot is idle, so it sees no
+single job. This scenario puts nibfin-host on one `scripted` slot, keeps it busy with a
+hold (`scenarios/lib/hold.ts`) of 600 s on the execution sandbox, and reads
+`gh nibfin status --json` and `gh nibfin status` in three situations:
+
+| Situation | How it is made | Expected of the job | Compared with |
+| --- | --- | --- | --- |
+| A job runs on this host | The hold's job | Repository, Issue, stage, this host | The fixture Issue, the stage label of the container in Podman, the host name in `settings.json` |
+| A job waits for a free slot | A second fixture Issue in the peer sandbox, once its `route` container ended with exit code 0 (`route` takes no slot, R5.70) | Repository, Issue, stage `shape`, a waiting reason, no host | The fixture Issue |
+| A job is left on an offline host | `systemctl --user stop` of nibfin-host while the hold runs | Repository, Issue, stage, this host, a waiting reason; the host shown offline | The fixture Issue, the container's stage label, `settings.json` |
+
+The Worker is the one in `settings.json` (R5.90). `status` is re-read for up to 2 minutes for the
+queued job, and up to 3 minutes for the offline one, until the expected job has a reason (and, offline,
+the host is shown offline); the last read is judged. Each judged JSON output must match the schema of
+the gh-nibfin under test; a mismatch is reported under R5.43 and names R5.47.
+
+**One job.** A job is identified by Repository, Issue and stage, because one Issue can have two listed
+jobs: `pause`, added while the hold's `shape` job runs, wakes the Issue, and that `route` job is
+queued behind it. Another job of the Issue never satisfies or fails a check, and jobs of other
+Repositories and of commits are ignored. Only the presence of a waiting reason is judged, as the
+Proposal fixes no wording; neither is a text layout (`status-job-checks.ts`):
+
+- **JSON.** The Worker's list is the array of its `nibfin.workers` entry, other than `hosts`, `records`
+  and `repos`, whose items have `repo` and `stage`. The subject is `issue` (or `sha`), the host `host`,
+  and the reason a non-empty value of a field whose name contains `wait` or `reason`. gh-nibfin's schema
+  did not name this list when the scenario was written; the rules stand in one place.
+- **Text.** After the fixture titles are removed, an Issue block is a line that names the Issue number
+  with the more deeply indented lines below it. A line's stage is the first stage name on it, outside
+  Repository and host names; a line that starts as a waiting reason (`waiting: …`, `waits …`) is no
+  job line. When the block has one job line, of the expected stage, the whole block is the job's part;
+  otherwise it is the line of that stage with the lines below it, up to a later stage name on it. The
+  stage and the reason must stand in the part; the host, Repository and Issue number in the part or
+  the less indented lines above it. A reason is a word left after the known facts, times, the provider,
+  state words and labels are removed, or text after a word starting with `wait`.
+
+**Not created.** With another host online on the Worker, or without a running hold, nothing is judged
+(`precondition not reached`). The first two situations need the hold to run before and after their
+reads, and the queued one a second Issue without a `shape` container. The offline one still runs when
+the queued one was not reached; a finished record of the hold's job on the Worker means it ended
+before the host went offline (`not exercised`). A failed `status` command, or a Worker it could not
+read, fails with its error, and none of these ever counts as a pass.
+
+**Clean-up.** Both fixture Issues are closed first, so no later stage starts; a failed close is
+reported as `run state`. Then nibfin-host's slots are put back, it is restarted, and the scenario waits
+for the connection and idle slots; the hold ends by itself within 600 s. A deferred
+`systemctl --user start` leaves the service running also when that restore fails before its restart.
+
+Reasons and log lines name only the sandboxes. Taking work back after the offline limit is not tested
+(R4.23, R8.15).
+
 ### The `offline-requeue-setting` scenario
 
 `offline-requeue-setting` checks what a user sees of `offlineRequeueMinutes` in `.nibfin.json`
@@ -1017,7 +1071,8 @@ The installation and management scenarios (`scenarios/management/`) run
 first, on the fresh host and the newly registered sandboxes; `upgrade` runs early so GHCR's main
 image has little time to move after `runner add`. `setup` comes before `upgrade`, which may redeploy the Worker; the two never overlap.
 `image-switch` runs right after `upgrade`, and `image-digest` after all three, because its own `upgrade --yes` would
-otherwise take the Worker's update away from `upgrade`. `runner-always-on` follows `host-requirements`, `runner-location` and `runner-no-periodic` and adds a 5-minute idle
+otherwise take the Worker's update away from `upgrade`. `status-jobs` runs alone, like every scenario that is not concurrent: it puts nibfin-host on one slot and
+stops it for a while, and ends only with a connected host and idle slots. `runner-always-on` follows `host-requirements`, `runner-location` and `runner-no-periodic` and adds a 5-minute idle
 wait with no command running (Proposal R5.11). Their fixture Issues are left paused or without `scope`. Then come the Issue #299, site and
 Dashboard scenarios. `runner-add-login` runs alone after them: it starts a Codex
 login through `runner add codex`, abandons it at the guide (Proposal R5.30),
