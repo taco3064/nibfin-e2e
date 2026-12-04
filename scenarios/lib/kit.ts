@@ -31,7 +31,7 @@ export interface Kit {
   facts(stepId: string): Record<string, unknown> | undefined;
   /** Values that must never appear in a log or comment; compared in memory only. */
   secrets(): string[];
-  /** The sandbox token, only for `gh` as GH_TOKEN. */
+  /** The owner token, only for `gh` as GH_TOKEN. */
   ghToken(): string;
   now(): number;
   /** Rejects with the abort reason once `signal` aborts. */
@@ -53,7 +53,7 @@ export function createKit(host: HostServices, ctx: RunContext): Kit {
     env: host.env,
     log: ctx.log,
     facts: ctx.facts,
-    ghToken: () => host.sandboxToken(),
+    ghToken: () => host.ownerToken(),
     secrets: () => secretValuesOf(host),
     now: () => Date.now(),
     sleep: (ms) => untilAborted(new Promise((r) => setTimeout(r, ms)), ctx.signal),

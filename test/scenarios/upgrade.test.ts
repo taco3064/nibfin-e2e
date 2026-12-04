@@ -288,7 +288,7 @@ test('a job that ended before upgrade changed the settings is not exercised and 
 test('a starting state that is not reached is a precondition, not a product failure', async () => {
   for (const which of [upgrade, imageSwitch]) {
     const env = await run(which, { noCloudflare: true });
-    deepEqual(env.out, { status: 'failed', reason: 'precondition not reached: missing environment variable CLOUDFLARE_API_TOKEN' });
+    deepEqual(env.out, { status: 'failed', reason: 'precondition not reached: missing environment variable E2E_CLOUDFLARE_API_TOKEN' });
     const none = await fails(which, { noEarlier: true }, /^precondition not reached: R5\.\d+: .*no earlier image .* verifies against .*no attestations found/);
     deepEqual(none.calls.filter((c) => c.argv[0] === 'systemctl'), []);
     // Each step of putting the earlier image there can fail; whatever was written is put back.

@@ -28,8 +28,8 @@ import { CLOUDFLARE_ENV_BLANK } from '../scenarios/lib/worker-gist.ts';
 import { testDataHome } from './scenarios/kit.ts';
 import { FakeNibfinHost, IMAGE, WORKER } from './scenarios/nibfin-host.ts';
 
-const EXEC = 'taco3064/nibfin-e2e-sandbox';
-const PEER = 'taco3064/nibfin-e2e-sandbox-peer';
+const EXEC = 'june-shoal/nibfin-e2e-sandbox';
+const PEER = 'june-shoal/nibfin-e2e-sandbox-peer';
 const repoRoot = join(import.meta.dirname, '..');
 const tree = treeSha(readTemplate(join(repoRoot, 'sandbox-template')));
 const COMMIT = 'a'.repeat(40);
@@ -43,15 +43,15 @@ function harness(
   fake.repos.set(PEER, cleanRepo('private', tree));
   const dataHome = testDataHome();
   const env: Record<string, string | undefined> = opts.env ?? {
-    E2E_SANDBOX_TOKEN: 'sbx-token',
+    E2E_OWNER_TOKEN: 'sbx-token',
     E2E_CLAUDE_TOKEN: 'claude-token',
     XDG_DATA_HOME: dataHome,
   };
   const work = mkdtempSync(join(tmpdir(), 'e2e-work-'));
   const recorded = fakeExec();
-  const sandboxToken = () => requireEnv(env, 'E2E_SANDBOX_TOKEN');
+  const ownerToken = () => requireEnv(env, 'E2E_OWNER_TOKEN');
   // The test's own answers come first; a command they leave empty goes to the machine's nibfin-host.
-  const nibfin = new FakeNibfinHost({ dataHome, owner: 'taco3064' });
+  const nibfin = new FakeNibfinHost({ dataHome, owner: 'june-shoal' });
   nibfin.execution = EXEC;
   const base = opts.exec ?? recorded.exec;
   const exec: Exec = async (argv, o) => {
@@ -66,10 +66,10 @@ function harness(
     exec,
     start: fakeStart().start,
     fetch: opts.fetch ?? fake.fetch,
-    github: createGitHub(sandboxToken, fake.fetch),
+    github: createGitHub(ownerToken, fake.fetch),
     repoRoot,
     workDir: () => work,
-    sandboxToken,
+    ownerToken,
     appReadToken: () => 'ghs_app-read',
     appGithub: createGitHub(() => 'ghs_app-read', fake.fetch),
     collaborator: opts.collaborator,
@@ -128,7 +128,7 @@ test('the steps are registered in order with their prerequisites', () => {
 const STATUS = 'gh nibfin status --json';
 const lines = (calls: { argv: string[] }[]) => calls.map((c) => c.argv.join(' '));
 
-test('sandboxes: the guard reads status with the sandbox token outside any repository; a clean Worker lets the reset run', async () => {
+test('sandboxes: the guard reads status with the owner token outside any repository; a clean Worker lets the reset run', async () => {
   const h = harness();
   h.nibfin.others = [{ name: 'gone', online: false }];
   h.repo(PEER).labels.push('scope');
@@ -144,7 +144,7 @@ test('sandboxes: the guard reads status with the sandbox token outside any repos
   deepEqual(lines(h.calls), [STATUS]);
 });
 
-test('sandboxes: without a Worker record nothing is written, and the reason names the product error, setup and the Gists permission', async () => {
+test('sandboxes: without a Worker record nothing is written, and the reason names the product error, june-shoal, setup, the variable and the three scopes', async () => {
   const error = { code: 'worker_missing', message: 'no Nibfin Worker record in your gists; run gh nibfin setup' };
   const answers = [
     { path: 'earlier', host: 'absent', error },
@@ -159,7 +159,7 @@ test('sandboxes: without a Worker record nothing is written, and the reason name
     equal(out.status, 'failed');
     match(
       out.reason,
-      /^gh nibfin status --json finds no Nibfin Worker of taco3064: worker_missing: no Nibfin Worker record in your gists; run gh nibfin setup \(path (earlier|worker), Workers listed: .*\); nothing was reset\. Check that taco3064 has run gh nibfin setup, and that E2E_SANDBOX_TOKEN has the account permission Gists/,
+      /^gh nibfin status --json finds no Nibfin Worker of june-shoal: worker_missing: no Nibfin Worker record in your gists; run gh nibfin setup \(path (earlier|worker), Workers listed: .*\); nothing was reset\. Check that june-shoal has run gh nibfin setup, and that E2E_OWNER_TOKEN is june-shoal's classic token with the scopes repo, gist and workflow; gh nibfin reads the Worker record setup left in a secret gist with the scope gist$/,
     );
     deepEqual(h.fake.writes, []);
     deepEqual(await h.teardown('sandboxes'), {
@@ -194,7 +194,7 @@ const refusal = (seen: string) =>
   'gh nibfin status cannot tell which of two causes applies. ' +
   '(1) Another run or machine is using the sandboxes: wait for it to end, then run again. ' +
   '(2) A host left by an interrupted leg is still counted as online: check that the deployed Worker has nibfin-core#882, which stops counting silent hosts. ' +
-  `\`build\` at ${WORKER}/live is the nibfin-core commit it was built from; if that lacks the change, taco3064 runs gh nibfin upgrade`;
+  `\`build\` at ${WORKER}/live is the nibfin-core commit it was built from; if that lacks the change, june-shoal runs gh nibfin upgrade`;
 
 const refusals: [string, (n: FakeNibfinHost) => void, string][] = [
   ['an idle queue', () => {}, `1 host(s) online of 2 registered on ${WORKER}; jobs: 0 queued, 0 running`],
@@ -225,9 +225,32 @@ for (const [name, change, seen] of refusals)
     deepEqual(h.repo(PEER).labels, ['scope']);
   });
 
-test('sandboxes: a missing token fails naming the variable', async () => {
-  const h = harness({ env: { E2E_CLAUDE_TOKEN: 'c' } });
-  await rejects(h.runStep('sandboxes'), /missing environment variable E2E_SANDBOX_TOKEN/);
+test('sandboxes: a missing token fails naming the variable, also beside the old name, and writes nothing', async () => {
+  for (const env of [{ E2E_CLAUDE_TOKEN: 'c' }, { E2E_CLAUDE_TOKEN: 'c', E2E_SANDBOX_TOKEN: 'old' }, { E2E_OWNER_TOKEN: ' ' }] as Record<string, string>[]) {
+    const h = harness({ env });
+    h.repo(PEER).labels.push('scope');
+    await rejects(h.runStep('sandboxes'), /missing environment variable E2E_OWNER_TOKEN/);
+    deepEqual([h.fake.writes, h.repo(PEER).labels, h.calls], [[], ['scope'], []]);
+  }
+});
+
+test("sandboxes: a host online on another owner's Worker neither delays nor refuses the reset", async () => {
+  const elsewhere = { url: 'https://nibfin-1.taco3064.workers.dev', owner: 'taco3064', repos: [], queue: { queued: 1, running: 1, hostsOnline: 1, hostsTotal: 1 } };
+  let reads = 0;
+  const h = harness({
+    exec: async (argv) => {
+      if (argv[2] !== 'status') return { code: 0, stdout: '', stderr: '' };
+      reads++;
+      const mine = { url: WORKER, owner: 'june-shoal', repos: [], queue: { queued: 0, running: 0, hostsOnline: 0, hostsTotal: 0 } };
+      const nibfin = { path: 'worker', source: 'gist', host: 'absent', workers: [elsewhere, mine] };
+      return { code: 0, stdout: JSON.stringify({ host: {}, nibfin }), stderr: '' };
+    },
+  });
+  h.repo(PEER).labels.push('scope');
+  const out = await h.runStep('sandboxes');
+  equal(out.status, 'passed', out.reason);
+  equal(reads, 1);
+  deepEqual(h.repo(PEER).labels, []);
 });
 
 test('nibfin: runner add, the switch to scripted, then init on both sandboxes, with what they reported in the facts', async () => {
@@ -310,7 +333,7 @@ test('nibfin: a home directory in a Repository, or one git cannot judge, fails t
 test('nibfin: each thing init must not leave, or must register, fails the step naming the Repository and what was found', async () => {
   type H = ReturnType<typeof harness>;
   const cases: [(h: H) => void, RegExp][] = [
-    [(h) => (h.nibfin.repos = h.nibfin.repos.filter((r) => r !== PEER)), /sandbox-peer: not registered with https:\/\/nibfin-1\.test\.workers\.dev after init; it lists taco3064\/nibfin-e2e-sandbox$/],
+    [(h) => (h.nibfin.repos = h.nibfin.repos.filter((r) => r !== PEER)), /sandbox-peer: not registered with https:\/\/nibfin-1\.test\.workers\.dev after init; it lists june-shoal\/nibfin-e2e-sandbox$/],
     [
       (h) => h.repo(EXEC).pulls.push({ number: 5, state: 'open', head: { sha: 'h5', ref: 'nibfin-maint/remove-workflows' } }),
       /sandbox: init must write no file, but pull request\(s\) #5 \(nibfin-maint\/remove-workflows\) are open after it$/,
@@ -507,7 +530,7 @@ test('outputOf: a long stream keeps its end within the budget and never pushes o
   equal(Math.abs(err.length - out.length) <= 1, true, 'each stream gets half');
 
   // A reason with the longest step and command prefixes still fits, so cap keeps the end.
-  const reason = `provisioning step nibfin failed: gh nibfin init -R taco3064/nibfin-e2e-sandbox-peer --yes exited 1: ${both}`;
+  const reason = `provisioning step nibfin failed: gh nibfin init -R june-shoal/nibfin-e2e-sandbox-peer --yes exited 1: ${both}`;
   equal(reason.length <= MAX_REASON, true);
 });
 test('claude-login: the token reaches the helper only on stdin; a new file is 0600 for the host user', async () => {
@@ -767,7 +790,7 @@ test('nibfin: teardown problems before the removal are in the reason, and the re
   equal(out?.status, 'failed');
   match(
     out?.reason ?? '',
-    /^putting the slots back on claude in nibfin-host's settings: .*has no providers object; ending the work left on taco3064\/nibfin-e2e-sandbox: podman ps exited 125: cannot connect to Podman; ending the work left on taco3064\/nibfin-e2e-sandbox-peer: podman ps exited 125: .*; removing the Runners: gh nibfin runner remove claude --yes exited 1: stderr: runner_remove_failed: settings\.json; stdout: no output$/,
+    /^putting the slots back on claude in nibfin-host's settings: .*has no providers object; ending the work left on june-shoal\/nibfin-e2e-sandbox: podman ps exited 125: cannot connect to Podman; ending the work left on june-shoal\/nibfin-e2e-sandbox-peer: podman ps exited 125: .*; removing the Runners: gh nibfin runner remove claude --yes exited 1: stderr: runner_remove_failed: settings\.json; stdout: no output$/,
   );
   equal(lines(calls).at(-1), 'gh nibfin runner remove claude --yes');
 });

@@ -1,9 +1,12 @@
 import type { Env } from './exec.ts';
 
-/** The two fixed sandboxes (Proposal R8.19): execution is public, peer is private. */
+/**
+ * The two fixed sandboxes of the test owner, a dedicated test account (Proposal R8.19, R8.29):
+ * execution is public, peer is private.
+ */
 export const SANDBOX = {
-  execution: 'taco3064/nibfin-e2e-sandbox',
-  peer: 'taco3064/nibfin-e2e-sandbox-peer',
+  execution: 'june-shoal/nibfin-e2e-sandbox',
+  peer: 'june-shoal/nibfin-e2e-sandbox-peer',
 } as const;
 
 export type Visibility = 'public' | 'private';
@@ -50,15 +53,13 @@ export const INSTALLATION_VARIABLE = 'E2E_COLLABORATOR_INSTALLATION_ID';
 /** How many Runner slots the collaborator's own nibfin-host gets on the shared machine. */
 export const PEER_RUNNER_COUNT = 1;
 
-/** The test owner's Cloudflare variables, named like the Actions Secrets that hold them: its API token and account id. */
-export const CLOUDFLARE_VARIABLES = ['CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ACCOUNT_ID'] as const;
-
 export type SecretName =
-  | 'E2E_SANDBOX_TOKEN'
+  | 'E2E_OWNER_TOKEN'
   | 'E2E_CLAUDE_TOKEN'
   | 'NIBFIN_GITHUB_TOKEN'
   | 'E2E_APP_READ_TOKEN'
-  | (typeof CLOUDFLARE_VARIABLES)[number];
+  | 'E2E_CLOUDFLARE_API_TOKEN'
+  | 'E2E_CLOUDFLARE_ACCOUNT_ID';
 
 /** Reads a required variable; the error names the variable, never a value. */
 export function requireEnv(env: Env, name: SecretName): string {

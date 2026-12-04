@@ -106,7 +106,7 @@ const notReached = (what: string) =>
 
 /**
  * Why `setup` must not be rerun, or undefined when the account is in the state a finished `setup`
- * leaves. On a broken account an unattended rerun would deploy to the Owner's live Worker and then
+ * leaves. On a broken account an unattended rerun would deploy to the test owner's Worker and then
  * wait for a click on GitHub's create page. `app` is undefined when the Worker names no usable slug.
  */
 export function rerunBlocker(account: WorkerAccount, app: AppRead | undefined, owner: Owner): ScenarioOutcome | undefined {
@@ -401,7 +401,7 @@ export async function setupWithToken(
   return { code: r.code, stdout: hide(r.stdout), stderr: hide(r.stderr) };
 }
 
-type Services = Pick<HostServices, 'cloudflareEnv' | 'fetch' | 'appReadToken' | 'appGithub' | 'sandboxToken'>;
+type Services = Pick<HostServices, 'cloudflareEnv' | 'fetch' | 'appReadToken' | 'appGithub' | 'ownerToken'>;
 
 async function rerun(
   host: Services,
@@ -444,7 +444,7 @@ async function rerun(
   // Also after a failed command, because what the Worker reports can explain the failure.
   let webhookSecret: ReturnType<typeof judgeAppStatus>;
   await c.part('R5.88', async () => {
-    const answer = await readAppStatus(host.fetch, { workerUrl, ownerId: owner.id, token: host.sandboxToken() }, ctx.signal);
+    const answer = await readAppStatus(host.fetch, { workerUrl, ownerId: owner.id, token: host.ownerToken() }, ctx.signal);
     webhookSecret = judgeAppStatus(c, answer, workerUrl, reported);
   });
   if (ctx.signal.aborted) throw ctx.signal.reason;
@@ -508,9 +508,9 @@ export async function withCloudflare(
 }
 
 /**
- * Reruns `gh nibfin setup` for the test owner, whose App and Worker the Owner's own first run
- * created, and checks that everything is in place and that nothing was changed or created. The same
- * App and Worker serve the Owner's other repositories, so this scenario itself only reads, and it
+ * Reruns `gh nibfin setup` for the test owner, whose App and Worker an attended first run created,
+ * and checks that everything is in place and that nothing was changed or created. The whole gate
+ * depends on this App and its repair can need a person, so this scenario itself only reads, and it
  * runs `setup` only when there is nothing for it to repair (see `rerunBlocker`).
  *
  * With `--yes` there is no preview (Proposal R5.21), so the per-item result is judged in the
@@ -528,7 +528,7 @@ export async function withCloudflare(
  * report them and holds nothing else (R5.89).
  *
  * Not covered: the repair of a wrong webhook URL or secret (R5.85, R5.88), because the endpoint can
- * only write the correct values and a mismatch would interrupt the Owner's live App; that the webhook
+ * only write the correct values and a mismatch would break the App the whole gate depends on; that the webhook
  * secret matches, when GitHub hides it; a comparison of the reported installation with GitHub, which
  * shows it only to the App's own key (R5.88); the installation's pending-approval state, which would
  * need a version that asks for a new permission and a manual click on GitHub (R5.40, R5.81); the

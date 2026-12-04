@@ -508,10 +508,11 @@ async function upgradeScenario(
 /**
  * What `gh nibfin upgrade --yes` does to the image, nibfin-host and the Worker (Proposal R5.38–R5.40,
  * R6.22). nibfin-host is first put on an earlier signed image, and one of its jobs runs when the
- * command starts. The Worker is never put back, because it also serves the Owner's other
- * repositories. It must report the latest build afterwards, and `upgrade` must have redeployed it
- * exactly when the commit on its `/live` was behind the latest image (R5.93). Which of the two the
- * first run could show depends on where the Worker was, and the evidence names it.
+ * command starts. The Worker is never put back on an older version: no `gh nibfin` command does that
+ * (R5.39), and every later scenario and run uses the same Worker. It must report the latest build
+ * afterwards, and `upgrade` must have redeployed it exactly when the commit on its `/live` was behind
+ * the latest image (R5.93). Which of the two the first run could show depends on where the Worker was,
+ * and the evidence names it.
  *
  * `upgrade` must sign in to Cloudflare only for a redeploy, and then with the API token from the
  * environment and no device login (R5.92). The first run gets the token. The second, with everything

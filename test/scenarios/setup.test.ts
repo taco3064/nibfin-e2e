@@ -172,7 +172,7 @@ test("a refused call keeps Cloudflare's code and hides the account id; every oth
 test('an account id or Worker name that does not fit a path is refused before any call', async () => {
   const a = account();
   await rejects(readWorkerAccount(a.fetchFn, { token: TOKEN, accountId: '../x' }, WORKER), {
-    message: 'CLOUDFLARE_ACCOUNT_ID is not 32 hexadecimal characters',
+    message: 'E2E_CLOUDFLARE_ACCOUNT_ID is not 32 hexadecimal characters',
   });
   await rejects(readWorkerAccount(a.fetchFn, credentials, 'nibfin-0'), /not a Nibfin Worker name/);
   deepEqual(a.calls, []);
@@ -370,7 +370,7 @@ async function run(
   const app = options.app ?? appRoutes();
   const appToken = options.appToken === undefined ? APP_TOKEN : options.appToken;
   const env = {
-    ...(options.env ?? { CLOUDFLARE_API_TOKEN: TOKEN, CLOUDFLARE_ACCOUNT_ID: ACCOUNT, E2E_SANDBOX_TOKEN: GH_TOKEN }),
+    ...(options.env ?? { E2E_CLOUDFLARE_API_TOKEN: TOKEN, E2E_CLOUDFLARE_ACCOUNT_ID: ACCOUNT, E2E_OWNER_TOKEN: GH_TOKEN }),
     ...(appToken === null ? {} : { E2E_APP_READ_TOKEN: appToken }),
   };
   const logs: string[] = [];
@@ -380,7 +380,7 @@ async function run(
     fetch: cloudflare.fetchFn,
     appReadToken: services.appReadToken,
     appGithub: app.github,
-    sandboxToken: services.sandboxToken,
+    ownerToken: services.ownerToken,
   });
   const out = await scenario.run(
     context(createGitHub(() => 'tok', cloudflare.fetchFn), {
@@ -481,10 +481,10 @@ test('an endpoint read that follows a failed second Cloudflare read uses the sub
 });
 
 test('a missing Cloudflare variable is a named precondition before any call', async () => {
-  const r = await run({ env: { CLOUDFLARE_API_TOKEN: TOKEN } });
+  const r = await run({ env: { E2E_CLOUDFLARE_API_TOKEN: TOKEN } });
   deepEqual(r.out, {
     status: 'failed',
-    reason: 'precondition not reached: missing environment variable CLOUDFLARE_ACCOUNT_ID',
+    reason: 'precondition not reached: missing environment variable E2E_CLOUDFLARE_ACCOUNT_ID',
   });
   deepEqual([r.calls, r.cloudflare.calls, r.app.calls], [[], [], []]);
 });
@@ -690,7 +690,7 @@ test('anything outside the record fails by its place and never shows a value', a
 test('setup is not run when the gist is missing or refused before it', async () => {
   const cases: [Handler | object, RegExp][] = [
     [{ data: [] }, /GET \/gists listed 0 gist\(s\) for Owner and none is a secret gist/],
-    [{ status: 403, data: { message: 'Resource not accessible' } }, /GET \/gists returned 403; the sandbox token may lack the gist scope/],
+    [{ status: 403, data: { message: 'Resource not accessible' } }, /GET \/gists returned 403; E2E_OWNER_TOKEN may lack the scope gist/],
   ];
   for (const [answer, why] of cases) {
     const r = await run({ cloudflare: account({ 'GET /gists': answer }) });

@@ -31,7 +31,8 @@ export interface HostServices {
   repoRoot: string;
   /** `<repo root>/.e2e-work/`: deleted and recreated on first use in this process. */
   workDir(): string;
-  sandboxToken(): string;
+  /** The test owner's token from `E2E_OWNER_TOKEN`, a classic token with the scopes `repo`, `gist` and `workflow`. */
+  ownerToken(): string;
   /**
    * The run's own `github.token` from `E2E_APP_READ_TOKEN`, which only the read of the test owner's
    * App uses. Throws when the variable is missing, naming it, or when its value is no installation
@@ -41,9 +42,11 @@ export interface HostServices {
   /** GitHub REST with `appReadToken()`, only for `GET /apps/{slug}`. */
   appGithub: GitHub;
   /**
-   * The test owner's Cloudflare variables for one command that signs in to Cloudflare without a
-   * person (Proposal R5.92). Pass them as that command's `env`; no other child gets them. A missing
-   * variable throws naming it, and only when this is called.
+   * The test owner's Cloudflare API token and account id, read from `E2E_CLOUDFLARE_API_TOKEN` and
+   * `E2E_CLOUDFLARE_ACCOUNT_ID` and returned under the names `CLOUDFLARE_API_TOKEN` and
+   * `CLOUDFLARE_ACCOUNT_ID`. A command that signs in to Cloudflare without a person (Proposal R5.92)
+   * gets only the token, for that one command; the account id is for the harness's own reads. No other
+   * child gets either. A missing variable throws naming it, and only when this is called.
    */
   cloudflareEnv(): Record<string, string>;
   /** The harness log (stderr): one line per message, never a credential. */
@@ -60,7 +63,7 @@ export function createServices(
   env: Env = { ...process.env },
 ): HostServices {
   let fresh = false;
-  const sandboxToken = () => requireEnv(env, 'E2E_SANDBOX_TOKEN');
+  const ownerToken = () => requireEnv(env, 'E2E_OWNER_TOKEN');
   const appReadToken = () => {
     const token = requireEnv(env, 'E2E_APP_READ_TOKEN');
     // GitHub starts every installation access token with `ghs_` and a user's token otherwise.
@@ -76,7 +79,7 @@ export function createServices(
     exec: createExec(env, log),
     start: createStart(env, log),
     fetch,
-    github: createGitHub(sandboxToken, fetch, undefined, { log, onWait: rateLimits.record }, { log }),
+    github: createGitHub(ownerToken, fetch, undefined, { log, onWait: rateLimits.record }, { log }),
     rateLimits,
     repoRoot,
     workDir() {
@@ -88,12 +91,12 @@ export function createServices(
       }
       return dir;
     },
-    sandboxToken,
+    ownerToken,
     appReadToken,
     appGithub: createGitHub(appReadToken, fetch, undefined, { log }, { log }),
     cloudflareEnv: () => ({
-      CLOUDFLARE_API_TOKEN: requireEnv(env, 'CLOUDFLARE_API_TOKEN'),
-      CLOUDFLARE_ACCOUNT_ID: requireEnv(env, 'CLOUDFLARE_ACCOUNT_ID'),
+      CLOUDFLARE_API_TOKEN: requireEnv(env, 'E2E_CLOUDFLARE_API_TOKEN'),
+      CLOUDFLARE_ACCOUNT_ID: requireEnv(env, 'E2E_CLOUDFLARE_ACCOUNT_ID'),
     }),
     log,
   };

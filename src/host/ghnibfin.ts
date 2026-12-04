@@ -18,7 +18,7 @@ export async function installGhNibfin(host: HostServices, commit: string, platfo
   await mustRun(exec, ['go', 'build', '-trimpath', '-o', platform === 'windows' ? 'gh-nibfin.exe' : 'gh-nibfin', '.'], {
     cwd: dir,
   });
-  const ghToken = host.sandboxToken();
+  const ghToken = host.ownerToken();
   // A leftover install of the same name would make `install` fail; none exists on a fresh host.
   await exec(['gh', 'extension', 'remove', 'nibfin'], { ghToken });
   await mustRun(exec, ['gh', 'extension', 'install', '.'], { cwd: dir, ghToken });

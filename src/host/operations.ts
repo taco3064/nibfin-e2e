@@ -1,11 +1,11 @@
 import { secretValuesOf } from './secrets.ts';
 import type { HostServices } from './services.ts';
 
-/** Host reads the scenarios share: the secret values for redaction and the sandbox token's owner. */
+/** Host reads the scenarios share: the secret values for redaction and the owner token's account. */
 export interface HostOperations {
   /** The secret values, for in-memory absence checks only. Never print them. */
   secretValues(): string[];
-  /** The sandbox token's login and user id (`GET /user`), cached. */
+  /** The owner token's login and user id (`GET /user`), cached. */
   ownerLogin(): Promise<string>;
   ownerId(): Promise<number>;
 }

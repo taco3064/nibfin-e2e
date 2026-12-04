@@ -12,6 +12,7 @@ import { r542Decision, runStatusViews, snapshotDiff } from '../../scenarios/mana
 import type { Field, Snapshot } from '../../scenarios/management/status-views.ts';
 import type { ExecResult } from '../../src/host/exec.ts';
 import type { GhNibfinOptions } from '../../src/types.ts';
+import { READ_ONLY_REPO } from '../../scenarios/lib/github.ts';
 import { CLOUDFLARE_ENV_BLANK, RECORD_DESCRIPTION, recordFileName } from '../../scenarios/lib/worker-gist.ts';
 import { context, routes } from './fake.ts';
 import type { Handler } from './fake.ts';
@@ -415,11 +416,72 @@ test('R5.50: a leftover workflow file, an unregistered Repository reported as re
   const always = await failure((t) => (t.hooks.view = (v, r) => void (r === FREE && (v.registered = true))));
   match(always, /^R5\.50: gh nibfin status -R o\/free --json: registered is true and registration is absent, expected false/);
   match(await failure((t) => (t.n.repos = t.n.repos.filter((r) => r !== PEER))), /R5\.50: .*o\/peer has no Nibfin workflow file and is not in nibfin\.workers\[\]\.repos/);
+  // Every public Repository of the owner is taken, and the one of another owner cannot be read.
   match(await failure((t) => t.n.repos.push(FREE, 'o/busy')), /R5\.50: not exercised for a Repository that is not registered: nibfin\.workers\[\]\.repos has every public/);
   const unread = await failure((t) => (t.table['GET /users/o/repos'] = { status: 500, data: { message: 'boom' } }));
   deepEqual(rulesOf(unread), ['R5.46', 'R5.50']);
   match(unread, /the public repositories of the sandboxes' owner could not be listed: .* returned 500: boom/);
   equal(unregisteredRepo([{ full_name: 'o/b', open_issues_count: 1 }, { full_name: 'o/a', open_issues_count: 1 }, { full_name: 'o/c', open_issues_count: 0 }], ['O/C'], [EXEC]), 'o/a');
+});
+
+/** Every public Repository of the sandboxes' owner is a sandbox or registered, so none of them is free. */
+function noFreeRepo(t: ReturnType<typeof harness>, other: object = { data: { full_name: READ_ONLY_REPO, private: false, open_issues_count: 3 } }) {
+  t.table['GET /users/o/repos'] = { data: [EXEC, PUBLIC].map((full_name) => ({ full_name, private: false, open_issues_count: 0 })) };
+  t.table[`GET /repos/${READ_ONLY_REPO}`] = other;
+}
+const FALLBACK = `GET /repos/${READ_ONLY_REPO}`;
+const NOT_EXERCISED = "R5\\.50: not exercised for a Repository that is not registered: nibfin\\.workers\\[\\]\\.repos has every public repository GitHub lists for the sandboxes' owner, and ";
+
+test('R5.50: a free public Repository of the owner is used, and the one of another owner is not read', async () => {
+  const t = harness();
+  const viewed: (string | undefined)[] = [];
+  t.hooks.view = (_, repo) => void viewed.push(repo);
+  equal((await t.run()).status, 'passed');
+  equal(viewed.includes(FREE), true);
+  equal(viewed.includes(READ_ONLY_REPO), false);
+  equal(t.calls.some((c) => c.includes(READ_ONLY_REPO)), false);
+});
+
+test('R5.50: without a free public Repository of the owner, an unregistered public one of another owner is judged the same way', async () => {
+  const t = harness();
+  noFreeRepo(t);
+  const viewed: (string | undefined)[] = [];
+  t.hooks.view = (_, repo) => void viewed.push(repo);
+  const out = await t.run();
+  equal(out.status, 'passed', out.reason);
+  equal(viewed.includes(READ_ONLY_REPO), true);
+  equal(t.calls.filter((c) => c === FALLBACK).length, 1);
+
+  // Its name is shown in a reason, while a private one in the same output stays hidden.
+  const wrong = await failure((x) => {
+    noFreeRepo(x);
+    x.hooks.view = (v, repo) => {
+      if (repo !== READ_ONLY_REPO) return;
+      v.registered = true;
+      v.registeredError = { code: 'github_failed', message: `GET /repos/${SECRET}: HTTP 500` };
+    };
+  });
+  match(wrong, /^R5\.50: gh nibfin status -R octocat\/git-consortium --json: registered is true \(github_failed: GET \/repos\/<owner>\/another-repository: HTTP 500\)/);
+});
+
+test('R5.50: a Repository of another owner that is registered, in any case, not public or unreadable leaves the check not exercised', async () => {
+  const cases: [(t: ReturnType<typeof harness>) => void, string][] = [
+    [(t) => (noFreeRepo(t), void t.n.repos.push(READ_ONLY_REPO.toUpperCase())), 'nibfin\\.workers\\[\\]\\.repos has \\S+ too'],
+    [(t) => noFreeRepo(t, { data: { full_name: READ_ONLY_REPO, private: true, open_issues_count: 0 } }), 'GitHub does not report \\S+ as public'],
+    [(t) => noFreeRepo(t, { data: { full_name: READ_ONLY_REPO, open_issues_count: 0 } }), 'GitHub does not report \\S+ as public'],
+    [(t) => noFreeRepo(t, { status: 500, data: { message: 'boom' } }), '.*returned 500: boom'],
+    [(t) => noFreeRepo(t, { status: 404, data: { message: 'Not Found' } }), '.*returned 404: Not Found'],
+  ];
+  for (const [change, cause] of cases) {
+    const t = harness();
+    change(t);
+    const viewed: (string | undefined)[] = [];
+    t.hooks.view = (_, repo) => void viewed.push(repo);
+    const out = await t.run();
+    equal(out.status, 'failed', out.reason);
+    match(out.reason, new RegExp(NOT_EXERCISED + cause));
+    equal(viewed.includes(READ_ONLY_REPO), false);
+  }
 });
 
 test('R5.47: a view that does not match the schema is named', async () => {
@@ -657,7 +719,7 @@ test('R5.90 and R5.89: another Worker in status, the settings or the gist, anoth
 
 test('R5.89: an unreadable gist is reported once with its own error and without its whole id', async () => {
   const reason = await failure((t) => (t.table[`GET /gists/${GIST}`] = { status: 404, data: {} }));
-  match(reason, /^R5\.89: the Worker of gh nibfin status --json cannot be compared with the owner's gist: worker gist: GET \/gists\/a1b2c3d4… returned 404; the sandbox token [^:]*$/);
+  match(reason, /^R5\.89: the Worker of gh nibfin status --json cannot be compared with the owner's gist: worker gist: GET \/gists\/a1b2c3d4… returned 404; E2E_OWNER_TOKEN [^:]*$/);
   equal(reason.includes(GIST), false);
 });
 

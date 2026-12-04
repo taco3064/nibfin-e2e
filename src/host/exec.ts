@@ -1,7 +1,6 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { join } from 'node:path';
-import { CLOUDFLARE_VARIABLES } from './config.ts';
 
 export type Env = Record<string, string | undefined>;
 
@@ -15,7 +14,7 @@ export interface ExecOptions {
   cwd?: string;
   /** Written to the child's stdin, then stdin is closed. */
   input?: string;
-  /** Adds `GH_TOKEN` (the sandbox token) to the child's environment. Only for `gh`. */
+  /** Adds `GH_TOKEN` (the owner token) to the child's environment. Only for `gh`. */
   ghToken?: string;
   /**
    * Extra variables set after the filter (for example `PATH` or `XDG_DATA_HOME`). A key
@@ -34,14 +33,15 @@ export function envKey(env: Env, name: string, platform = process.platform): str
 }
 
 /**
- * The Cloudflare variables no child inherits. The harness no longer reads
- * `CLOUDFLARE_API_TOKEN_PEER`, but an Actions Secret of that name still exists.
+ * The Cloudflare variables no child inherits. The harness reads none of them (its own Cloudflare
+ * variables start with `E2E_`), but Actions Secrets of these names exist for other uses, and a
+ * machine may set them.
  */
-const DROPPED_CLOUDFLARE: readonly string[] = [...CLOUDFLARE_VARIABLES, 'CLOUDFLARE_API_TOKEN_PEER'];
+const DROPPED_CLOUDFLARE: readonly string[] = ['CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ACCOUNT_ID', 'CLOUDFLARE_API_TOKEN_PEER'];
 
 /**
  * The environment a child gets: the host environment without any `E2E_*` secret, without
- * the Owner's `NIBFIN_GITHUB_TOKEN`, without the test environment's Cloudflare variables and
+ * the Owner's `NIBFIN_GITHUB_TOKEN`, without inherited Cloudflare variables and
  * without an inherited `GH_TOKEN`. `GH_TOKEN` is set only when the caller passes one, and a
  * Cloudflare variable only when `extra` names it for this one command.
  */
@@ -182,7 +182,7 @@ export function createStream(env: Env, log: (message: string) => void): Stream {
 
 export interface StartOptions {
   cwd?: string;
-  /** Adds `GH_TOKEN` (the sandbox token) to the child's environment. Only for `gh`. */
+  /** Adds `GH_TOKEN` (the owner token) to the child's environment. Only for `gh`. */
   ghToken?: string;
   /** Replaces the child's `PATH`, also one in `env`. */
   path?: string;

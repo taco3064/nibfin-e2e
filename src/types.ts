@@ -65,15 +65,15 @@ export interface HostContext extends HostOperations {
   signal: AbortSignal;
   /** The clone of the execution sandbox, where `init` ran. */
   executionDir: string;
-  /** Runs `gh nibfin …` in the execution clone (or in `cwd`), logged in with the sandbox token. */
+  /** Runs `gh nibfin …` in the execution clone (or in `cwd`), logged in with the owner token. */
   ghNibfin(args: string[], options?: GhNibfinOptions): Promise<ExecResult>;
-  /** Runs `gh …` logged in with the sandbox token. */
+  /** Runs `gh …` logged in with the owner token. */
   gh(args: string[], options?: ChildOptions & { cwd?: string }): Promise<ExecResult>;
   /** A path under the run's `.e2e-work/` directory. */
   workPath(...parts: string[]): string;
   /** The `nibfin-home-claude` volume's settings.json, compared in memory only (it holds the token). */
   claudeSettings(): Promise<Record<string, unknown> | undefined>;
-  /** GitHub REST and GraphQL with the sandbox token. */
+  /** GitHub REST and GraphQL with the owner token. */
   github: GitHub;
   /**
    * Records the rate-limit waits of `github`'s reads made inside its `observe`, so a wait can
