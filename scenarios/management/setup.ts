@@ -341,11 +341,13 @@ async function rerun(
     `gh nibfin setup --yes found the Worker ${workerName(owner)} and the App ${slug} in place: all ${count} account items ` +
       `read "${NO_CHANGE}", and Cloudflare and GitHub show the same state and latest deployment as before. ` +
       'The Cloudflare steps finished with the API token from the environment and no device login. ' +
-      "The Worker's owner endpoint reports a usable App private key and this Worker's webhook URL, and " +
+      "The Worker's owner endpoint reports a usable App private key, the App as installed on the test owner's " +
+      "account and this Worker's webhook URL, and " +
       (webhookSecret === 'match'
         ? 'that the webhook secret matches. '
         : 'GitHub hides the webhook secret, so its match is not proven. ') +
       'Not proven: ' +
+      "the reported installation against GitHub, because only the App's own key can read it there (R5.88), " +
       'that the App private key and webhook secret are only in the Worker (R5.84), and the first attended run (device ' +
       'login and subdomain creation, R5.83)',
   );
@@ -363,12 +365,15 @@ async function rerun(
  * (R5.92).
  *
  * The Worker's owner endpoint is then read with the test owner's `gh` login: it must report a usable
- * App private key and this Worker's webhook URL, a webhook secret that matches or that GitHub hides,
- * and no key or secret (R5.88).
+ * App private key, the App as installed on the test owner's account, this Worker's webhook URL, a
+ * webhook secret that matches or that GitHub hides, and no key or secret (R5.88).
  *
  * Not covered: the repair of a wrong webhook URL or secret (R5.85, R5.88), because the endpoint can
  * only write the correct values and a mismatch would interrupt the Owner's live App; that the webhook
- * secret matches, when GitHub hides it; the device login and the creation of the subdomain (R5.83),
+ * secret matches, when GitHub hides it; a comparison of the reported installation with GitHub, which
+ * shows it only to the App's own key (R5.88); the endpoint's "not installed" answer and the install
+ * page that `setup` then reopens (R5.85), which would need the App uninstalled and a manual click to
+ * install it again (R5.81); the device login and the creation of the subdomain (R5.83),
  * which happen only in the first, attended run; a rerun with neither a token nor a login, which needs
  * a person for the device login; and that the two secrets are nowhere but in the Worker (R5.84), which
  * cannot be proven.

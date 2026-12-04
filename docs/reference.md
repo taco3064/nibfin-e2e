@@ -618,7 +618,8 @@ on them through this kit:
 whose App and Worker the Owner created once and also uses for other repositories. It checks that
 everything is in place, that the rerun changed and created nothing (Proposal R5.80, R5.82–R5.85),
 that it did its Cloudflare steps with the API token and no device login (R5.92), and that the Worker's
-owner endpoint reports a usable App key and a matching webhook (R5.88).
+owner endpoint reports a usable App key, the App as installed on the test owner's account and a
+matching webhook (R5.88).
 
 - **What it reads.** `setup`'s own read-back; the `workers.dev` subdomain and the Worker's owner and
   App variables, secret names and latest deployment through the Cloudflare API
@@ -638,12 +639,16 @@ owner endpoint reports a usable App key and a matching webhook (R5.88).
 - **The owner endpoint.** After the command, also a failed one, the scenario calls the Worker's
   `GET /app/status` once with the test owner's `gh` login (`scenarios/lib/app-status.ts`). The Worker's
   URL is built from the owner id and the subdomain Cloudflare reports, and redirects are not followed.
-  `key` must be `usable`, `hook.url` this Worker's `/webhook` URL, and `hook.secret` either `match` or
-  `hidden` (GitHub does not show the secret; the result then says that the match is not proven). The
-  answer must have no key block and no field named like a secret. A field the answer lacks fails as
+  `key` must be `usable`, `installed` must be `true` (the App is installed on the test owner's account;
+  the endpoint also reports a suspended installation this way), `hook.url` this Worker's `/webhook`
+  URL, and `hook.secret` either `match` or `hidden` (GitHub does not show the secret; the result then
+  says that the match is not proven). The answer must have no key block and no field named like a secret. A field the answer lacks fails as
   `not reachable`. The call only reads; the endpoint that writes the webhook settings is never called.
 - **What it does not prove.** The repair of a wrong webhook URL or secret (R5.85, R5.88), because a
   mismatch would interrupt the Owner's live App; that the webhook secret matches, when GitHub hides it;
+  that the reported installation matches GitHub, which shows it only to the App's own key, and that key
+  stays in the Worker; the endpoint's "not installed" answer and the install page `setup` then reopens
+  (R5.85), which would need the App uninstalled and a manual click to install it again (R5.81);
   that the endpoint's answer has no secret value under an innocent name, because the harness does not
   know the values; the device login and the creation of the subdomain, which happen only in
   the first, attended run (R5.83); a rerun with neither a token nor a login, which needs a person; and

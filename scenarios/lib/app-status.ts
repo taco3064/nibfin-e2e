@@ -85,11 +85,12 @@ function shownUrl(value: unknown): string {
 }
 
 /**
- * Judges the endpoint's answer: a usable App private key, this Worker's webhook URL, a webhook secret
- * that is not reported as wrong, and no key or secret in the answer. `workerUrl` must come from
- * another source than the Worker, so that the Worker does not confirm itself. Returns how the webhook
- * secret compares when that is acceptable; `hidden` means GitHub does not show it, so a match is not
- * proven.
+ * Judges the endpoint's answer: a usable App private key, the App installed on the owner's account,
+ * this Worker's webhook URL, a webhook secret that is not reported as wrong, and no key or secret in
+ * the answer. `workerUrl` must come from another source than the Worker, so that the Worker does not
+ * confirm itself. The installation has no such second source, because GitHub shows it only to the App
+ * itself, and a suspended installation also counts as installed. Returns how the webhook secret
+ * compares when that is acceptable; `hidden` means GitHub does not show it, so a match is not proven.
  */
 export function judgeAppStatus(c: Check, answer: AppStatusAnswer, workerUrl: string): 'match' | 'hidden' | undefined {
   const call = callTo(workerUrl);
@@ -113,10 +114,16 @@ export function judgeAppStatus(c: Check, answer: AppStatusAnswer, workerUrl: str
 
   const key = word('key', data.key, KEY_STATES);
   if (key !== 'usable') {
-    // The endpoint reports `hook` only with a usable key, so judging it would repeat this cause.
+    // The endpoint reports `installed` and `hook` only with a usable key, so judging them would repeat this cause.
     if (key) fail(`key is "${key}", expected "usable"`);
     return undefined;
   }
+
+  const { installed } = data;
+  if (installed === undefined) fail('not reachable: the answer has no installed');
+  else if (installed === false)
+    fail("installed is false, expected true: the App is not installed on the test owner's account");
+  else if (installed !== true) fail('installed is an undocumented value (not shown)');
 
   const hook = isObject(data.hook) ? data.hook : {};
   const expected = new URL('/webhook', workerUrl).href;
