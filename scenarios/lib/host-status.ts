@@ -166,15 +166,20 @@ function workerOf(w: Json, at: string): WorkerStatus {
   };
 }
 
-/** Parses the output of `gh nibfin status --json`; a field the harness reads that is missing or malformed throws naming it. */
-export function parseHostStatus(stdout: string): HostStatus {
+/** The JSON object a status command printed; `command` names it when it printed something else. */
+function parseRoot(stdout: string, command: string): Json {
   let v: unknown;
   try {
     v = JSON.parse(stdout);
   } catch {
-    throw new Error(`gh nibfin status --json did not print JSON: ${redact(stdout.trim().slice(-600)) || 'no output'}`);
+    throw new Error(`${command} did not print JSON: ${redact(stdout.trim().slice(-600)) || 'no output'}`);
   }
-  const root = object(v, 'the output');
+  return object(v, 'the output');
+}
+
+/** Parses the output of `gh nibfin status --json`; a field the harness reads that is missing or malformed throws naming it. */
+export function parseHostStatus(stdout: string): HostStatus {
+  const root = parseRoot(stdout, 'gh nibfin status --json');
   const host = object(root.host, 'host');
   const n = object(root.nibfin, 'nibfin');
   return {
@@ -200,6 +205,40 @@ export async function readHostStatus(run: (args: string[]) => Promise<ExecResult
   if (r.code !== 0) throw new Error(`gh nibfin status --json exited ${r.code}: ${commandOutput(r)}`);
   return parseHostStatus(r.stdout);
 }
+
+/** What the repository view says of one Repository's registration (Proposal R5.49). */
+export interface RegistrationStatus {
+  /** Absent when status could not tell; never read that as not registered. */
+  registered?: boolean;
+  /** The URL of the Worker the Repository is registered with. */
+  worker?: string;
+  error?: StatusError;
+}
+
+/** Reads whether `repo` is registered, with `gh nibfin status -R <repo> --json`; a non-zero exit or a malformed field throws. */
+export async function readRegistration(
+  run: (args: string[]) => Promise<ExecResult>,
+  repo: string,
+): Promise<RegistrationStatus> {
+  const command = `gh nibfin status -R ${repo} --json`;
+  const r = await run(['status', '-R', repo, '--json']);
+  if (r.code !== 0) throw new Error(`${command} exited ${r.code}: ${commandOutput(r)}`);
+  const root = parseRoot(r.stdout, command);
+  const at = `the view of ${repo}`;
+  return {
+    registered: optional(root, 'registered', () => {
+      if (typeof root.registered !== 'boolean') throw bad(`${at}.registered`, 'a boolean');
+      return root.registered;
+    }),
+    worker: optional(root, 'registration', () =>
+      text(object(root.registration, `${at}.registration`), 'worker', `${at}.registration`),
+    ),
+    error: optionalError(root, 'registeredError', at),
+  };
+}
+
+/** Whether two Worker URLs are the same, with or without a final slash. */
+export const sameUrl = (a: string, b: string | undefined): boolean => a.replace(/\/$/, '') === b?.replace(/\/$/, '');
 
 /** An error as text: `<code>: <message>`. */
 export const errorLine = (e: StatusError) => redact(`${e.code}: ${e.message}`);

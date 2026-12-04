@@ -33,7 +33,7 @@ export interface FakeJob {
 export class FakeNibfinHost {
   readonly file: string;
   readonly unit: string;
-  readonly owner: string;
+  owner: string;
   name = 'desk-1a2b3c4d';
   image = IMAGE;
   service = 'inactive';
@@ -131,10 +131,17 @@ export class FakeNibfinHost {
     };
   }
 
+  /** The registration part of the repository view (`status -R`); a test may replace it. */
+  repoStatus = (repo: string): Record<string, unknown> => {
+    const registered = this.repos.includes(repo);
+    return { schemaVersion: 2, repo, registered, ...(registered ? { registration: { repo, worker: WORKER } } : {}) };
+  };
+
   /** Answers `gh nibfin <args>` for status, runner add, runner remove and init. */
   ghNibfin(args: string[]): ExecResult {
     const ok = (stdout = '') => ({ code: 0, stdout, stderr: '' });
     const [a, b] = args;
+    if (a === 'status' && args.includes('-R')) return ok(JSON.stringify(this.repoStatus(args[args.indexOf('-R') + 1] as string)));
     if (a === 'status') return ok(JSON.stringify(this.status()));
     if (a === 'init') {
       const repo = args.includes('-R') ? (args[args.indexOf('-R') + 1] as string) : this.execution;

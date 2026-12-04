@@ -33,6 +33,7 @@ import {
   otherHostsOnline,
   readHostStatus,
   restProblem,
+  sameUrl,
   workerOfOwner,
 } from '../scenarios/lib/host-status.ts';
 import type { HostStatus } from '../scenarios/lib/host-status.ts';
@@ -187,8 +188,6 @@ async function waitForRest(kit: Kit): Promise<void> {
     });
   }
 }
-
-const sameUrl = (a: string, b: string | undefined) => a.replace(/\/$/, '') === b?.replace(/\/$/, '');
 
 /**
  * Reads back what `init` left on both sandboxes (Proposal R5.35): the Worker this host's nibfin-host

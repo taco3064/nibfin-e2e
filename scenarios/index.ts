@@ -11,8 +11,8 @@ import { modelChoice } from './model-choice.ts';
 
 /**
  * The installation and management scenarios `src/registry.ts` lists before these: they read the
- * fresh host and the init PRs, so every scenario after them (these, the site and the Dashboard
- * scenarios, and the later login scenarios) declares that it runs after them.
+ * fresh host and the sandboxes as `init` left them, so every scenario after them (these, the site
+ * and the Dashboard scenarios, and the later login scenarios) declares that it runs after them.
  */
 export const MANAGEMENT_IDS = [
   'init-settings',

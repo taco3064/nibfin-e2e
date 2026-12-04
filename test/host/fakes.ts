@@ -13,6 +13,9 @@ export interface FakeRepo {
     head: { sha: string; ref?: string };
     merged?: boolean;
     files?: { filename: string; status: string; content: string }[];
+    base?: { ref: string };
+    /** The pull request's commits, by sha. */
+    commits?: string[];
   }[];
   issues: {
     number: number;
@@ -248,7 +251,12 @@ export class FakeGitHub {
           status: 403,
           data: { message: 'Upgrade to GitHub Pro or make this repository public to enable this feature.' },
         };
-      if (method === 'PUT') return ok((repo.protection = { ...body }));
+      // GitHub takes the linear-history switch as a boolean and returns it as an object.
+      if (method === 'PUT') {
+        const { required_linear_history: linear, ...others } = body ?? {};
+        repo.protection = { ...others, ...(linear === undefined ? {} : { required_linear_history: { enabled: linear } }) };
+        return ok(repo.protection);
+      }
       if (repo.protection === undefined) return { status: 404, data: { message: 'Branch not protected' } };
       if (method === 'DELETE') return (delete repo.protection, { status: 204, data: undefined });
       return ok(repo.protection);
@@ -319,6 +327,8 @@ export class FakeGitHub {
           ?.files?.map(({ filename, status }) => ({ filename, status })) ?? [],
       );
     }
+    if ((x = /^\/pulls\/(\d+)\/commits$/.exec(rest)))
+      return ok((repo.pulls.find((p) => p.number === Number(x?.[1]))?.commits ?? []).map((sha) => ({ sha })));
     if ((x = /^\/contents\/(.+)$/.exec(rest))) {
       const file = x[1] as string;
       if (method === 'PUT' || method === 'DELETE') {

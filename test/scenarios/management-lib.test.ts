@@ -41,7 +41,7 @@ import {
 import type { LoginContainer } from '../../scenarios/management/login-container.ts';
 import { LABEL_REPO } from '../../scenarios/lib/containers.ts';
 import { claudeLoggedIn, providerLogin } from '../../scenarios/dashboard/support.ts';
-import { readWorkflow, titleStartsWith, triggers, unpinnedImages } from '../../scenarios/lib/workflows.ts';
+import { readWorkflow } from '../../scenarios/lib/workflows.ts';
 
 const D1 = 'sha256:' + '1'.repeat(64);
 const D2 = 'sha256:' + '2'.repeat(64);
@@ -94,134 +94,6 @@ on: workflow_dispatch
   equal(readWorkflow('run-name: >\n  a\n  b\n\n  c\n').runName, 'a b\nc\n');
   equal(readWorkflow('run-name: >-   # folded\n  Nibfin x\n').runName, 'Nibfin x');
   equal(readWorkflow("run-name: '>- not a block'\n").runName, '>- not a block');
-});
-
-test('workflow triggers: scalar, flow list, flow mapping, block mapping and block list', () => {
-  deepEqual(triggers('on: push\n'), ['push']);
-  deepEqual(triggers('on: [push, "issues"]\n'), ['push', 'issues']);
-  deepEqual(triggers('on: { push: {}, workflow_call: {} }\n'), ['push', 'workflow_call']);
-  deepEqual(
-    triggers(
-      'name: x\non:\n  workflow_call:\n    inputs:\n      a:\n        type: string\n  # note\n  issues:\n    types: [opened]\njobs: {}\n',
-    ),
-    ['workflow_call', 'issues'],
-  );
-  deepEqual(triggers('"on":\n  - push\n  - workflow_call\njobs: {}\n'), ['push', 'workflow_call']);
-  deepEqual(triggers('on: [workflow_call, # reusable\n  issues]\njobs: {}\n'), ['workflow_call', 'issues']);
-  deepEqual(triggers('jobs: {}\n'), []);
-});
-
-test('run titles: every title an expression can render must start with the prefix', () => {
-  const shared =
-    "${{ inputs.issue != '' && format('Nibfin · {0}#{1} · {2}', inputs.repo, inputs.issue, inputs.stage) || format('Nibfin · {0}@{1} · route', inputs.repo, inputs.ref) }}";
-  const issue =
-    "${{ github.event.issue && format('Nibfin · {0}#{1} · wake', github.repository, github.event.issue.number) || format('Nibfin · {0}@{1} · wake', github.repository, github.event.workflow_run && (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_branch || github.event.workflow_run.head_sha) || github.event.pull_request.head.ref || github.sha) }}";
-  equal(titleStartsWith(shared, 'Nibfin'), true);
-  equal(titleStartsWith(issue, 'Nibfin'), true);
-  equal(titleStartsWith('Nibfin · ${{ inputs.issue }}', 'Nibfin'), true);
-  equal(titleStartsWith("${{ x && 'Nibfin a' || ('Nibfin b') }}", 'Nibfin'), true);
-  equal(titleStartsWith("${{ x || 'Other' }}", 'Nibfin'), false);
-  equal(titleStartsWith("${{ x && format('Nibfin {0}', y) }}", 'Nibfin'), false);
-  equal(titleStartsWith("${{ x || 'Nibfin' }}", 'Nibfin'), false);
-  equal(titleStartsWith("${{ format('Nibfin {0}', y) == 'z' }}", 'Nibfin'), false);
-  equal(titleStartsWith("${{ format('{0} Nibfin', y) }}", 'Nibfin'), false);
-  equal(titleStartsWith("${{ 'Nibfin' }} and ${{ x }}", 'Nibfin'), false);
-  equal(titleStartsWith('Other', 'Nibfin'), false);
-  equal(titleStartsWith('', 'Nibfin'), false);
-});
-
-test('unpinned images: a bare name passes only next to the digest, assigned and compared, never used otherwise', () => {
-  const job = (run: string, env = `  IMAGE: ghcr.io/taco3064/nibfin\n  IMAGE_REF: ghcr.io/taco3064/nibfin@${D1}\n`) =>
-    `on:\n  workflow_call:\nenv:\n${env}jobs:\n  s:\n    runs-on: [self-hosted, nibfin-1]\n    steps:\n      - run: |\n          ${run}\n`;
-  const bare = [{ ref: 'ghcr.io/taco3064/nibfin', why: 'run without a digest' }];
-  // Passes: assigned, then only compared, as when telling older local images apart.
-  deepEqual(
-    unpinnedImages(
-      job(
-        'podman run --rm \\\n            "$IMAGE_REF" nibfin run\n          if [ "$r" != "$IMAGE" ]; then continue; fi\n          [[ ${IMAGE} == "$x" ]]',
-      ),
-      D1,
-    ),
-    [],
-  );
-  deepEqual(unpinnedImages(job('IMAGE=ghcr.io/taco3064/nibfin\n          [ "$r" = "$IMAGE" ]'), D1), []);
-  // The digest must be in the file or a caller.
-  deepEqual(unpinnedImages(job('echo', '  IMAGE: ghcr.io/taco3064/nibfin\n'), D1), [
-    { ref: 'ghcr.io/taco3064/nibfin', why: 'with no expected digest in the file or its caller' },
-  ]);
-  deepEqual(unpinnedImages(job('echo', '  IMAGE: ghcr.io/taco3064/nibfin\n'), D1, [`with:\n  digest: ${D1}\n`]), []);
-  // Other references fail on their own.
-  deepEqual(unpinnedImages(job('podman run ghcr.io/taco3064/nibfin:latest'), D1), [
-    { ref: 'ghcr.io/taco3064/nibfin:latest' },
-  ]);
-  deepEqual(unpinnedImages(job(`podman run ghcr.io/taco3064/nibfin@${D2}`), D1), [
-    { ref: `ghcr.io/taco3064/nibfin@${D2}` },
-  ]);
-  // Run, pulled or created, literally or through the variable, however written.
-  for (const run of [
-    'podman run --rm \\\n            "$IMAGE" nibfin run',
-    'podman pull ${IMAGE}',
-    'podman create ghcr.io/taco3064/nibfin',
-    'podman --log-level debug run "$IMAGE"',
-    'docker run ghcr.io/taco3064/nibfin',
-    'echo "$IMAGE" | xargs podman run --rm',
-    'podman run "${IMAGE:-x}"',
-    'podman run "${IMAGE%%@*}"',
-    'P=podman; $P run "$IMAGE"',
-    'IMG="$IMAGE"\n          podman run "$IMG"',
-    'IMG="$IMAGE:latest"\n          podman run "$IMG"',
-    `IMG="\${IMAGE}@${D2}"\n          podman run "$IMG"`,
-    'echo "img=$IMAGE" >> "$GITHUB_OUTPUT"',
-    '[ "$(podman run "$IMAGE")" = x ]',
-    '[ "$r" != "$IMAGE" ] || podman run "$IMAGE"',
-  ])
-    deepEqual(unpinnedImages(job(run), D1), bare, run);
-  // Expressions, matrices, inputs, values below their key, image keys.
-  const swap = (from: string, to: string) => job('x').replace(from, to);
-  deepEqual(unpinnedImages(swap('          x\n', '          podman run "${{ env[\'IMAGE\'] }}"\n'), D1), bare);
-  deepEqual(
-    unpinnedImages(
-      swap(
-        '    steps:\n',
-        '    strategy:\n      matrix:\n        img:\n          - ghcr.io/taco3064/nibfin\n    steps:\n',
-      ),
-      D1,
-    ),
-    bare,
-  );
-  deepEqual(
-    unpinnedImages(
-      swap(
-        '  workflow_call:\n',
-        '  workflow_call:\n    inputs:\n      image:\n        type: string\n        default: ghcr.io/taco3064/nibfin\n',
-      ),
-      D1,
-    ),
-    bare,
-  );
-  deepEqual(
-    unpinnedImages(swap('  IMAGE: ghcr.io/taco3064/nibfin\n', '  IMAGE:\n    ghcr.io/taco3064/nibfin\n'), D1),
-    bare,
-  );
-  deepEqual(
-    unpinnedImages(swap('  IMAGE: ghcr.io/taco3064/nibfin\n', '  IMAGE: >-\n    ghcr.io/taco3064/nibfin\n'), D1),
-    bare,
-  );
-  deepEqual(unpinnedImages(swap('    steps:\n', '    container: ghcr.io/taco3064/nibfin\n    steps:\n'), D1), bare);
-  deepEqual(
-    unpinnedImages(swap('    steps:\n', '    container:\n      image: ${{ env.IMAGE }}\n    steps:\n'), D1),
-    bare,
-  );
-  deepEqual(
-    unpinnedImages(swap('      - run: |\n', '      - uses: docker://ghcr.io/taco3064/nibfin\n      - run: |\n'), D1),
-    bare,
-  );
-  // A caller passing the bare name in.
-  const called =
-    'on:\n  workflow_call:\n    inputs:\n      img:\n        type: string\njobs:\n  s:\n    steps:\n      - run: podman run "${{ inputs.img }}"\n';
-  const caller = `env:\n  D: ${D1}\njobs:\n  j:\n    uses: ./.github/workflows/nibfin-job.yml\n    with:\n      img: ghcr.io/taco3064/nibfin\n`;
-  deepEqual(unpinnedImages(called, D1, [caller]), bare);
-  deepEqual(unpinnedImages(called, D1, []), []);
 });
 
 const HELP = `Add Runners

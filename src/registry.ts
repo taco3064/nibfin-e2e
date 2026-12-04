@@ -52,8 +52,8 @@ const late = (s: Scenario, after: string[] = []) => ordered(s, { after: [...AFTE
 // `Scenario.concurrent`). Scenario modules live under `scenarios/`; `scenarios/index.ts`
 // imports and lists the login volume, model, `.nibfin.json`, host memory, image and collaborator
 // ones (Issues #299 and #300), and the others are listed here. The installation and
-// management scenarios run first: they read the fresh host and the init PRs, and upgrade, which
-// changes main's workflow, runs early so GHCR's main image has little time to move after init.
+// management scenarios run first: they read the fresh host and the sandboxes as init left them, and
+// upgrade, which changes main's workflow, runs early so GHCR's main image has little time to move after init.
 // image-switch, which pins an earlier image on main and checks that a running Job keeps it while
 // the next Job runs the upgraded one, runs alone right after upgrade for the same reason and
 // restores main's pin before the scenarios after it. They leave their fixture Issues paused or
@@ -87,7 +87,7 @@ export const scenarios: Scenario[] = [
   // Alone, before the scenarios that file fixture Issues and with no fixture Job running: stops and restarts the Windows podman machine.
   ordered(podmanMachineDetached, { first: true, after: [...UNCHANGED_SINCE_SETUP, 'runner-always-on'] }),
   initSettings((ctx) => createKit(services, ctx)),
-  initFiles,
+  initFiles((ctx) => createKit(services, ctx)),
   imageDigest,
   extensionReleases,
   wording,

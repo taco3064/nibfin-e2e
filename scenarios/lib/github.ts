@@ -1,6 +1,7 @@
 import type { GitHub } from '../../src/host/github.ts';
 import type { HostState, TaskDetail } from '../../src/host/hoststate.ts';
 import type { RunContext } from '../../src/types.ts';
+import { message } from './check.ts';
 import type { NibfinHost } from './host-status.ts';
 import type { MainReading } from './image.ts';
 import type { ProviderRestart } from './runners.ts';
@@ -62,15 +63,6 @@ export interface NibfinFacts {
   nibfinHost?: Pick<NibfinHost, 'name' | 'worker' | 'image' | 'service' | 'slots'>;
   /** The sandboxes nibfin-host's Worker lists as registered; never required. */
   registered?: string[];
-}
-
-/**
- * The numbers of the pull requests `init` opened on the two sandboxes. `init` registers the
- * Repository with the Worker and writes no file (Proposal R5.35), so there are none and this always
- * fails; the scenarios that judge those pull requests are rewritten in #1126, which removes it.
- */
-export function initPullRequests(): { execution: number; peer: number } {
-  throw new Error('precondition not reached: init opens no pull request on the direct route (#1126)');
 }
 
 /**
@@ -161,6 +153,60 @@ export const openPulls = (gh: GitHub, repo: string) =>
   gh.list<{ number: number; merged_at: string | null; head: { sha: string; ref: string } }>(
     `/repos/${repo}/pulls?state=open`,
   );
+
+/** The open pull requests and the branches of a repository at one moment. */
+export interface RepoRefs {
+  pulls: number[];
+  branches: string[];
+}
+
+export async function repoRefs(gh: GitHub, repo: string): Promise<RepoRefs> {
+  return {
+    pulls: (await openPulls(gh, repo)).map((p) => p.number),
+    branches: (await gh.list<{ name: string }>(`/repos/${repo}/branches`)).map((b) => b.name),
+  };
+}
+
+/** The open pull requests and branches `now` has and `before` had not. */
+export const addedRefs = (before: RepoRefs, now: RepoRefs): RepoRefs => ({
+  pulls: now.pulls.filter((n) => !before.pulls.includes(n)),
+  branches: now.branches.filter((b) => !before.branches.includes(b)),
+});
+
+/** Closing a pull request or deleting a branch again has no further effect, so a client with retry may resend it. */
+const REPEATABLE = { repeatable: true } as const;
+
+/**
+ * Closes the open pull requests and deletes the branches (never `main`) that appeared since
+ * `before`. It reads the repository itself, because whatever added them may have failed before a
+ * check could see them. A failed close or delete does not stop the others, and no error status
+ * counts as done: only the read afterwards decides. Returns each addition still there, with the
+ * error of its close or delete.
+ */
+export async function removeAdded(gh: GitHub, repo: string, before: RepoRefs): Promise<string[]> {
+  const errors = new Map<string, string>();
+  const attempt = async (what: string, method: string, path: string, body?: unknown) => {
+    try {
+      await gh.rest(method, `/repos/${repo}/${path}`, body, [], REPEATABLE);
+    } catch (error) {
+      errors.set(what, message(error));
+    }
+  };
+  const pull = (n: number) => `pull request #${n} is still open`;
+  const branch = (b: string) => `branch ${b} still exists`;
+  const added = async () => {
+    const { pulls, branches } = addedRefs(before, await repoRefs(gh, repo));
+    return { pulls, branches: branches.filter((b) => b !== 'main') };
+  };
+  const found = await added();
+  for (const n of found.pulls) await attempt(pull(n), 'PATCH', `pulls/${n}`, { state: 'closed' });
+  for (const b of found.branches) await attempt(branch(b), 'DELETE', `git/refs/heads/${path(b)}`);
+  const left = await added();
+  return [...left.pulls.map(pull), ...left.branches.map(branch)].map((what) => {
+    const error = errors.get(what);
+    return `${repo}: ${what}${error === undefined ? '' : ` (${error})`}`;
+  });
+}
 
 export async function addLabels(gh: GitHub, repo: string, n: number, labels: string[]): Promise<void> {
   await gh.rest('POST', `/repos/${repo}/issues/${n}/labels`, { labels });

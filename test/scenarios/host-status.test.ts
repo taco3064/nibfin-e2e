@@ -8,7 +8,9 @@ import {
   parseHostStatus,
   providerProblem,
   readHostStatus,
+  readRegistration,
   restProblem,
+  sameUrl,
 } from '../../scenarios/lib/host-status.ts';
 
 const URL = 'https://nibfin-1.x.workers.dev';
@@ -166,4 +168,37 @@ test('other hosts are named from this host\'s own read, counted from the gist re
   throws(() => otherHostsOnline(withWorker(HOST, { hosts: undefined }), 'o'), /the hosts of .* could not be read/);
   throws(() => otherHostsOnline(withWorker(gist(0), { queue: undefined, queueError: refused }), 'o'), /the queue of .* could not be read: worker_error: 503/);
   throws(() => otherHostsOnline(parse(HOST), 'someone'), /lists no Nibfin Worker of someone/);
+});
+
+/** What `status -R o/exec --json` gives with this answer. */
+const registration = (stdout: unknown, code = 0, stderr = '') =>
+  readRegistration(async (args) => {
+    deepEqual(args, ['status', '-R', 'o/exec', '--json']);
+    return { code, stdout: typeof stdout === 'string' ? stdout : JSON.stringify(stdout), stderr };
+  }, 'o/exec');
+
+test('the repository view gives the registration and its Worker, or the error that hid it', async () => {
+  deepEqual(await registration({ repo: 'o/exec', registered: true, registration: { repo: 'o/exec', worker: URL } }), {
+    registered: true,
+    worker: URL,
+    error: undefined,
+  });
+  deepEqual(await registration({ repo: 'o/exec', registered: false }), { registered: false, worker: undefined, error: undefined });
+  // Unknown is neither registered nor not registered.
+  const registeredError = { code: 'worker_error', message: 'HTTP 503' };
+  deepEqual(await registration({ repo: 'o/exec', registeredError }), { registered: undefined, worker: undefined, error: registeredError });
+});
+
+test('a malformed registration field or a failed status -R throws naming it', async () => {
+  await rejects(registration({ registered: 'yes' }), /the view of o\/exec\.registered is missing or not a boolean$/);
+  await rejects(registration({ registered: true, registration: {} }), /the view of o\/exec\.registration\.worker is missing or not a string$/);
+  await rejects(registration({ registeredError: { code: 'x' } }), /the view of o\/exec\.registeredError\.message is missing or not a string$/);
+  await rejects(registration('oops'), /^Error: gh nibfin status -R o\/exec --json did not print JSON: oops$/);
+  await rejects(registration('', 4, 'no_worker: run setup'), /^Error: gh nibfin status -R o\/exec --json exited 4: stderr: no_worker: run setup; stdout: no output$/);
+});
+
+test('Worker URLs compare without a final slash, and no URL matches none', () => {
+  equal(sameUrl(URL + '/', URL), true);
+  equal(sameUrl(URL, 'https://other.workers.dev'), false);
+  equal(sameUrl(URL, undefined), false);
 });
