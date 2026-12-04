@@ -2,11 +2,10 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { AGENT_STAGES } from './analysis.ts';
 import { freeOfSecrets, redact } from './checks.ts';
-import { containerHistory } from './containers.ts';
-import type { ContainerEvent, JobContainer } from './containers.ts';
+import type { ContainerEvent } from './containers.ts';
 import { errorLine, hostText, readHostStatus } from './host-status.ts';
 import type { HostStatus } from './host-status.ts';
-import { issueJobs, readHostLog } from './issue-jobs.ts';
+import { readHostLog, readIssueJobs } from './issue-jobs.ts';
 import type { IssueJob } from './issue-jobs.ts';
 import { message } from './kit.ts';
 import type { Kit } from './kit.ts';
@@ -52,9 +51,9 @@ function stillListed(status: HostStatus, id: string): string | undefined {
  * The host log of a Job, once nibfin-host no longer lists the job (it finishes its own steps and
  * reports to the Worker shortly after the container died), saved under `.e2e-work/logs/`. The
  * status is re-read up to DEADLINE.jobLog; a timeout names the state last read, with the code of a
- * held job. The log is returned also when the Job's record could not be read: `resultError` then
- * says why. The text is checked for secret values first: the saved copy never holds one (each is
- * replaced), and `secretFound` says so.
+ * held job. The Job's record comes from one more status read after that. The log is returned also
+ * when the record could not be read: `resultError` then says why. The text is checked for secret
+ * values first: the saved copy never holds one (each is replaced), and `secretFound` says so.
  */
 export async function jobLog(kit: Kit, ref: JobRef, file: string): Promise<JobLog> {
   const what = `${ref.stage} job ${ref.id} of ${ref.repo}#${ref.issue}`;
@@ -83,9 +82,11 @@ export async function jobLog(kit: Kit, ref: JobRef, file: string): Promise<JobLo
   writeFileSync(join(dir, `${file}.log`), secretFound ? redact(text, secrets) : text);
   const out: JobLog = { job: { ...ref, state: 'done' }, text, secretFound };
   try {
-    const history: JobContainer[] = await containerHistory(kit.exec, ref.repo, kit.now() - RECORD_AGE);
-    const owner = ref.repo.split('/')[0] as string;
-    const job = issueJobs((last as { status: HostStatus }).status, history, owner).find((x) => x.id === ref.id);
+    // Status reads the Worker and nibfin-host at the same time, so the output that first lacks the job
+    // can hold records from before the job's own was written. nibfin-host drops a job only after the
+    // Worker has its record, so a new read has it.
+    const { jobs } = await readIssueJobs(kit, [ref.repo], kit.now() - RECORD_AGE);
+    const job = jobs.find((x) => x.id === ref.id);
     if (job) out.job = { ...job, id: ref.id };
     else out.resultError = `no job record of the Worker belongs to the ${what}`;
   } catch (error) {

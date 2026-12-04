@@ -225,7 +225,8 @@ test('jobLog: waits until nibfin-host no longer lists the job, then reads its ho
     return status(args);
   };
   const got = await jobLog(kit, ref, 'case-1');
-  equal(reads, 4);
+  // The fourth read ends the wait; the fifth gives the record.
+  equal(reads, 5);
   deepEqual(got.job, {
     ...ref, state: 'done', host: 'desk-1a2b3c4d', provider: 'scripted', exitCode: 0, result: 'success',
     startedAt: '1970-01-01T00:00:00Z', endedAt: '1970-01-01T00:00:03Z',
@@ -237,6 +238,33 @@ test('jobLog: waits until nibfin-host no longer lists the job, then reads its ho
   h.nibfin.logs.set(ref.id, 'leaked claude-token-value here\n');
   equal((await jobLog(kit, ref, 'case-2')).secretFound, true);
   equal(saved('case-2').includes('claude-token-value'), false);
+});
+
+test('jobLog: the record is read after the status that first lacks the job, which may be older than the record', async () => {
+  const { h, kit, ref } = finishedJob();
+  const written = h.nibfin.records;
+  h.nibfin.records = [];
+  let reads = 0;
+  const status = kit.ghNibfin;
+  kit.ghNibfin = (args) => {
+    if (++reads === 2) h.nibfin.records = written;
+    return status(args);
+  };
+  const got = await jobLog(kit, ref, 'x');
+  equal(reads, 2);
+  deepEqual([got.job.result, got.job.host, got.resultError], ['success', 'desk-1a2b3c4d', undefined]);
+});
+
+test('jobLog: the log is returned also when the status read for the record fails', async () => {
+  const { kit, ref } = finishedJob();
+  let reads = 0;
+  const status = kit.ghNibfin;
+  kit.ghNibfin = (args) =>
+    ++reads === 2 ? Promise.resolve({ code: 1, stdout: '', stderr: 'no network' }) : status(args);
+  const got = await jobLog(kit, ref, 'x');
+  equal(got.text, 'the log\n');
+  deepEqual(got.job, { ...ref, state: 'done' });
+  equal(got.resultError, 'gh nibfin status --json exited 1: stderr: no network; stdout: no output');
 });
 
 test('jobLog: a job nibfin-host holds times out naming its code', async () => {
