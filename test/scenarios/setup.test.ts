@@ -52,6 +52,7 @@ const deployment = (id: string) => ({ id, created_on: '2026-12-01T00:00:00Z' });
 /** What the Worker's owner endpoint answers when everything is in place. */
 const appStatus = (secret = 'match') => ({
   key: 'usable',
+  installed: true,
   hook: { url: `https://${WORKER}.sub.workers.dev/webhook`, url_matches: true, secret },
 });
 
@@ -367,7 +368,10 @@ test('setup reruns once with the token as its only Cloudflare value and passes o
   equal(r.cloudflare.calls.filter((c) => c === STATUS).length, 1);
   ok([...r.cloudflare.calls, ...r.peer.calls].every((c) => c.startsWith('GET ')));
   match(r.out.reason, /Worker nibfin-42 and the App nibfin-owner in place: all 7 account items.*no device login\. The Worker's owner endpoint/);
-  match(r.out.reason, /usable App private key and this Worker's webhook URL, and that the webhook secret matches\. Not proven/);
+  match(
+    r.out.reason,
+    /usable App private key, the App as installed on the test owner's account and this Worker's webhook URL, and that the webhook secret matches\. Not proven: the reported installation against GitHub/,
+  );
 });
 
 test('a webhook secret GitHub hides passes and is named as not proven', async () => {
@@ -386,6 +390,9 @@ test('a refused or wrong answer of the owner endpoint fails R5.88 and shows no t
   const wrong = await run({ cloudflare: account({ [STATUS]: appStatus('mismatch') }) });
   match(wrong.out.reason, /^R5\.88: .*hook\.secret is "mismatch"/);
   equal(wrong.out.status, 'failed');
+  const notInstalled = await run({ cloudflare: account({ [STATUS]: { ...appStatus(), installed: false } }) });
+  equal(notInstalled.out.status, 'failed');
+  match(notInstalled.out.reason, /^R5\.88: GET https:\/\/nibfin-42\.sub\.workers\.dev\/app\/status: installed is false, expected true/);
 });
 
 test('only the Worker gets the gh login, and only Cloudflare gets the Cloudflare token', async () => {

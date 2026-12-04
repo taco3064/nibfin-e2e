@@ -110,7 +110,17 @@ test('a usable key with this webhook passes, with a matching or a hidden secret'
     deepEqual(judged({ ...usable, hook: { ...hook, secret } }), { secret, problems: [] });
 });
 
-test('a key that is not usable is one problem, without any about the webhook', () => {
+test('an App that is not installed fails with the field, its value and the call', () => {
+  const notInstalled = `R5.88: ${CALL}: installed is false, expected true: the App is not installed on the test owner's account`;
+  deepEqual(judged({ ...usable, installed: false }), { secret: 'match', problems: [notInstalled] });
+  // A webhook problem and the missing installation do not hide each other.
+  const both = judged({ ...usable, installed: false, hook: { ...hook, secret: 'absent' } }).problems;
+  equal(both.length, 2);
+  equal(both[0], notInstalled);
+  match(both[1] ?? '', /hook\.secret is "absent"/);
+});
+
+test('a key that is not usable is one problem, without any about the installation or the webhook', () => {
   for (const key of ['missing', 'invalid', 'rejected'])
     deepEqual(judged({ key, worker_url: `${WORKER_URL}/webhook` }), {
       secret: undefined,
@@ -142,6 +152,8 @@ test('another webhook URL fails whatever the Worker says about it, and only its 
 test('a field the answer lacks is not reachable and is not inferred', () => {
   const lacks = (field: string) => `R5.88: ${CALL}: not reachable: the answer has no ${field}`;
   deepEqual(judged({ ...usable, key: undefined }).problems, [lacks('key')]);
+  // `repository_selection` is still there, and says nothing in place of `installed`.
+  deepEqual(judged({ ...usable, installed: undefined }).problems, [lacks('installed')]);
   deepEqual(judged({ ...usable, hook: { url_matches: true, secret: 'match' } }).problems, [lacks('hook.url')]);
   deepEqual(judged({ ...usable, hook: { url: hook.url, url_matches: true } }).problems, [lacks('hook.secret')]);
   deepEqual(judged({ ...usable, hook: undefined }).problems, [lacks('hook.url'), lacks('hook.secret')]);
@@ -150,6 +162,9 @@ test('a field the answer lacks is not reachable and is not inferred', () => {
 test('an undocumented value fails and is not shown', () => {
   for (const value of ['private-value', { value: 'private-value' }, null]) {
     deepEqual(judged({ ...usable, key: value }).problems, [`R5.88: ${CALL}: key is an undocumented value (not shown)`]);
+    deepEqual(judged({ ...usable, installed: value }).problems, [
+      `R5.88: ${CALL}: installed is an undocumented value (not shown)`,
+    ]);
     deepEqual(judged({ ...usable, hook: { ...hook, secret: value } }).problems, [
       `R5.88: ${CALL}: hook.secret is an undocumented value (not shown)`,
     ]);
