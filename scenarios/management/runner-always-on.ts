@@ -54,7 +54,7 @@ export function parseInhibitors(json: string): Inhibitor[] {
   });
 }
 
-/** `systemctl show` `Key=Value` lines as a record. */
+/** The section headers `powercfg /requests` prints. */
 const SECTIONS = new Set(['DISPLAY', 'SYSTEM', 'AWAYMODE', 'EXECUTION', 'PERFBOOST', 'ACTIVELOCKSCREEN']);
 
 export interface PowerRequest {
