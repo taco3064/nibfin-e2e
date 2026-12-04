@@ -341,11 +341,33 @@ const NOT_A_REASON = new Set(
     'queued', 'running', 'online', 'offline',
     'job', 'jobs', 'stage', 'host', 'hosts', 'on', 'since', 'state', 'status', 'issue', 'issues', 'repo', 'repository',
     'repositories', 'commit', 'id', 'provider', 'started', 'at', 'reason', 'utc', 'ago', 'nibfin', 'no', 'none', 'yet',
+    'currently', 'now', 'still',
   ],
 );
 /** Words that, alone after a word starting with `wait`, still give no reason. */
-const NOT_AFTER_WAIT = new Set(['since', 'at', 'started', 'utc', 'ago', 'reason', 'no', 'none', 'yet']);
+const NOT_AFTER_WAIT = new Set(['since', 'at', 'started', 'utc', 'ago', 'reason', 'no', 'none', 'yet', 'currently', 'now', 'still']);
 const PROVIDERS = ['scripted', 'claude', 'codex'];
+/** What stands where a known fact was taken out of a line. */
+const FACT = '|';
+/** The end of a fact on such a line: its mark, a number such as the Issue's, or the word `job` or `issue`. */
+const AFTER_FACT = String.raw`(?<=(?:\||\d|(?<![\p{L}\p{N}_-])(?:job|issue))[\s)\]]*\s)`;
+/**
+ * Words that only join the facts of a job, as in `shape job of owner/name#12` or `#12 shape is queued`.
+ * The same words elsewhere can be part of a reason, as in `waits for <host>` or `its host is offline`,
+ * so they are taken out only between these neighbours.
+ */
+const JOINS = [
+  // `of`, `for` or `in` between a fact, or the state of the job, and a Repository, Issue or other fact.
+  new RegExp(
+    String.raw`(?:${AFTER_FACT}|(?<=(?<![\p{L}\p{N}_-])(?:queued|running)\s+))(?<![\p{L}\p{N}_-])(?:of|for|in)(?:\s+the(?![\p{L}\p{N}_-]))?(?=\s+(?:\||#?\s*\d|(?:job|issue|repo|repository|commit)(?![\p{L}\p{N}_-])))`,
+    'giu',
+  ),
+  // `is` between a fact and the state of the job.
+  new RegExp(
+    String.raw`${AFTER_FACT}is(?=\s+(?:(?:currently|now|still)\s+)?(?:queued|running|waiting|online|offline|on)(?![\p{L}\p{N}_-]))`,
+    'giu',
+  ),
+];
 
 const wordsOf = (s: string) => (s.match(/[\p{L}\p{N}_]+/gu) ?? []).map(lower).filter((w) => /\p{L}.*\p{L}|\p{L}[\p{N}_]/u.test(w));
 
@@ -364,7 +386,8 @@ export function hasTextReason(part: TextPart, want: WantedJob, names: TextNames)
   return part.lines.some((line) => {
     // A mark stays where a fact was, so that the `for` of `waiting for <host> 5m` is not read as the
     // label of the time.
-    const rest = wordsOf(known.reduce((s, p) => s.replace(p, ' | '), line));
+    const facts = known.reduce((s, p) => s.replace(p, ` ${FACT} `), line);
+    const rest = wordsOf(blanked(facts, JOINS));
     if (rest.some((w) => !NOT_A_REASON.has(w) && !w.startsWith('wait'))) return true;
     // `waiting on <host>` or `waits for the` before a stage name that was cut off.
     const at = rest.findIndex((w) => w.startsWith('wait'));

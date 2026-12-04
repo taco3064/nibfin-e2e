@@ -256,6 +256,38 @@ test('the for of a duration gives no waiting reason', () => {
     equal(queued(why), '', why);
 });
 
+test('words that only join the facts of a job give no waiting reason', () => {
+  const queued = (t: string) => problems(judgeQueued, seen([queuedJob], t));
+  const offline = (t: string) => problems(judgeOffline, seen([left], t));
+  const waiting = [
+    `shape of ${EXEC}#12 queued`,
+    `shape job of ${EXEC}#12 queued`,
+    `shape for ${EXEC}#12 queued`,
+    `${EXEC}#12 shape is queued`,
+    `${EXEC}#12 shape job is currently queued`,
+    `${EXEC}#12 shape is still waiting`,
+    `${EXEC}#12 (shape) is queued`,
+    `shape job for Issue #12 in ${EXEC} queued`,
+    `shape job of the Issue 12 of ${EXEC} is queued`,
+    `${EXEC}#12 shape queued for ${EXEC}#12`,
+  ];
+  for (const bare of waiting) {
+    match(queued(bare), /text output .*lack a waiting reason/, bare);
+    equal(queued(`${bare}: no free slot`), '', bare);
+  }
+  for (const bare of [
+    `shape of ${EXEC}#12 running on ${HOST}`,
+    `shape job of ${EXEC}#12 running on ${HOST} (offline)`,
+    `${EXEC}#12 shape is running on ${HOST}`,
+    `${EXEC}#12 shape is on ${HOST}`,
+  ]) {
+    match(offline(bare), /text output .*lack a waiting reason/, bare);
+    equal(offline(`${bare}, its host is offline`), '', bare);
+  }
+  for (const why of ['waits for ${HOST}', 'waiting for the route job', 'its host is offline', 'is behind an earlier job'])
+    equal(offline(`shape of ${EXEC}#12 running on ${HOST}: ${why.replace('${HOST}', HOST)}`), '', why);
+});
+
 test('the labels of an Issue make its line no job line and give no waiting reason', () => {
   for (const labels of ['[scope]', '[scope, pause]', '(pause, scope)', 'labels: scope, pause', 'scope, pause']) {
     const grouped = (shape: string) => problems(judgeOffline, seen([left], `${EXEC}#12 ${labels}\n  ${shape}`));
