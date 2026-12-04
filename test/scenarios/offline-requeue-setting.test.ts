@@ -194,6 +194,30 @@ test("offline-requeue-setting: the peer's diagnostic is not the sandbox's, and o
   match(out.reason, /below nibfin or host/);
 });
 
+test('offline-requeue-setting: a repository the JSON names only as a key is redacted in quoted strings', async () => {
+  const t = harness();
+  t.hooks.shows = () => ({ json: false, text: false });
+  t.hooks.view = (v) => {
+    v.nibfin.diagnostics = { 'friend/hidden-thing': [`friend/hidden-thing: ${SAYS}`] };
+  };
+  const out = await t.run();
+  equal(out.status, 'failed');
+  match(out.reason, /below nibfin or host, not attributed to the sandbox: "<owner>\/another-repository: offlineRequeueMinutes/);
+});
+
+test('offline-requeue-setting: schema errors name no other repository through a JSON Pointer', async () => {
+  const t = harness();
+  const message = { type: 'object', properties: { message: { type: 'string' } } };
+  t.schema({ type: 'object', properties: { nibfin: {}, host: {}, schemaVersion: {}, repos: {}, diagnostics: { type: 'object', additionalProperties: message } } });
+  t.hooks.view = (v) => {
+    v.diagnostics = { 'o/secret-plan': { message: 1 }, 'friend/hidden-thing': { message: 1 } };
+  };
+  const out = await t.run();
+  equal(out.status, 'failed');
+  match(out.reason, /does not match status\.schema\.json: \/diagnostics\/<owner>\/another-repository\/message must be string/);
+  ok(!out.reason.includes('~1'), out.reason);
+});
+
 test('offline-requeue-setting: JSON that does not match the schema fails R7.14 and the run goes on', async () => {
   const t = harness();
   t.schema({ type: 'object', properties: { nibfin: {}, host: {}, schemaVersion: {} }, additionalProperties: false });
