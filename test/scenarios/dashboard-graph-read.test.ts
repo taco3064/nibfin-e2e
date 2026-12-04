@@ -271,3 +271,30 @@ test('an expanded marker below the viewport is scrolled to and the page scroll r
   await checkGraph(p, ISSUES, WAITS);
   match(String(await p.evaluate('window.scrollY')), /^0$/);
 });
+
+for (const [where, at] of [
+  ['below the fold', 'left:20px;top:620px'],
+  ['right of the edge', 'left:850px;top:20px'],
+] as const)
+  test(`a marker clipped ${where} of a scrolling graph inside the window is scrolled to, and back`, async (t) => {
+    const marker = `<div style="position:absolute;${at};width:120px">${details}</div>`;
+    const p = await render(
+      t,
+      `<div id="pane" style="position:relative;width:800px;height:500px;overflow:auto">${graph(card('B'))}${marker}</div>`,
+    );
+    if (!p) return;
+    await checkGraph(p, ISSUES, WAITS);
+    deepEqual(await p.evaluate('[pane.scrollLeft, pane.scrollTop, scrollX, scrollY]'), [0, 0, 0, 0]);
+  });
+
+for (const [form, folded] of [
+  ['loose text', `#${NUMBERS.C} closed`],
+  ['text split around an element', `Closed: <b>#${NUMBERS.C}</b> done`],
+  ['a nested disclosure', `<details open><summary>#${NUMBERS.C}</summary></details>`],
+] as const)
+  test(`a disclosure marker that folds away ${form} lists C once opened`, async (t) => {
+    const marker = `<details><summary aria-label="#1042: 1 closed">+1</summary>${folded}</details>`;
+    const p = await render(t, graph(card('B', marker)));
+    if (!p) return;
+    await checkGraph(p, ISSUES, WAITS);
+  });
