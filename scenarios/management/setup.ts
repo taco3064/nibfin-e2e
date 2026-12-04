@@ -1,0 +1,341 @@
+import { isDeepStrictEqual } from 'node:util';
+import type { ExecResult } from '../../src/host/exec.ts';
+import { GitHubError } from '../../src/host/github.ts';
+import type { GitHub } from '../../src/host/github.ts';
+import type { HostServices } from '../../src/host/services.ts';
+import type { RunContext, Scenario, ScenarioOutcome } from '../../src/types.ts';
+import { Check, message, precondition, redact, tail } from '../lib/check.ts';
+import { redact as redactValues } from '../lib/checks.ts';
+import { WORKER_VARS, readWorkerAccount } from '../lib/cloudflare.ts';
+import type { WorkerAccount } from '../lib/cloudflare.ts';
+import { whoami } from '../lib/github.ts';
+
+const NO_CHANGE = 'No change needed';
+const SECRET_NAMES = ['NIBFIN_APP_PRIVATE_KEY', 'NIBFIN_WEBHOOK_SECRET'];
+/** GitHub's page where a person creates an App, for an account or an organization. */
+const CREATE_PAGE = /\/settings\/apps\/new\b/;
+
+export interface Owner {
+  login: string;
+  id: number;
+}
+
+export const workerName = (owner: Owner) => `nibfin-${owner.id}`;
+
+/** The account's items in `setup`'s read-back, by their fixed action and target text. */
+export const accountItems = (owner: Owner) => ({
+  subdomain: 'check or create workers.dev subdomain',
+  worker: `check or deploy Nibfin Worker ${workerName(owner)}`,
+  app: 'check or create Nibfin App',
+  secrets: 'check or write Worker secrets',
+  webhook: 'check or sync App webhook',
+  installation: 'check or open App installation',
+  record: 'record in your secret gist Nibfin Worker record',
+});
+
+/** The App as an account that does not own it reads it; 403 and 404 mean that account cannot see it. */
+export type AppRead = { status: 200; id: number; clientId: string; ownerId: number } | { status: 403 | 404 };
+
+async function readApp(github: GitHub, slug: string): Promise<AppRead> {
+  const path = `/apps/${slug}`;
+  try {
+    const { status, data } = await github.rest<{ id?: unknown; client_id?: unknown; owner?: { id?: unknown } | null }>(
+      'GET',
+      path,
+      undefined,
+      [404],
+    );
+    if (status === 404) return { status };
+    const { id, client_id: clientId } = data;
+    const ownerId = data.owner?.id;
+    if (typeof id !== 'number' || typeof clientId !== 'string' || typeof ownerId !== 'number')
+      throw new Error(`GitHub GET ${path} returned ${status} without the App's id, client id and owner`);
+    return { status: 200, id, clientId, ownerId };
+  } catch (error) {
+    // GitHub also answers a used-up rate limit with 403, which says nothing about the App.
+    if (error instanceof GitHubError && error.status === 403 && !/rate limit/i.test(error.message))
+      return { status: 403 };
+    throw error;
+  }
+}
+
+/** The Worker's owner variables that do not name the test owner, each with what was read. */
+function ownerProblems(account: WorkerAccount, owner: Owner): string[] {
+  const { vars } = account;
+  const read = (name: (typeof WORKER_VARS)[number], expected: string, same: boolean) =>
+    same ? [] : [`${name} is ${vars[name] === undefined ? 'missing' : `"${vars[name]}"`}, expected "${expected}"`];
+  return [
+    ...read('NIBFIN_OWNER', owner.login, vars.NIBFIN_OWNER?.toLowerCase() === owner.login.toLowerCase()),
+    ...read('NIBFIN_OWNER_ID', String(owner.id), vars.NIBFIN_OWNER_ID === String(owner.id)),
+    ...read('NIBFIN_OWNER_TYPE', 'User', vars.NIBFIN_OWNER_TYPE === 'User'),
+  ];
+}
+
+const missingSecrets = (account: WorkerAccount) => SECRET_NAMES.filter((n) => !account.secretNames.includes(n));
+const listed = (names: string[]) => `[${names.join(', ')}]`;
+
+const notReached = (what: string) =>
+  precondition(`${what}. setup was not run; run gh nibfin setup by hand for the test owner`);
+
+/** Whether the Worker's App slug can go into a GitHub path. */
+const usableSlug = (slug: string | undefined): slug is string =>
+  slug !== undefined && /^[a-z0-9][a-z0-9_-]*$/i.test(slug);
+
+/**
+ * Why `setup` must not be rerun, or undefined when the account is in the state a finished `setup`
+ * leaves. On a broken account an unattended rerun would deploy to the Owner's live Worker and then
+ * wait for a click on GitHub's create page. `app` is undefined when the Worker names no usable slug.
+ */
+export function rerunBlocker(account: WorkerAccount, app: AppRead | undefined, owner: Owner): ScenarioOutcome | undefined {
+  const worker = workerName(owner);
+  if (!account.subdomain) return notReached('the Cloudflare account has no workers.dev subdomain');
+  if (!account.exists) return notReached(`Cloudflare has no Worker ${worker}`);
+  const problems = ownerProblems(account, owner);
+  const clientId = account.vars.NIBFIN_APP_CLIENT_ID;
+  const slug = account.vars.NIBFIN_APP_SLUG;
+  if (!clientId) problems.push('NIBFIN_APP_CLIENT_ID is missing or empty');
+  if (!usableSlug(slug)) problems.push(`NIBFIN_APP_SLUG is ${slug ? `"${slug}", not an App slug` : 'missing or empty'}`);
+  const missing = missingSecrets(account);
+  if (missing.length)
+    problems.push(`the secrets ${listed(missing)} are missing (secret names: ${listed(account.secretNames)})`);
+  if (problems.length) return notReached(`the Worker ${worker}: ${problems.join('; ')}`);
+  if (!app) return notReached(`the App ${slug} was not read`);
+  if (app.status !== 200)
+    return {
+      status: 'failed',
+      reason:
+        `R5.82: the App ${slug} is not readable by another account, so it is not public or no longer exists ` +
+        `(GET /apps/${slug} answered ${app.status}); setup was not run`,
+    };
+  if (app.clientId !== clientId)
+    return notReached(`the App ${slug} has the client id ${app.clientId}, but the Worker ${worker} names ${clientId}`);
+  if (app.ownerId !== owner.id)
+    return notReached(`the App ${slug} belongs to the account id ${app.ownerId}, not to ${owner.login} (${owner.id})`);
+  return undefined;
+}
+
+export interface ReadBackItem {
+  confirmed: boolean;
+  /** `<action> <target>: <state>`, with the reason when not confirmed. */
+  text: string;
+}
+
+export interface ReadBack {
+  workerUrl?: string;
+  items: ReadBackItem[];
+}
+
+/** `setup`'s read-back on stdout: the `workerUrl:` line and one line per item. */
+export function parseReadBack(stdout: string): ReadBack {
+  const out: ReadBack = { items: [] };
+  for (const line of stdout.split(/\r?\n/)) {
+    const item = /^\s*\[(confirmed|not confirmed)\]\s+(.*?)\s*$/.exec(line);
+    if (item) out.items.push({ confirmed: item[1] === 'confirmed', text: item[2] as string });
+    else out.workerUrl ??= /^\s*workerUrl:\s*(\S+)\s*$/.exec(line)?.[1];
+  }
+  return out;
+}
+
+/** The item with this action and target, or why there is not exactly one, quoting the lines read. */
+export function stateOf(
+  items: ReadBackItem[],
+  label: string,
+): { confirmed: boolean; state: string } | { problem: string } {
+  const found = items.filter((i) => i.text.startsWith(`${label}:`));
+  const [item] = found;
+  if (item && found.length === 1) return { confirmed: item.confirmed, state: item.text.slice(label.length + 1).trim() };
+  const lines = (found.length ? found : items).map((i) => `[${i.confirmed ? 'confirmed' : 'not confirmed'}] ${i.text}`);
+  return {
+    problem:
+      `the read-back lists "${label}" ${found.length ? `${found.length} times` : 'not at all'}; ` +
+      `lines read: ${lines.join(' | ') || 'none'}`,
+  };
+}
+
+/**
+ * Whether a state says nothing was changed. GitHub may hide the App's webhook secret; `setup` then
+ * writes the same value again and adds that to the webhook item, which is no change either.
+ */
+const unchanged = (state: string, webhook: boolean) =>
+  state === NO_CHANGE || (webhook && /^No change needed \(secret not readable from GitHub;.*\)$/.test(state));
+
+/** Judges what `setup` read back (R5.80, R5.82–R5.85), against the subdomain Cloudflare reports. */
+export function judgeReadBack(c: Check, stdout: string, owner: Owner, subdomain: string): void {
+  const { workerUrl, items } = parseReadBack(stdout);
+  const labels = accountItems(owner);
+  const judge = (rule: string, key: keyof typeof labels, needs: 'confirmed' | 'unchanged') => {
+    const label = labels[key];
+    const s = stateOf(items, label);
+    if ('problem' in s) return c.fail(rule, s.problem);
+    const ok = s.confirmed && (needs === 'confirmed' || unchanged(s.state, key === 'webhook'));
+    c.that(
+      ok,
+      rule,
+      `"${label}" reads [${s.confirmed ? 'confirmed' : 'not confirmed'}] "${s.state}", expected ` +
+        (needs === 'confirmed' ? 'it confirmed' : `[confirmed] "${NO_CHANGE}"`),
+    );
+  };
+  judge('R5.80', 'worker', 'unchanged');
+  judge('R5.80', 'app', 'unchanged');
+  judge('R5.82', 'installation', 'unchanged');
+  judge('R5.83', 'subdomain', 'confirmed');
+  judge('R5.83', 'worker', 'confirmed');
+  judge('R5.83', 'webhook', 'confirmed');
+  const url = `https://${workerName(owner)}.${subdomain}.workers.dev`;
+  c.that(workerUrl === url, 'R5.83', `setup printed the workerUrl ${workerUrl ?? '(none)'}, expected ${url}`);
+  judge('R5.84', 'secrets', 'confirmed');
+  for (const key of Object.keys(labels) as (keyof typeof labels)[]) judge('R5.85', key, 'unchanged');
+  // The other items (this host's image, the sign-in) may read as they like, but none may be unconfirmed.
+  const others = items.filter((i) => !i.confirmed && !Object.values(labels).some((l) => i.text.startsWith(`${l}:`)));
+  for (const i of others) c.fail('R5.85', `the read-back has [not confirmed] ${i.text}`);
+}
+
+/** Judges what Cloudflare reports after `setup` on its own, and against the state before it. */
+export function judgeAccount(c: Check, before: WorkerAccount, after: WorkerAccount, owner: Owner): void {
+  const worker = workerName(owner);
+  if (c.that(after.exists, 'R5.80', `Cloudflare has no Worker ${worker} after setup`)) {
+    for (const p of ownerProblems(after, owner)) c.fail('R5.80', `the Worker ${worker} after setup: ${p}`);
+    const missing = missingSecrets(after);
+    c.that(
+      !missing.length,
+      'R5.84',
+      `the Worker ${worker} has no secret ${listed(missing)} after setup (secret names: ${listed(after.secretNames)})`,
+    );
+  }
+  const same = (what: string, a: unknown, b: unknown) =>
+    c.that(
+      isDeepStrictEqual(a, b),
+      'R5.85',
+      `${what} was ${JSON.stringify(a) ?? 'missing'} before setup and is ${JSON.stringify(b) ?? 'missing'} after it`,
+    );
+  same('the workers.dev subdomain', before.subdomain, after.subdomain);
+  for (const name of WORKER_VARS) same(`the Worker's ${name}`, before.vars[name], after.vars[name]);
+  same("the Worker's list of secret names", before.secretNames, after.secretNames);
+  const at = (d: WorkerAccount['deployment']) => (d ? `${d.id} (${d.createdOn})` : 'missing');
+  c.that(
+    before.deployment?.id === after.deployment?.id,
+    'R5.85',
+    `the latest deployment of ${worker} was ${at(before.deployment)} before setup and is ${at(after.deployment)} after it; ` +
+      'a deploy made outside this run would look the same',
+  );
+}
+
+/** Judges that the App is the same one after `setup`, and still public. */
+export function judgeApp(c: Check, before: AppRead, after: AppRead, slug: string): void {
+  if (after.status !== 200)
+    return c.fail('R5.82', `the App ${slug} is not readable by another account after setup (GET answered ${after.status})`);
+  const text = (a: AppRead) => (a.status === 200 ? `id ${a.id}, client id ${a.clientId}` : `unreadable (${a.status})`);
+  c.that(
+    text(before) === text(after),
+    'R5.85',
+    `the App ${slug} was ${text(before)} before setup and is ${text(after)} after it`,
+  );
+}
+
+/**
+ * Hides what a reason or a log must not show: the secret values, the Cloudflare account id and any
+ * other id of its form, and email addresses, which Cloudflare account names often contain. Apply it
+ * to a whole text before the text is shortened, so no part of a value is left at the cut.
+ */
+export function hider(values: string[]): (text: string) => string {
+  return (text) =>
+    redact(redactValues(text, values))
+      .replace(/(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])/gi, '<id>')
+      .replace(/[\w.+%-]+(?:@|%40)[\w-]+(?:\.[\w-]+)+/g, '<email>');
+}
+
+type Services = Pick<HostServices, 'cloudflareEnv' | 'fetch' | 'peerGithub'>;
+
+async function rerun(
+  host: Services,
+  ctx: RunContext,
+  env: Record<string, string>,
+  hide: (text: string) => string,
+): Promise<ScenarioOutcome> {
+  const owner: Owner = { login: await ctx.ownerLogin(), id: await ctx.ownerId() };
+  const credentials = { token: env.CLOUDFLARE_API_TOKEN ?? '', accountId: env.CLOUDFLARE_ACCOUNT_ID ?? '' };
+  const readAccount = () => readWorkerAccount(host.fetch, credentials, workerName(owner), ctx.signal);
+
+  let before: WorkerAccount;
+  let app: AppRead | undefined;
+  try {
+    before = await readAccount();
+    const slug = before.vars.NIBFIN_APP_SLUG;
+    if (usableSlug(slug)) {
+      // Anyone can read a public App, but its owner can read a private one too.
+      if ((await whoami(host.peerGithub)).id === owner.id)
+        return notReached(`the second account is the test owner ${owner.login}, so it cannot show that the App is public`);
+      app = await readApp(host.peerGithub, slug);
+    }
+  } catch (error) {
+    if (ctx.signal.aborted) throw error;
+    return notReached(`the account could not be read before setup: ${message(error)}`);
+  }
+  const blocked = rerunBlocker(before, app, owner);
+  if (blocked) return blocked;
+  const slug = before.vars.NIBFIN_APP_SLUG as string;
+
+  const raw = await ctx.ghNibfin(['setup', '--yes'], { env });
+  const r: ExecResult = { code: raw.code, stdout: hide(raw.stdout), stderr: hide(raw.stderr) };
+  const c = new Check();
+  let after: WorkerAccount | undefined;
+  await c.part('R5.85', async () => {
+    after = await readAccount();
+    judgeAccount(c, before, after, owner);
+  });
+  await c.part('R5.85', async () => judgeApp(c, app as AppRead, await readApp(host.peerGithub, slug), slug));
+  if (ctx.signal.aborted) throw ctx.signal.reason;
+  c.that(
+    !CREATE_PAGE.test(`${r.stdout}\n${r.stderr}`),
+    'R5.85',
+    `setup opened GitHub's App create page although the App ${slug} exists: ${tail(r)}`,
+  );
+  // After a failed command the read-back is missing or partial; judging it would report one cause under every rule.
+  if (c.that(r.code === 0, 'R5.80', `gh nibfin setup --yes exited ${r.code}: ${tail(r)}`))
+    judgeReadBack(c, r.stdout, owner, (after ?? before).subdomain);
+  const count = Object.keys(accountItems(owner)).length;
+  return c.outcome(
+    `gh nibfin setup --yes found the Worker ${workerName(owner)} and the App ${slug} in place: all ${count} account items ` +
+      `read "${NO_CHANGE}", and Cloudflare and GitHub show the same state and latest deployment as before. Not proven: ` +
+      'that the App private key and webhook secret are only in the Worker (R5.84), and the first attended run (device ' +
+      'login and subdomain creation, R5.83)',
+  );
+}
+
+/**
+ * Reruns `gh nibfin setup` for the test owner, whose App and Worker the Owner's own first run
+ * created, and checks that everything is in place and that nothing was changed or created. The same
+ * App and Worker serve the Owner's other repositories, so this scenario itself only reads, and it
+ * runs `setup` only when there is nothing for it to repair (see `rerunBlocker`).
+ *
+ * With `--yes` there is no preview (Proposal R5.21), so the per-item result is judged in the
+ * read-back, and against what Cloudflare and GitHub report before and after. Not covered: the device
+ * login and the creation of the subdomain (R5.83), which happen only in the first, attended run, and
+ * that the two secrets are nowhere but in the Worker (R5.84), which cannot be proven.
+ */
+export function setup(host: Services): Scenario {
+  return {
+    id: 'setup',
+    rules: ['R5.80', 'R5.82', 'R5.83', 'R5.84', 'R5.85'],
+    platforms: ['linux'],
+    requires: ['nibfin'],
+    async run(ctx) {
+      let env: Record<string, string>;
+      try {
+        env = host.cloudflareEnv('owner');
+      } catch (error) {
+        return precondition(message(error));
+      }
+      const hide = hider([...ctx.secretValues(), ...Object.values(env)]);
+      try {
+        const out = await rerun(host, ctx, env, hide);
+        return { ...out, reason: hide(out.reason) };
+      } catch (error) {
+        if (ctx.signal.aborted) throw error;
+        // Without the cause, which would carry the unhidden text along.
+        // eslint-disable-next-line preserve-caught-error
+        throw new Error(hide(message(error)));
+      }
+    },
+  };
+}

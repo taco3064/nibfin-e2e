@@ -1,0 +1,378 @@
+import { deepEqual, doesNotMatch, equal, match, ok, rejects } from 'node:assert/strict';
+import { test } from 'node:test';
+import type { ExecResult } from '../../src/host/exec.ts';
+import { createGitHub } from '../../src/host/github.ts';
+import { createServices } from '../../src/host/services.ts';
+import type { GhNibfinOptions } from '../../src/types.ts';
+import { Check } from '../../scenarios/lib/check.ts';
+import { readWorkerAccount } from '../../scenarios/lib/cloudflare.ts';
+import type { WorkerAccount } from '../../scenarios/lib/cloudflare.ts';
+import {
+  accountItems,
+  hider,
+  judgeAccount,
+  judgeReadBack,
+  parseReadBack,
+  rerunBlocker,
+  setup,
+  stateOf,
+} from '../../scenarios/management/setup.ts';
+import { context, routes } from './fake.ts';
+import type { Handler } from './fake.ts';
+
+const ACCOUNT = '0123456789abcdef0123456789abcdef';
+const TOKEN = 'cf-token-made-up-value';
+const OWNER = { login: 'Owner', id: 42 };
+const WORKER = 'nibfin-42';
+const SLUG = 'nibfin-owner';
+const CF = `/client/v4/accounts/${ACCOUNT}`;
+const SCRIPT = `${CF}/workers/scripts/${WORKER}`;
+const KEY_VALUE = 'a-private-key-value';
+
+const cf = (result: unknown) => ({ data: { success: true, errors: [], messages: [], result } });
+const cfError = (status: number, code: number, text: string) => ({
+  status,
+  data: { success: false, errors: [{ code, message: text }], messages: [], result: null },
+});
+const text = (name: string, value: string) => ({ type: 'plain_text', name, text: value });
+const VARS = {
+  NIBFIN_OWNER: 'owner',
+  NIBFIN_OWNER_ID: '42',
+  NIBFIN_OWNER_TYPE: 'User',
+  NIBFIN_APP_CLIENT_ID: 'Iv23made-up',
+  NIBFIN_APP_SLUG: SLUG,
+};
+const SECRETS = ['NIBFIN_APP_PRIVATE_KEY', 'NIBFIN_WEBHOOK_SECRET'];
+const deployment = (id: string) => ({ id, created_on: '2026-12-01T00:00:00Z' });
+
+/** A complete Cloudflare account; `over` replaces single answers. */
+const account = (over: Record<string, Handler | object> = {}) =>
+  routes({
+    [`GET ${CF}/workers/subdomain`]: cf({ subdomain: 'sub' }),
+    [`GET ${SCRIPT}/settings`]: cf({
+      bindings: [
+        ...Object.entries(VARS).map(([k, v]) => text(k, v)),
+        text('OTHER', 'not kept'),
+        { type: 'secret_text', name: SECRETS[0] },
+      ],
+    }),
+    [`GET ${SCRIPT}/secrets`]: cf(
+      [...SECRETS].reverse().map((name) => ({ name, type: 'secret_text', text: KEY_VALUE })),
+    ),
+    [`GET ${SCRIPT}/deployments`]: cf({ deployments: [deployment('d2'), deployment('d1')] }),
+    ...over,
+  });
+
+const SNAPSHOT: WorkerAccount = {
+  subdomain: 'sub',
+  exists: true,
+  vars: VARS,
+  secretNames: SECRETS,
+  deployment: { id: 'd2', createdOn: '2026-12-01T00:00:00Z' },
+};
+const credentials = { token: TOKEN, accountId: ACCOUNT };
+
+test('the reader keeps the named variables, the secret names and the latest deployment, and no secret value', async () => {
+  const a = account();
+  const seen: RequestInit[] = [];
+  const hosts = new Set<string>();
+  const fetchFn: typeof fetch = async (input, init) => {
+    seen.push(init ?? {});
+    hosts.add(new URL(String(input)).host);
+    return a.fetchFn(input, init);
+  };
+  const read = await readWorkerAccount(fetchFn, credentials, WORKER);
+  deepEqual(read, SNAPSHOT);
+  ok(!JSON.stringify(read).includes(KEY_VALUE));
+  deepEqual([...hosts], ['api.cloudflare.com']);
+  equal(a.calls.length, 4);
+  ok(seen.every((i) => i.method === 'GET' && i.redirect === 'manual'));
+  equal(new Headers(seen[0]?.headers).get('authorization'), `Bearer ${TOKEN}`);
+});
+
+test('a Worker Cloudflare does not know is read as missing', async () => {
+  const a = account({ [`GET ${SCRIPT}/settings`]: cfError(404, 10007, 'This Worker does not exist') });
+  deepEqual(await readWorkerAccount(a.fetchFn, credentials, WORKER), {
+    subdomain: 'sub',
+    exists: false,
+    vars: {},
+    secretNames: [],
+  });
+});
+
+test("a refused call keeps Cloudflare's code and hides the account id; every other failure throws too", async () => {
+  const refused = account({ [`GET ${SCRIPT}/secrets`]: cfError(403, 10000, `Authentication error for ${ACCOUNT}`) });
+  await rejects(readWorkerAccount(refused.fetchFn, credentials, WORKER), {
+    message: `Cloudflare GET /accounts/<account>/workers/scripts/${WORKER}/secrets returned 403: 10000 Authentication error for <account>`,
+  });
+  const none = account({ [`GET ${CF}/workers/subdomain`]: cfError(404, 10007, 'no subdomain') });
+  await rejects(readWorkerAccount(none.fetchFn, credentials, WORKER), /workers\/subdomain returned 404: 10007 no subdomain/);
+  const moved = account({ [`GET ${CF}/workers/subdomain`]: { status: 302, data: {} } });
+  await rejects(readWorkerAccount(moved.fetchFn, credentials, WORKER), /returned 302/);
+  const empty = account({ [`GET ${SCRIPT}/deployments`]: cf({ deployments: [] }) });
+  await rejects(readWorkerAccount(empty.fetchFn, credentials, WORKER), /returned 200 without a latest deployment/);
+  const down: typeof fetch = async () => {
+    throw new TypeError('fetch failed', { cause: Object.assign(new Error('reset'), { code: 'ECONNRESET' }) });
+  };
+  await rejects(readWorkerAccount(down, credentials, WORKER), /subdomain got no response: ECONNRESET/);
+});
+
+test('an account id or Worker name that does not fit a path is refused before any call', async () => {
+  const a = account();
+  await rejects(readWorkerAccount(a.fetchFn, { token: TOKEN, accountId: '../x' }, WORKER), {
+    message: 'CLOUDFLARE_ACCOUNT_ID is not 32 hexadecimal characters',
+  });
+  await rejects(readWorkerAccount(a.fetchFn, credentials, 'nibfin-0'), /not a Nibfin Worker name/);
+  deepEqual(a.calls, []);
+});
+
+const APP = { status: 200, id: 7, clientId: 'Iv23made-up', ownerId: 42 } as const;
+
+test('the guard lets only a complete account through and names what differs', () => {
+  equal(rerunBlocker(SNAPSHOT, APP, OWNER), undefined);
+  const cases: [Partial<WorkerAccount>, RegExp][] = [
+    [{ subdomain: '' }, /no workers\.dev subdomain/],
+    [{ exists: false }, /no Worker nibfin-42/],
+    [{ vars: { ...VARS, NIBFIN_OWNER: 'other' } }, /NIBFIN_OWNER is "other", expected "Owner"/],
+    [{ vars: { ...VARS, NIBFIN_OWNER_ID: '43' } }, /NIBFIN_OWNER_ID is "43", expected "42"/],
+    [{ vars: { ...VARS, NIBFIN_OWNER_TYPE: undefined } }, /NIBFIN_OWNER_TYPE is missing/],
+    [{ vars: { ...VARS, NIBFIN_APP_CLIENT_ID: '' } }, /NIBFIN_APP_CLIENT_ID is missing/],
+    [{ vars: { ...VARS, NIBFIN_APP_SLUG: undefined } }, /NIBFIN_APP_SLUG is missing/],
+    [{ vars: { ...VARS, NIBFIN_APP_SLUG: '../user' } }, /NIBFIN_APP_SLUG is "\.\.\/user", not an App slug/],
+    [{ secretNames: ['NIBFIN_WEBHOOK_SECRET'] }, /\[NIBFIN_APP_PRIVATE_KEY\] are missing \(secret names: \[NIBFIN_WEBHOOK_SECRET\]\)/],
+    [{ secretNames: ['NIBFIN_APP_PRIVATE_KEY'] }, /\[NIBFIN_WEBHOOK_SECRET\] are missing/],
+  ];
+  for (const [over, why] of cases) {
+    const out = rerunBlocker({ ...SNAPSHOT, ...over }, APP, OWNER);
+    equal(out?.status, 'failed');
+    match(out?.reason ?? '', /^precondition not reached: .*run gh nibfin setup by hand/);
+    match(out?.reason ?? '', why);
+  }
+  match(rerunBlocker(SNAPSHOT, { ...APP, clientId: 'Iv23other' }, OWNER)?.reason ?? '', /client id Iv23other/);
+  match(rerunBlocker(SNAPSHOT, { ...APP, ownerId: 9 }, OWNER)?.reason ?? '', /belongs to the account id 9/);
+  for (const status of [403, 404] as const)
+    match(
+      rerunBlocker(SNAPSHOT, { status }, OWNER)?.reason ?? '',
+      new RegExp(`^R5\\.82: the App ${SLUG} is not readable by another account.*answered ${status}`),
+    );
+});
+
+const LABELS = accountItems(OWNER);
+const line = (label: string, state = 'No change needed', mark = 'confirmed') => `  [${mark}] ${label}: ${state}`;
+/** `setup`'s output with everything in place; `over` replaces an account item's line, or drops it with ''. */
+const output = (over: Partial<Record<keyof typeof LABELS, string>> = {}, url = `https://${WORKER}.sub.workers.dev`) =>
+  [
+    `workerUrl: ${url}`,
+    'items:',
+    line('set up for account Owner', 'signed in'),
+    line(`pull image ghcr.io/taco3064/nibfin@sha256:${'a'.repeat(64)}`, 'present'),
+    line('sign in to Cloudflare', 'signed in for this run; nothing stored'),
+    ...Object.entries(LABELS).map(([k, label]) => over[k as keyof typeof LABELS] ?? line(label)),
+    '',
+  ].join('\n');
+const judged = (stdout: string) => {
+  const c = new Check();
+  judgeReadBack(c, stdout, OWNER, 'sub');
+  return c.problems;
+};
+
+test('the read-back is parsed into the Worker URL and one item per line', () => {
+  const r = parseReadBack(output({ app: line(LABELS.app, 'missing (timeout)', 'not confirmed') }).replaceAll('\n', '\r\n'));
+  equal(r.workerUrl, `https://${WORKER}.sub.workers.dev`);
+  equal(r.items.length, 10);
+  deepEqual(stateOf(r.items, LABELS.app), { confirmed: false, state: 'missing (timeout)' });
+  deepEqual(stateOf(r.items, LABELS.worker), { confirmed: true, state: 'No change needed' });
+  deepEqual(parseReadBack('').items, []);
+});
+
+test('everything in place passes, also when GitHub hides the webhook secret', () => {
+  deepEqual(judged(output()), []);
+  const hidden = 'No change needed (secret not readable from GitHub; written again)';
+  deepEqual(judged(output({ webhook: line(LABELS.webhook, hidden) })), []);
+  // Only the webhook item may carry that note.
+  equal(judged(output({ record: line(LABELS.record, hidden) })).length, 1);
+});
+
+test('a changed, unconfirmed, missing or repeated item is a problem that quotes what was read', () => {
+  const rules = (problems: string[]) => problems.map((p) => p.split(':')[0]);
+  const updated = judged(output({ webhook: line(LABELS.webhook, 'updated') }));
+  deepEqual(rules(updated), ['R5.85']);
+  match(updated[0] ?? '', /"check or sync App webhook" reads \[confirmed\] "updated"/);
+
+  const open = judged(output({ webhook: line(LABELS.webhook, 'unknown (worker_unreachable)', 'not confirmed') }));
+  deepEqual(rules(open), ['R5.83', 'R5.85']);
+  match(open[0] ?? '', /worker_unreachable/);
+
+  const selected = judged(output({ installation: line(LABELS.installation, 'installed on selected repositories') }));
+  deepEqual(rules(selected), ['R5.82', 'R5.85']);
+  match(selected[0] ?? '', /installed on selected repositories/);
+
+  const missing = judged(output({ secrets: '' }));
+  deepEqual(rules(missing), ['R5.84', 'R5.85']);
+  match(missing[0] ?? '', /lists "check or write Worker secrets" not at all; lines read: \[confirmed\] set up for/);
+
+  const twice = judged(output({ app: `${line(LABELS.app)}\n${line(LABELS.app, 'created')}` }));
+  deepEqual(rules(twice), ['R5.80', 'R5.85']);
+  match(twice[0] ?? '', /2 times/);
+
+  const other = judged(output() + line('sign in to Cloudflare elsewhere', 'unknown (x)', 'not confirmed'));
+  deepEqual(other, ['R5.85: the read-back has [not confirmed] sign in to Cloudflare elsewhere: unknown (x)']);
+});
+
+test('another Worker URL, or none, fails R5.83', () => {
+  deepEqual(judged(output({}, 'https://nibfin-42.else.workers.dev')), [
+    'R5.83: setup printed the workerUrl https://nibfin-42.else.workers.dev, expected https://nibfin-42.sub.workers.dev',
+  ]);
+  match(judged(output().replace(/^workerUrl.*\n/, '')).join(), /^R5\.83: setup printed the workerUrl \(none\)/);
+});
+
+test('the account is compared with the state before: a new deployment names both ids and times', () => {
+  const problems = (after: WorkerAccount) => {
+    const c = new Check();
+    judgeAccount(c, SNAPSHOT, after, OWNER);
+    return c.problems;
+  };
+  deepEqual(problems(structuredClone(SNAPSHOT)), []);
+  const redeployed = problems({ ...SNAPSHOT, deployment: { id: 'd3', createdOn: '2026-12-04T00:00:00Z' } });
+  equal(redeployed.length, 1);
+  match(redeployed[0] ?? '', /^R5\.85: .*d2 \(2026-12-01T00:00:00Z\).*d3 \(2026-12-04T00:00:00Z\).*outside this run/);
+  match(problems({ ...SNAPSHOT, vars: { ...VARS, NIBFIN_APP_SLUG: 'second' } }).join(), /NIBFIN_APP_SLUG was "nibfin-owner".*"second"/);
+  match(problems({ ...SNAPSHOT, secretNames: [] }).join(), /R5\.84: .*has no secret/);
+  match(problems({ subdomain: 'sub', exists: false, vars: {}, secretNames: [] }).join(), /R5\.80: Cloudflare has no Worker/);
+});
+
+test('the hider removes secret values, 32-hex ids and email addresses, and keeps image digests', () => {
+  const digest = `ghcr.io/taco3064/nibfin@sha256:${'a'.repeat(64)}`;
+  equal(
+    hider([TOKEN])(`${TOKEN} ${ACCOUNT.toUpperCase()} Some.One+x@mail.example.com's Account ${digest}`),
+    `[secret value removed by nibfin-e2e] <id> <email>'s Account ${digest}`,
+  );
+});
+
+const peerRoutes = (over: Record<string, Handler | object> = {}) =>
+  routes({
+    'GET /user': { login: 'peer', id: 43 },
+    [`GET /apps/${SLUG}`]: { id: 7, client_id: VARS.NIBFIN_APP_CLIENT_ID, slug: SLUG, owner: { login: 'Owner', id: 42 } },
+    ...over,
+  });
+
+/** Runs the scenario over the fakes; `calls` records every `gh nibfin` command with its options. */
+async function run(
+  options: {
+    cloudflare?: ReturnType<typeof account>;
+    peer?: ReturnType<typeof routes>;
+    result?: Partial<ExecResult>;
+    env?: Record<string, string>;
+  } = {},
+) {
+  const calls: { args: string[]; options?: GhNibfinOptions }[] = [];
+  const cloudflare = options.cloudflare ?? account();
+  const peer = options.peer ?? peerRoutes();
+  const env = options.env ?? { CLOUDFLARE_API_TOKEN: TOKEN, CLOUDFLARE_ACCOUNT_ID: ACCOUNT };
+  const logs: string[] = [];
+  const services = createServices('/none', (m) => logs.push(m), env);
+  const scenario = setup({
+    cloudflareEnv: services.cloudflareEnv,
+    fetch: cloudflare.fetchFn,
+    peerGithub: peer.github,
+  });
+  const out = await scenario.run(
+    context(createGitHub(() => 'tok', cloudflare.fetchFn), {
+      ownerLogin: async () => OWNER.login,
+      ownerId: async () => OWNER.id,
+      secretValues: () => [TOKEN],
+      log: (m) => logs.push(m),
+      ghNibfin: async (args, o) => {
+        calls.push({ args, options: o });
+        return { code: 0, stdout: output(), stderr: '', ...options.result };
+      },
+    }),
+  );
+  return { out, calls, cloudflare, peer, logs };
+}
+
+test('setup reruns once with exactly the two Cloudflare variables and passes on an unchanged account', async () => {
+  const r = await run();
+  equal(r.out.status, 'passed', r.out.reason);
+  deepEqual(r.calls, [
+    { args: ['setup', '--yes'], options: { env: { CLOUDFLARE_API_TOKEN: TOKEN, CLOUDFLARE_ACCOUNT_ID: ACCOUNT } } },
+  ]);
+  equal(r.cloudflare.calls.length, 8);
+  ok([...r.cloudflare.calls, ...r.peer.calls].every((c) => c.startsWith('GET ')));
+  match(r.out.reason, /Worker nibfin-42 and the App nibfin-owner in place: all 7 account items.*Not proven/);
+});
+
+test('a missing Cloudflare variable is a named precondition before any call', async () => {
+  const r = await run({ env: { CLOUDFLARE_API_TOKEN: TOKEN } });
+  deepEqual(r.out, {
+    status: 'failed',
+    reason: 'precondition not reached: missing environment variable CLOUDFLARE_ACCOUNT_ID',
+  });
+  deepEqual([r.calls, r.cloudflare.calls, r.peer.calls], [[], [], []]);
+});
+
+test('setup is not run on an account that is not in place', async () => {
+  const limited = { status: 403, data: { message: 'API rate limit exceeded' } };
+  const cases: [Parameters<typeof run>[0], RegExp][] = [
+    [{ cloudflare: account({ [`GET ${SCRIPT}/settings`]: cfError(404, 10007, 'none') }) }, /^precondition.*no Worker nibfin-42/],
+    [{ cloudflare: account({ [`GET ${SCRIPT}/secrets`]: cf([]) }) }, /^precondition.*secrets \[NIBFIN_APP_PRIVATE_KEY, /],
+    [{ cloudflare: account({ [`GET ${CF}/workers/subdomain`]: cfError(404, 10007, 'none') }) }, /^precondition.*workers\/subdomain returned 404: 10007/],
+    [{ peer: peerRoutes({ [`GET /apps/${SLUG}`]: { status: 404, data: {} } }) }, /^R5\.82: .*not public or no longer exists/],
+    [{ peer: peerRoutes({ [`GET /apps/${SLUG}`]: { status: 403, data: { message: 'Forbidden' } } }) }, /^R5\.82: .*answered 403/],
+    // A used-up rate limit is no statement about the App.
+    [{ peer: peerRoutes({ [`GET /apps/${SLUG}`]: limited }) }, /^precondition.*rate limit exceeded/],
+    [{ peer: peerRoutes({ 'GET /user': { login: 'Owner', id: 42 } }) }, /^precondition.*second account is the test owner/],
+  ];
+  for (const [options, why] of cases) {
+    const r = await run(options);
+    equal(r.out.status, 'failed');
+    match(r.out.reason, why);
+    deepEqual(r.calls, []);
+  }
+});
+
+test("a failed command keeps the product's code, is reported once and shows no private value", async () => {
+  const r = await run({
+    result: {
+      code: 1,
+      stdout: '',
+      stderr: `GET /accounts/${ACCOUNT}/workers failed for someone@example.com with ${TOKEN}\n${'x'.repeat(560)} cloudflare_account_ambiguous`,
+    },
+  });
+  equal(r.out.status, 'failed');
+  match(r.out.reason, /^R5\.80: gh nibfin setup --yes exited 1: .*cloudflare_account_ambiguous$/s);
+  for (const hidden of [ACCOUNT, TOKEN, TOKEN.slice(-8), 'someone@example.com']) {
+    ok(!r.out.reason.includes(hidden), `the reason shows ${hidden}`);
+    ok(!r.logs.join('\n').includes(hidden), `the log shows ${hidden}`);
+  }
+  equal(r.cloudflare.calls.length, 8);
+});
+
+test('a change Cloudflare or GitHub shows after setup fails although the read-back claims none', async () => {
+  let reads = 0;
+  const redeployed = await run({
+    cloudflare: account({ [`GET ${SCRIPT}/deployments`]: () => cf({ deployments: [deployment(`d${++reads}`)] }) }),
+  });
+  match(redeployed.out.reason, /^R5\.85: the latest deployment of nibfin-42 was d1 .* and is d2 /);
+  let apps = 0;
+  const replaced = await run({
+    peer: peerRoutes({
+      [`GET /apps/${SLUG}`]: () => ({ data: { id: ++apps, client_id: VARS.NIBFIN_APP_CLIENT_ID, owner: { id: 42 } } }),
+    }),
+  });
+  match(replaced.out.reason, /^R5\.85: the App nibfin-owner was id 1, .* and is id 2, /);
+  const created = await run({ result: { stderr: 'open https://github.com/settings/apps/new?state=x' } });
+  match(created.out.reason, /^R5\.85: setup opened GitHub's App create page/);
+});
+
+test('a read that fails after setup is reported without the account id or an email address', async () => {
+  let reads = 0;
+  const r = await run({
+    cloudflare: account({
+      [`GET ${CF}/workers/subdomain`]: () =>
+        ++reads === 1 ? cf({ subdomain: 'sub' }) : cfError(403, 9109, `no access to a@b.example (${ACCOUNT})`),
+    }),
+  });
+  match(r.out.reason, /^R5\.85: Cloudflare GET .*returned 403: 9109 no access to <email> \(<account>\)$/);
+  doesNotMatch(r.out.reason, new RegExp(ACCOUNT));
+});

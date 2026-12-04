@@ -24,6 +24,7 @@ export const MANAGEMENT_IDS = [
   'status-views',
   'pause-resume',
   'confirm-preview',
+  'setup',
   'upgrade',
   'image-switch',
 ];

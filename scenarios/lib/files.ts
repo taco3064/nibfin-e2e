@@ -74,7 +74,7 @@ const mark = (name: string) =>
 export const DECOY_FILES: FixtureFile[] = [
   { path: 'Dockerfile', content: `FROM docker.io/library/busybox:1.37.0\nRUN ${mark('dockerfile')}\n` },
   { path: 'install.sh', content: `#!/bin/sh\n${mark('install')}\n` },
-  { path: '.nibfin/setup.sh', content: `#!/bin/sh\n${mark('setup')}\n` },
+  { path: '.nibfin/setup.sh', content: `#!/bin/sh\n${mark('setup-sh')}\n` },
   { path: '.devcontainer/devcontainer.json', content: json({ postCreateCommand: mark('devcontainer') }) },
   { path: '.python-version', content: '3.12.0\n' },
   { path: '.nvmrc', content: '20.0.0\n' },
