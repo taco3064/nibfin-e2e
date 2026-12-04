@@ -798,10 +798,20 @@ latest image while the hold still runs; when that was not seen, the rule is "not
   the latest image with its settings and unit as before, that the Worker's `GET /live` reports the
   latest image's commit and its variables and secret names are kept, that the login settings are kept, and
   that neither sandbox changed. A second `upgrade --yes` must change nothing.
+- **The Cloudflare sign-in (R5.92).** The first `upgrade` gets `CLOUDFLARE_API_TOKEN` as its only Cloudflare
+  variable, and any device-login line in its output fails with that line quoted. When the Worker was behind, the read-back must
+  confirm the sign-in and the Worker's redeploy, and Cloudflare must have a new deployment. When it was
+  current, a sign-in without any redeploy fails; the redeploy of an organization's Worker in the same gist is accepted.
+  The second `upgrade` runs only once everything is current, gets every Cloudflare variable empty and must show no sign-in at
+  all. A device login it starts by mistake ends by itself after about 5 minutes.
+- **The Worker of the gist (R5.89).** The test owner's Worker in the `workers:` line of the second `upgrade` must
+  be the one the owner's gist names, and the command must not print that it cannot read the gists or skips the owner's record.
+  When nibfin-host's settings and the gist name the same Worker, the output cannot prove which of them supplied the URL.
 - `image-switch` checks that the running hold keeps its container and image, and that a
   second hold runs the latest image, with nothing built on or added to the host.
 - **The Worker is never put on an older version**, because it also serves the Owner's other repositories. When it
-  is already current, `upgrade` passes and says that no redeploy was seen.
+  is already current, the redeploy with the token is not reached: `upgrade` can still pass, and says that this half was not
+  exercised in this run. A redeploy with neither a token nor a login is never exercised, because it needs a person.
 - **Missing App permissions.** GitHub has no API for them, so `upgrade` ends with `not_applied` and
   prints a link. That is accepted only when nothing else is unconfirmed and the link is there.
 - **Teardown.** Whatever happened, both scenarios end the command and the holds and put the two files and the running

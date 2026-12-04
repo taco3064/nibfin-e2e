@@ -4,8 +4,8 @@ import { createServices } from '../../src/host/services.ts';
 import type { ExecResult } from '../../src/host/exec.ts';
 import type { GhNibfinOptions, RunContext } from '../../src/types.ts';
 import { context, routes } from './fake.ts';
-import { EXEC, setup } from './kit.ts';
-import { IMAGE, jobId } from './nibfin-host.ts';
+import { EXEC, recordGist, setup } from './kit.ts';
+import { IMAGE, WORKER, jobId } from './nibfin-host.ts';
 import type { FakeContainer } from './nibfin-host.ts';
 
 export const NEW_REF = IMAGE;
@@ -15,8 +15,19 @@ export const OLD_REF = `ghcr.io/taco3064/nibfin@${D_OLD}`;
 export const NEW_SHA = 'a'.repeat(40);
 export const OLD_SHA = 'c'.repeat(40);
 export const CF_TOKEN = 'cf-token-made-up-value';
-const ACCOUNT = '0123456789abcdef0123456789abcdef';
+export const CF_ACCOUNT = '0123456789abcdef0123456789abcdef';
 export const LINK = 'https://github.com/settings/apps/nibfin-owner/permissions';
+
+/** An organization's Worker, whose record can be in the same gist. */
+export const ORG_WORKER = 'https://nibfin-7.test.workers.dev';
+/** What `upgrade` prints when a device login was not approved in time. */
+const DEVICE_LOGIN = [
+  'started: sign in to Cloudflare',
+  'open https://dash.cloudflare.com/device',
+  'enter code WXYZ1234',
+  'failed: sign in to Cloudflare (cloudflare_login_failed: wrangler login: Device authorization timed out after 300 seconds)',
+  'cloudflare_login_failed: wrangler login: Device authorization timed out after 300 seconds',
+];
 
 type Settings = Record<string, unknown> & { providers: Record<string, { slots: number }> };
 
@@ -39,6 +50,21 @@ export interface Deviations {
   /** The second `upgrade` restarts nibfin-host, or deploys the Worker. */
   secondRestarts?: boolean;
   secondDeploys?: boolean;
+  /** This run of `upgrade` starts a device login, which nobody approves. */
+  deviceLogin?: 1 | 2;
+  /** This run of `upgrade` signs in to Cloudflare and redeploys nothing. */
+  idleSignIn?: 1 | 2;
+  /** The first `upgrade` also redeploys an organization's Worker. */
+  redeploysOrg?: boolean;
+  /** The redeploy makes no new deployment, or has no item in the read-back. */
+  sameDeployment?: boolean;
+  noRedeployItem?: boolean;
+  /** The Workers the second `upgrade` lists, instead of the test owner's one. */
+  secondWorkers?: string[];
+  /** The Worker in the owner's gist, or null without a gist. */
+  gistWorker?: string | null;
+  /** A note the second `upgrade` prints. */
+  secondNote?: string;
   opensPull?: boolean;
   /** GHCR `:main` moves to a newer image once the first `upgrade` is done. */
   mainMoves?: boolean;
@@ -91,14 +117,15 @@ export function upgradeSim(d: Deviations = {}) {
   });
   const { nibfin, kit } = h;
   const repo = h.repo(EXEC);
+  if (d.gistWorker !== null) recordGist(h, d.gistWorker);
 
   let live = d.workerCurrent ? NEW_SHA : OLD_SHA;
   let deployments = 1;
   const vars: Record<string, string> = { NIBFIN_OWNER: 'owner', NIBFIN_OWNER_ID: '1', NIBFIN_APP_SLUG: 'nibfin-owner' };
   const cf = (result: unknown) => ({ data: { success: true, result } });
-  const script = `/client/v4/accounts/${ACCOUNT}/workers/scripts/nibfin-1`;
+  const script = `/client/v4/accounts/${CF_ACCOUNT}/workers/scripts/nibfin-1`;
   const web = routes({
-    [`GET /client/v4/accounts/${ACCOUNT}/workers/subdomain`]: cf({ subdomain: 'test' }),
+    [`GET /client/v4/accounts/${CF_ACCOUNT}/workers/subdomain`]: cf({ subdomain: 'test' }),
     [`GET ${script}/settings`]: () => cf({ bindings: Object.entries(vars).map(([name, text]) => ({ type: 'plain_text', name, text })) }),
     [`GET ${script}/secrets`]: cf([{ name: 'NIBFIN_WEBHOOK_SECRET' }]),
     [`GET ${script}/deployments`]: () => cf({ deployments: [{ id: `d${deployments}`, created_on: '2026-12-01T00:00:00Z' }] }),
@@ -167,22 +194,39 @@ export function upgradeSim(d: Deviations = {}) {
   const upgrades: (GhNibfinOptions | undefined)[] = [];
   let step: (() => void) | undefined;
   const save = (s: unknown) => writeFileSync(nibfin.file, JSON.stringify(s));
-  const readBack = (): ExecResult => {
+  /** The command's output; `redeploys` are the Workers it redeployed, after one sign-in. */
+  const readBack = (nth: number, redeploys: string[]): ExecResult => {
     const open = d.openItems ?? [];
-    const items = [`[confirmed] pull image ${NEW_REF}: present`, ...open.map((i) => `[not confirmed] ${i}`)];
-    const stdout = [`image: ${NEW_REF}`, `commit: ${NEW_SHA}`, 'items:', ...items.map((i) => `  ${i}`), ''].join('\n');
-    return open.length ? { code: 1, stdout, stderr: 'not_applied: not current after upgrade' } : { code: 0, stdout, stderr: '' };
+    const signIn = redeploys.length > 0 || d.idleSignIn === nth;
+    const changes = [...(signIn ? ['sign in to Cloudflare'] : []), ...redeploys.map((url) => `redeploy Nibfin Worker ${url}`)];
+    const shown = changes.filter((x) => !(d.noRedeployItem && x.startsWith('redeploy')));
+    const items = [
+      `[confirmed] pull image ${NEW_REF}: present`,
+      ...shown.map((x) => `[confirmed] ${x}: ${x.startsWith('redeploy') ? NEW_SHA : 'signed in for this run; nothing stored'}`),
+      ...open.map((i) => `[not confirmed] ${i}`),
+    ];
+    const urls = (nth === 2 ? d.secondWorkers : undefined) ?? [WORKER, ORG_WORKER];
+    const workers = urls.map((url) => `map[build:${NEW_SHA} current:true owner:true url:${url}]`).join(' ');
+    const notes = nth === 2 && d.secondNote !== undefined ? ['notes:', `  - ${d.secondNote}`] : [];
+    const stdout = [`commit: ${NEW_SHA}`, `image: ${NEW_REF}`, `workers: [${workers}]`, 'items:', ...items.map((i) => `  ${i}`), ...notes, ''].join('\n');
+    const progress = changes.flatMap((x) => [`started: ${x}`, `done: ${x}`]);
+    return open.length
+      ? { code: 1, stdout, stderr: [...progress, 'not_applied: not current after upgrade'].join('\n') }
+      : { code: 0, stdout, stderr: progress.join('\n') };
   };
   const upgrade = (options?: GhNibfinOptions) =>
     new Promise<ExecResult>((resolve) => {
       upgrades.push(options);
-      const first = upgrades.length === 1;
+      const nth = upgrades.length;
+      const first = nth === 1;
       if (first && d.abortsInUpgrade) return h.abort('the scenario ran out of time');
       const finish = () => {
         step = undefined;
+        if (d.deviceLogin === nth) return resolve({ code: 1, stdout: '', stderr: DEVICE_LOGIN.join('\n') });
+        const redeploys = [...(live === NEW_SHA ? [] : [WORKER]), ...(first && d.redeploysOrg ? [ORG_WORKER] : [])];
         if (!d.workerStaysBehind && (live !== NEW_SHA || (!first && d.secondDeploys))) {
           live = NEW_SHA;
-          deployments++;
+          if (!d.sameDeployment) deployments++;
           if (d.losesVariable) delete vars.NIBFIN_APP_SLUG;
         }
         if (first && d.mainMoves) tags.main = `sha256:${'e'.repeat(64)}`;
@@ -190,7 +234,7 @@ export function upgradeSim(d: Deviations = {}) {
           repo.branches.set('nibfin/upgrade', 'c9');
           repo.pulls.push({ number: 77, state: 'open', head: { ref: 'nibfin/upgrade', sha: 'c9' } } as (typeof repo.pulls)[number]);
         }
-        resolve(readBack());
+        resolve(readBack(nth, redeploys));
       };
       const restart = () => {
         if (running().length && !d.restartsDuringJob) return;
@@ -227,7 +271,7 @@ export function upgradeSim(d: Deviations = {}) {
     await new Promise((r) => setImmediate(r));
   };
   const logs: string[] = [];
-  const services = createServices('/none', (m) => logs.push(m), d.noCloudflare ? {} : { CLOUDFLARE_API_TOKEN: CF_TOKEN, CLOUDFLARE_ACCOUNT_ID: ACCOUNT });
+  const services = createServices('/none', (m) => logs.push(m), d.noCloudflare ? {} : { CLOUDFLARE_API_TOKEN: CF_TOKEN, CLOUDFLARE_ACCOUNT_ID: CF_ACCOUNT });
   const facts: RunContext['facts'] = (id) => (id === 'nibfin' ? { ...kit.facts(id), commands: [], hostBefore: {} } : undefined);
   const ctx = context(github, {
     facts,
