@@ -59,15 +59,19 @@ async function readApp(github: GitHub, slug: string): Promise<AppRead> {
   }
 }
 
-/** The Worker's owner variables that do not name the test owner, each with what was read. */
-function ownerProblems(account: WorkerAccount, owner: Owner): string[] {
-  const { vars } = account;
-  const read = (name: (typeof WORKER_VARS)[number], expected: string, same: boolean) =>
-    same ? [] : [`${name} is ${vars[name] === undefined ? 'missing' : `"${vars[name]}"`}, expected "${expected}"`];
+/**
+ * The Worker's owner variables that do not name the test owner, each with what was read. The
+ * comparison is exact, letter case included, because `setup` redeploys the Worker on any difference.
+ */
+function ownerProblems({ vars }: WorkerAccount, owner: Owner): string[] {
+  const read = (name: (typeof WORKER_VARS)[number], expected: string) =>
+    vars[name] === expected
+      ? []
+      : [`${name} is ${vars[name] === undefined ? 'missing' : `"${vars[name]}"`}, expected "${expected}"`];
   return [
-    ...read('NIBFIN_OWNER', owner.login, vars.NIBFIN_OWNER?.toLowerCase() === owner.login.toLowerCase()),
-    ...read('NIBFIN_OWNER_ID', String(owner.id), vars.NIBFIN_OWNER_ID === String(owner.id)),
-    ...read('NIBFIN_OWNER_TYPE', 'User', vars.NIBFIN_OWNER_TYPE === 'User'),
+    ...read('NIBFIN_OWNER', owner.login),
+    ...read('NIBFIN_OWNER_ID', String(owner.id)),
+    ...read('NIBFIN_OWNER_TYPE', 'User'),
   ];
 }
 
