@@ -9,8 +9,9 @@ import { Check, message, precondition, redact, tail } from '../lib/check.ts';
 import { parseRemaining } from '../lib/gh.ts';
 import { nibfinFacts, registrations } from '../lib/github.ts';
 import type { StartTaskRecord, TaskSeen } from '../lib/github.ts';
-import { finishHold, readHoldJob, removeHold, startHold } from '../lib/hold.ts';
+import { describeHold, finishHold, readHoldJob, removeHold, startHold } from '../lib/hold.ts';
 import type { Hold, HoldJob } from '../lib/hold.ts';
+import { runnerHostOf } from '../lib/runners.ts';
 import { startsMachine } from '../lib/start-task.ts';
 import { sleep } from '../lib/wait.ts';
 import { hostRun, newTasks, wslconfigChanges } from './runner-add-setup.ts';
@@ -203,14 +204,14 @@ function describeHoldWait(w: CoreLimitWaited): string {
 /**
  * Whether the hold's Job was busy for the whole first `runner remove`: its reads right
  * before and right after the command both show `in_progress`, so the two reads bracket the
- * remove without comparing GitHub's clock with the host's. Otherwise the idle-first checks
+ * remove without comparing Podman's clock with the harness's. Otherwise the idle-first checks
  * (`left`) mean nothing, since an idle Runner could be any of them, and the one entry names
- * the hold run and its Runner, the job at each read, when the remove ran, the limit wait
+ * the hold's job and its host, the job at each read, when the remove ran, the limit wait
  * before the hold, and that the remove itself did not wait. It carries no rule id, so
  * `removeOutcome` reports it as a precondition not reached.
  */
 export function holdAcrossRemove(o: {
-  hold: Hold;
+  hold: Pick<Hold, 'repo' | 'issue' | 'jobId' | 'host'>;
   before: HoldRead;
   after: HoldRead;
   removeStartedAt: string;
@@ -223,7 +224,7 @@ export function holdAcrossRemove(o: {
   if (busy(o.before) && busy(o.after)) return { across: true };
   return {
     entry:
-      `the hold Job of run ${o.hold.runId} on ${o.hold.runnerName} was not seen busy for the whole ${o.command}: ` +
+      `${describeHold(o.hold)} was not seen busy for the whole ${o.command}: ` +
       `right before it the job was ${describeHoldRead(o.before)}, right after it ${describeHoldRead(o.after)}; ` +
       `the remove ran from ${o.removeStartedAt} to ${o.removeEndedAt}; ${describeHoldWait(o.limit)}; ` +
       `the remove itself did not wait for the limit; so these checks were not reached: ${o.left.join(', ')}`,
@@ -293,7 +294,7 @@ export const runnerRemove: Scenario = {
     // The only limit wait for the first remove happens here, before the 120 s hold Job
     // starts: a wait between the Job's start and the remove could outlast the Job and leave
     // every Runner idle (R5.32 idle-first). 1000 calls, twice the per-command default, leave
-    // room for the hold's install, dispatch and job polls (up to about 60 in 5 min) plus the
+    // room for the hold's Issue and its status reads (one each 5 s for up to 10 min) plus the
     // remove, which then runs without waiting again.
     const holdWait = await waitForCoreLimit(gh, {
       log: ctx.log,
@@ -301,15 +302,16 @@ export const runnerRemove: Scenario = {
       minRemaining: 1000,
     });
 
+    const host = runnerHostOf(ctx);
+    const hold = await startHold(host, execution, 120);
     try {
-      const hold = await startHold(gh, execution, 120);
       // Every Runner but one is removed while one is busy: the idle ones go first (R5.32), so only the busy one is left.
       // Not rerun: after a partial removal, the same --count could take the busy Runner.
       const idle = String(facts.runnerCount - 1);
       const oneCmd = `runner remove claude --count ${idle} --yes`;
       const readJob = async (): Promise<HoldRead> => {
         try {
-          return await readHoldJob(gh, execution, hold);
+          return await readHoldJob(host, hold);
         } catch (error) {
           return { error: message(error) };
         }
@@ -340,9 +342,9 @@ export const runnerRemove: Scenario = {
         if (across) {
           const left = await registrations(gh, execution);
           c.that(
-            left.length === 1 && left[0]?.name === hold.runnerName,
+            left.length === 1 && left[0]?.name === hold.host,
             'R5.32',
-            `after removing ${idle} of ${facts.runnerCount} Runners, ${execution} lists [${left.map((r) => r.name).join(', ')}]; expected only the busy ${hold.runnerName} (idle Runners go first)`,
+            `after removing ${idle} of ${facts.runnerCount} Runners, ${execution} lists [${left.map((r) => r.name).join(', ')}]; expected only the busy Runner of ${describeHold(hold)} (idle Runners go first)`,
           );
         }
       } else {
@@ -376,14 +378,16 @@ export const runnerRemove: Scenario = {
       }
       if (all.retried) retriedNote = `; ${allCmd} passed on its rerun after one rate-limited try`;
       remaining(c, all.ok.stdout, 0, 'runner remove --delete-login');
-      // Always waited for, so the hold ends before its workflow is removed; judged only when
-      // the Job was busy for the whole first remove.
-      const conclusion = await finishHold(gh, execution, hold);
+      // The last removal may stop the podman machine, and the reads below need it.
+      if (windows) await ctx.exec(['podman', 'machine', 'start']);
+      // Always waited for, so no Job is left running; judged only when the Job was busy for the
+      // whole first remove.
+      const conclusion = await finishHold(host, hold);
       if (across)
         c.that(
           conclusion === 'success',
           'R5.32',
-          `the Job on the busy Runner ended ${conclusion}; removal must wait for it`,
+          `${describeHold(hold)} ended ${conclusion}; removal must wait for it`,
         );
       const none = await registrations(gh, execution);
       c.that(
@@ -392,7 +396,6 @@ export const runnerRemove: Scenario = {
         `after removing all Runners, ${execution} still lists [${none.map((r) => `${r.name} (${r.status})`).join(', ')}]`,
       );
 
-      if (windows) await ctx.exec(['podman', 'machine', 'start']);
       const vols = await ctx.exec(['podman', 'volume', 'ls', '--format', '{{.Name}}']);
       c.that(
         vols.code === 0 &&
@@ -427,13 +430,13 @@ export const runnerRemove: Scenario = {
         }
       }
     } finally {
-      await removeHold(gh, execution);
+      await removeHold(host, hold);
     }
-    const host = windows ? ', removed the podman machine start scheduled task and kept .wslconfig unchanged' : '';
+    const extra = windows ? ', removed the podman machine start scheduled task and kept .wslconfig unchanged' : '';
     return removeOutcome(
       c,
       notReached,
-      `runner remove took the ${facts.runnerCount - 1} idle Runner(s) first, waited for the busy one, read back 1 then 0, deleted the login volume${host}${retriedNote}`,
+      `runner remove took the ${facts.runnerCount - 1} idle Runner(s) first, waited for the busy one, read back 1 then 0, deleted the login volume${extra}${retriedNote}`,
     );
   },
 };
