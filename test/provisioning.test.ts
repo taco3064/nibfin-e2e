@@ -23,6 +23,7 @@ import {
 } from '../src/provisioning.ts';
 import type { Platform, RunContext, StepOutcome } from '../src/types.ts';
 import { FakeGitHub, cleanRepo, fakeExec, fakeStart, withFastClock } from './host/fakes.ts';
+import { CLOUDFLARE_ENV_BLANK } from '../scenarios/lib/worker-gist.ts';
 import { testDataHome } from './scenarios/kit.ts';
 import { FakeNibfinHost, IMAGE, WORKER } from './scenarios/nibfin-host.ts';
 
@@ -237,6 +238,9 @@ test('nibfin: runner add, the switch to scripted, then init on both sandboxes, w
     equal(c.options.ghToken, 'sbx-token');
     equal(c.options.cwd === homedir(), c.argv[3] === 'add', c.argv.join(' '));
     equal(c.options.cwd?.endsWith(join('.e2e-work', 'sandbox')), c.argv[3] !== 'add', c.argv.join(' '));
+    // Only runner add gets the empty Cloudflare variables here (R5.89); init-settings judges init itself.
+    const blank = Object.fromEntries(CLOUDFLARE_ENV_BLANK.map((k) => [k, '']));
+    deepEqual(c.options.env, c.argv[3] === 'add' ? blank : undefined, c.argv.join(' '));
   }
   const probe = h.calls.find((c) => c.argv.join(' ') === 'git rev-parse --git-dir');
   deepEqual([probe?.options.cwd, probe?.options.ghToken, out.facts?.runnerAddDir], [homedir(), undefined, homedir()]);

@@ -7,7 +7,8 @@ import type { ExecOptions, ExecResult, Stream } from '../../src/host/exec.ts';
 import type { Kit } from '../../scenarios/lib/kit.ts';
 import type { RunContext } from '../../src/types.ts';
 import { FakeGitHub, cleanRepo, fakeExec, fakeHostContext } from '../host/fakes.ts';
-import { FakeNibfinHost } from './nibfin-host.ts';
+import { FakeNibfinHost, WORKER } from './nibfin-host.ts';
+import { RECORD_DESCRIPTION, recordFileName } from '../../scenarios/lib/worker-gist.ts';
 
 export const EXEC = 'o/exec';
 export const PEER = 'o/peer';
@@ -147,6 +148,23 @@ export function contextOf(h: ReturnType<typeof setup>, nibfinFacts: Record<strin
     defer: () => {},
     upcoming: () => [],
   };
+}
+
+/** Gives the fake user (id 1) the secret gist gh nibfin setup leaves, naming `workerUrl`. */
+export function recordGist(h: Pick<ReturnType<typeof setup>, 'fake'>, workerUrl: string | undefined = WORKER) {
+  const owner = { login: 'owner', id: 1 };
+  const filename = recordFileName(owner.id);
+  const content = JSON.stringify({ version: 1, owner: { ...owner, type: 'User' }, workerUrl, app: { clientId: 'Iv23li' } });
+  h.fake.gists = [
+    {
+      id: 'g1',
+      description: RECORD_DESCRIPTION,
+      public: false,
+      owner,
+      created_at: '2026-11-30T10:00:00Z',
+      files: { [filename]: { filename, content, truncated: false } },
+    },
+  ];
 }
 
 /** main's files in the fake, by path. */

@@ -17,31 +17,14 @@ import type { ExecResult } from '../../src/host/exec.ts';
 import type { RunContext } from '../../src/types.ts';
 import { Check } from '../../scenarios/lib/check.ts';
 import { parseHostStatus } from '../../scenarios/lib/host-status.ts';
-import { CLOUDFLARE_ENV_BLANK, RECORD_DESCRIPTION, recordFileName } from '../../scenarios/lib/worker-gist.ts';
+import { CLOUDFLARE_ENV_BLANK } from '../../scenarios/lib/worker-gist.ts';
 import type { FakeRuleset } from '../host/fakes.ts';
-import { BASE_TREE, EXEC, PEER, mainFiles, setup } from './kit.ts';
+import { BASE_TREE, EXEC, PEER, mainFiles, recordGist, setup } from './kit.ts';
 import { WORKER } from './nibfin-host.ts';
 import { ctxFor } from './sim.ts';
 
 type Harness = ReturnType<typeof setup>;
 const CI = '.github/workflows/ci.yml';
-
-/** Gives the fake user (id 1) the secret gist gh nibfin setup leaves, naming `workerUrl`. */
-function recordGist(h: Harness, workerUrl: string | undefined = WORKER) {
-  const owner = { login: 'owner', id: 1 };
-  const filename = recordFileName(owner.id);
-  const content = JSON.stringify({ version: 1, owner: { ...owner, type: 'User' }, workerUrl, app: { clientId: 'Iv23li' } });
-  h.fake.gists = [
-    {
-      id: 'g1',
-      description: RECORD_DESCRIPTION,
-      public: false,
-      owner,
-      created_at: '2026-11-30T10:00:00Z',
-      files: { [filename]: { filename, content, truncated: false } },
-    },
-  ];
-}
 
 /** init's rules for main (Proposal R5.76); without a CI job it requires no check (R5.77). */
 const initRules = (ci: boolean): NonNullable<FakeRuleset['rules']> => [

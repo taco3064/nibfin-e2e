@@ -49,6 +49,7 @@ import { runObservedJob } from '../scenarios/lib/observed.ts';
 import type { StartTaskRecord, TaskSeen } from '../scenarios/lib/github.ts';
 import { startTask } from '../scenarios/lib/start-task.ts';
 import { removeClaudeSlots, requireProvider, setRunnerProvider, slotsToClaude } from '../scenarios/lib/runner-env.ts';
+import { ghNibfinWithoutCloudflare } from '../scenarios/lib/worker-gist.ts';
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -317,11 +318,11 @@ export function createProvisioning(host: HostServices): ProvisioningStep[] {
       async run(ctx): Promise<StepOutcome> {
         const commands: { args: string[]; code: number; stdout: string; stderr: string }[] = [];
         const facts: Record<string, unknown> = { commands };
-        const nibfin = async (args: string[], cwd?: string) => {
-          const r = await ctx.ghNibfin(args, cwd === undefined ? {} : { cwd });
+        const record = (args: string[], r: ExecResult) => {
           commands.push({ args, ...r });
           if (r.code !== 0) throw new Error(`gh nibfin ${args.join(' ')} exited ${r.code}: ${outputOf(r)}`);
         };
+        const nibfin = async (args: string[]) => record(args, await ctx.ghNibfin(args));
         try {
           await mustRun(host.exec, [
             'git',
@@ -347,7 +348,9 @@ export function createProvisioning(host: HostServices): ProvisioningStep[] {
           // fails this step.
           const mainAtInit: { before: MainReading; after?: MainReading } = { before: await readMain(host.fetch) };
           facts.mainAtInit = mainAtInit;
-          await nibfin(['runner', 'add', 'claude', '--count', String(count), '--yes'], addDir);
+          // With no Cloudflare credential, so runner-add-setup can judge that runner add needs no Cloudflare login (R5.89).
+          const add = ['runner', 'add', 'claude', '--count', String(count), '--yes'];
+          record(add, (await ghNibfinWithoutCloudflare(ctx, add, { cwd: addDir })).result);
           mainAtInit.after = await readMain(host.fetch);
           // What runner add left on Windows, so runner-remove can tell which start task it must see removed.
           if (before.platform === 'windows')
