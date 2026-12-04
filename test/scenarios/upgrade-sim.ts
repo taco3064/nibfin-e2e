@@ -54,6 +54,10 @@ export interface Deviations {
   builds?: boolean;
   /** `podman pull`, `daemon-reload` or the restart fails at first. */
   failsOnce?: 'pull' | 'daemon-reload' | 'restart';
+  /** On the earlier image nibfin-host never connects to the Worker, or its service does not stay up. */
+  downOnEarlier?: 'link' | 'service';
+  /** Another job runs this long from the start of the earlier image. */
+  otherJobSeconds?: number;
   /** The login volume changes with the upgrade. */
   changesLogin?: boolean;
   /** Aborts the scenario once `upgrade` was started. */
@@ -142,6 +146,13 @@ export function upgradeSim(d: Deviations = {}) {
     nibfin.busy = { scripted: 1 };
     nibfin.logs.set(c.job, `Nibfin image: ${image}\n`);
     ends.set(c, kit.now() + (d.jobSeconds ?? seconds) * 1000);
+  };
+  nibfin.onRestart = () => {
+    nibfin.connect();
+    if (nibfin.container?.image !== OLD_REF) return;
+    if (d.downOnEarlier === 'link') nibfin.link = { state: 'disconnected' };
+    if (d.downOnEarlier === 'service') nibfin.service = 'failed';
+    if (d.otherJobSeconds !== undefined) startJob({ issue: 99, seconds: d.otherJobSeconds });
   };
   const endJobs = () => {
     for (const c of running()) {

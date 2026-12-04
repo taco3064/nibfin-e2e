@@ -61,9 +61,9 @@ test('upgrade: a Worker that was already current passes and says that no redeplo
 test('upgrade: each broken rule fails with the command and the values compared', async () => {
   await fails(upgrade, { restartsDuringJob: true }, /^R5\.40: nibfin-host must restart only when idle, but its container started at \S+ and the hold job .* ended at \S+$/);
   const slots: Deviations['settings'] = (s) => ({ ...s, providers: { scripted: { slots: 1 } } });
-  await fails(upgrade, { settings: slots }, /R5\.40: gh nibfin upgrade --yes left providers in .* as \{"scripted":\{"slots":1\}\}, expected \{"scripted":\{"slots":2\}\}/);
+  await fails(upgrade, { settings: slots }, /^R5\.40: gh nibfin upgrade --yes left providers in .* as \{"scripted":\{"slots":1\}\}, expected \{"scripted":\{"slots":2\}\}/);
   const provider: Deviations['settings'] = (s) => ({ ...s, providers: { claude: { slots: 2 } } });
-  await fails(upgrade, { settings: provider }, /R5\.40: .* as \{"claude":\{"slots":2\}\}/);
+  await fails(upgrade, { settings: provider }, /^R5\.40: .* as \{"claude":\{"slots":2\}\}/);
   await fails(upgrade, { settings: (s) => ({ ...s, limits: { memory: 1 } }) }, /^R5\.40: .* left limits in .* as \{"memory":1\}, expected missing$/);
   await fails(upgrade, { unit: (t) => `${t}# extra\n` }, /^R5\.40: .*quadlet unit different: line 7 is "# extra", expected ""$/);
   await fails(upgrade, { keepsOldImage: true }, new RegExp(`R5\\.38: after gh nibfin upgrade --yes nibfin-host runs ${OLD_REF}, expected ${NEW_REF} \\(settings\\.json names ${NEW_REF}\\)`));
@@ -132,6 +132,28 @@ test('a starting state that is not reached is a precondition, not a product fail
       equal(r.upgrades.length, 0);
     }
   }
+});
+
+test('a nibfin-host that never connects on the earlier image is a precondition, and the restore does not wait for its link', async () => {
+  for (const which of [upgrade, imageSwitch])
+    for (const downOnEarlier of ['link', 'service'] as const) {
+      const r = await fails(which, { downOnEarlier }, new RegExp(`^precondition not reached: R5\\.\\d+: nibfin-host-1 with a job on the earlier image ${OLD_REF}: .*to connect to the Worker after its restart`));
+      doesNotMatch(r.out.reason, /run state/);
+      equal(r.upgrades.length, 0);
+      // Only the wait for the connection itself, which has 5 minutes.
+      ok(r.kit.now() < 6 * 60_000, `it took ${r.kit.now()} ms`);
+    }
+});
+
+test('the restore waits for a running job, and is done also when that job does not end', async () => {
+  for (const downOnEarlier of ['link', 'service'] as const) {
+    const r = await fails(upgrade, { downOnEarlier, otherJobSeconds: 400 }, /^precondition not reached: /);
+    const ended = r.nibfin.containers[0]?.endedAt;
+    ok(ended !== undefined && Date.parse(r.nibfin.container?.startedAt ?? '') >= ended, 'restarted only after the job');
+  }
+  const r = await fails(upgrade, { downOnEarlier: 'link', otherJobSeconds: 3600 }, /^precondition not reached: /);
+  doesNotMatch(r.out.reason, /run state/);
+  ok(r.logs.some((l) => /the wait for running jobs before it failed: timed out after 900 s .*; last read: shape of o\/exec#99 /.test(l)));
 });
 
 test('a scenario that is cut off still writes the files back and restarts nibfin-host', async () => {
