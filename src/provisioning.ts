@@ -127,7 +127,12 @@ async function resetBoth(host: HostServices, ctx: RunContext): Promise<string> {
 /** The account whose Nibfin Worker the sandboxes are registered with. */
 const OWNER = SANDBOX.execution.split('/')[0] as string;
 
-/** How long the guard gives another host to go offline: the Worker may still count one whose VM just ended. */
+/**
+ * How long the guard gives another host to go offline. It must stay longer than the Worker's limit
+ * for a silent host, so that a host whose VM just ended drops out of the count within the wait: the
+ * Worker stops counting a host 100 s after its last sign of life (`aliveLimitMs` in nibfin-core's
+ * `src/worker/alive.ts`, described in "Sign of life" of its `src/worker/README.md`).
+ */
 export const GUARD_WAIT_MS = 5 * 60_000;
 /** How long the sandboxes' teardown waits for this host's slots to be idle before it resets. */
 export const REST_WAIT_MS = 6 * 60_000;
@@ -148,7 +153,8 @@ async function guardProblem(host: HostServices, wait: Pick<Kit, 'now' | 'sleep' 
     return readHostStatus((args) => host.exec(['gh', 'nibfin', ...args], { ghToken: host.sandboxToken() }));
   };
   const first = await status();
-  if (first.path !== 'worker' || !workerOfOwner(first, OWNER)) {
+  const worker = workerOfOwner(first, OWNER);
+  if (first.path !== 'worker' || !worker) {
     const seen = first.workers.map((w) => `${w.url} of ${w.owner ?? 'an unknown owner'}`).join(', ') || 'none';
     return (
       `gh nibfin status --json finds no Nibfin Worker of ${OWNER}: ${first.error ? errorLine(first.error) : 'it reports no error'} (path ${first.path}, Workers listed: ${seen}); nothing was reset. ` +
@@ -162,10 +168,14 @@ async function guardProblem(host: HostServices, wait: Pick<Kit, 'now' | 'sleep' 
     await wait.sleep(STATUS_POLL_MS);
     others = otherHostsOnline(await status(), OWNER);
   }
-  return others === undefined
-    ? undefined
-    : `another host appears to be using the sandboxes: ${others} after waiting ${Math.round((wait.now() - start) / 1000)} s; ` +
-        'nothing was reset. Only one host may use the sandboxes at a time, so matrix legs must run one after another';
+  if (others === undefined) return undefined;
+  return (
+    `another host stayed online: ${others}, after waiting ${Math.round((wait.now() - start) / 1000)} s; nothing was reset. ` +
+    'gh nibfin status cannot tell which of two causes applies. ' +
+    '(1) Another run or machine is using the sandboxes: wait for it to end, then run again. ' +
+    '(2) A host left by an interrupted leg is still counted as online: check that the deployed Worker has nibfin-core#882, which stops counting silent hosts. ' +
+    `\`build\` at ${worker.url.replace(/\/$/, '')}/live is the nibfin-core commit it was built from; if that lacks the change, ${OWNER} runs gh nibfin upgrade`
+  );
 }
 
 /** Waits until this host can run no more Nibfin work on the sandboxes (`restProblem`); a timeout names the last state read. */

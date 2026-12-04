@@ -180,11 +180,20 @@ test('a host is at rest without nibfin-host, with its machine stopped, with no s
 
 test('other hosts are named from this host\'s own read, counted from the gist read, and never guessed as none', () => {
   equal(otherHostsOnline(parse(HOST), 'o'), undefined);
-  const two = withWorker(HOST, { hosts: [{ name: 'desk-1', online: true }, { name: 'other', online: true }] });
-  equal(otherHostsOnline(two, 'o'), `host(s) other online on ${URL}`);
+  const hosts = [{ name: 'desk-1', online: true }, { name: 'other', online: true }, { name: 'old-2', online: false }];
+  const two = withWorker(HOST, { hosts, queue: { queued: 1, running: 2, hostsOnline: 2, hostsTotal: 3 } });
+  equal(
+    otherHostsOnline(two, 'o'),
+    `host(s) other online on ${URL}; 2 host(s) online of 3 registered, this machine's included; jobs: 1 queued, 2 running`,
+  );
   equal(otherHostsOnline(parse(gist(0)), 'o'), undefined);
-  equal(otherHostsOnline(parse(gist(1)), 'o'), `1 host(s) online on ${URL}`);
+  equal(otherHostsOnline(parse(gist(1)), 'o'), `1 host(s) online of 2 registered on ${URL}; jobs: 0 queued, 0 running`);
   const refused = { code: 'worker_error', message: '503' };
+  // The names alone decide, so an unreadable queue is said and neither throws nor shows as zeros.
+  const named = `host(s) other online on ${URL}; the queue could not be read: `;
+  equal(otherHostsOnline(withWorker(HOST, { hosts, queue: undefined, queueError: refused }), 'o'), `${named}worker_error: 503`);
+  equal(otherHostsOnline(withWorker(HOST, { hosts, queue: undefined }), 'o'), `${named}status reports none and no error`);
+  equal(otherHostsOnline(withWorker(HOST, { queue: undefined, queueError: refused }), 'o'), undefined);
   throws(() => otherHostsOnline(withWorker(HOST, { statusError: refused }), 'o'), /the hosts of the Nibfin Worker .* could not be read: worker_error: 503/);
   throws(() => otherHostsOnline(withWorker(HOST, { hosts: undefined }), 'o'), /the hosts of .* could not be read/);
   throws(() => otherHostsOnline(withWorker(gist(0), { queue: undefined, queueError: refused }), 'o'), /the queue of .* could not be read: worker_error: 503/);

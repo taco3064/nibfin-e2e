@@ -102,7 +102,9 @@ export class FakeNibfinHost {
   records: FakeRecord[] = [];
   /** Why the Worker could not be read through nibfin-host; status then prints neither hosts nor records. */
   statusError: { code: string; message: string } | undefined;
+  /** The jobs the Worker counts as queued and as running. */
   queued = 0;
+  running = 0;
   /** Every Job container Podman's event log still knows. */
   containers: FakeContainer[] = [];
   /** Host logs by job id. */
@@ -182,7 +184,7 @@ export class FakeNibfinHost {
       url: this.worker,
       owner: this.owner,
       ownerType: 'User',
-      queue: { queued: this.queued, running: 0, hostsOnline: hosts.filter((h) => h.online).length, hostsTotal: hosts.length },
+      queue: { queued: this.queued, running: this.running, hostsOnline: hosts.filter((h) => h.online).length, hostsTotal: hosts.length },
       ...(this.installed
         ? this.statusError
           ? { statusError: this.statusError }
