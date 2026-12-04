@@ -1,74 +1,60 @@
-// The repo view graph read's node boxes (Proposal R9.3, R9.2, R9.19, R1.14): each open fixture's
-// box is its own card, also when that card names its blockers in a "Waiting on" entry or a closed
-// blocker's marker, by number only or repeating the title and link, and whatever the document
-// order. A blocker named inside a dependent's card is a mention: it never becomes that blocker's
-// box nor decides the graph root, and a fixture shown only as a mention gets no box and a reason.
-// A pair without a joining segment still fails, naming the element the edges were read from, both
-// boxes, how each was chosen, the segment count and the ends that miss. Edges drawn in a layer beside
-// the node layer are read from the outermost ancestor showing the same fixture marks.
-// A blocker from another repository is found by its own drawn node, never by a same-numbered
-// Issue of the viewed repository; a visually hidden label is never a box, and a fixture shown only
-// as hidden text or mentions fails as a missing node, not as a missing edge.
-// Closed C's collapsed marker is read from B's box as the graph read chose it: a marker inside B's
-// card or drawn beside it is found, a graph container, a wide control or an edge is never taken for
-// it, a marker holding a link is only hovered, and no marker names where C appears instead.
-import { deepEqual, doesNotMatch, equal, match, ok } from 'node:assert/strict';
+// The repo view's graph read and checked in a real Chrome (Proposal R9.3, R9.19, R9.21, R1.14):
+// names come from the browser's accessibility tree, SVG naming forms included; a correct drawing
+// without names fails; B's marker expands only through a point of its own, so a pause button or
+// another control nested in a candidate is never pressed, and leaving the page fails.
+import { deepEqual, equal, match, ok, rejects } from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import type { BrowserContext, Page } from 'playwright-core';
-import {
-  chooseClosedMarker,
-  closedMarkerFailure,
-  EDGE_END_TOLERANCE_PX,
-  edgeEndsDetail,
-  fixtureTitle,
-} from '../../scenarios/dashboard/checks.ts';
-import type { FixtureKey, GraphIssue, MarkerRead } from '../../scenarios/dashboard/checks.ts';
+import { FIXTURES, fixtureTitle, graphFixtures, graphNames } from '../../scenarios/dashboard/checks.ts';
+import type { FixtureKey, GraphFixture, GraphIssues } from '../../scenarios/dashboard/checks.ts';
 import { browserLaunchOptions } from '../../scenarios/dashboard/support.ts';
-import { edgeFound, graphEdgeFailure, graphRead, markerRead } from '../../scenarios/dashboard/views.ts';
-import type { GraphArg, GraphFixture, GraphRead, MarkerArg } from '../../scenarios/dashboard/views.ts';
+import { checkGraph, readNames } from '../../scenarios/dashboard/views.ts';
 import { childEnv } from '../../src/host/exec.ts';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
-const REPO = 'https://github.com/o/r/issues';
 
-const NUMBERS: Record<Exclude<FixtureKey, 'E'>, number> = { A: 1040, C: 1041, B: 1042, D: 1043, F: 1044, N: 1045, P: 1046 };
-const BLOCKED_BY: Partial<Record<FixtureKey, FixtureKey[]>> = { B: ['A', 'C', 'P'], F: ['A'] };
-const FIXTURES: GraphFixture[] = (Object.keys(NUMBERS) as Exclude<FixtureKey, 'E'>[]).map((k) => ({
-  number: NUMBERS[k],
-  title: fixtureTitle(k),
-  blockedBy: (BLOCKED_BY[k] ?? []).map((b) => NUMBERS[b as Exclude<FixtureKey, 'E'>]),
-  closed: k === 'C',
-}));
-const fx = (k: Exclude<FixtureKey, 'E'>): GraphIssue => FIXTURES.find((f) => f.number === NUMBERS[k]) as GraphIssue;
-const [A, B, P] = [fx('A'), fx('B'), fx('P')];
+type Key = Exclude<FixtureKey, 'E'>;
+const NUMBERS: Record<Key, number> = { A: 1040, C: 1041, B: 1042, D: 1043, F: 1044, N: 1045, P: 1046 };
+const repoOf = (key: Key) => (key === 'P' ? 'o/peer' : 'o/r');
+const url = (key: Key) => `https://github.com/${repoOf(key)}/issues/${NUMBERS[key]}`;
+const ISSUES: GraphIssues = {
+  viewed: 'o/r',
+  fixtures: graphFixtures(
+    Object.fromEntries(
+      FIXTURES.map(({ key }) => {
+        const k = key as Key;
+        return [k, { repo: repoOf(k), number: NUMBERS[k], title: fixtureTitle(k), html_url: url(k) }];
+      }),
+    ) as Parameters<typeof graphFixtures>[0],
+  ),
+};
+const of = (key: Key) => ISSUES.fixtures.find((f) => f.key === key) as GraphFixture;
+const WAITS = { drawMs: 1_500, redrawMs: 1_000 };
 
 // Card places, in page pixels: [left, top]; every card is 200×120.
-const AT: Record<string, [number, number]> = { A: [400, 20], B: [20, 300], D: [800, 20], F: [800, 300], N: [400, 450], P: [1000, 450] };
-const pos = (k: string) => `position:absolute;left:${AT[k]?.[0]}px;top:${AT[k]?.[1]}px;width:200px;height:120px`;
-const track = '<ol><li>Shape</li><li>Deliver</li><li>Done</li></ol>';
-const link = (k: Exclude<FixtureKey, 'E'>, text: string) => `<a href="${REPO}/${NUMBERS[k]}">${text}</a>`;
-const card = (k: Exclude<FixtureKey, 'E'>, extra = '') =>
-  `<article id="${k}" style="${pos(k)}"><h3>${fixtureTitle(k)}</h3>${link(k, `#${NUMBERS[k]}`)}${track}${extra}</article>`;
-/** A "Waiting on" entry naming `keys`, by number only or repeating each title and link. */
-const waiting = (keys: Exclude<FixtureKey, 'E'>[], titles: boolean) =>
-  `<p>Waiting on</p><ul>${keys.map((k) => `<li>${link(k, titles ? `#${NUMBERS[k]} ${fixtureTitle(k)}` : `#${NUMBERS[k]}`)}</li>`).join('')}</ul>`;
-/** Closed C collapsed into a small marker on its dependent B (R9.3). */
-const cMarker = `<span title="closed blocker">${link('C', `#${NUMBERS.C}`)}</span>`;
-const cardB = (titles: boolean) => card('B', `${waiting(['A', 'P'], titles)}${cMarker}`);
-const cardF = (titles: boolean) => card('F', waiting(['A'], titles));
-const line = (x1: number, y1: number, x2: number, y2: number) =>
-  `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="black" />`;
-// B's card top border to A's card bottom border, and F's to A's.
-const EDGE_BA = line(120, 300, 500, 140);
-const EDGE_FA = line(900, 300, 550, 140);
-const svg = (lines: string) =>
-  `<svg style="position:absolute;left:0;top:0" width="1300" height="650">${lines}</svg>`;
-const graph = (cards: string, lines: string) =>
-  `<div id="graph" style="position:relative;width:1300px;height:650px">${svg(lines)}${cards}</div>`;
+const AT: Partial<Record<Key, [number, number]>> = { A: [400, 20], B: [20, 300], D: [800, 20], F: [800, 300], N: [400, 450], P: [1000, 450] };
+const OPEN = Object.keys(AT) as Key[];
+const place = (k: Key) => `position:absolute;left:${AT[k]?.[0]}px;top:${AT[k]?.[1]}px;width:200px;height:120px`;
+const link = (k: Key) => `<a href="${url(k)}">#${NUMBERS[k]}</a>`;
+const card = (k: Key, extra = '', attrs = `aria-label="Issue #${NUMBERS[k]}"`) =>
+  `<article ${attrs} style="${place(k)}"><h3>${fixtureTitle(k)}</h3>${link(k)}${extra}</article>`;
+const svg = (content: string) => `<svg style="position:absolute;left:0;top:0" width="1300" height="650">${content}</svg>`;
+const LINE = 'x1="120" y1="300" x2="500" y2="140" stroke="black"';
+const EDGES = svg(
+  `<g aria-label="#1042 blocked by #1040"><line ${LINE}/></g>` +
+    '<path d="M220 360 L1000 510" stroke="black" fill="none"><title>o/peer#1046 blocks #1042</title></path>' +
+    '<line x1="900" y1="300" x2="550" y2="140" stroke="black" aria-label="#1044 → #1040"/>',
+);
+const LISTS = `<p>#${NUMBERS.C} ${fixtureTitle('C')}</p>`;
+/** A disclosure marker, which lists C once opened. */
+const details = `<details><summary aria-label="#1042: 1 closed blocker">+1</summary>${LISTS}</details>`;
+/** The graph with B's card given as `b`, the other cards named, and the edges. */
+const graph = (b: string, edges = EDGES) =>
+  `<div style="position:relative;width:1300px;height:650px">${edges}${OPEN.map((k) => (k === 'B' ? b : card(k))).join('')}</div>`;
 
 let context: BrowserContext | undefined;
 let page: Page | undefined;
@@ -104,6 +90,8 @@ before(async () => {
     page = context.pages()[0] ?? (await context.newPage());
     page.setDefaultTimeout(5000);
     await page.setViewportSize({ width: 1400, height: 800 });
+    // The pages the tests leave for are answered locally, so nothing reaches the network.
+    await context.route(/^https?:/, (route) => route.fulfill({ contentType: 'text/html', body: '<p>elsewhere</p>' }));
   } catch (error) {
     if (process.env.CI) throw error;
     skipped = `no browser could be launched: ${(error as Error).message.split('\n')[0]}`;
@@ -114,371 +102,172 @@ after(async () => {
   await context?.close().catch(() => {});
 });
 
-/**
- * Renders `body`, reads the graph of the viewed repository o/r with A and B as the ends, and
- * returns the page and the read.
- */
-async function readGraph(
-  t: { skip(m: string): void },
-  body: string,
-  fixtures: GraphFixture[] = FIXTURES,
-): Promise<[Page, GraphRead] | undefined> {
+/** Renders `body` on a fresh page; clicks on elements with `data-press` are recorded in `pressed`. */
+async function render(t: { skip(m: string): void }, body: string): Promise<Page | undefined> {
   if (!page) {
     t.skip(skipped);
     return undefined;
   }
-  await page.setContent(`<!doctype html><html><body style="margin:0"><main>${body}</main></body></html>`);
-  const arg: GraphArg = { fixtures, repo: 'o/r', ends: [A.number, B.number] };
-  const got = (await page.evaluate(graphRead, arg)) as GraphRead;
-  return [page, got];
-}
-
-/** The rectangle of the element `#id`, rounded as the read rounds it. */
-async function rect(p: Page, id: string) {
-  const r = await p.locator(`#${id}`).evaluate((e) => {
-    const b = e.getBoundingClientRect();
-    return { x: b.x, y: b.y, width: b.width, height: b.height };
-  });
-  const r1 = (v: number) => Math.round(v * 10) / 10;
-  return { x: r1(r.x), y: r1(r.y), width: r1(r.width), height: r1(r.height) };
-}
-
-function box(read: GraphRead, n: number) {
-  const got = new Map(read.boxes).get(n);
-  ok(got, `a node box for #${n}; read ${JSON.stringify(read.boxes)}, missing ${JSON.stringify(read.missing)}`);
-  const { how, ...geometry } = got;
-  return { how, geometry };
-}
-
-for (const titles of [false, true])
-  for (const bFirst of [false, true]) {
-    const what = `${titles ? 'repeating titles and links' : 'by number only'}, B's card ${bFirst ? 'before' : 'after'} A's`;
-    test(`B's box is B's card when it names its blockers in a Waiting-on entry (${what})`, async (t) => {
-      const cards = bFirst
-        ? `${cardB(titles)}${card('A')}${card('D')}${cardF(titles)}${card('N')}${card('P')}`
-        : `${card('A')}${card('D')}${cardB(titles)}${cardF(titles)}${card('N')}${card('P')}`;
-      const got = await readGraph(t, graph(cards, EDGE_BA + EDGE_FA));
-      if (!got) return;
-      const [p, read] = got;
-      const b = box(read, B.number);
-      deepEqual(b.geometry, await rect(p, 'B'));
-      match(b.how, /^<article>, grown from its <h3> mark by title, \d+ marks of which 0 mentions, in the graph; stopped below <div> holding /);
-      // A's box is A's card, not the mention inside B's or F's card.
-      const a = box(read, A.number);
-      deepEqual(a.geometry, await rect(p, 'A'));
-      match(a.how, /of which 2 mentions, in the graph/);
-      deepEqual(box(read, P.number).geometry, await rect(p, 'P'));
-      equal(edgeFound(read, [B, A], FIXTURES), true);
-      equal(edgeFound(read, [fx('F'), A], FIXTURES), true);
-      // Closed C's marker inside B's card gets no box.
-      deepEqual(new Map(read.missing).get(NUMBERS.C), 'closed: collapsed marker, no box');
-    });
-  }
-
-test("a mention of A inside B's card is not A's box and does not decide the graph root", async (t) => {
-  // B's card comes first, so its Waiting-on entry is the first element showing only A.
-  const got = await readGraph(t, graph(`${cardB(true)}${card('A')}${card('P')}`, EDGE_BA));
-  if (!got) return;
-  const [p, read] = got;
-  deepEqual(box(read, A.number).geometry, await rect(p, 'A'));
-  // The root holds both cards, so the svg beside them is read; a root inside B's card reads none.
-  equal(read.segments.length, 1);
-  match(box(read, B.number).how, / in the graph;/);
-  equal(edgeFound(read, [B, A], FIXTURES), true);
-});
-
-for (const titles of [false, true])
-  test(`an open fixture shown only in B's Waiting-on entry gets no box and B keeps its card (${titles ? 'with' : 'without'} titles)`, async (t) => {
-    const got = await readGraph(t, graph(`${card('A')}${cardB(titles)}${card('D')}${cardF(titles)}${card('N')}`, EDGE_BA));
-    if (!got) return;
-    const [p, read] = got;
-    deepEqual(box(read, B.number).geometry, await rect(p, 'B'));
-    equal(new Map(read.boxes).has(P.number), false);
-    equal(new Map(read.missing).get(P.number), `only mentioned inside #${B.number}'s card`);
-    equal(edgeFound(read, [B, A], FIXTURES), true);
-    match(
-      edgeEndsDetail([undefined, undefined], [], EDGE_END_TOLERANCE_PX, [undefined, new Map(read.missing).get(P.number)]),
-      new RegExp(`and no node box \\(only mentioned inside #${B.number}'s card\\)`),
-    );
-  });
-
-test('a pair without a joining segment fails, naming both boxes, how each was chosen and the ends that miss', async (t) => {
-  // One segment stops in empty space, one joins A and D.
-  const lines = line(700, 600, 500, 140) + line(600, 80, 800, 80);
-  const got = await readGraph(t, graph(`${card('A')}${cardB(false)}${card('D')}${card('P')}`, lines));
-  if (!got) return;
-  const [, read] = got;
-  equal(edgeFound(read, [B, A], FIXTURES), false);
-  const boxes = new Map(read.boxes);
-  const text = edgeEndsDetail([boxes.get(B.number), boxes.get(A.number)], read.segments);
-  match(
-    text,
-    /^node boxes 20,300 200×120 \(<article>, grown from its <h3> mark by title, .*\) and 400,20 200×120 \(<article>, .*\); 2 segments read; /,
+  await page.goto('http://dashboard.test/');
+  await page.setContent(
+    `<!doctype html><html><body style="margin:0"><script>window.pressed=[];window.hovered=[];` +
+      `for (const [type, list] of [['click', 'pressed'], ['mouseover', 'hovered']])` +
+      `addEventListener(type, (e) => { const at = e.target.closest('[data-press]'); if (at) window[list].push(at.dataset.press); }, true);` +
+      `</script><main>${body}</main></body></html>`,
   );
-  match(text, /ends missing a node box \(±12 px\): line \(700,600\)→\(500,140\), line \(600,80\)→\(800,80\)$/);
-});
-
-test('a layer wrapper holding two cards is never either fixture\'s box', async (t) => {
-  const layer = `<div id="layer" style="position:absolute;left:0;top:0;width:1300px;height:150px">${card('A')}${card('D')}</div>`;
-  const got = await readGraph(t, graph(`${layer}${cardB(false)}${card('P')}`, EDGE_BA));
-  if (!got) return;
-  const [p, read] = got;
-  deepEqual(box(read, A.number).geometry, await rect(p, 'A'));
-  deepEqual(box(read, fx('D').number).geometry, await rect(p, 'D'));
-  equal(edgeFound(read, [B, A], FIXTURES), true);
-});
-
-// The layered graph (Proposal R9.3, R1.14): edges drawn in an edge svg beside the node layer, both
-// inside one graph region, as a graph library draws them. The nodes' common ancestor is then the
-// node layer, which holds no edge; the read must still find the edges in the sibling layer.
-const path = (x1: number, y1: number, x2: number, y2: number) =>
-  `<path d="M${x1} ${y1} L${x2} ${y2}" stroke="black" fill="none" />`;
-const PATH_BA = path(120, 300, 500, 140);
-const PATH_FA = path(900, 300, 550, 140);
-/** A small stage icon inside a card: a short path whose ends both lie on that card. */
-const glyph = '<svg style="position:absolute;right:4px;top:4px" width="16" height="16"><path d="M2 2 L14 14" stroke="black" /></svg>';
-const gcard = (k: Exclude<FixtureKey, 'E'>, extra = '') => card(k, `${glyph}${extra}`);
-/** An arrowhead marker, as edges use, drawn as a 10-unit path. */
-const marker = '<defs><marker id="arrow" markerWidth="10" markerHeight="10"><path d="M0 0 L10 5 L0 10 z" /></marker></defs>';
-const layered = (cards: string, paths: string, extra = '') =>
-  `<div id="region" style="position:relative;width:1300px;height:650px">` +
-  `<div id="nodes" style="position:absolute;left:0;top:0;width:1300px;height:650px">${cards}${extra}</div>` +
-  `<svg id="edges" style="position:absolute;left:0;top:0" width="1300" height="650">${marker}${paths}</svg>` +
-  `</div>`;
-const layeredCards = `${gcard('A')}${gcard('D')}${card('B', `${glyph}${waiting(['A', 'P'], false)}${cMarker}`)}${card('F', `${glyph}${waiting(['A'], false)}`)}${gcard('P')}`;
-
-/** Asserts the read found the layered edges and kept every box on its card. */
-async function layeredFound(p: Page, read: GraphRead) {
-  for (const k of ['A', 'B', 'F', 'P'] as const) deepEqual(box(read, NUMBERS[k]).geometry, await rect(p, k));
-  match(box(read, B.number).how, / in the graph;/);
-  equal(edgeFound(read, [B, A], FIXTURES), true);
-  equal(edgeFound(read, [fx('F'), A], FIXTURES), true);
+  return page;
 }
+const recorded = (p: Page, list: 'pressed' | 'hovered') =>
+  p.evaluate((name) => (globalThis as unknown as Record<string, string[]>)[name] as string[], list);
 
-test('edges drawn in an edge layer beside the node layer are read, and card glyphs alone join no pair', async (t) => {
-  const got = await readGraph(t, layered(layeredCards, PATH_BA + PATH_FA));
-  if (!got) return;
-  const [p, read] = got;
-  await layeredFound(p, read);
-  match(read.region, /^<[a-z]+>, \d+ levels? above the nodes' common ancestor <div> of #1040's and #1042's cards$/);
-  // Each card's glyph is read as a segment with both ends on that card, and those alone join nothing.
-  const cards = await Promise.all((['A', 'B', 'D', 'F', 'P'] as const).map((k) => rect(p, k)));
-  const on = (q: { x: number; y: number }, r: { x: number; y: number; width: number; height: number }) =>
-    q.x >= r.x && q.x <= r.x + r.width && q.y >= r.y && q.y <= r.y + r.height;
-  const glyphs = read.segments.filter((s) => cards.some((r) => on(s.from, r) && on(s.to, r) && Math.abs(s.from.x - s.to.x) < 20));
-  ok(glyphs.length >= 5, `card glyphs among the segments read: ${JSON.stringify(read.segments)}`);
-  equal(edgeFound({ ...read, segments: glyphs }, [B, A], FIXTURES), false);
-  equal(edgeFound({ ...read, segments: glyphs }, [fx('F'), A], FIXTURES), false);
+test('SVG elements named by aria-label or title are read with their names, hidden ones are not', async (t) => {
+  const forms = [
+    '<g aria-label="form 1"><rect width="9" height="9"/></g>',
+    '<g><title>form 2</title><rect width="9" height="9"/></g>',
+    '<path d="M0 0 L9 9" stroke="black" aria-label="form 3"/>',
+    '<path d="M0 0 L9 9" stroke="black"><title>form 4</title></path>',
+    '<line x1="0" y1="0" x2="9" y2="9" stroke="black" aria-label="form 5"/>',
+    '<g role="graphics-symbol" aria-label="form 6"><rect width="9" height="9"/></g>',
+    '<g role="img" aria-label="form 7"><rect width="9" height="9"/></g>',
+    '<g aria-hidden="true" aria-label="hidden 1"><rect width="9" height="9"/></g>',
+  ];
+  const p = await render(t, `${svg(forms.join(''))}<div aria-hidden="true"><button>hidden 2</button></div>`);
+  if (!p) return;
+  const names = graphNames(await readNames(p), ISSUES);
+  const found = names.entries.filter((_, i) => names.element(i)).map((e) => e.name);
+  for (let i = 1; i <= 7; i++) ok(found.includes(`form ${i}`), `form ${i} in ${JSON.stringify(found)}`);
+  ok(!found.some((n) => n.startsWith('hidden')), JSON.stringify(found));
 });
 
-test('a card naming no fixture, with its own icon, in the node layer does not hide the edge layer', async (t) => {
-  const other = `<article style="position:absolute;left:1000px;top:20px;width:200px;height:120px"><h3>Unrelated work</h3><a href="${REPO}/9999">#9999</a>${glyph}</article>`;
-  const got = await readGraph(t, layered(layeredCards, PATH_BA + PATH_FA, other));
-  if (!got) return;
-  const [p, read] = got;
-  await layeredFound(p, read);
-  match(read.region, /above the nodes' common ancestor <div>/);
-});
-
-test('a layered graph without a joining edge fails, naming the region read, both boxes and the ends that miss', async (t) => {
-  const got = await readGraph(t, layered(layeredCards, path(700, 600, 650, 560)));
-  if (!got) return;
-  const [, read] = got;
-  equal(edgeFound(read, [B, A], FIXTURES), false);
-  const boxes = new Map(read.boxes);
-  // Built as the repo view's R9.3 failure builds it.
-  const text = `read in ${read.region}; ${edgeEndsDetail([boxes.get(B.number), boxes.get(A.number)], read.segments)}`;
-  match(text, /^read in <[a-z]+>, \d+ levels? above the nodes' common ancestor <div> of #1040's and #1042's cards; /);
-  match(text, /; node boxes 20,300 200×120 \(<article>, .*\) and 400,20 200×120 \(<article>, .*\); \d+ segments read; /);
-  match(text, /ends missing a node box \(±12 px\): .*path \(700,600\)→\(650,560\)/);
-});
-
-test('the edge region stops below an ancestor holding a second copy of a fixture mark', async (t) => {
-  const list = `<ul id="list" style="margin:0;width:300px"><li>${link('A', `#${NUMBERS.A}`)}</li></ul>`;
-  const got = await readGraph(t, `${list}${layered(layeredCards, PATH_BA + PATH_FA)}`);
-  if (!got) return;
-  const [p, read] = got;
-  await layeredFound(p, read);
-  // <main> holds the list's copy of A as well, so the region is the graph region <div> one level up.
-  equal(read.region, "<div>, 1 level above the nodes' common ancestor <div> of #1040's and #1042's cards");
-});
-
-// A blocker from another repository and visually hidden labels (Proposal R9.3, R9.2, R1.14), drawn
-// as the Dashboard draws them: each node holds its card, whose heading shows `#n` (or
-// `owner/repo#n` for another repository) and the title; a blocker's card names its dependent in a
-// "Blocks" line; a Waiting-on chip shows the qualified number and keeps the title in a 1×1 clipped
-// label; and a node may end with a 1×1 clipped label naming it.
-const PEER = 'https://github.com/o/peer/issues';
-const XFIXTURES: GraphFixture[] = FIXTURES.map((f) => (f.number === P.number ? { ...f, repo: 'o/peer' } : f));
-const SR = 'position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0';
-const sr = (text: string) => `<span style="${SR}">${text}</span>`;
-const ref = (k: 'A' | 'B' | 'P') => (k === 'P' ? `o/peer#${NUMBERS.P}` : `#${NUMBERS[k]}`);
-const href = (k: 'A' | 'B' | 'P') => `${k === 'P' ? PEER : REPO}/${NUMBERS[k]}`;
-/** A Waiting-on chip: the qualified number drawn, the title only in a hidden label. */
-const chip = (k: 'A' | 'P') =>
-  `<li><a href="${href(k)}"><span>${k === 'P' ? ref(k) : `o/r#${NUMBERS[k]}`}</span>${sr(fixtureTitle(k))}</a></li>`;
-/** A node as the Dashboard draws it: optional lines before the card, the card, and the trailing hidden label. */
-const xnode = (k: 'A' | 'B' | 'P', inner: string, label: boolean, before = '') =>
-  `<div id="${k}" style="${pos(k)}">${before}<article><h3><a href="${href(k)}"><span>${ref(k)}</span> ${fixtureTitle(k)}</a></h3>` +
-  `${inner}</article>${label ? sr(ref(k)) : ''}</div>`;
-const xA = (label: boolean) => xnode('A', '', label);
-const xB = (label: boolean) => xnode('B', `<p>Waiting on</p><ul>${chip('A')}${chip('P')}</ul>`, label);
-const xP = (label: boolean) => xnode('P', `<p><span>Blocks</span> #${NUMBERS.B}</p>`, label, '<p>Context: blocks a shown Issue</p>');
-/** An unrelated Issue of the viewed repository with P's number. */
-const decoy = `<article id="decoy" style="${pos('D')}"><h3>Unrelated work</h3><a href="${REPO}/${NUMBERS.P}">#${NUMBERS.P}</a></article>`;
-// B's node right border to P's node left border.
-const EDGE_BP = line(220, 360, 1000, 510);
-const xEnd = (k: 'B' | 'P') => ({ key: k, number: NUMBERS[k], repo: k === 'P' ? 'o/peer' : 'o/r' });
-
-for (const label of [true, false])
-  test(`a blocker from another repository is found by its own drawn node and joined to B (${label ? 'with' : 'without'} hidden node labels)`, async (t) => {
-    const got = await readGraph(t, graph(`${xA(label)}${decoy}${xB(label)}${xP(label)}`, EDGE_BA + EDGE_BP), XFIXTURES);
-    if (!got) return;
-    const [p, read] = got;
-    const bp = box(read, P.number);
-    deepEqual(bp.geometry, await rect(p, 'P'));
-    match(bp.how, /^<div>, grown from its <h3> mark by title, 2 marks of which 1 mention, in the graph; /);
-    if (label) match(bp.how, /; 1 hidden mark$/);
-    else doesNotMatch(bp.how, /hidden/);
-    const bb = box(read, B.number);
-    deepEqual(bb.geometry, await rect(p, 'B'));
-    match(bb.how, /^<div>, grown from its <h3> mark by title, 2 marks of which 1 mention, in the graph; /);
-    deepEqual(box(read, A.number).geometry, await rect(p, 'A'));
-    equal(edgeFound(read, [B, P], XFIXTURES), true);
-    equal(edgeFound(read, [B, A], XFIXTURES), true);
-    // With no segment, the failure is an edge miss naming both boxes, P by its qualified number.
-    const failure = graphEdgeFailure({ ...read, segments: [] }, xEnd('B'), xEnd('P'), 'o/r');
-    equal(failure.expected, `an edge from B (#${NUMBERS.B}) to its blocker P (o/peer#${NUMBERS.P}) that can be told apart`);
-    match(failure.detail, /^read in <[a-z]+>.*; node boxes 20,300 200×120 \(<div>, .*\) and 1000,450 200×120 \(<div>, .*\); no segments read; /);
+for (const role of ['', 'role="group"', 'role="button" tabindex="0"', 'role="img"'])
+  test(`a card named ${role || 'as an article'} that holds its Issue link is a node, and mentions are not`, async (t) => {
+    const waiting = `<h4 aria-label="waits on #1040">Waiting on</h4><ul><li><a href="${url('A')}" aria-label="#1040">#1040</a></li></ul>`;
+    const p = await render(t, card('B', waiting, `${role} aria-label="#1042"`) + card('A'));
+    if (!p) return;
+    const entries = await readNames(p);
+    const names = graphNames(entries, ISSUES);
+    deepEqual(names.nodes(of('B')).map((i) => entries[i]?.name), ['#1042']);
+    deepEqual(names.nodes(of('A')).map((i) => entries[i]?.name), ['Issue #1040']);
   });
 
-test('a blocker from another repository is not taken from a same-numbered Issue of the viewed repository', async (t) => {
-  const got = await readGraph(t, graph(`${xA(true)}${decoy}${xB(true)}`, EDGE_BA), XFIXTURES);
-  if (!got) return;
-  const [, read] = got;
-  equal(new Map(read.boxes).has(P.number), false);
-  equal(new Map(read.missing).get(P.number), `only mentioned inside #${B.number}'s card`);
+test('a graph with every name passes, and its disclosure marker is expanded to list C', async (t) => {
+  const p = await render(t, graph(card('B', details)));
+  if (!p) return;
+  await checkGraph(p, ISSUES, WAITS);
+  equal(p.url(), 'http://dashboard.test/');
 });
 
-test('a blocker shown only as hidden text and a Waiting-on mention has no node, and the failure says so', async (t) => {
-  const got = await readGraph(t, graph(`${xA(true)}${xB(true)}${sr(ref('P'))}`, EDGE_BA + EDGE_BP), XFIXTURES);
-  if (!got) return;
-  const [, read] = got;
-  equal(new Map(read.boxes).has(P.number), false);
-  const why = `only hidden text (<span> 1×1) and mentioned inside #${B.number}'s card`;
-  equal(new Map(read.missing).get(P.number), why);
-  equal(edgeFound(read, [B, P], XFIXTURES), false);
-  const failure = graphEdgeFailure(read, xEnd('B'), xEnd('P'), 'o/r');
-  equal(failure.expected, `fixture P (o/peer#${NUMBERS.P}) as a full node in the repo view's graph, so its edge from B can be found`);
-  equal(failure.detail, `P: no node (${why})`);
+test('names drawn after the repository is selected are waited for', async (t) => {
+  const p = await render(
+    t,
+    `<div id="later"></div><template id="drawn">${graph(card('B', details))}</template>` +
+      '<script>setTimeout(() => document.getElementById("later").append(document.getElementById("drawn").content), 400)</script>',
+  );
+  if (!p) return;
+  await checkGraph(p, ISSUES, { ...WAITS, drawMs: 5_000 });
 });
 
-test('a hidden label beside a real node is never the box and is counted as hidden', async (t) => {
-  const got = await readGraph(t, graph(`${sr(`#${NUMBERS.A}`)}${card('A')}${cardB(false)}${card('P')}`, EDGE_BA));
-  if (!got) return;
-  const [p, read] = got;
-  const a = box(read, A.number);
-  deepEqual(a.geometry, await rect(p, 'A'));
-  match(a.how, /^<article>, grown from its <article> mark by title, 2 marks of which 1 mention, in the graph; .*; 1 hidden mark$/);
-  equal(edgeFound(read, [B, A], FIXTURES), true);
+test('a correct drawing without names fails, naming the expected number and the names found', async (t) => {
+  const unnamed = OPEN.map((k) => card(k, '', '')).join('');
+  const p = await render(t, `${svg(`<line ${LINE}/>`)}${unnamed}<button>Open</button>`);
+  if (!p) return;
+  await rejects(checkGraph(p, ISSUES, WAITS), /^Error: R9\.3: expected a full node of fixture A \(#1040\).*; observed accessible names found: .*button "Open"/);
 });
 
-// R9.3's collapsed closed-blocker marker on B, read from B's box as the graph read chose it.
-
-/** Reads B's marker for C from the graph read's boxes, with B's box and how it was chosen. */
-async function readMarker(p: Page, read: GraphRead): Promise<MarkerRead> {
-  const arg: MarkerArg = {
-    fixtures: FIXTURES,
-    repo: 'o/r',
-    boxes: read.boxes,
-    b: B.number,
-    c: NUMBERS.C,
-    tol: EDGE_END_TOLERANCE_PX,
-  };
-  const got = (await p.evaluate(markerRead, arg)) as MarkerRead;
-  return { ...got, box: new Map(read.boxes).get(B.number) };
-}
-const bEnd = { key: 'B', number: NUMBERS.B, repo: 'o/r' };
-const cEnd = { key: 'C', number: NUMBERS.C, repo: 'o/r' };
-
-test("a marker button inside B's card is chosen inside and clicked", async (t) => {
-  const button = '<button aria-label="1 closed blocker" aria-expanded="false">+1</button>';
-  const cards = `${card('A')}${card('B', `${waiting(['A', 'P'], false)}${button}`)}${card('P')}`;
-  const got = await readGraph(t, graph(cards, EDGE_BA));
-  if (!got) return;
-  const [p, read] = got;
-  deepEqual(box(read, B.number).geometry, await rect(p, 'B'));
-  equal(new Map(read.missing).get(NUMBERS.C), 'closed: collapsed marker, no box');
-  const chosen = chooseClosedMarker((await readMarker(p, read)).items);
-  equal(chosen?.act, 'click');
-  equal(chosen?.item.place, 'inside');
-  equal(chosen?.item.role, 'button');
-  equal(chosen?.item.name, '1 closed blocker');
-  equal(chosen?.item.text, '+1');
+test('a drawn line joining two cards without a name is no edge', async (t) => {
+  const p = await render(t, graph(card('B', details), svg(`<line ${LINE}/>`)));
+  if (!p) return;
+  await rejects(checkGraph(p, ISSUES, WAITS), /R9\.3: expected an edge from B \(#1042\) to its blocker A \(#1040\) whose accessible name contains both numbers; observed accessible names found: /);
 });
 
-test("a marker drawn beside B's card, outside it, is chosen as attached", async (t) => {
-  // Touching B's right border (B spans 20–220 × 300–420), outside the article.
-  const beside = '<button aria-expanded="false" style="position:absolute;left:222px;top:300px;width:40px;height:20px">+1 closed</button>';
-  const cards = `${card('A')}${card('B', waiting(['A', 'P'], false))}${beside}${card('P')}`;
-  const got = await readGraph(t, graph(cards, EDGE_BA));
-  if (!got) return;
-  const [p, read] = got;
-  deepEqual(box(read, B.number).geometry, await rect(p, 'B'));
-  equal(new Map(read.missing).get(NUMBERS.C), 'closed: collapsed marker, no box');
-  const chosen = chooseClosedMarker((await readMarker(p, read)).items);
-  equal(chosen?.act, 'click');
-  equal(chosen?.item.place, 'attached');
-  equal(chosen?.item.text, '+1 closed');
-  match(chosen?.item.why ?? '', /^<button> 40×20 touching B's box$/);
+test('a page that cannot be read fails with the read’s own error', async (t) => {
+  const p = await render(t, '');
+  if (!p) return;
+  const other = await context?.newPage();
+  await other?.close();
+  await rejects(checkGraph(other as Page, ISSUES, WAITS), /R9\.3: expected the accessible names .*; observed the accessible names could not be read: "browserContext\.newCDPSession: /);
 });
 
-test('a named graph container, a wide closed-blockers control and a named edge are never B\'s marker', async (t) => {
-  const page = '<button>Open</button>';
-  const cards = `${card('A')}${card('B', `${waiting(['A', 'P'], false)}${page}`)}${card('P')}`;
-  // A control as wide as the graph overlapping B's bottom, and a short edge group ending on B's right border.
-  const wide = '<button style="position:absolute;left:0;top:410px;width:1300px;height:30px">Show closed blockers</button>';
-  const edge = '<g aria-label="closed blocker edge"><path d="M220 360 L250 330" stroke="black" fill="none" /></g>';
-  const body =
-    '<div id="graph" aria-label="Dependency graph – closed blockers collapsed" style="position:relative;width:1300px;height:650px">' +
-    `${svg(EDGE_BA + edge)}${cards}${wide}</div>`;
-  const got = await readGraph(t, body);
-  if (!got) return;
-  const [p, read] = got;
-  deepEqual(box(read, B.number).geometry, await rect(p, 'B'));
-  equal(edgeFound(read, [B, A], FIXTURES), true);
-  const marker = await readMarker(p, read);
-  equal(chooseClosedMarker(marker.items), undefined);
-  const { detail } = closedMarkerFailure(marker, bEnd, cEnd, 'o/r');
-  match(detail, /controls inside: button "Open"; attached: none; /);
-  doesNotMatch(detail, /Show closed blockers|Dependency graph|closed blocker edge/);
-  match(detail, new RegExp(`^B's node ${(await rect(p, 'B')).x},300 200×120 \\(<article>, grown from its <h3> mark by title`));
-  match(detail, /C \(#1041\): nowhere on the page$/);
+test('a hovered marker that lists C on hover passes', async (t) => {
+  const marker =
+    `<span role="img" aria-label="#1042 +1" onmouseover="this.nextElementSibling.hidden=false">+1</span><div hidden>${LISTS}</div>`;
+  const p = await render(t, graph(card('B', marker)));
+  if (!p) return;
+  await checkGraph(p, ISSUES, WAITS);
 });
 
-test("the closed-blocker span around a link to C in B's card is chosen by name and only hovered", async (t) => {
-  const got = await readGraph(t, graph(`${card('A')}${cardB(false)}${card('P')}`, EDGE_BA));
-  if (!got) return;
-  const [p, read] = got;
-  const marker = await readMarker(p, read);
-  const chosen = chooseClosedMarker(marker.items);
-  equal(chosen?.act, 'hover');
-  equal(chosen?.item.name, 'closed blocker');
-  equal(chosen?.item.at, undefined);
-  // C's number is drawn inside B's node, in the link the span holds.
-  ok(marker.c.some((s) => /^drawn text <a> /.test(s.how) && s.where === "inside B's node"), JSON.stringify(marker.c));
+test('a marker that leaves the page fails at once, naming it and the new URL', async (t) => {
+  const marker = `<button aria-label="#1042: 1 closed" onclick="location.href='http://elsewhere.test/'">+1</button>`;
+  const p = await render(t, graph(card('B', marker)));
+  if (!p) return;
+  await rejects(checkGraph(p, ISSUES, WAITS), /R9\.3: expected expanding .* to stay on the Dashboard; observed the marker button "#1042: 1 closed" left the Dashboard for http:\/\/elsewhere\.test\//);
 });
 
-test('no marker on B names each place C appears and how: an accessible name in A\'s node and a tooltip', async (t) => {
-  const named = `<span aria-label="after #${NUMBERS.C}">•</span>`;
-  const tip = `<div role="tooltip" style="position:absolute;left:700px;top:600px">#${NUMBERS.C} closed</div>`;
-  const cards = `${card('A', named)}${card('B', waiting(['A', 'P'], false))}${card('P')}${tip}`;
-  const got = await readGraph(t, graph(cards, EDGE_BA));
-  if (!got) return;
-  const [p, read] = got;
-  deepEqual(box(read, A.number).geometry, await rect(p, 'A'));
-  const marker = await readMarker(p, read);
-  equal(chooseClosedMarker(marker.items), undefined);
-  const { detail } = closedMarkerFailure(marker, bEnd, cEnd, 'o/r');
-  match(detail, new RegExp(`C \\(#1041\\): accessible name of <span> in #${NUMBERS.A}'s node, tooltip elsewhere$`));
+test('a candidate that does not list C is followed by the next one', async (t) => {
+  const first = '<button aria-label="1 run of #1042" data-press="runs">1</button>';
+  const p = await render(t, graph(card('B', `${first}${details}`)));
+  if (!p) return;
+  await checkGraph(p, ISSUES, WAITS);
+  deepEqual(await recorded(p, 'pressed'), ['runs']);
+});
+
+test('a marker that never lists C fails, naming what was done to each candidate', async (t) => {
+  const p = await render(t, graph(card('B', '<button aria-label="#1042: 1 closed">+1</button><span role="img" aria-label="#1042 +1">+1</span>')));
+  if (!p) return;
+  await rejects(
+    checkGraph(p, ISSUES, WAITS),
+    /R9\.3: expected the expanded marker on B \(#1042\) to list C \(#1041\); observed tried button "#1042: 1 closed": clicked, image "#1042 \+1": hovered; accessible names found: /,
+  );
+});
+
+/** A focusable B node with the count in its name, a pause button over its centre and an inner marker. */
+const focusable = (marker: string) =>
+  card(
+    'B',
+    '<button data-press="pause" aria-label="Pause #1042" style="position:absolute;left:40px;top:40px;width:120px;height:40px">pause</button>' +
+      `<details style="position:absolute;bottom:0"><summary ${marker} data-press="marker">+1</summary>${LISTS}</details>`,
+    'tabindex="0" aria-label="#1042, 1 closed blocker"',
+  );
+
+test('a node with the count in its name and an unnamed inner marker fails, pressing neither it nor pause', async (t) => {
+  const p = await render(t, graph(focusable('')));
+  if (!p) return;
+  await rejects(checkGraph(p, ISSUES, WAITS), /R9\.3: expected a collapsed closed-blocker marker on B \(#1042\) whose accessible name contains its number and the collapsed count 1; observed accessible names found: /);
+  deepEqual(await recorded(p, 'pressed'), []);
+});
+
+test('the same node with a named inner marker passes through that marker, never pressing pause', async (t) => {
+  const p = await render(t, graph(focusable('aria-label="#1042: 1 closed"')));
+  if (!p) return;
+  await checkGraph(p, ISSUES, WAITS);
+  deepEqual(await recorded(p, 'pressed'), ['marker']);
+});
+
+for (const nested of [
+  '<button data-press="inner" style="position:absolute;inset:0;width:100%">pause</button>',
+  '<span tabindex="0" data-press="inner" style="position:absolute;inset:0"></span>',
+])
+  test(`a candidate wholly covered by a nested ${nested.startsWith('<button') ? 'button' : 'focusable element'} is neither clicked nor hovered`, async (t) => {
+    const covered = `<div role="group" aria-label="#1042 +1" style="position:relative;width:80px;height:30px">${nested}</div>`;
+    const p = await render(t, graph(card('B', covered)));
+    if (!p) return;
+    await rejects(checkGraph(p, ISSUES, WAITS), /observed tried group "#1042 \+1": left alone, no point of its own; /);
+    deepEqual([await recorded(p, 'pressed'), await recorded(p, 'hovered')], [[], []]);
+  });
+
+test('a control that draws a nested button over itself on hover is not clicked', async (t) => {
+  const marker =
+    '<div role="button" tabindex="0" aria-label="#1042 +1" style="position:relative;width:80px;height:30px" ' +
+    `onmouseenter="this.insertAdjacentHTML('beforeend', '<button data-press=inner style=position:absolute;inset:0;width:100%>resume</button>')">+1</div>`;
+  const p = await render(t, graph(card('B', marker)));
+  if (!p) return;
+  await rejects(checkGraph(p, ISSUES, WAITS), /hovered, not clicked: no point of its own once hovered/);
+  deepEqual(await recorded(p, 'pressed'), []);
+});
+
+test('an expanded marker below the viewport is scrolled to and the page scroll restored', async (t) => {
+  const p = await render(t, `${graph(card('B'))}<div style="height:2000px"></div>${details}`);
+  if (!p) return;
+  await checkGraph(p, ISSUES, WAITS);
+  match(String(await p.evaluate('window.scrollY')), /^0$/);
 });

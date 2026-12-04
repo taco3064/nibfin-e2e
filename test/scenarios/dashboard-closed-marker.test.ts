@@ -1,115 +1,156 @@
-// The repo view's R9.3 collapsed closed-blocker marker (Proposal R9.3, R1.14): the marker is
-// chosen among the dependent's items by role and accessible name or drawn text, a control is
-// clicked only at a point that hits no link and anything else is only hovered, and when no marker
-// is found the failure names the dependent's box and how it was chosen, what its node holds and
-// where the closed blocker appears, or only the read's error when the page could not be read.
-import { deepEqual, equal, match, ok } from 'node:assert/strict';
+// The repo view's nodes and collapsed closed-blocker marker by accessible name (Proposal R9.3,
+// R9.19, R9.21): a node names its Issue first and holds its Issue link; B's marker has its own name
+// with B's number and the collapsed count, and is never a node, a holder of one, a link, or a pause
+// or resume control. A failure lists the accessible names found.
+import { deepEqual, equal } from 'node:assert/strict';
 import { test } from 'node:test';
-import { chooseClosedMarker, closedMarkerFailure, MARKER_NAME } from '../../scenarios/dashboard/checks.ts';
-import type { MarkerItem, MarkerRead } from '../../scenarios/dashboard/checks.ts';
+import {
+  closedBlockers,
+  FIXTURES,
+  fixtureTitle,
+  graphFixtures,
+  graphNames,
+  namesDetail,
+} from '../../scenarios/dashboard/checks.ts';
+import type { FixtureKey, GraphFixture, GraphIssues, NameEntry } from '../../scenarios/dashboard/checks.ts';
 
-const B = { key: 'B', number: 1042, repo: 'o/r' };
-const C = { key: 'C', number: 1041, repo: 'o/r' };
-const BOX = { x: 20, y: 300, width: 200, height: 120, how: '<article>, grown from its <h3> mark by title' };
+type Key = Exclude<FixtureKey, 'E'>;
+const NUMBERS: Record<Key, number> = { A: 1040, C: 1041, B: 1042, D: 1043, F: 1044, N: 1045, P: 1046 };
+const repoOf = (key: Key) => (key === 'P' ? 'o/peer' : 'o/r');
+const url = (key: Key) => `https://github.com/${repoOf(key)}/issues/${NUMBERS[key]}`;
 
-const item = (over: Partial<MarkerItem>): MarkerItem => ({
-  role: '<span>',
-  name: '',
-  text: '',
-  control: false,
-  place: 'inside',
-  centre: [100, 360],
-  ...over,
-});
-const read = (over: Partial<MarkerRead>): MarkerRead => ({ box: BOX, items: [], text: '', c: [], sig: '', ...over });
+function issues(numbers: Partial<Record<Key, number>> = {}): GraphIssues {
+  const created = Object.fromEntries(
+    FIXTURES.map((spec) => {
+      const key = spec.key as Key;
+      return [key, { repo: repoOf(key), number: numbers[key] ?? NUMBERS[key], title: fixtureTitle(key), html_url: url(key) }];
+    }),
+  ) as Parameters<typeof graphFixtures>[0];
+  return { fixtures: graphFixtures(created), viewed: 'o/r' };
+}
+const ISSUES = issues();
+const of = (key: Key, set = ISSUES) => set.fixtures.find((f) => f.key === key) as GraphFixture;
 
-test('a control named for closed blockers is chosen by its accessible name and clicked', () => {
-  const marker = item({ role: 'button', name: '1 closed blocker', text: '+1', control: true, at: [120, 400] });
-  const got = chooseClosedMarker([item({ role: 'link', text: '#1040', link: true }), marker]);
-  deepEqual(got, { item: marker, act: 'click' });
-});
+/** One element and what it holds, flattened into the entries the accessibility tree gives. */
+interface Tree {
+  role: string;
+  name: string;
+  control?: boolean;
+  url?: string;
+  children?: Tree[];
+}
+function entries(...trees: Tree[]): NameEntry[] {
+  const out: NameEntry[] = [{ role: 'RootWebArea', name: '#1042 1 closed', control: false }];
+  const walk = ({ role, name, control, url: target, children }: Tree, parent: number) => {
+    const at = out.push({ role, name, parent, control: control ?? role === 'button', ...(target ? { url: target } : {}) }) - 1;
+    for (const c of children ?? []) walk(c, at);
+  };
+  for (const t of trees) walk(t, 0);
+  return out;
+}
+const link = (key: Key, suffix = ''): Tree => ({ role: 'link', name: `#${NUMBERS[key]}`, url: url(key) + suffix, control: true });
+const markerNames = (set: GraphIssues, ...trees: Tree[]) => {
+  const list = entries(...trees);
+  return graphNames(list, set).markers(of('B', set)).map((i) => list[i]?.name);
+};
+const markers = (...trees: Tree[]) => markerNames(ISSUES, ...trees);
+const nodes = (key: Key, ...trees: Tree[]) => {
+  const list = entries(...trees);
+  return graphNames(list, ISSUES).nodes(of(key)).map((i) => list[i]?.name);
+};
 
-test('a control is chosen by its drawn text alone', () => {
-  const marker = item({ role: 'button', text: '1 closed', control: true, at: [120, 400] });
-  deepEqual(chooseClosedMarker([marker]), { item: marker, act: 'click' });
-});
-
-test('wording is matched by pattern, not one exact string', () => {
-  for (const t of ['1 closed', 'Closed blockers', '+1', '+ 2', '3 more', 'hidden', 'collapsed']) ok(MARKER_NAME.test(t), t);
-  for (const t of ['Waiting on', 'Blocked by', 'Shape Deliver Done', '#1041']) equal(MARKER_NAME.test(t), false, t);
-});
-
-test('a non-control marker is chosen and only hovered, never clicked', () => {
-  const marker = item({ name: 'closed blocker', at: [100, 360] });
-  deepEqual(chooseClosedMarker([marker]), { item: marker, act: 'hover' });
-});
-
-test('a control whose every point lands in a link is hovered, not clicked', () => {
-  const marker = item({ role: 'button', name: '1 closed', control: true });
-  deepEqual(chooseClosedMarker([marker]), { item: marker, act: 'hover' });
-});
-
-test('a link is never taken as a control, even if marked as one', () => {
-  const link = item({ role: 'link', name: 'closed blocker', control: true, link: true, at: [50, 50] });
-  const got = chooseClosedMarker([link]);
-  equal(got?.act, 'hover');
-});
-
-test('controls come before other elements, inside before attached', () => {
-  const span = item({ name: 'closed blocker' });
-  const attached = item({ role: 'button', text: '+1', control: true, place: 'attached', at: [230, 300] });
-  const inside = item({ role: 'button', text: '1 more', control: true, at: [120, 400] });
-  equal(chooseClosedMarker([span, attached, inside])?.item, inside);
-  equal(chooseClosedMarker([span, attached])?.item, attached);
-});
-
-test('no marker with C shown elsewhere names B, its controls, its text and where C is', () => {
-  const r = read({
-    items: [
-      item({ role: 'button', name: 'Open', control: true, at: [1, 1] }),
-      item({ role: 'link', text: '#1042', link: true }),
-      item({ role: '<span>', text: 'P1', place: 'attached', why: '<span> 30×16 touching B\'s box' }),
-    ],
-    text: '[e2e #298] Dashboard fixture B #1042 Shape Deliver Done',
-    c: [
-      { how: 'drawn text <a> 40×16', where: 'in #1043\'s node' },
-      { how: 'hidden text <span> 1×1', where: 'elsewhere' },
-    ],
-  });
-  equal(chooseClosedMarker(r.items), undefined);
-  const { expected, detail } = closedMarkerFailure(r, B, C, 'o/r');
-  equal(expected, 'a collapsed closed-blocker marker on B (#1042) that lists C (#1041)');
-  match(detail, /^B's node 20,300 200×120 \(<article>, grown from its <h3> mark by title\); /);
-  match(detail, /controls inside: button "Open"; /);
-  match(detail, /attached: <span> "P1" \(<span> 30×16 touching B's box\); /);
-  match(detail, /text: "\[e2e #298\] Dashboard fixture B #1042 Shape Deliver Done"; /);
-  match(detail, /C \(#1041\): drawn text <a> 40×16 in #1043's node, hidden text <span> 1×1 elsewhere$/);
+test('the collapsed count is the number of closed blockers of the dependent', () => {
+  deepEqual(closedBlockers(of('B'), ISSUES.fixtures).map((f) => f.key), ['C']);
 });
 
-test('no marker and C nowhere says so', () => {
-  const { detail } = closedMarkerFailure(read({}), B, C, 'o/r');
-  match(detail, /controls inside: none; attached: none; text: none; C \(#1041\): nowhere on the page$/);
+test('a node names its Issue first and holds its Issue link, in any role but link or heading', () => {
+  for (const role of ['article', 'group', 'button', 'image', 'graphics-symbol'])
+    deepEqual(nodes('B', { role, name: '#1042, waits on #1040, 1 closed', children: [link('B')] }), [
+      '#1042, waits on #1040, 1 closed',
+    ]);
+  deepEqual(nodes('B', { role: 'group', name: '1042', children: [{ role: 'generic', name: '', children: [link('B', '#top')] }] }), ['1042']);
+  deepEqual(nodes('B', { role: 'group', name: '1042', children: [link('B', '?tab=1')] }), ['1042']);
 });
 
-test('long lists and text are capped', () => {
-  const items = Array.from({ length: 25 }, (_, i) => item({ role: 'button', name: `b${i}`, control: true }));
-  const { detail } = closedMarkerFailure(read({ items, text: 'x'.repeat(500) }), B, C, 'o/r');
-  match(detail, /button "b19" …\(5 more\)/);
-  equal(detail.includes('x'.repeat(301)), false);
+test('a mention, a heading, a link or a card without its link is never a node', () => {
+  for (const tree of [
+    { role: 'listitem', name: 'Waiting on #1042' },
+    { role: 'heading', name: '#1042', children: [link('B')] },
+    { ...link('B'), children: [link('B')] },
+    { role: 'article', name: 'Waits #1040 then #1042', children: [link('B')] },
+    { role: 'article', name: fixtureTitle('B'), children: [link('B')] },
+    { role: 'article', name: '#1042', children: [link('A')] },
+    { role: 'article', name: '#1042', children: [{ ...link('B'), url: `${url('B')}9` }] },
+    { role: 'article', name: 'other/repo#1042', children: [link('B')] },
+  ])
+    deepEqual(nodes('B', tree), [], tree.name);
 });
 
-test('a dependent without a node names why', () => {
-  const { detail } = closedMarkerFailure(read({ box: undefined, boxMissing: 'only mentioned inside #1044\'s card' }), B, C, 'o/r');
-  equal(detail, "B: no node (only mentioned inside #1044's card)");
+test("B's marker names B and the count, in any wording and anywhere", () => {
+  for (const name of ['#1042, 1 closed blocker', '1 hidden under #1042', '1042: 1', 'o/r#1042 +1', '#1042 1 closed (#1041)', '1 run of #1042'])
+    deepEqual(markers({ role: 'image', name }), [name]);
+  const inner = { role: 'button', name: '#1042 +1' };
+  deepEqual(markers({ role: 'article', name: '#1042, 1 closed blocker', children: [link('B'), inner] }), [inner.name]);
 });
 
-test('an unreadable read names only its error', () => {
-  const r = read({ error: 'Execution context was destroyed', items: [item({ role: 'button', name: 'x', control: true })] });
-  const { detail } = closedMarkerFailure(r, B, C, 'o/r');
-  equal(detail, 'the graph could not be read: "Execution context was destroyed"');
+test('a name missing the number or the count, or naming another Issue, is no marker', () => {
+  for (const name of [
+    '1 closed blocker',
+    '#1042 closed blockers',
+    '#1042 2 closed',
+    '#1042 #1',
+    '#1040: 1 closed',
+    '#1042 and #1040: 1 closed',
+    '#1042, 1 closed, #9999',
+    '1042 closed',
+    '1042 1 7',
+    `${fixtureTitle('B')}: 1 closed`,
+    'o/peer#1042: 1 closed',
+  ])
+    deepEqual(markers({ role: 'button', name }), [], name);
 });
 
-test('a blocker of another repository is named with its repository', () => {
-  const { expected } = closedMarkerFailure(read({}), B, { key: 'C', number: 7, repo: 'o/peer' }, 'o/r');
-  match(expected, /lists C \(o\/peer#7\)$/);
+test("B's node with the count in its name, and an element holding it, are never the marker", () => {
+  const node = { role: 'button', name: '#1042, 1 closed blocker', children: [link('B')] };
+  deepEqual(markers(node), []);
+  deepEqual(markers({ role: 'group', name: 'graph of #1042: 1 closed', children: [node] }), []);
+});
+
+test("a card holding an open fixture's link, a link, a heading and what a link holds are never the marker", () => {
+  const name = '#1042, 1 closed';
+  deepEqual(markers({ role: 'article', name: `Card ${name}`, children: [link('A')] }), []);
+  deepEqual(markers({ role: 'link', name }), []);
+  deepEqual(markers({ role: 'heading', name }), []);
+  deepEqual(markers({ ...link('C'), children: [{ role: 'image', name }] }), []);
+  // The closed blocker's own link may be inside the marker.
+  deepEqual(markers({ role: 'group', name, children: [link('C')] }), [name]);
+});
+
+test('a pause or resume control, wherever the word stands, and what it holds are never the marker', () => {
+  for (const name of ['Pause #1042 (1 closed)', '#1042 1 closed: pause', 'Issue #1042, resume, 1']) {
+    deepEqual(markers({ role: 'button', name }), [], name);
+    deepEqual(markers({ role: 'button', name, children: [{ role: 'image', name: '#1042 1' }] }), [], name);
+  }
+});
+
+test('without any #n, a name fitting both an edge and the marker is the marker on a control, else the edge', () => {
+  const set = issues({ A: 1 });
+  for (const control of [true, false]) {
+    const list = entries({ role: control ? 'button' : 'image', name: '1042 1', control });
+    const graph = graphNames(list, set);
+    deepEqual(graph.markers(of('B', set)), control ? [1] : []);
+    deepEqual(graph.edges(of('B', set), of('A', set)), control ? [] : [1]);
+  }
+  deepEqual(markerNames(set, { role: 'image', name: '#1042: 1' }), ['#1042: 1']);
+});
+
+test('an edge is never a node or inside one', () => {
+  const edge = { role: 'image', name: '#1042 → #1040' };
+  const list = entries({ role: 'article', name: '#1042 blocked by #1040', children: [link('B'), edge] }, edge);
+  deepEqual(graphNames(list, ISSUES).edges(of('B'), of('A')), [4]);
+});
+
+test('a missing marker fails with the names found, with the dependent named first', () => {
+  const graph = graphNames(entries({ role: 'button', name: 'Show closed' }, { role: 'button', name: '#1042 closed' }), ISSUES);
+  equal(namesDetail(graph, [of('B'), of('C')]), 'accessible names found: button "#1042 closed", button "Show closed"');
 });

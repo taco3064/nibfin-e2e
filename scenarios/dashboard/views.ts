@@ -1,5 +1,5 @@
 // Proposal R9.14–R9.17, R9.19, R9.1–R9.5, R9.7, R9.8, R5.89, R5.90: the three views and what each shows.
-import type { Locator, Page } from 'playwright-core';
+import type { CDPSession, Locator, Page } from 'playwright-core';
 import type { Outcome, RunContext } from '../../src/types.ts';
 import { Check, message } from '../lib/check.ts';
 import { READ_ONLY_REPO, whoami } from '../lib/github.ts';
@@ -14,32 +14,30 @@ import {
   changingLightProblem,
   check,
   checkRunStats,
-  chooseClosedMarker,
-  closedMarkerFailure,
-  markerItemText,
+  closedBlockers,
   countNear,
   needsExpected,
   dateTexts,
   digestHex12,
-  EDGE_END_TOLERANCE_PX,
-  edgeEndsDetail,
-  edgeLikeDetail,
-  edgeNamesPair,
+  entryText,
   fail,
-  FIXTURES,
+  graphFixtures,
+  graphNames,
+  graphRef,
   hasCount,
   expectedLights,
   LIGHT_LOADING,
   LIGHTS,
   listedJobs,
   localeProblems,
+  namesDetail,
   quote,
   READ_SKEW_SECONDS,
+  readName,
   repoImageProblems,
   repoIssueRead,
   runRowsMissing,
   sameRepo,
-  segmentJoins,
   settledRunStats,
   shiftedBy,
   stageOf,
@@ -47,16 +45,13 @@ import {
   stripPart,
 } from './checks.ts';
 import type {
-  ChosenMarker,
-  CSighting,
-  GraphBox,
-  GraphIssue,
-  GraphSegment,
+  FixtureKey,
+  GraphFixture,
+  GraphIssues,
+  GraphNames,
   LightKey,
   ListedJob,
-  MarkerItem,
-  MarkerRead,
-  NodeBox,
+  NameEntry,
   StripRead,
 } from './checks.ts';
 import { blockedBy, ensureFixtures, me, openIssues, readIssue, sleep, until } from './github.ts';
@@ -833,924 +828,292 @@ const EDGE_PAIRS = [
 ] as const;
 
 /**
- * A fixture as the graph read knows it: its number, title, repository, blockers' numbers and
- * whether it is closed.
+ * Reads the page's accessible names from the browser's own accessibility tree, in tree order.
+ * Playwright's role queries and ARIA snapshot leave out validly named SVG elements, such as a
+ * `<path>` or `<g>` named by `aria-label` or `<title>`. Ignored (for example `aria-hidden`)
+ * elements are left out, and their children keep the nearest remaining ancestor as parent.
  */
-export interface GraphFixture extends GraphIssue {
-  /** Its repository as `owner/name`; absent means the viewed repository (`GraphArg.repo`). */
-  repo?: string;
-  /** The numbers of the Issues it is blocked by, as the fixtures set them up. */
-  blockedBy: number[];
-  closed?: boolean;
-}
-
-/**
- * What the graph read is given: the fixtures, the viewed repository (`owner/name`) and the two
- * nodes whose common ancestor is the graph.
- */
-export interface GraphArg {
-  fixtures: GraphFixture[];
-  repo: string;
-  ends: [number, number];
-  /** When set, the read only answers whether a fresh read's signature differs from it. */
-  sig?: string;
-}
-
-/** One read of the graph's edges. */
-export interface GraphRead {
-  /** The accessible names of the elements that may name one edge (see `graphRead`). */
-  candidates: string[];
-  /** The names of the graph's edge-like elements, for a failure; `<tag>` for an unnamed one. */
-  edgeLike: string[];
-  /** Each found fixture's node box in viewport pixels and how it was chosen, by fixture number (see `graphRead`). */
-  boxes: [number, NodeBox][];
-  /** Why each fixture without a node box has none, by fixture number (see `graphRead`). */
-  missing: [number, string][];
-  /**
-   * The ends of each drawn `path`, `line` and `polyline` in the edge region, in viewport pixels:
-   * the outermost ancestor of the nodes' common ancestor that shows the same fixture marks (see
-   * `graphRead`), so an edge layer drawn beside the node layer is read.
-   */
-  segments: GraphSegment[];
-  /** Which element the segments and edge-like names were read from and how it was chosen, for a failure; '' when none. */
-  region: string;
-  /** The lists above joined, so a later read can tell whether any changed. */
-  sig: string;
-  /** Set when the page could not be read at all: the read's own error, so a failure does not claim an empty graph. */
-  error?: string;
-}
-
-/** An SVG length attribute such as a line's `x1`; `baseVal.value` is in user units. */
-interface SvgLength {
-  baseVal: { value: number };
-}
-
-/** The part of a DOM element the graph read uses beyond the reader's; the project has no DOM typings. */
-interface GraphElement extends ReadElement {
-  id: string;
-  children: ArrayLike<GraphElement>;
-  parentElement: GraphElement | null;
-  querySelectorAll(s: string): ArrayLike<GraphElement>;
-  getBoundingClientRect(): { x: number; y: number; width: number; height: number };
-  // SVG geometry, present only on SVG graphics and geometry elements.
-  getScreenCTM?(): { a: number; b: number; c: number; d: number; e: number; f: number } | null;
-  getTotalLength?(): number;
-  getPointAtLength?(length: number): { x: number; y: number };
-  x1?: SvgLength;
-  y1?: SvgLength;
-  x2?: SvgLength;
-  y2?: SvgLength;
-}
-
-/**
- * Reads, in the page, the elements that may name one graph edge and the graph's edge-like
- * elements. With `sig` set it returns only whether that read differs from `sig`, so one function
- * serves both the read and the wait for the page to change.
- *
- * A candidate is any element named through `aria-label`, `aria-labelledby` or `aria-describedby`,
- * or by a direct SVG `<title>` or `<desc>` child, wrappers such as `<g>` included; its name joins
- * all of those sources. Referenced elements and `<title>`/`<desc>` are read through all their text
- * nodes whatever their visibility, as the accessible-name computation reads directly referenced
- * elements even when hidden.
- *
- * Container rule: an element that names one edge must not hold a node. A node is an element whose
- * own rendered text shows exactly one fixture (see fixture identity below). A candidate that is a node, or
- * contains one outside `<title>`/`<desc>`, is dropped, so the graph container and node cards never
- * count as an edge even when their label holds both Issues; edge paths, their `<g>` wrappers and an
- * edge label drawn as text holding both numbers stay.
- *
- * Fixture identity: a fixture in the viewed repository (`arg.repo`) is shown by `#number` not
- * directly after a repository-name character (letter, digit, `.`, `_`, `-`, `/`), by
- * `<viewed repo>#number`, or by its title. A fixture from another repository is shown only by
- * `<its repo>#number` or its title, never by a bare `#number`, so a same-numbered Issue of the
- * viewed repository is never taken for it. Repository names match case-insensitively.
- *
- * Node boxes (Proposal R9.3 with R9.2: a dependent's card names its unclosed blockers and a
- * blocker's card may name its dependents, so such a name inside another card is a mention, never
- * that fixture's own card):
- * - A fixture's marks are its outermost nodes: nodes of that fixture whose parent is not one.
- * - A mark is drawn when its element is shown (`read.shown`) and its `getBoundingClientRect()`
- *   is at least `MIN_DRAWN_PX` on both sides; a visually hidden label (1×1, clipped) is not.
- *   An undrawn mark never grows, never stops growth, is never a box and never hosts a mention;
- *   it is only reported, so the result is the same with or without such labels.
- * - A drawn mark's drawn text is the text of its text nodes whose element is drawn; it is a
- *   title mark when that text shows its fixture's title.
- * - Two fixtures are related when one is blocked by the other. A drawn mark outranks a drawn
- *   mark of a related fixture when it is a title mark and the other is not, or, when both or
- *   neither are, when the other fixture is its blocker and not the reverse. Of two marks at most
- *   one outranks the other.
- * - Each drawn mark grows up through its ancestors and stops below the first ancestor that holds,
- *   among drawn marks, a mark of a fixture unrelated to its own, two marks of one related fixture
- *   (that fixture's own card and a mention, or two mentions), or a single mark of a related
- *   fixture it does not outrank. So a card naming its blockers or dependents grows to the whole
- *   card, the name inside it does not grow over the card, no two fixtures' marks reach the same
- *   element, and a layer or graph container holding unrelated cards is never reached. The rule
- *   depends on no order and no markup.
- * - A grown element inside, or equal to, the grown element of another fixture's mark is a
- *   mention: it never becomes a box nor decides the root.
- * - A fixture's box is its non-mention grown element inside the graph root, else its largest
- *   (ties to document order); its `getBoundingClientRect()` is the box, in viewport pixels, and
- *   `how` names the element, the mark it grew from and how that mark was found (title,
- *   repo-qualified number or number), the counts of marks, mentions and hidden marks, and where
- *   growth stopped. A closed fixture is a collapsed marker (R9.3) and gets no box; its marks
- *   still stop growth. A fixture without a box gets its reason in `missing`: no mark shown, or
- *   what was found instead (hidden text with each element's tag and size, mentions inside named
- *   cards).
- *
- * The graph root (the node root) is the nearest common ancestor of the two `ends` fixtures'
- * largest non-mention grown elements (ties to document order), else the first `svg`. It decides
- * only the node boxes above.
- *
- * The edge region is where edges are read. A graph may draw its edges in a layer beside its node
- * layer, so the nodes' common ancestor need not hold them. The region is the outermost ancestor of
- * the node root, the node root included, that holds exactly the same fixture marks: the same
- * fixtures, each with the same number of marks. It is found by fixture marks alone, never by
- * drawn shapes, class names, roles or labels (R9.3 fixes no markup): other cards and icons in the
- * node layer cannot stop it short, and an ancestor holding another copy of a fixture (a list, a
- * panel, another view) is never reached. Shapes it holds that are not edges cannot join two boxes,
- * so reading them changes no result. With the first-`svg` fallback, the region is that `svg`.
- *
- * Edge-like elements are looked for inside the region: each `path`, `line` and `polyline`
- * counted on its own and named by its nearest named self or ancestor below the region that holds
- * no node (else its tag), and each element with role `img`, `graphics-symbol` or
- * `graphics-object`.
- *
- * Segments: each `path`, `line` and `polyline` in the region, reduced to its two drawn ends: a
- * line's `x1`/`y1` and `x2`/`y2`, a path's or polyline's points at length 0 and at its total
- * length, each mapped through the element's `getScreenCTM()` into the viewport pixels the boxes
- * use, rounded to 0.1 px. An element whose matrix, length or points cannot be read, or are not
- * finite numbers, is skipped, so one odd element never turns the whole read into an error.
- */
-export const graphRead = inPage((arg: GraphArg, _unused: unknown, read): GraphRead | boolean => {
-  const doc = (globalThis as unknown as { document: { body: GraphElement; getElementById(id: string): GraphElement | null } })
-    .document;
-  const norm = (s: string | null | undefined) => (s ?? '').replace(/\s+/g, ' ').trim();
-  const allText = (el: GraphElement): string => {
-    const parts: string[] = [];
-    const walk = (n: GraphElement) => {
-      for (const c of Array.from(n.childNodes)) {
-        if (c.nodeType === 3) parts.push(c.data ?? '');
-        else if (c.nodeType === 1) {
-          parts.push(' ');
-          walk(c as GraphElement);
-        }
+export async function readNames(page: Page): Promise<NameEntry[]> {
+  const session = await page.context().newCDPSession(page);
+  try {
+    const { nodes } = await session.send('Accessibility.getFullAXTree');
+    const byId = new Map(nodes.map((n) => [n.nodeId, n]));
+    const out: NameEntry[] = [];
+    const walk = (n: (typeof nodes)[number], parent: number | undefined) => {
+      let at = parent;
+      if (!n.ignored) {
+        const role = String(n.role?.value ?? '');
+        const props = new Map((n.properties ?? []).map((p) => [String(p.name), p.value.value as unknown]));
+        const control =
+          role !== 'RootWebArea' &&
+          (role === 'button' ||
+            role === 'DisclosureTriangle' ||
+            props.get('focusable') === true ||
+            props.has('expanded') ||
+            (props.has('hasPopup') && props.get('hasPopup') !== 'false'));
+        const entry: NameEntry = { role, name: String(n.name?.value ?? '').replace(/\s+/g, ' ').trim(), control };
+        if (parent !== undefined) entry.parent = parent;
+        if (role === 'link' && typeof props.get('url') === 'string') entry.url = props.get('url') as string;
+        if (n.backendDOMNodeId !== undefined) entry.node = n.backendDOMNodeId;
+        at = out.push(entry) - 1;
+      }
+      for (const id of n.childIds ?? []) {
+        const child = byId.get(id);
+        if (child) walk(child, at);
       }
     };
-    walk(el);
-    return norm(parts.join(''));
-  };
-  const refs = (el: GraphElement, attr: string) =>
-    norm(el.getAttribute(attr))
-      .split(' ')
-      .filter(Boolean)
-      .map((id) => doc.getElementById(id))
-      .map((r) => (r ? allText(r) : ''));
-  const nameOf = (el: GraphElement): string => {
-    const parts = [norm(el.getAttribute('aria-label')), ...refs(el, 'aria-labelledby'), ...refs(el, 'aria-describedby')];
-    for (const c of Array.from(el.children)) {
-      const tag = c.nodeName.toLowerCase();
-      if (tag === 'title' || tag === 'desc') parts.push(allText(c));
-    }
-    return norm(parts.join(' '));
-  };
-  const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  // A number is never read after a repository-name character, so `other/repo#12` is not `#12`.
-  const unqualified = '(?<![\\w./-])';
-  const viewed = arg.repo.toLowerCase();
-  const repoOf = (fx: GraphFixture) => (fx.repo ?? arg.repo).toLowerCase();
-  const qualifiedRe = (fx: GraphFixture) => new RegExp(`${unqualified}${escape(repoOf(fx))}#${fx.number}(?!\\d)`, 'i');
-  const titleRe = (fx: GraphFixture) => (fx.title ? new RegExp(`${escape(fx.title)}(?!\\w)`, 'i') : null);
-  const marks = arg.fixtures.map((fx) => {
-    const ways = [qualifiedRe(fx).source];
-    if (repoOf(fx) === viewed) ways.push(`${unqualified}#${fx.number}(?!\\d)`);
-    if (fx.title) ways.push(`${escape(fx.title)}(?!\\w)`);
-    return { number: fx.number, re: new RegExp(ways.join('|'), 'i') };
-  });
-  const shownIn = (text: string) => marks.filter((m) => m.re.test(text)).map((m) => m.number);
-
-  // Nodes, and every element holding one (the node itself and its ancestors).
-  const nodeOf = new Map<GraphElement, number>();
-  const holdsNode = new Set<GraphElement>();
-  for (const el of Array.from(doc.body.querySelectorAll('*'))) {
-    if (el.closest('title, desc')) continue;
-    const shown = shownIn(read.text(el));
-    if (shown.length !== 1) continue;
-    nodeOf.set(el, shown[0] as number);
-    for (let a: GraphElement | null = el; a && !holdsNode.has(a); a = a.parentElement) holdsNode.add(a);
-  }
-
-  const named = new Set<GraphElement>(
-    Array.from(doc.body.querySelectorAll('[aria-label], [aria-labelledby], [aria-describedby]')),
-  );
-  for (const t of Array.from(doc.body.querySelectorAll('title, desc')))
-    if (t.parentElement && t.closest('svg')) named.add(t.parentElement);
-  const candidates = [...named]
-    .filter((el) => !holdsNode.has(el))
-    .map(nameOf)
-    .filter(Boolean);
-
-  const r1 = (v: number) => Math.round(v * 10) / 10;
-  const tagOf = (el: GraphElement) => `<${el.nodeName.toLowerCase()}>`;
-  const area = (el: GraphElement) => {
-    const r = el.getBoundingClientRect();
-    return r.width * r.height;
-  };
-  /** Whether `el` is `outer` or lies inside it. */
-  const within = (el: GraphElement, outer: GraphElement) => {
-    for (let x: GraphElement | null = el; x; x = x.parentElement) if (x === outer) return true;
-    return false;
-  };
-  /** The largest of `els`, which are in document order, so a tie goes to the first. */
-  const largest = (els: GraphElement[]) =>
-    els.reduce<GraphElement | undefined>((best, el) => (!best || area(el) > area(best) ? el : best), undefined);
-  const fixtureOf = new Map(arg.fixtures.map((fx) => [fx.number, fx]));
-
-  // Marks: each fixture's outermost nodes, in document order; and how many marks of each fixture
-  // every element holding a mark holds (all marks, for the edge region below).
-  const outerMarks = [...nodeOf].filter(([el, n]) => !el.parentElement || nodeOf.get(el.parentElement) !== n);
-  const held = new Map<GraphElement, Map<number, number>>();
-  for (const [el, n] of outerMarks)
-    for (let x: GraphElement | null = el; x; x = x.parentElement) {
-      const counts = held.get(x) ?? new Map<number, number>();
-      counts.set(n, (counts.get(n) ?? 0) + 1);
-      held.set(x, counts);
-    }
-
-  // Drawn elements: shown and at least MIN_DRAWN_PX on both sides, so a visually hidden label
-  // (1×1 and clipped) is not one. A mark's drawn text is the text of its drawn elements; an
-  // element shown below that size, such as a hidden label, hides what it holds.
-  const MIN_DRAWN_PX = 4;
-  const drawn = (el: GraphElement) => {
-    if (!read.shown(el)) return false;
-    const r = el.getBoundingClientRect();
-    return r.width >= MIN_DRAWN_PX && r.height >= MIN_DRAWN_PX;
-  };
-  const drawnText = (el: GraphElement): string => {
-    const parts: string[] = [];
-    const walk = (e: GraphElement) => {
-      const own = drawn(e);
-      if (!own && e.getClientRects().length) return;
-      for (const c of Array.from(e.childNodes)) {
-        if (c.nodeType === 3) {
-          if (own) parts.push(c.data ?? '');
-        } else if (c.nodeType === 1 && !/^(script|style|noscript|template|title|desc)$/i.test(c.nodeName)) {
-          parts.push(' ');
-          walk(c as GraphElement);
-          parts.push(' ');
-        }
-      }
-    };
-    walk(el);
-    return norm(parts.join(''));
-  };
-  const sizeOf = (el: GraphElement) => {
-    const r = el.getBoundingClientRect();
-    return `${tagOf(el)} ${r1(r.width)}×${r1(r.height)}`;
-  };
-
-  // Drawn marks, each with whether it is a title mark; hidden marks are only reported.
-  type Mark = { mark: GraphElement; n: number; title: boolean; text: string };
-  const shownMarks: Mark[] = [];
-  const hidden: { mark: GraphElement; n: number }[] = [];
-  for (const [mark, n] of outerMarks) {
-    if (!drawn(mark)) {
-      hidden.push({ mark, n });
-      continue;
-    }
-    const text = drawnText(mark);
-    const t = fixtureOf.get(n);
-    shownMarks.push({ mark, n, title: !!t && !!titleRe(t)?.test(text), text });
-  }
-  const heldDrawn = new Map<GraphElement, Map<number, Mark[]>>();
-  for (const m of shownMarks)
-    for (let x: GraphElement | null = m.mark; x; x = x.parentElement) {
-      const byFixture = heldDrawn.get(x) ?? new Map<number, Mark[]>();
-      byFixture.set(m.n, [...(byFixture.get(m.n) ?? []), m]);
-      heldDrawn.set(x, byFixture);
-    }
-
-  // Rank: `k` blocks `n`; fixtures are related when either blocks the other; a mark outranks a
-  // related fixture's mark when only it shows its title, or, when both or neither do, when the
-  // other is its blocker and not the reverse. Of two marks at most one outranks the other.
-  const blocks = (k: number, n: number) => !!fixtureOf.get(n)?.blockedBy.includes(k);
-  const related = (n: number, k: number) => blocks(k, n) || blocks(n, k);
-  const outranks = (m: Mark, x: Mark) => (m.title !== x.title ? m.title : blocks(x.n, m.n) && !blocks(m.n, x.n));
-
-  // Growth: each drawn mark rises through its ancestors and stops below the first that holds,
-  // among drawn marks, a mark of an unrelated fixture, two marks of one related fixture, or a
-  // single mark of a related fixture it does not outrank.
-  const grown = shownMarks.map((m) => {
-    const { mark, n } = m;
-    let el = mark;
-    let stop = 'reached the top of the page';
-    for (let up = mark.parentElement; up; up = up.parentElement) {
-      let why = '';
-      for (const [k, ms] of heldDrawn.get(up) ?? []) {
-        if (k === n) continue;
-        const x = ms[0] as Mark;
-        if (!related(n, k)) why = `holding #${k} (unrelated)`;
-        else if (ms.length >= 2) why = `holding a second mark of ${blocks(k, n) ? 'blocker' : 'related'} #${k}`;
-        else if (!outranks(m, x))
-          why =
-            `holding a mark of #${k} it does not outrank (` +
-            (x.title && !m.title
-              ? `#${k}'s title is drawn, this mark shows none)`
-              : `both show ${m.title ? 'the title' : 'no title'} and #${k} ${blocks(k, n) ? 'also waits on it' : 'is not its blocker'})`);
-        if (why) break;
-      }
-      if (why) {
-        stop = `stopped below ${tagOf(up)} ${why}`;
-        break;
-      }
-      el = up;
-    }
-    return { ...m, el, stop };
-  });
-  // A grown element inside, or equal to, another fixture's grown element is a mention there.
-  const hostsOf = (g: (typeof grown)[number]) => grown.filter((h) => h.n !== g.n && within(g.el, h.el));
-  const mention = new Set(grown.filter((g) => hostsOf(g).length));
-  const ownEls = (n: number) => [...new Set(grown.filter((g) => g.n === n && !mention.has(g)).map((g) => g.el))];
-
-  // The graph root: the nearest common ancestor of the two end fixtures' largest own elements,
-  // else the first svg.
-  const [a, b] = arg.ends.map((n) => largest(ownEls(n)));
-  let root: GraphElement | null = null;
-  if (a && b) {
-    const up = new Set<GraphElement>();
-    for (let x: GraphElement | null = a; x; x = x.parentElement) up.add(x);
-    for (let x: GraphElement | null = b; x && !root; x = x.parentElement) if (up.has(x)) root = x;
-  }
-  root ??= doc.body.querySelectorAll('svg')[0] ?? null;
-  const inRoot = (el: GraphElement) => !!root && el !== root && within(el, root);
-
-  // The edge region: the outermost ancestor of the node root, the node root included, holding the
-  // same fixture marks as the node root (each fixture with the same count). Only fixture marks
-  // decide it, so stray cards and glyphs in the node layer never stop it below an edge layer.
-  const sameMarks = (x: Map<number, number> | undefined, y: Map<number, number> | undefined) =>
-    !!x && !!y && x.size === y.size && [...x].every(([n, c]) => y.get(n) === c);
-  let region = root;
-  let levels = 0;
-  if (root && a && b) {
-    const marks = held.get(root);
-    for (let up = root.parentElement; up && sameMarks(held.get(up), marks); up = up.parentElement) {
-      region = up;
-      levels++;
-    }
-  }
-  let regionText = '';
-  if (region && root) {
-    const rootText =
-      a && b
-        ? `the nodes' common ancestor ${tagOf(root)} of #${arg.ends[0]}'s and #${arg.ends[1]}'s cards`
-        : `the first <svg>, as #${arg.ends[0]} or #${arg.ends[1]} has no own card`;
-    regionText = levels
-      ? `${tagOf(region)}, ${levels} ${levels === 1 ? 'level' : 'levels'} above ${rootText}`
-      : `${tagOf(region)}, ${rootText}`;
-  }
-
-  // Node boxes: per open fixture, its own grown element inside the root, else its largest, with
-  // how it was chosen; a fixture without one gets the reason.
-  const boxes: [number, NodeBox][] = [];
-  const missing: [number, string][] = [];
-  for (const fx of arg.fixtures) {
-    const all = grown.filter((g) => g.n === fx.number);
-    const own = ownEls(fx.number);
-    const el = largest(own.filter(inRoot)) ?? largest(own);
-    if (fx.closed) {
-      missing.push([fx.number, 'closed: collapsed marker, no box']);
-      continue;
-    }
-    const unseen = hidden.filter((h) => h.n === fx.number);
-    if (!all.length && !unseen.length) {
-      missing.push([fx.number, 'no mark shown']);
-      continue;
-    }
-    if (!el) {
-      // What was found instead of a drawn node: hidden text with each element's size, and the
-      // cards its drawn marks are mentioned in.
-      const hosts = new Set(all.flatMap((g) => hostsOf(g).filter((h) => !mention.has(h)).map((h) => h.n)));
-      const names = [...hosts].map((n) => `#${n}'s card`).join(' and ');
-      const mentioned = `mentioned${names ? ` inside ${names}` : ''}`;
-      const hiddenText = `hidden text (${unseen.map((h) => sizeOf(h.mark)).join(', ')})`;
-      missing.push([
-        fx.number,
-        !unseen.length ? `only ${mentioned}` : all.length ? `only ${hiddenText} and ${mentioned}` : `only ${hiddenText}`,
-      ]);
-      continue;
-    }
-    const from =
-      all.find((g) => g.el === el && !mention.has(g) && g.title) ??
-      all.find((g) => g.el === el && !mention.has(g)) ??
-      (all[0] as (typeof grown)[number]);
-    const way = from.title ? 'title' : qualifiedRe(fx).test(from.text) ? 'repo-qualified number' : 'number';
-    const mentions = all.filter((g) => mention.has(g)).length;
-    const how =
-      `${tagOf(el)}, grown from its ${tagOf(from.mark)} mark by ${way}, ` +
-      `${all.length} ${all.length === 1 ? 'mark' : 'marks'} of which ${mentions} ${mentions === 1 ? 'mention' : 'mentions'}, ` +
-      `${inRoot(el) ? 'in the graph' : 'outside the graph root'}; ${from.stop}` +
-      (unseen.length ? `; ${unseen.length} hidden ${unseen.length === 1 ? 'mark' : 'marks'}` : '');
-    const r = el.getBoundingClientRect();
-    boxes.push([fx.number, { x: r1(r.x), y: r1(r.y), width: r1(r.width), height: r1(r.height), how }]);
-  }
-
-  const segments: GraphSegment[] = [];
-  const edgeLike: string[] = [];
-  if (region) {
-    // Each path, line and polyline is one entry. Its name comes from the nearest named self or
-    // ancestor below the region that holds no node, so a named graph wrapper or node card never
-    // stands in for (and merges) the edges inside it; without one, the entry is its own tag.
-    const namers = new Set<GraphElement>();
-    for (const p of Array.from(region.querySelectorAll('path, line, polyline'))) {
-      let namer: GraphElement | null = null;
-      for (let at: GraphElement | null = p; at && at !== region && !holdsNode.has(at); at = at.parentElement)
-        if (nameOf(at)) {
-          namer = at;
-          break;
-        }
-      if (namer) namers.add(namer);
-      const tag = p.nodeName.toLowerCase();
-      edgeLike.push(namer ? nameOf(namer) : `<${tag}>`);
-      // Its drawn ends in viewport pixels; an element whose geometry cannot be read is skipped.
-      try {
-        const m = p.getScreenCTM?.();
-        let ends: { x: number; y: number }[] | undefined;
-        if (tag === 'line' && p.x1 && p.y1 && p.x2 && p.y2)
-          ends = [
-            { x: p.x1.baseVal.value, y: p.y1.baseVal.value },
-            { x: p.x2.baseVal.value, y: p.y2.baseVal.value },
-          ];
-        else if (p.getTotalLength && p.getPointAtLength) {
-          const len = p.getTotalLength();
-          ends = [p.getPointAtLength(0), p.getPointAtLength(len)];
-        }
-        if (m && ends) {
-          const [from, to] = ends.map((q) => ({ x: r1(m.a * q.x + m.c * q.y + m.e), y: r1(m.b * q.x + m.d * q.y + m.f) }));
-          if (from && to && [from.x, from.y, to.x, to.y].every(Number.isFinite)) segments.push({ tag, from, to });
-        }
-      } catch {
-        // Skipped, as the doc comment says: one unreadable element does not fail the read.
-      }
-    }
-    // A role element already counted as a path's name is not counted again.
-    for (const el of Array.from(region.querySelectorAll('[role="img"], [role="graphics-symbol"], [role="graphics-object"]')))
-      if (!namers.has(el)) edgeLike.push(nameOf(el) || `<${el.nodeName.toLowerCase()}>`);
-  }
-  const sig = JSON.stringify([candidates, edgeLike, boxes, missing, segments, regionText]);
-  return arg.sig === undefined
-    ? { candidates, edgeLike, boxes, missing, segments, region: regionText, sig }
-    : sig !== arg.sig;
-}) as (arg: GraphArg) => GraphRead | boolean;
-
-/**
- * Whether the read shows the edge between the two Issues of `pair` so that it can be told apart
- * (Proposal R9.3, which fixes no name or markup): a drawn segment joins their node boxes (see
- * `segmentJoins`), or an accessible name names exactly the pair (see `edgeNamesPair`).
- */
-export function edgeFound(read: GraphRead, pair: [GraphIssue, GraphIssue], fixtures: GraphIssue[]): boolean {
-  if (read.candidates.some((c) => edgeNamesPair(c, pair, fixtures))) return true;
-  const boxes = new Map(read.boxes);
-  const ends: [number, number] = [pair[0].number, pair[1].number];
-  return read.segments.some((s) => segmentJoins(s, ends, boxes));
-}
-
-/** One end of an R9.3 edge as its failure names it: the fixture's key, number and repository. */
-export interface GraphEnd {
-  key: string;
-  number: number;
-  repo: string;
-}
-
-/** How an R9.3 failure names `end`: `#n` in the viewed repository `viewed`, else `owner/repo#n`. */
-export function graphRef(end: GraphEnd, viewed: string): string {
-  return sameRepo(end.repo, viewed) ? `#${end.number}` : `${end.repo}#${end.number}`;
-}
-
-/**
- * What the repo view's R9.3 check expects and reports when the edge from `from` to its blocker
- * `to` is not found (Proposal R1.14: a failure names its own cause). A failed read reports only
- * its error. When either end has no node box, the failure is that missing node with what was
- * found instead (the read's `missing` reason), not a missing edge, since no edge can join a node
- * that is not drawn. Otherwise it is the edge failure: the element the edges were read from, both
- * boxes with how each was chosen, the segments and the ends that missed, and the edge-like names.
- */
-export function graphEdgeFailure(graph: GraphRead, from: GraphEnd, to: GraphEnd, viewed: string): { expected: string; detail: string } {
-  const label = (e: GraphEnd) => `${e.key} (${graphRef(e, viewed)})`;
-  const edge = `an edge from ${label(from)} to its blocker ${label(to)} that can be told apart`;
-  if (graph.error !== undefined) return { expected: edge, detail: edgeLikeDetail([], graph.error) };
-  const boxes = new Map(graph.boxes);
-  const missing = new Map(graph.missing);
-  const absent = [from, to].filter((e) => !boxes.has(e.number));
-  if (absent.length) {
-    const expected =
-      absent.length === 2
-        ? `fixtures ${label(from)} and ${label(to)} as full nodes in the repo view's graph, so the edge between them can be found`
-        : absent[0] === to
-          ? `fixture ${label(to)} as a full node in the repo view's graph, so its edge from ${from.key} can be found`
-          : `fixture ${label(from)} as a full node in the repo view's graph, so its edge to ${to.key} can be found`;
-    const detail = absent.map((e) => `${e.key}: no node (${missing.get(e.number) ?? 'no reason read'})`).join('; ');
-    return { expected, detail };
-  }
-  const pairBoxes: [NodeBox | undefined, NodeBox | undefined] = [boxes.get(from.number), boxes.get(to.number)];
-  const detail =
-    `read in ${graph.region || 'no element'}; ` +
-    `${edgeEndsDetail(pairBoxes, graph.segments, EDGE_END_TOLERANCE_PX)}; ${edgeLikeDetail(graph.edgeLike)}`;
-  return { expected: edge, detail };
-}
-
-/**
- * Reads the graph's edges until every pair in `pairs` is found (see `edgeFound`) or
- * `DRAW_WAIT_MS` has passed, waiting between reads with bounded
- * `page.waitForFunction` calls that end when the read changes. It never throws: the last read is
- * returned for the caller to judge, and it is what a failure reports. When the page cannot be read
- * at all, it stops and returns the read's own error instead of an empty graph, so a failure names
- * that cause rather than claiming the Dashboard drew nothing, and the loop does not spin on a read
- * that keeps failing.
- */
-async function graphEdges(page: Page, arg: GraphArg, pairs: [GraphIssue, GraphIssue][]): Promise<GraphRead> {
-  const deadline = Date.now() + DRAW_WAIT_MS;
-  for (;;) {
-    let got: GraphRead;
-    try {
-      got = (await page.evaluate(graphRead, arg)) as GraphRead;
-    } catch (e) {
-      const error = e instanceof Error ? e.message : String(e);
-      return { candidates: [], edgeLike: [], boxes: [], missing: [], segments: [], region: '', sig: '', error };
-    }
-    const found = pairs.every((pair) => edgeFound(got, pair, arg.fixtures));
-    if (found || Date.now() >= deadline) return got;
-    await page
-      .waitForFunction(graphRead, { ...arg, sig: got.sig }, { timeout: Math.max(1, deadline - Date.now()), polling: 250 })
-      .catch(() => false);
+    for (const n of nodes) if (!n.parentId || !byId.has(n.parentId)) walk(n, undefined);
+    return out;
+  } finally {
+    await session.detach().catch(() => {});
   }
 }
 
-/**
- * What the R9.3 marker read is given: the fixtures and the viewed repository (as the graph read
- * knows them), the node boxes the graph read chose, the dependent `b` whose marker is looked for
- * and its closed blocker `c`.
- */
-export interface MarkerArg {
-  fixtures: GraphFixture[];
-  repo: string;
-  /** The graph read's node boxes, by fixture number (`GraphRead.boxes`). */
-  boxes: [number, GraphBox][];
-  b: number;
-  c: number;
-  /** How far outside `b`'s box an attached item may start: `EDGE_END_TOLERANCE_PX`, as edges reach a box. */
-  tol: number;
-  /** When set, the read only answers whether a fresh read's signature differs from it. */
-  sig?: string;
-}
-
-/** The part of a DOM element the marker read uses beyond the graph read's. */
-interface MarkerElement extends GraphElement {
-  parentElement: MarkerElement | null;
-  children: ArrayLike<MarkerElement>;
-  querySelectorAll(s: string): ArrayLike<MarkerElement>;
-  closest(s: string): MarkerElement | null;
+/** The part of a DOM element the point search uses in the page; the project has no DOM typings. */
+interface PointElement {
+  nodeName: string;
+  parentElement: PointElement | null;
   hasAttribute(n: string): boolean;
+  getAttribute(n: string): string | null;
+  getBoundingClientRect(): { x: number; y: number; width: number; height: number };
+  scrollIntoView(o: { block: 'center'; inline: 'center' }): void;
 }
 
 /**
- * Reads, in the page, the dependent `b`'s node for its collapsed closed-blocker marker (Proposal
- * R9.3: a closed blocker collapses into a small marker on its dependent). With `sig` set it
- * returns only whether that read differs from `sig`, so one function serves both the read and
- * the wait for the page to change. It only reads the page.
- *
- * Node elements: a fixture's node element is the outermost element whose `getBoundingClientRect()`,
- * rounded to 0.1 px as the graph read rounds it, equals the fixture's box within 0.5 px and whose
- * text shows that fixture (its number or title, by the graph read's identity rules). When `b`'s box
- * matches no element (the graph redrew since the graph read), `boxMissing` says so.
- *
- * Items are drawn elements (shown and at least `MIN_DRAWN_PX` on both sides) that are controls, or
- * have an accessible name (`aria-label`, `aria-labelledby`, `title` or an SVG `<title>`) or own
- * drawn text. A control is a `button` or `summary`, an element with `aria-expanded` or
- * `aria-haspopup`, or `[role=button|switch|tab|menuitem]`, and never a link or inside one.
- * - Inside items are descendants of `b`'s node element.
- * - Attached items lie outside it and meet every rule below, so a graph container, a legend, a
- *   toolbar or an edge is never taken for a marker on `b`:
- *   (a) its rect meets `b`'s box widened by `EDGE_END_TOLERANCE_PX`;
- *   (b) it does not contain `b`'s node element (the graph root, the edge layer, the `svg`, panels);
- *   (c) it neither contains nor lies inside another fixture's node element;
- *   (d) it is no wider and no taller than `b`'s box (the marker is small);
- *   (e) its centre is nearer `b`'s box than any other fixture's box;
- *   (f) it is not edge geometry (`path`, `line`, `polyline`, `polygon`, `marker`) nor an element
- *       that draws only such geometry, and its name and text name no fixture other than `b` and
- *       `c`, so an edge or an edge group named for its ends is not taken.
- * Each item's safe point `at` is the first of its centre and the points at 25% and 75% of its
- * width and height whose `document.elementFromPoint` hit is the item or inside it and is not, nor
- * lies inside, an `a[href]`; without one an item is never clicked.
- *
- * C sightings: each element whose own text shows `c` (by the graph read's identity rules), as
- * drawn text or hidden text with its tag and size, or as a tooltip (inside `[role=tooltip]`); and
- * each element whose `aria-label`, `title`, `aria-labelledby` or `aria-describedby` text, or SVG
- * `<title>`/`<desc>`, shows `c`, as an accessible name. Each is placed inside `b`'s node, in
- * another fixture's node, attached to `b` (touching its widened box) or elsewhere.
+ * Runs in the page on a marker candidate: a viewport point that belongs to the candidate itself,
+ * where the element hit is the candidate or inside it with no link and no other control between
+ * them, so pointing there never acts on something nested in it, such as a pause button. Without
+ * `only` it scrolls an out-of-view candidate into view and tries its centre and the points at 25%
+ * and 75% of its width and height; with `only` it checks that point alone. It must stay
+ * self-contained, because its source text is sent into the page.
  */
-export const markerRead = inPage((arg: MarkerArg, _unused: unknown, read): MarkerRead | boolean => {
+function ownPoint(this: PointElement, only: [number, number] | null): [number, number] | null {
   const win = globalThis as unknown as {
-    document: {
-      body: MarkerElement;
-      getElementById(id: string): MarkerElement | null;
-      elementFromPoint(x: number, y: number): MarkerElement | null;
-    };
+    innerWidth: number;
+    innerHeight: number;
+    document: { elementFromPoint(x: number, y: number): PointElement | null };
   };
-  const doc = win.document;
-  const TOL = arg.tol;
-  const MIN_DRAWN_PX = 4; // As the graph read's drawn elements.
-  const norm = (s: string | null | undefined) => (s ?? '').replace(/\s+/g, ' ').trim();
-  const r1 = (v: number) => Math.round(v * 10) / 10;
-  const tagOf = (el: MarkerElement) => `<${el.nodeName.toLowerCase()}>`;
-  const allText = (el: MarkerElement): string => {
-    const parts: string[] = [];
-    const walk = (n: MarkerElement) => {
-      for (const c of Array.from(n.childNodes)) {
-        if (c.nodeType === 3) parts.push(c.data ?? '');
-        else if (c.nodeType === 1) {
-          parts.push(' ');
-          walk(c as MarkerElement);
-        }
-      }
-    };
-    walk(el);
-    return norm(parts.join(''));
+  const WIDGET =
+    /^(button|link|switch|tab|menuitem|menuitemcheckbox|menuitemradio|checkbox|radio|option|combobox|listbox|textbox|searchbox|slider|spinbutton|treeitem)$/;
+  const acts = (e: PointElement) =>
+    (/^(a|area)$/i.test(e.nodeName) && (e.hasAttribute('href') || e.hasAttribute('xlink:href'))) ||
+    /^(button|summary|input|select|textarea|label|option)$/i.test(e.nodeName) ||
+    ['tabindex', 'contenteditable', 'aria-expanded', 'aria-haspopup'].some((a) => e.hasAttribute(a)) ||
+    WIDGET.test((e.getAttribute('role') ?? '').trim().split(/\s+/)[0] ?? '');
+  // Arrow functions keep `this`, the candidate.
+  const own = ([x, y]: [number, number]) => {
+    let at = win.document.elementFromPoint(x, y);
+    for (; at && at !== this; at = at.parentElement) if (acts(at)) return false;
+    return at === this;
   };
-  const refs = (el: MarkerElement, attr: string) =>
-    norm(el.getAttribute(attr))
-      .split(' ')
-      .filter(Boolean)
-      .map((id) => doc.getElementById(id))
-      .map((r) => (r ? allText(r) : ''))
-      .join(' ');
-  const svgTitle = (el: MarkerElement) =>
-    Array.from(el.children)
-      .filter((c) => c.nodeName.toLowerCase() === 'title')
-      .map(allText)
-      .join(' ');
-  const nameOf = (el: MarkerElement) =>
-    norm([el.getAttribute('aria-label'), refs(el, 'aria-labelledby'), el.getAttribute('title'), svgTitle(el)].join(' '));
+  if (only) return own(only) ? only : null;
+  const seen = this.getBoundingClientRect();
+  if (seen.x < 0 || seen.y < 0 || seen.x + seen.width > win.innerWidth || seen.y + seen.height > win.innerHeight)
+    this.scrollIntoView({ block: 'center', inline: 'center' });
+  const r = this.getBoundingClientRect();
+  const at: [number, number][] = [
+    [0.5, 0.5],
+    [0.25, 0.25],
+    [0.75, 0.25],
+    [0.25, 0.75],
+    [0.75, 0.75],
+  ];
+  return at.map(([fx, fy]): [number, number] => [r.x + r.width * fx, r.y + r.height * fy]).find(own) ?? null;
+}
 
-  // Fixture identity, as the graph read decides it.
-  const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const unqualified = '(?<![\\w./-])';
-  const viewed = arg.repo.toLowerCase();
-  const markOf = (fx: GraphFixture) => {
-    const repo = (fx.repo ?? arg.repo).toLowerCase();
-    const ways = [`${unqualified}${escape(repo)}#${fx.number}(?!\\d)`];
-    if (repo === viewed) ways.push(`${unqualified}#${fx.number}(?!\\d)`);
-    if (fx.title) ways.push(`${escape(fx.title)}(?!\\w)`);
-    return new RegExp(ways.join('|'), 'i');
-  };
-  const marks = new Map(arg.fixtures.map((fx) => [fx.number, markOf(fx)]));
-  const shows = (n: number, text: string) => !!marks.get(n)?.test(text);
-
-  const drawn = (el: MarkerElement) => {
-    if (!read.shown(el)) return false;
-    const r = el.getBoundingClientRect();
-    return r.width >= MIN_DRAWN_PX && r.height >= MIN_DRAWN_PX;
-  };
-  const SKIP = /^(script|style|noscript|template|title|desc|head|meta|link)$/i;
-  const drawnText = (el: MarkerElement): string => {
-    const parts: string[] = [];
-    const walk = (e: MarkerElement) => {
-      const own = drawn(e);
-      if (!own && e.getClientRects().length) return;
-      for (const c of Array.from(e.childNodes)) {
-        if (c.nodeType === 3) {
-          if (own) parts.push(c.data ?? '');
-        } else if (c.nodeType === 1 && !SKIP.test(c.nodeName)) {
-          parts.push(' ');
-          walk(c as MarkerElement);
-          parts.push(' ');
-        }
-      }
-    };
-    walk(el);
-    return norm(parts.join(''));
-  };
-  const ownText = (el: MarkerElement) =>
-    norm(
-      Array.from(el.childNodes)
-        .filter((c) => c.nodeType === 3)
-        .map((c) => c.data ?? '')
-        .join(''),
-    );
-  const within = (el: MarkerElement, outer: MarkerElement) => {
-    for (let x: MarkerElement | null = el; x; x = x.parentElement) if (x === outer) return true;
-    return false;
-  };
-  type Box = { x: number; y: number; width: number; height: number };
-  const rectOf = (el: MarkerElement): Box => {
-    const r = el.getBoundingClientRect();
-    return { x: r.x, y: r.y, width: r.width, height: r.height };
-  };
-  const meets = (r: Box, b: Box, tol: number) =>
-    r.x <= b.x + b.width + tol && r.x + r.width >= b.x - tol && r.y <= b.y + b.height + tol && r.y + r.height >= b.y - tol;
-  const distance = (x: number, y: number, b: Box) =>
-    Math.hypot(Math.max(b.x - x, 0, x - (b.x + b.width)), Math.max(b.y - y, 0, y - (b.y + b.height)));
-
-  const all = Array.from(doc.body.querySelectorAll('*')).filter((el) => !el.closest('script, style, noscript, template, title, desc'));
-  // Each boxed fixture's node element: the outermost element with its box's rect that shows it.
-  const sameRect = (el: MarkerElement, b: Box) => {
-    const r = rectOf(el);
-    return [
-      [r.x, b.x],
-      [r.y, b.y],
-      [r.width, b.width],
-      [r.height, b.height],
-    ].every(([v, w]) => Math.abs(r1(v as number) - (w as number)) <= 0.5);
-  };
-  const boxes = new Map(arg.boxes);
-  const nodeEl = new Map<number, MarkerElement>();
-  for (const [n, b] of boxes) {
-    const el = all.find((e) => sameRect(e, b) && shows(n, read.text(e)));
-    if (el) nodeEl.set(n, el);
+/** `ownPoint` run on a candidate's DOM node, or why the node could not be reached. */
+async function pointOn(
+  session: CDPSession,
+  marker: NameEntry,
+  only: [number, number] | null,
+): Promise<{ point?: [number, number]; error?: string }> {
+  if (marker.node === undefined) return {};
+  try {
+    const { object } = await session.send('DOM.resolveNode', { backendNodeId: marker.node });
+    const got = await session.send('Runtime.callFunctionOn', {
+      objectId: object.objectId as string,
+      functionDeclaration: ownPoint.toString(),
+      arguments: [{ value: only }],
+      returnByValue: true,
+    });
+    if (got.exceptionDetails) return { error: got.exceptionDetails.exception?.description ?? got.exceptionDetails.text };
+    const point = got.result.value as [number, number] | null;
+    return point ? { point } : {};
+  } catch (e) {
+    return { error: message(e) };
   }
-  const bBox = boxes.get(arg.b);
-  const bEl = nodeEl.get(arg.b);
-  const others = [...nodeEl].filter(([n]) => n !== arg.b);
-  const whereOf = (el: MarkerElement) => {
-    if (bEl && within(el, bEl)) return "inside B's node";
-    const host = others.find(([, o]) => within(el, o));
-    if (host) return `in #${host[0]}'s node`;
-    if (bBox && (!bEl || !within(bEl, el)) && meets(rectOf(el), bBox, TOL)) return 'attached to B';
-    return 'elsewhere';
-  };
-
-  // C sightings.
-  const c: CSighting[] = [];
-  const sized = (el: MarkerElement) => {
-    const r = el.getBoundingClientRect();
-    return `${tagOf(el)} ${r1(r.width)}×${r1(r.height)}`;
-  };
-  for (const el of Array.from(doc.body.querySelectorAll('*'))) {
-    const tag = el.nodeName.toLowerCase();
-    if (/^(script|style|noscript|template)$/.test(tag)) continue;
-    if ((tag === 'title' || tag === 'desc') && el.parentElement) {
-      if (shows(arg.c, allText(el)))
-        c.push({ how: `accessible name of ${tagOf(el.parentElement)}`, where: whereOf(el.parentElement) });
-      continue;
-    }
-    if (el.closest('title, desc')) continue;
-    const attrs = norm(
-      [el.getAttribute('aria-label'), el.getAttribute('title'), refs(el, 'aria-labelledby'), refs(el, 'aria-describedby')].join(' '),
-    );
-    if (shows(arg.c, attrs)) c.push({ how: `accessible name of ${tagOf(el)}`, where: whereOf(el) });
-    if (!shows(arg.c, ownText(el))) continue;
-    const how = el.closest('[role="tooltip"]') ? 'tooltip' : drawn(el) && read.text(el) ? `drawn text ${sized(el)}` : `hidden text ${sized(el)}`;
-    c.push({ how, where: whereOf(el) });
-  }
-
-  const items: MarkerItem[] = [];
-  let boxMissing: string | undefined;
-  if (!bBox) boxMissing = 'no node box from the graph read';
-  else if (!bEl)
-    boxMissing = `no element has the graph read's box ${r1(bBox.x)},${r1(bBox.y)} ${r1(bBox.width)}×${r1(bBox.height)} and shows #${arg.b} (the graph redrew)`;
-  if (bBox && bEl) {
-    const IMPLICIT: Record<string, string> = { button: 'button', summary: 'button', a: 'link', li: 'listitem', ul: 'list', ol: 'list' };
-    const roleOf = (el: MarkerElement) => {
-      const tag = el.nodeName.toLowerCase();
-      const explicit = norm(el.getAttribute('role')).split(' ')[0];
-      if (explicit) return explicit;
-      if (tag === 'a') return el.hasAttribute('href') ? 'link' : '<a>';
-      if (/^h[1-6]$/.test(tag)) return 'heading';
-      return IMPLICIT[tag] ?? `<${tag}>`;
-    };
-    const link = (el: MarkerElement) => !!el.closest('a[href]');
-    const isControl = (el: MarkerElement) =>
-      !link(el) &&
-      (/^(button|summary)$/i.test(el.nodeName) ||
-        el.hasAttribute('aria-expanded') ||
-        el.hasAttribute('aria-haspopup') ||
-        /^(button|switch|tab|menuitem)$/.test(norm(el.getAttribute('role')).split(' ')[0] ?? ''));
-    const safePoint = (el: MarkerElement): [number, number] | undefined => {
-      const r = rectOf(el);
-      const points: [number, number][] = [
-        [0.5, 0.5],
-        [0.25, 0.25],
-        [0.75, 0.25],
-        [0.25, 0.75],
-        [0.75, 0.75],
-      ];
-      for (const [fx, fy] of points) {
-        const x = r1(r.x + r.width * fx);
-        const y = r1(r.y + r.height * fy);
-        const hit = doc.elementFromPoint(x, y);
-        if (hit && within(hit, el) && !hit.closest('a[href]')) return [x, y];
-      }
-      return undefined;
-    };
-    const itemOf = (el: MarkerElement, place: 'inside' | 'attached', why?: string): MarkerItem | undefined => {
-      if (!drawn(el)) return undefined;
-      const control = isControl(el);
-      const name = nameOf(el) || (control ? read.text(el) : '');
-      const text = control ? drawnText(el) : ownText(el);
-      if (!control && !name && !text) return undefined;
-      const r = rectOf(el);
-      const centre: [number, number] = [r1(r.x + r.width / 2), r1(r.y + r.height / 2)];
-      const item: MarkerItem = { role: roleOf(el), name, text, control, place, centre };
-      if (link(el)) item.link = true;
-      const at = safePoint(el);
-      if (at) item.at = at;
-      if (why) item.why = why;
-      return item;
-    };
-    for (const el of Array.from(bEl.querySelectorAll('*'))) {
-      if (el.closest('script, style, noscript, template, title, desc')) continue;
-      const item = itemOf(el, 'inside');
-      if (item) items.push(item);
-    }
-    const GEOMETRY = /^(path|line|polyline|polygon|marker)$/i;
-    const geometryOnly = (el: MarkerElement) => {
-      const parts = Array.from(el.querySelectorAll('*')).filter((d) => !/^(g|title|desc|defs)$/i.test(d.nodeName));
-      return parts.length > 0 && parts.every((d) => GEOMETRY.test(d.nodeName));
-    };
-    const otherFixtures = arg.fixtures.filter((fx) => fx.number !== arg.b && fx.number !== arg.c);
-    for (const el of all) {
-      if (within(el, bEl) || within(bEl, el)) continue; // inside, or (b) an ancestor of B's node
-      const r = rectOf(el);
-      if (!meets(r, bBox, TOL)) continue; // (a)
-      if (others.some(([, o]) => within(el, o) || within(o, el))) continue; // (c)
-      if (r.width > bBox.width || r.height > bBox.height) continue; // (d)
-      const cx = r.x + r.width / 2;
-      const cy = r.y + r.height / 2;
-      const toB = distance(cx, cy, bBox);
-      if ([...boxes].some(([n, o]) => n !== arg.b && distance(cx, cy, o) <= toB)) continue; // (e)
-      if (GEOMETRY.test(el.nodeName) || geometryOnly(el)) continue; // (f) edge geometry
-      const said = `${nameOf(el)} ${read.text(el)}`;
-      if (otherFixtures.some((fx) => shows(fx.number, said))) continue; // (f) names another node
-      const item = itemOf(el, 'attached', `${tagOf(el)} ${r1(r.width)}×${r1(r.height)} touching B's box`);
-      if (item) items.push(item);
-    }
-  }
-  const text = bEl ? drawnText(bEl) : '';
-  const sig = JSON.stringify([boxMissing ?? '', items, text, c]);
-  if (arg.sig !== undefined) return sig !== arg.sig;
-  const out: MarkerRead = { items, text, c, sig };
-  if (boxMissing) out.boxMissing = boxMissing;
-  return out;
-}) as (arg: MarkerArg) => MarkerRead | boolean;
-
-/** The marker loop's answer: the last marker read and the marker chosen in it, if any. */
-export interface ClosedMarker {
-  read: MarkerRead;
-  chosen?: ChosenMarker;
 }
 
 /**
- * Looks for the dependent `b`'s collapsed closed-blocker marker for `c` (see `markerRead` and
- * `chooseClosedMarker`) until one is chosen or `DRAW_WAIT_MS` has passed. The first pass uses the
- * graph read the edge checks already have; later passes read the graph again, so a redraw that
- * moved `b`'s box is followed. Between reads it waits with bounded `page.waitForFunction` calls
- * that end when the marker read changes. It never throws: when the page cannot be read, it returns
- * that error at once, so a failure names it rather than a missing marker. The returned read carries
- * `b`'s box from the graph read, with how it was chosen, or why there is none.
+ * The page's shown text, and the text of what closed `<details>` fold away: the browser keeps that
+ * content styled as displayed, so the text reader reads it although nobody sees it.
  */
-async function closedMarker(page: Page, arg: GraphArg, graph: GraphRead, b: number, c: number): Promise<ClosedMarker> {
-  const deadline = Date.now() + DRAW_WAIT_MS;
-  const unread = (error: string): ClosedMarker => ({ read: { items: [], text: '', c: [], sig: '', error } });
-  let g = graph;
-  for (let pass = 0; ; pass++) {
-    try {
-      if (pass) g = (await page.evaluate(graphRead, arg)) as GraphRead;
-    } catch (e) {
-      return unread(e instanceof Error ? e.message : String(e));
+const shownAndFolded = inPage((body, _arg: unknown, read) => {
+  const el = body as ReadElement;
+  const FOLDED = 'details:not([open]) > :not(summary)';
+  return {
+    all: read.text(el),
+    folded: Array.from(el.querySelectorAll(FOLDED))
+      .filter((e) => !e.parentElement?.closest(FOLDED))
+      .map((e) => read.text(e)),
+  };
+});
+
+/** How often the page's visible text mentions the Issue of `fx`. */
+async function timesShown(page: Page, fx: GraphFixture, issues: GraphIssues): Promise<number> {
+  const { all, folded } = await page.locator('body').evaluate(shownAndFolded);
+  const count = (text: string) => readName(text, issues).issues.filter((i) => i === fx).length;
+  return count(all) - folded.reduce((sum, text) => sum + count(text), 0);
+}
+
+/**
+ * Expands the collapsed closed-blocker marker (Proposal R9.3): tries each candidate in turn until
+ * one makes the page show the closed blocker `c` more often than before. A candidate is pointed at
+ * only on a point of its own (see `ownPoint`); a control is clicked there, after checking the point
+ * again because the hover may draw something over it, and anything else is only hovered. It fails
+ * at once when the page's URL changes, so later checks never run off the Dashboard (R1.14).
+ * Returns whether a candidate listed `c`, and what was done to each one tried.
+ */
+async function expandMarker(
+  page: Page,
+  candidates: NameEntry[],
+  c: GraphFixture,
+  issues: GraphIssues,
+  redrawMs: number,
+): Promise<{ listed: boolean; tried: string[] }> {
+  const scrolled = await page.evaluate(() => {
+    const w = globalThis as unknown as { scrollX: number; scrollY: number };
+    return [w.scrollX, w.scrollY] as [number, number];
+  });
+  const session = await page.context().newCDPSession(page);
+  const tried: string[] = [];
+  try {
+    for (const marker of candidates) {
+      // Off every candidate, so what a resting pointer already shows is counted as new by none.
+      await page.mouse.move(0, 0);
+      const { point, error } = await pointOn(session, marker, null);
+      if (!point) {
+        tried.push(`${entryText(marker)}: left alone, ${error ? `it could not be reached (${quote(error, 200)})` : 'no point of its own'}`);
+        continue;
+      }
+      const url = page.url();
+      const before = await timesShown(page, c, issues);
+      await page.mouse.move(...point);
+      let did = 'hovered';
+      if (marker.control) {
+        if ((await pointOn(session, marker, point)).point) {
+          await page.mouse.click(...point);
+          did = 'clicked';
+        } else did = 'hovered, not clicked: no point of its own once hovered';
+      }
+      let unread = '';
+      const listed = await until(
+        () =>
+          timesShown(page, c, issues).then(
+            (n) => n > before,
+            (e: unknown) => {
+              unread = message(e);
+              return false;
+            },
+          ),
+        (more) => more || page.url() !== url,
+        redrawMs,
+        100,
+      );
+      check(page.url() === url, 'R9.3', 'expanding the collapsed closed-blocker marker on B to stay on the Dashboard', () =>
+        `the marker ${entryText(marker)} left the Dashboard for ${page.url()}`,
+      );
+      await page.keyboard.press('Escape');
+      if (listed) return { listed, tried };
+      tried.push(`${entryText(marker)}: ${did}${unread ? ` (the page could not be read: ${quote(unread, 200)})` : ''}`);
     }
-    if (g.error !== undefined) return unread(g.error);
-    const boxes = g.boxes.map(([n, { x, y, width, height }]): [number, GraphBox] => [n, { x, y, width, height }]);
-    const markerArg: MarkerArg = { fixtures: arg.fixtures, repo: arg.repo, boxes, b, c, tol: EDGE_END_TOLERANCE_PX };
-    let read: MarkerRead;
-    try {
-      read = (await page.evaluate(markerRead, markerArg)) as MarkerRead;
-    } catch (e) {
-      return unread(e instanceof Error ? e.message : String(e));
-    }
-    const box = new Map(g.boxes).get(b);
-    if (box && !read.boxMissing) read.box = box;
-    else if (!box) read.boxMissing = new Map(g.missing).get(b) ?? 'no node box from the graph read';
-    const chosen = chooseClosedMarker(read.items);
-    if (chosen || Date.now() >= deadline) return chosen ? { read, chosen } : { read };
+    return { listed: false, tried };
+  } finally {
+    await session.detach().catch(() => {});
     await page
-      .waitForFunction(markerRead, { ...markerArg, sig: read.sig }, { timeout: Math.max(1, deadline - Date.now()), polling: 250 })
-      .catch(() => false);
+      .evaluate(([x, y]) => (globalThis as unknown as { scrollTo(x: number, y: number): void }).scrollTo(x, y), scrolled)
+      .catch(() => {});
   }
 }
 
+/** The open fixtures, each of which the repo view's graph draws as a full node. */
+const NODE_KEYS = ['A', 'B', 'D', 'F', 'N', 'P'] as const;
+
+/** How long the graph check waits for the names to be drawn, and for an expanded marker's list. */
+export interface GraphWaits {
+  drawMs: number;
+  redrawMs: number;
+}
+
 /**
- * Expands a chosen R9.3 marker: a control is clicked at its safe point, which hits no link; anything
- * else is hovered (at its safe point, else its centre), which cannot navigate. If the page's URL
- * still changes, it fails under R9.3 naming the marker and the new URL, so the checks after it
- * never run on a page that is not the Dashboard (Proposal R1.14).
+ * The repo view's dependency graph (Proposal R9.3), judged by accessible names alone (see
+ * `graphNames`): a node for each open fixture, an element for each Blocked by edge, the closed
+ * blocker C not shown as a node, and B's collapsed marker, which expands to list C without leaving
+ * the Dashboard. The names are read until all are found or the draw wait ends; a failure names what
+ * was expected and the names found, and a page that cannot be read fails with the read's error.
  */
-async function expandMarker(page: Page, chosen: ChosenMarker): Promise<void> {
-  const { item, act } = chosen;
-  const before = page.url();
-  const [x, y] = item.at ?? item.centre;
-  if (act === 'click') await page.mouse.click(x, y);
-  else await page.mouse.move(x, y);
-  const after = page.url();
-  check(after === before, 'R9.3', 'expanding the collapsed closed-blocker marker on B to stay on the Dashboard', () =>
-    `the marker ${markerItemText(item)} left the Dashboard for ${after}`,
+export async function checkGraph(
+  page: Page,
+  issues: GraphIssues,
+  waits: GraphWaits = { drawMs: DRAW_WAIT_MS, redrawMs: REDRAW_WAIT_MS },
+): Promise<void> {
+  const fx = (key: FixtureKey) => issues.fixtures.find((f) => f.key === key) as GraphFixture;
+  const label = (f: GraphFixture) => `${f.key} (${graphRef(f, issues.viewed)})`;
+  const [b, c] = [fx('B'), fx('C')];
+  const nodes = NODE_KEYS.map(fx);
+  const edges = EDGE_PAIRS.map(([from, to]): [GraphFixture, GraphFixture] => [fx(from), fx(to)]);
+  const complete = (g: GraphNames) =>
+    nodes.every((n) => g.nodes(n).length) && edges.every(([x, y]) => g.edges(x, y).length) && g.markers(b).length > 0;
+  const read = await until(
+    (): Promise<{ graph?: GraphNames; error?: string }> =>
+      readNames(page).then(
+        (entries) => ({ graph: graphNames(entries, issues) }),
+        (e: unknown) => ({ error: message(e) }),
+      ),
+    ({ graph }) => !graph || complete(graph),
+    waits.drawMs,
+    250,
+  );
+  const graph = read.graph;
+  if (!graph)
+    fail(
+      'R9.3',
+      "the accessible names of the repo view's graph",
+      `the accessible names could not be read: ${quote(read.error || '(no message)', 200)}`,
+    );
+  for (const n of nodes)
+    check(
+      graph.nodes(n).length,
+      'R9.3',
+      `a full node of fixture ${label(n)}, holding its Issue link, whose accessible name contains its number`,
+      () => namesDetail(graph, [n]),
+    );
+  for (const [x, y] of edges)
+    check(
+      graph.edges(x, y).length,
+      'R9.3',
+      `an edge from ${label(x)} to its blocker ${label(y)} whose accessible name contains both numbers`,
+      () => namesDetail(graph, [x, y]),
+    );
+  check(
+    !(await page.getByText(c.title).filter({ visible: true }).count()),
+    'R9.3',
+    'the closed blocker C collapsed, not a full node',
+    'shown as a node',
+  );
+  const markers = graph.markers(b).map((i) => graph.entries[i] as NameEntry);
+  check(
+    markers.length,
+    'R9.3',
+    `a collapsed closed-blocker marker on ${label(b)} whose accessible name contains its number and the collapsed count ${closedBlockers(b, issues.fixtures).length}`,
+    () => namesDetail(graph, [b, c]),
+  );
+  const { listed, tried } = await expandMarker(page, markers, c, issues, waits.redrawMs);
+  check(
+    listed,
+    'R9.3',
+    `the expanded marker on ${label(b)} to list ${label(c)}`,
+    () => `tried ${tried.join(', ')}; ${namesDetail(graph, [b, c])}`,
   );
 }
 
@@ -1850,52 +1213,8 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
     lightProblems.join('; '),
   );
 
-  // R9.3: the graph.
-  for (const k of ['A', 'B', 'D', 'F', 'N'] as const) {
-    const node = page.getByText(new RegExp(`#${f[k].number}\\b|${escapeRe(f[k].title)}`)).first();
-    await reaches(node, 'attached', DRAW_WAIT_MS);
-    check(await node.count(), 'R9.3', `fixture ${k} as a full node`, 'missing');
-  }
-  // Each fixture with its blockers' numbers and whether it is closed, as FIXTURES sets them up, so
-  // the graph read can tell a dependent's card, which names its blockers, from a container.
-  // Each fixture's repository lets the read tell the peer blocker P (`owner/peer#n`) from a
-  // same-numbered Issue of the viewed repository.
-  const fixtures: GraphFixture[] = FIXTURES.map((spec) => ({
-    number: f[spec.key as keyof Fixtures].number,
-    title: f[spec.key as keyof Fixtures].title,
-    repo: f[spec.key as keyof Fixtures].repo,
-    blockedBy: spec.blockedBy.map((k) => f[k as keyof Fixtures].number),
-    closed: !!spec.closed,
-  }));
-  const pairs = EDGE_PAIRS.map(([from, to]): [GraphIssue, GraphIssue] => [f[from], f[to]]);
-  const graphArg: GraphArg = { fixtures, repo: exec, ends: [f.A.number, f.B.number] };
-  const graph = await graphEdges(page, graphArg, pairs);
-  // R1.14: an edge not found names its own cause (see `graphEdgeFailure`): a missing node with
-  // what was found instead, else the edge read in full; a failed read names only its error.
-  for (const [from, to] of EDGE_PAIRS) {
-    const pair: [GraphIssue, GraphIssue] = [f[from], f[to]];
-    if (edgeFound(graph, pair, fixtures)) continue;
-    const failure = graphEdgeFailure(graph, { key: from, ...f[from] }, { key: to, ...f[to] }, exec);
-    fail('R9.3', failure.expected, failure.detail);
-  }
-  check(
-    !(await page.getByText(f.C.title).filter({ visible: true }).count()),
-    'R9.3',
-    'the closed blocker C collapsed, not a full node',
-    'shown as a node',
-  );
-  // R9.3: closed C collapses into a small marker on its dependent B, found from B's node box as the
-  // graph read chose it, by role and name or drawn text (see `markerRead`, `chooseClosedMarker`).
-  // R1.14: no marker names B's box, what B's node holds and where C appears (`closedMarkerFailure`).
-  const found = await closedMarker(page, graphArg, graph, f.B.number, f.C.number);
-  if (!found.chosen) {
-    const failure = closedMarkerFailure(found.read, { key: 'B', ...f.B }, { key: 'C', ...f.C }, exec);
-    fail('R9.3', failure.expected, failure.detail);
-  }
-  await expandMarker(page, found.chosen);
-  await reaches(page.getByText(new RegExp(`#${f.C.number}\\b`)).first(), 'visible', REDRAW_WAIT_MS);
-  check(hasNumber(await bodyText(page), f.C), 'R9.3', `the expanded marker to list C (${num(f.C)})`, 'not listed');
-  await page.keyboard.press('Escape');
+  // R9.3: the graph's nodes, edges and closed blocker's marker, judged by their accessible names.
+  await checkGraph(page, { fixtures: graphFixtures(f), viewed: exec });
 
   const anchor = page.getByText(new RegExp(`#${f.A.number}\\b`)).first();
   const before = await anchor.boundingBox();
