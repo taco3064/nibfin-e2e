@@ -212,7 +212,8 @@ async function checks(
   // Already current: only judged after an upgrade that applied, or one cause would show twice.
   if (applied) {
     const moved = await requireCurrentImage(dNew, kit.fetch);
-    if (moved) return moved;
+    // The first upgrade took the expected image, so what it did wrong is still reported.
+    if (moved) return { ...moved, reason: [moved.reason, ...c.problems].join('; ') };
     const again = `a second ${upgraded}, with everything current,`;
     const r2 = await upgradeWithToken(ctx, token, hide);
     judgeUpgradeEnd(c, r2);
@@ -297,7 +298,9 @@ async function upgradeScenario(
     );
   // With a newer image than the one the checks expect, what they found can be correct behaviour.
   const newer = await requireCurrentImage(dNew, kit.fetch).catch(() => undefined);
-  return { status: 'failed', reason: [...(newer ? [newer.reason] : []), out.reason, ...left].join('; ') };
+  // The checks may have stopped for that same reason and named it already.
+  const unnamed = newer && !out.reason.includes(newer.reason) ? [newer.reason] : [];
+  return { status: 'failed', reason: [...unnamed, out.reason, ...left].join('; ') };
 }
 
 /**

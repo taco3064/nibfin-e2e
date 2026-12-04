@@ -40,6 +40,8 @@ export interface Deviations {
   secondRestarts?: boolean;
   secondDeploys?: boolean;
   opensPull?: boolean;
+  /** GHCR `:main` moves to a newer image once the first `upgrade` is done. */
+  mainMoves?: boolean;
   /** Lines added to the read-back, which make the command end with `not_applied`. */
   openItems?: string[];
   /** The hold's job ends this long after its start, whatever its script says. */
@@ -172,6 +174,7 @@ export function upgradeSim(d: Deviations = {}) {
           deployments++;
           if (d.losesVariable) delete vars.NIBFIN_APP_SLUG;
         }
+        if (first && d.mainMoves) tags.main = `sha256:${'e'.repeat(64)}`;
         if (first && d.opensPull) {
           repo.branches.set('nibfin/upgrade', 'c9');
           repo.pulls.push({ number: 77, state: 'open', head: { ref: 'nibfin/upgrade', sha: 'c9' } } as (typeof repo.pulls)[number]);
