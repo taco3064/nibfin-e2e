@@ -1,7 +1,7 @@
-// The Worker's host counts from its public GET /live, read without any credential (Proposal R6.33).
+// The Worker's host counts (Proposal R6.33) and build (R5.38) from its public GET /live, read without any credential.
 import { deepEqual, equal, rejects } from 'node:assert/strict';
 import { test } from 'node:test';
-import { readWorkerLive } from '../../scenarios/lib/worker-live.ts';
+import { readLiveBuild, readWorkerLive } from '../../scenarios/lib/worker-live.ts';
 
 const workerUrl = 'https://nibfin-42.sub.workers.dev';
 const owner = { workerUrl, ownerId: 42 };
@@ -22,6 +22,18 @@ test('one GET without a credential returns the two counts and follows no redirec
   equal(calls[0]?.url, `${workerUrl}/live`);
   deepEqual([calls[0]?.init.method, calls[0]?.init.redirect], ['GET', 'manual']);
   equal(new Headers(calls[0]?.init.headers).has('authorization'), false);
+});
+
+test('the build is read from the same call; a Worker that names none gives null', async () => {
+  const { fetchFn, calls } = answering('{"build":"abc","jobs":1}');
+  equal(await readLiveBuild(fetchFn, owner), 'abc');
+  deepEqual([calls.length, calls[0]?.url, calls[0]?.init.redirect], [1, `${workerUrl}/live`, 'manual']);
+  equal(new Headers(calls[0]?.init.headers).has('authorization'), false);
+  for (const body of ['{"build":null}', '{"build":""}', '{}', 'null']) equal(await readLiveBuild(answering(body).fetchFn, owner), null);
+  await rejects(readLiveBuild(answering('', 302).fetchFn, owner), { message: `GET ${workerUrl}/live returned 302: an empty body` });
+  const other = answering('{}');
+  await rejects(readLiveBuild(other.fetchFn, { ...owner, ownerId: 43 }), /is not the Worker URL of the owner 43; GET \/live was not sent/);
+  deepEqual(other.calls, []);
 });
 
 test('each answer that is not the counts fails naming the URL and what came back', async () => {

@@ -1,6 +1,6 @@
 import { deepEqual, doesNotMatch, equal, match, ok, rejects } from 'node:assert/strict';
 import { test } from 'node:test';
-import { judgeAppStatus, judgeApproval, readAppStatus, readLiveBuild } from '../../scenarios/lib/app-status.ts';
+import { judgeAppStatus, judgeApproval, readAppStatus } from '../../scenarios/lib/app-status.ts';
 import { Check } from '../../scenarios/lib/check.ts';
 
 const WORKER_URL = 'https://nibfin-42.sub.workers.dev';
@@ -58,19 +58,6 @@ test("a URL that is not the owner's Worker is refused before any call", async ()
   ])
     await rejects(readAppStatus(fetchFn, { ...request, workerUrl }), /is not the Worker URL of the owner 42; .* was not sent/);
   deepEqual(calls, []);
-});
-
-test('the build is read from /live without a credential; a Worker that names none gives null', async () => {
-  const worker = { workerUrl: WORKER_URL, ownerId: 42 };
-  const { fetchFn, calls } = answering('{"build":"abc","jobs":1}');
-  equal(await readLiveBuild(fetchFn, worker), 'abc');
-  deepEqual([calls.length, calls[0]?.url, calls[0]?.init.redirect], [1, `${WORKER_URL}/live`, 'manual']);
-  equal(new Headers(calls[0]?.init.headers).get('authorization'), null);
-  for (const body of ['{"build":null}', '{}']) equal(await readLiveBuild(answering(body).fetchFn, worker), null);
-  await rejects(readLiveBuild(answering('', 302).fetchFn, worker), { message: `GET ${WORKER_URL}/live returned 302 without the Worker's code and message` });
-  const other = answering('{}');
-  await rejects(readLiveBuild(other.fetchFn, { ...worker, ownerId: 43 }), /is not the Worker URL of the owner 43; GET \/live was not sent/);
-  deepEqual(other.calls, []);
 });
 
 test("a failure keeps the status and the Worker's own code, and quotes no other body", async () => {

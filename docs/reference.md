@@ -614,6 +614,7 @@ Scenarios that run fixture Issues use the shared library in `scenarios/lib/`:
   hosts are online and registered. It sends no credential, refuses any URL but the account's own
   Worker and follows no redirect. After `runner remove` has revoked the host key, status can no
   longer read the Worker's hosts; the registered count is then the independent read.
+  `readLiveBuild` makes the same call and returns the commit the Worker was built from.
 - `readHostPorts` (`listeners.ts`) reads what nibfin-host's container publishes
   (`HostConfig.NetworkMode` and `HostConfig.PortBindings` only) and which TCP sockets listen inside it
   (`/proc/net/tcp` and `/proc/net/tcp6`). With the host's network the sockets cannot be told apart,
