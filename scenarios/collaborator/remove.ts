@@ -29,11 +29,29 @@ export function unregistered(status: HostStatus, repos: string[]): string[] {
   return repos.filter((repo) => !listsRepo(worker, repo));
 }
 
+/**
+ * Why a status does not say which slots nibfin-host has and whether its service runs, or undefined
+ * when it does. Such a status lists no slot and may name no service, which looks like a finished
+ * removal. A removed host keeps its settings and is reported without an error.
+ */
+function unknownHost(status: HostStatus): string | undefined {
+  const h = status.nibfinHost;
+  const e = h?.error ?? status.hostError;
+  if (e) return errorLine(e);
+  if (!h) return status.host === 'absent' ? undefined : `status reports no nibfin-host and the host as ${status.host}`;
+  if (h.installed === null) return 'status does not know whether it is installed';
+  // Status says `unknown` when systemctl gave no state.
+  if (h.service === 'unknown' || (h.installed && !h.service)) return 'the state of its service is not known';
+  return undefined;
+}
+
 /** Judges the command and what it left of the collaborator's own nibfin-host. */
 export function judgeRemoval(c: Check, command: string, r: ExecResult, after: HostStatus): void {
   c.that(r.code === 0, 'R5.61', `${command} exited ${r.code}: ${commandOutput(r)}`);
   const h = after.nibfinHost;
-  if (h?.installed === null) c.fail('R5.61', `the collaborator's nibfin-host could not be read after ${command}: ${hostText(after)}`);
+  const unknown = unknownHost(after);
+  if (unknown !== undefined)
+    c.fail('R5.61', `the collaborator's nibfin-host could not be read with gh nibfin status --json after ${command}: ${unknown}; ${hostText(after)}`);
   else
     c.that(
       slotTotal(after) === 0 && h?.service !== 'active',
