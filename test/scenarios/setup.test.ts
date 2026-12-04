@@ -30,6 +30,8 @@ const SLUG = 'nibfin-owner';
 const CF = `/client/v4/accounts/${ACCOUNT}`;
 const SCRIPT = `${CF}/workers/scripts/${WORKER}`;
 const KEY_VALUE = 'a-private-key-value';
+const GH_TOKEN = 'gh-login-made-up-value';
+const STATUS = 'GET /app/status';
 
 const cf = (result: unknown) => ({ data: { success: true, errors: [], messages: [], result } });
 const cfError = (status: number, code: number, text: string) => ({
@@ -47,7 +49,13 @@ const VARS = {
 const SECRETS = ['NIBFIN_APP_PRIVATE_KEY', 'NIBFIN_WEBHOOK_SECRET'];
 const deployment = (id: string) => ({ id, created_on: '2026-12-01T00:00:00Z' });
 
-/** A complete Cloudflare account; `over` replaces single answers. */
+/** What the Worker's owner endpoint answers when everything is in place. */
+const appStatus = (secret = 'match') => ({
+  key: 'usable',
+  hook: { url: `https://${WORKER}.sub.workers.dev/webhook`, url_matches: true, secret },
+});
+
+/** A complete Cloudflare account and its Worker's owner endpoint; `over` replaces single answers. */
 const account = (over: Record<string, Handler | object> = {}) =>
   routes({
     [`GET ${CF}/workers/subdomain`]: cf({ subdomain: 'sub' }),
@@ -62,6 +70,7 @@ const account = (over: Record<string, Handler | object> = {}) =>
       [...SECRETS].reverse().map((name) => ({ name, type: 'secret_text', text: KEY_VALUE })),
     ),
     [`GET ${SCRIPT}/deployments`]: cf({ deployments: [deployment('d2'), deployment('d1')] }),
+    [STATUS]: appStatus(),
     ...over,
   });
 
@@ -316,19 +325,24 @@ async function run(
   const calls: { args: string[]; options?: GhNibfinOptions }[] = [];
   const cloudflare = options.cloudflare ?? account();
   const peer = options.peer ?? peerRoutes();
-  const env = options.env ?? { CLOUDFLARE_API_TOKEN: TOKEN, CLOUDFLARE_ACCOUNT_ID: ACCOUNT };
+  const env = options.env ?? {
+    CLOUDFLARE_API_TOKEN: TOKEN,
+    CLOUDFLARE_ACCOUNT_ID: ACCOUNT,
+    E2E_SANDBOX_TOKEN: GH_TOKEN,
+  };
   const logs: string[] = [];
   const services = createServices('/none', (m) => logs.push(m), env);
   const scenario = setup({
     cloudflareEnv: services.cloudflareEnv,
     fetch: cloudflare.fetchFn,
     peerGithub: peer.github,
+    sandboxToken: services.sandboxToken,
   });
   const out = await scenario.run(
     context(createGitHub(() => 'tok', cloudflare.fetchFn), {
       ownerLogin: async () => OWNER.login,
       ownerId: async () => OWNER.id,
-      secretValues: () => [TOKEN],
+      secretValues: () => [TOKEN, GH_TOKEN],
       log: (m) => logs.push(m),
       ghNibfin: async (args, o) => {
         calls.push({ args, options: o });
@@ -348,9 +362,52 @@ test('setup reruns once with the token as its only Cloudflare value and passes o
       options: { env: { ...Object.fromEntries(CLOUDFLARE_ENV_BLANK.map((k) => [k, ''])), CLOUDFLARE_API_TOKEN: TOKEN } },
     },
   ]);
-  equal(r.cloudflare.calls.length, 8);
+  // Two reads of four Cloudflare calls each, and one call to the Worker's owner endpoint.
+  equal(r.cloudflare.calls.length, 9);
+  equal(r.cloudflare.calls.filter((c) => c === STATUS).length, 1);
   ok([...r.cloudflare.calls, ...r.peer.calls].every((c) => c.startsWith('GET ')));
-  match(r.out.reason, /Worker nibfin-42 and the App nibfin-owner in place: all 7 account items.*no device login\. Not proven/);
+  match(r.out.reason, /Worker nibfin-42 and the App nibfin-owner in place: all 7 account items.*no device login\. The Worker's owner endpoint/);
+  match(r.out.reason, /usable App private key and this Worker's webhook URL, and that the webhook secret matches\. Not proven/);
+});
+
+test('a webhook secret GitHub hides passes and is named as not proven', async () => {
+  const r = await run({ cloudflare: account({ [STATUS]: appStatus('hidden') }) });
+  equal(r.out.status, 'passed', r.out.reason);
+  match(r.out.reason, /GitHub hides the webhook secret, so its match is not proven\./);
+  doesNotMatch(r.out.reason, /secret matches/);
+});
+
+test('a refused or wrong answer of the owner endpoint fails R5.88 and shows no token', async () => {
+  const refused = { status: 403, data: { code: 'NOT_OWNER', message: `not the owner: ${GH_TOKEN}` } };
+  const r = await run({ cloudflare: account({ [STATUS]: refused }) });
+  equal(r.out.status, 'failed');
+  match(r.out.reason, /^R5\.88: GET https:\/\/nibfin-42\.sub\.workers\.dev\/app\/status returned 403: NOT_OWNER not the owner: /);
+  for (const shown of [r.out.reason, ...r.logs]) ok(!shown.includes(GH_TOKEN), shown);
+  const wrong = await run({ cloudflare: account({ [STATUS]: appStatus('mismatch') }) });
+  match(wrong.out.reason, /^R5\.88: .*hook\.secret is "mismatch"/);
+  equal(wrong.out.status, 'failed');
+});
+
+test('only the Worker gets the gh login, and only Cloudflare gets the Cloudflare token', async () => {
+  const a = account();
+  const sent = new Set<string>();
+  const fetchFn: typeof fetch = async (input, init) => {
+    sent.add(`${new URL(String(input)).host} ${new Headers(init?.headers).get('authorization')}`);
+    return a.fetchFn(input, init);
+  };
+  equal((await run({ cloudflare: { ...a, fetchFn } })).out.status, 'passed');
+  deepEqual([...sent].sort(), [`api.cloudflare.com Bearer ${TOKEN}`, `${WORKER}.sub.workers.dev Bearer ${GH_TOKEN}`]);
+});
+
+test('an endpoint read that follows a failed second Cloudflare read uses the subdomain read before', async () => {
+  let reads = 0;
+  const r = await run({
+    cloudflare: account({
+      [`GET ${CF}/workers/subdomain`]: () => (++reads === 1 ? cf({ subdomain: 'sub' }) : cfError(500, 1, 'down')),
+    }),
+  });
+  ok(r.cloudflare.calls.includes(STATUS));
+  doesNotMatch(r.out.reason, /R5\.88/);
 });
 
 test('a missing Cloudflare variable is a named precondition before any call', async () => {
@@ -382,6 +439,7 @@ test('setup is not run on an account that is not in place', async () => {
     equal(r.out.status, 'failed');
     match(r.out.reason, why);
     deepEqual(r.calls, []);
+    ok(!r.cloudflare.calls.includes(STATUS));
   }
 });
 
@@ -399,7 +457,8 @@ test("a failed command keeps the product's code, is reported once and shows no p
     ok(!r.out.reason.includes(hidden), `the reason shows ${hidden}`);
     ok(!r.logs.join('\n').includes(hidden), `the log shows ${hidden}`);
   }
-  equal(r.cloudflare.calls.length, 8);
+  // The state after the failure is still read, the owner endpoint included.
+  equal(r.cloudflare.calls.length, 9);
 });
 
 test('a device login fails the scenario and its quoted line shows no private value, also across the cut', async () => {

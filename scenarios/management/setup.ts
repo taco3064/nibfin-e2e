@@ -4,6 +4,7 @@ import { GitHubError } from '../../src/host/github.ts';
 import type { GitHub } from '../../src/host/github.ts';
 import type { HostServices } from '../../src/host/services.ts';
 import type { RunContext, Scenario, ScenarioOutcome } from '../../src/types.ts';
+import { judgeAppStatus, readAppStatus } from '../lib/app-status.ts';
 import { Check, message, precondition, redact, tail } from '../lib/check.ts';
 import { redact as redactValues } from '../lib/checks.ts';
 import { WORKER_VARS, readWorkerAccount } from '../lib/cloudflare.ts';
@@ -22,6 +23,9 @@ export interface Owner {
 }
 
 export const workerName = (owner: Owner) => `nibfin-${owner.id}`;
+
+/** The Worker's URL, from the subdomain Cloudflare reports and never from what `setup` or the Worker says. */
+const workerUrlOf = (owner: Owner, subdomain: string) => `https://${workerName(owner)}.${subdomain}.workers.dev`;
 
 /** The account's items in `setup`'s read-back, by their fixed action and target text. */
 export const accountItems = (owner: Owner) => ({
@@ -186,7 +190,7 @@ export function judgeReadBack(c: Check, stdout: string, owner: Owner, subdomain:
   judge('R5.83', 'subdomain', 'confirmed');
   judge('R5.83', 'worker', 'confirmed');
   judge('R5.83', 'webhook', 'confirmed');
-  const url = `https://${workerName(owner)}.${subdomain}.workers.dev`;
+  const url = workerUrlOf(owner, subdomain);
   c.that(workerUrl === url, 'R5.83', `setup printed the workerUrl ${workerUrl ?? '(none)'}, expected ${url}`);
   judge('R5.84', 'secrets', 'confirmed');
   for (const key of Object.keys(labels) as (keyof typeof labels)[]) judge('R5.85', key, 'unchanged');
@@ -274,7 +278,7 @@ export function hider(values: string[]): (text: string) => string {
       .replace(/[\w.+%-]+(?:@|%40)[\w-]+(?:\.[\w-]+)+/g, '<email>');
 }
 
-type Services = Pick<HostServices, 'cloudflareEnv' | 'fetch' | 'peerGithub'>;
+type Services = Pick<HostServices, 'cloudflareEnv' | 'fetch' | 'peerGithub' | 'sandboxToken'>;
 
 async function rerun(
   host: Services,
@@ -315,6 +319,13 @@ async function rerun(
     judgeAccount(c, before, after, owner);
   });
   await c.part('R5.85', async () => judgeApp(c, app as AppRead, await readApp(host.peerGithub, slug), slug));
+  // Also after a failed command, because what the Worker reports can explain the failure.
+  let webhookSecret: ReturnType<typeof judgeAppStatus>;
+  await c.part('R5.88', async () => {
+    const workerUrl = workerUrlOf(owner, (after ?? before).subdomain);
+    const answer = await readAppStatus(host.fetch, { workerUrl, ownerId: owner.id, token: host.sandboxToken() }, ctx.signal);
+    webhookSecret = judgeAppStatus(c, answer, workerUrl);
+  });
   if (ctx.signal.aborted) throw ctx.signal.reason;
   c.that(
     !CREATE_PAGE.test(`${r.stdout}\n${r.stderr}`),
@@ -329,7 +340,12 @@ async function rerun(
   return c.outcome(
     `gh nibfin setup --yes found the Worker ${workerName(owner)} and the App ${slug} in place: all ${count} account items ` +
       `read "${NO_CHANGE}", and Cloudflare and GitHub show the same state and latest deployment as before. ` +
-      'The Cloudflare steps finished with the API token from the environment and no device login. Not proven: ' +
+      'The Cloudflare steps finished with the API token from the environment and no device login. ' +
+      "The Worker's owner endpoint reports a usable App private key and this Worker's webhook URL, and " +
+      (webhookSecret === 'match'
+        ? 'that the webhook secret matches. '
+        : 'GitHub hides the webhook secret, so its match is not proven. ') +
+      'Not proven: ' +
       'that the App private key and webhook secret are only in the Worker (R5.84), and the first attended run (device ' +
       'login and subdomain creation, R5.83)',
   );
@@ -346,14 +362,21 @@ async function rerun(
  * Cloudflare API token and no other Cloudflare variable or login, and must not start a device login
  * (R5.92).
  *
- * Not covered: the device login and the creation of the subdomain (R5.83), which happen only in the
- * first, attended run; a rerun with neither a token nor a login, which needs a person for the device
- * login; and that the two secrets are nowhere but in the Worker (R5.84), which cannot be proven.
+ * The Worker's owner endpoint is then read with the test owner's `gh` login: it must report a usable
+ * App private key and this Worker's webhook URL, a webhook secret that matches or that GitHub hides,
+ * and no key or secret (R5.88).
+ *
+ * Not covered: the repair of a wrong webhook URL or secret (R5.85, R5.88), because the endpoint can
+ * only write the correct values and a mismatch would interrupt the Owner's live App; that the webhook
+ * secret matches, when GitHub hides it; the device login and the creation of the subdomain (R5.83),
+ * which happen only in the first, attended run; a rerun with neither a token nor a login, which needs
+ * a person for the device login; and that the two secrets are nowhere but in the Worker (R5.84), which
+ * cannot be proven.
  */
 export function setup(host: Services): Scenario {
   return {
     id: 'setup',
-    rules: ['R5.80', 'R5.82', 'R5.83', 'R5.84', 'R5.85', 'R5.92'],
+    rules: ['R5.80', 'R5.82', 'R5.83', 'R5.84', 'R5.85', 'R5.88', 'R5.92'],
     platforms: ['linux'],
     requires: ['nibfin'],
     async run(ctx) {
