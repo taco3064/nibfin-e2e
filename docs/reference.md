@@ -596,9 +596,11 @@ Scenarios that run fixture Issues use the shared library in `scenarios/lib/`:
   all to the provider, reads the settings back and restarts nibfin-host; a Kit is a host, and a
   scenario's `RunContext` becomes one through `runnerHostOf` (`runners.ts`).
 - `changeHostSettings(host, change)` (`runner-env.ts`) does the same for any change of nibfin-host's
-  settings, such as `withModel` and `withLimits`. Call it inside `withRestoredSettings(host, body)`,
+  settings, such as `withModel`, `withLimits` and `withImage`. Call it inside `withRestoredSettings(host, body)`,
   which puts `providers` and `limits` back after the body however it ends. It writes them and
   issues the restart before it waits for anything, so a scenario that was cut off restores them too.
+  A change of the image also needs the quadlet, so `host-image.ts` makes it inside `withRestoredHost`,
+  which puts back the whole settings file, the quadlet and the running image.
 - `slotsToClaude(host, keepScripted)` (`runner-env.ts`) moves the slots in the settings file to
   `claude`, all but `keepScripted` of them, without a restart.
 - The helpers that read GitHub runner registrations or per-slot services serve only scenarios not yet

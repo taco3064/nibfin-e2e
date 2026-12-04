@@ -16,7 +16,7 @@ import { oldCandidates, tagDigest } from './image.ts';
 import type { CommitImage } from './image.ts';
 import type { Kit } from './kit.ts';
 import { IMAGE } from './observed-facts.ts';
-import { readSettings, setHostImage, writeSettings } from './runner-env.ts';
+import { changeHostSettings, readSettings, withImage, writeSettings } from './runner-env.ts';
 import type { HostSettings } from './runner-env.ts';
 import { hostContainer, restartHost, waitForIdleRunners } from './runners.ts';
 import { DEADLINE, remoteWait } from './waits.ts';
@@ -124,27 +124,26 @@ function writeUnit(kit: Kit, userId: number, text: string): void {
 }
 
 /** Podman turns a changed quadlet into a service only when systemd reloads, so this comes before the restart. */
-async function reloadAndRestart(kit: Kit): Promise<void> {
+async function reloadUnits(kit: Kit): Promise<void> {
   const runtime = userRuntimeDir(kit.env);
   const argv = ['systemctl', '--user', 'daemon-reload'];
   const r = await kit.exec(argv, runtime === undefined ? {} : { env: { XDG_RUNTIME_DIR: runtime } });
   if (r.code !== 0) throw new Error(`${argv.join(' ')} exited ${r.code}: ${tail(r)}`);
-  await restartHost(kit);
 }
 
 /**
- * Puts the idle nibfin-host on `ref` and returns it as it then runs. A failure is the harness's own,
+ * Puts nibfin-host, once it is idle, on `ref` and returns it as it then runs. A failure is the harness's own,
  * not the product's, and can leave the files half changed: `withRestoredHost` puts them back.
  */
 async function putHostOnImage(kit: Kit, original: HostInstall, ref: string): Promise<HostInstall> {
-  await waitForIdleRunners(kit);
   // Pulled first, so the service's start does not have to.
   const pull = await kit.exec(['podman', 'pull', ref]);
   if (pull.code !== 0) throw new Error(`podman pull ${ref} exited ${pull.code}: ${tail(pull)}`);
   const unit = withUnitImage(original.unit, ref);
-  await setHostImage(kit, original.userId, ref);
   writeUnit(kit, original.userId, unit);
-  await reloadAndRestart(kit);
+  await reloadUnits(kit);
+  // Waits for idle slots before it writes the settings and issues the one restart that loads both files.
+  await changeHostSettings(kit, (s) => withImage(s, ref));
   const now = await readHostInstall(kit, original.userId);
   if (now.container?.image !== ref) throw new Error(`after the restart it runs ${runningImage(now)}`);
   return now;
@@ -160,7 +159,8 @@ const isRestored = (now: HostInstall, original: HostInstall) =>
 async function restoreHostImage(kit: Kit, original: HostInstall): Promise<void> {
   await writeSettings(kit, original.userId, original.settings);
   writeUnit(kit, original.userId, original.unit);
-  await reloadAndRestart(kit);
+  await reloadUnits(kit);
+  await restartHost(kit);
   const now = await readHostInstall(kit, original.userId);
   if (!isRestored(now, original))
     throw new Error(`after the restore ${hostContainer(original.userId)} runs ${runningImage(now)}, expected ${runningImage(original)} and both files as before`);
