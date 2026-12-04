@@ -88,38 +88,15 @@ export function freeRange(content: string): { start: number; end: number } {
   return { start, end: start + 65535 };
 }
 
-export interface PeerStat {
-  /** Octal permission bits, for example "600". */
-  mode: string;
-  owner: string;
-  type: string;
-}
-
-/** The collaborator as scenarios reach it (Issue #300). */
+/** The collaborator as scenarios reach it: its account, its OS user and its own nibfin-host. */
 export interface PeerHandle {
   login: string;
   id: number;
-  /**
-   * Id of an SSH key on the collaborator account. Never set: the collaborator uses no SSH key. Only
-   * the scenarios of the earlier registration still read it, and their rewrite (#1132) removes it.
-   */
-  keyId?: number;
   home: string;
   /** The collaborator's clone of the execution sandbox. */
   dir: string;
-  /** `~/.local/share` of the peer user, which the prelude sets as its `XDG_DATA_HOME`. */
-  dataHome: string;
   /** `gh nibfin …` in the clone, logged in as the collaborator. */
   ghNibfin(args: string[]): Promise<ExecResult>;
-  /** Any command as the peer user, without a GitHub token. */
-  run(argv: string[]): Promise<ExecResult>;
-  stat(path: string): Promise<PeerStat | undefined>;
-  /** Entry names of a directory, or [] when it does not exist. */
-  list(dir: string): Promise<string[]>;
-  /** A public key file's content; only `.pub` files are read. */
-  readPublic(path: string): Promise<string>;
-  /** Names of the peer's `nibfin-runner-*` systemd user units, loaded or as files. */
-  units(): Promise<string[]>;
   /** GitHub REST as the collaborator account. */
   github: GitHub;
   /**
@@ -127,6 +104,8 @@ export interface PeerHandle {
    * and log. Pass `PEER_RUNNER_COUNT` as their count.
    */
   runnerHost(run: HostRun): RunnerHost;
+  /** The caller's kit on the collaborator's side, see `peerKit`. */
+  kit(kit: Kit): Kit;
 }
 
 /** What a RunnerHost takes from the step or scenario that uses it; a Kit has all of it. */
@@ -278,56 +257,29 @@ export function peerRunnerHost(host: HostServices, home: string, run: HostRun): 
   };
 }
 
+/**
+ * The caller's kit with its commands, `gh nibfin` and event streams run as the peer user, so the
+ * container helpers see the collaborator's Job containers. GitHub stays the caller's: the Owner's
+ * access closes the sandboxes' Issues.
+ */
+export function peerKit(host: HostServices, home: string, kit: Kit): Kit {
+  const { exec, ghNibfin } = peerRunnerHost(host, home, kit);
+  return { ...kit, exec, ghNibfin, stream: peerStream(host.exec, kit.stream, kit.log) };
+}
+
 export function createPeerHandle(
   host: HostServices,
   who: { login: string; id: number; home: string },
 ): PeerHandle {
   const { exec } = host;
   const dir = cloneDir(who.home);
-  const run = (argv: string[]) => peerExec(exec, argv);
   return {
     ...who,
     dir,
-    dataHome: dataHomeOf(who.home),
     ghNibfin: (args) => peerExec(exec, ['gh', 'nibfin', ...args], { cwd: dir, token: host.peerToken() }),
-    run,
-    async stat(path) {
-      const r = await run(['stat', '-c', '%a %U %F', '--', path]);
-      if (r.code !== 0) return undefined;
-      const [mode = '', owner = '', ...type] = r.stdout.trim().split(' ');
-      return { mode, owner, type: type.join(' ') };
-    },
-    async list(d) {
-      const r = await run(['ls', '-1A', '--', d]);
-      if (r.code !== 0) return [];
-      return r.stdout.split('\n').filter(Boolean);
-    },
-    async readPublic(path) {
-      if (!path.endsWith('.pub')) throw new Error(`refusing to read ${path}: only public key files are read`);
-      return (await peerMust(exec, ['cat', '--', path])).stdout;
-    },
-    async units() {
-      const names = new Set<string>();
-      for (const kind of ['list-units', 'list-unit-files']) {
-        const r = await run([
-          'systemctl',
-          '--user',
-          kind,
-          '--all',
-          '--plain',
-          '--no-legend',
-          '--no-pager',
-          'nibfin-runner-*',
-        ]);
-        for (const line of r.stdout.split('\n')) {
-          const name = line.trim().split(/\s+/)[0];
-          if (name?.startsWith('nibfin-runner-')) names.add(name);
-        }
-      }
-      return [...names].sort();
-    },
     github: host.peerGithub,
     runnerHost: (r) => peerRunnerHost(host, who.home, r),
+    kit: (kit) => peerKit(host, who.home, kit),
   };
 }
 
@@ -363,7 +315,7 @@ export interface PeerFacts {
  * The part of the Owner's nibfin-host the collaborator's commands must not change (Proposal R5.75).
  * Busy counts and jobs change by themselves and are left out.
  */
-async function readOwner(kit: Kit): Promise<{ state: Record<string, string>; status: HostStatus }> {
+export async function readOwner(kit: Kit): Promise<{ state: Record<string, string>; status: HostStatus }> {
   let status: HostStatus;
   try {
     status = await readHostStatus(kit.ghNibfin);
@@ -387,8 +339,15 @@ async function readOwner(kit: Kit): Promise<{ state: Record<string, string>; sta
   return { state, status };
 }
 
-/** Reads the Owner's nibfin-host again and throws naming each part that differs from `before`; a link that has connected since is no change. */
-async function requireOwnerUnchanged(kit: Kit, before: Record<string, string>, during: string): Promise<void> {
+/**
+ * Reads the Owner's nibfin-host again and throws naming each part that differs from `before`; a link
+ * that has connected since is no change. Returns the status it read.
+ */
+export async function requireOwnerUnchanged(
+  kit: Kit,
+  before: Record<string, string>,
+  during: string,
+): Promise<HostStatus> {
   const { state: now, status } = await readOwner(kit);
   const changes = Object.keys(before)
     .filter((k) => before[k] !== now[k] && !(k === 'link' && now[k] === 'connected'))
@@ -397,6 +356,7 @@ async function requireOwnerUnchanged(kit: Kit, before: Record<string, string>, d
     throw new Error(
       `the Owner's nibfin-host changed during ${during}, but each account's host must leave the other's alone (Proposal R5.75): ${changes.join('; ')}; last read: ${hostText(status)}`,
     );
+  return status;
 }
 
 /** Who the collaborator is and what it may do on both sandboxes; only reads, and a failure says what to do. */
@@ -594,18 +554,12 @@ export async function teardownPeer(host: HostServices, kit: Kit, facts: PeerFact
   };
   const step = (what: string, fn: () => Promise<void>) => attempt(() => inSession(exec, what, fn));
   const peerHost = peerRunnerHost(host, facts.home, kit);
-  // The sandboxes' Issues are closed with the Owner's access; the Job containers are the peer user's.
-  const peerKit: Kit = {
-    ...kit,
-    exec: peerHost.exec,
-    ghNibfin: peerHost.ghNibfin,
-    stream: peerStream(exec, kit.stream, kit.log),
-  };
+  const asPeer = peerKit(host, facts.home, kit);
 
   const owner = await attempt(() => readOwner(kit));
   await step("putting the slots back on claude in nibfin-host's settings", () => slotsToClaude(peerHost));
   for (const repo of [SANDBOX.execution, SANDBOX.peer])
-    await step(`ending the work left on ${repo}`, () => quiesceSandbox(peerKit, repo, TEARDOWN_QUIESCE_MS));
+    await step(`ending the work left on ${repo}`, () => quiesceSandbox(asPeer, repo, TEARDOWN_QUIESCE_MS));
   await step('removing the Runners', () => removeClaudeSlots(peerHost));
   await step('reading back the removal', async () => {
     const status = await readHostStatus(peerHost.ghNibfin);

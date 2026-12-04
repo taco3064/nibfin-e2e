@@ -659,7 +659,6 @@ export const fakeHostContext: HostContext = {
       throw new Error('no GitHub in this test');
     },
   },
-  withExecutionVisibility: async (_v, fn) => fn(),
   startGhNibfin: () => fakeRunning(),
   start: () => fakeRunning(),
   exec: async () => ({ code: 0, stdout: '', stderr: '' }),

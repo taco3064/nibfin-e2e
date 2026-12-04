@@ -1,0 +1,98 @@
+// The collaborator's `runner remove` ends only its own nibfin-host (Proposal R5.61, R5.75). It runs
+// last of the collaborator scenarios and leaves that host removed, which the teardown of the
+// `collaborator` step accepts.
+import { PEER_RUNNER_COUNT } from '../../src/host/config.ts';
+import type { ExecResult } from '../../src/host/exec.ts';
+import type { GitHub } from '../../src/host/github.ts';
+import { readOwner, requireOwnerUnchanged } from '../../src/host/peer.ts';
+import type { RunContext, Scenario, ScenarioOutcome } from '../../src/types.ts';
+import { Check, message, precondition } from '../lib/check.ts';
+import { commandOutput, downProblem, errorLine, hostText, listsRepo, readHostStatus, slotTotal, workerAt } from '../lib/host-status.ts';
+import type { HostStatus } from '../lib/host-status.ts';
+import type { Kit, KitFor } from '../lib/kit.ts';
+import { slotsToClaude } from '../lib/runner-env.ts';
+import { waitForIdleRunners } from '../lib/runners.ts';
+import { asPeer, collaboratorOf, outcomeOf } from './support.ts';
+
+/** The branches with their commits, so a moved, added or removed one shows. */
+const refsOf = async (gh: GitHub, repo: string): Promise<string[]> =>
+  (await gh.list<{ name: string; commit?: { sha?: string } }>(`/repos/${repo}/branches`)).map(
+    (b) => `${b.name} ${b.commit?.sha ?? 'without a commit'}`,
+  );
+
+/** The repositories of `repos` the Worker of this status' nibfin-host does not list; a list that could not be read throws. */
+export function unregistered(status: HostStatus, repos: string[]): string[] {
+  const url = status.nibfinHost?.worker;
+  const worker = workerAt(status, url);
+  if (!worker) throw new Error(`gh nibfin status --json does not list the Worker ${url ?? '(none named)'} of the Owner's nibfin-host`);
+  if (worker.reposError) throw new Error(`the repositories registered with ${worker.url} could not be read: ${errorLine(worker.reposError)}`);
+  return repos.filter((repo) => !listsRepo(worker, repo));
+}
+
+/** Judges the command and what it left of the collaborator's own nibfin-host. */
+export function judgeRemoval(c: Check, command: string, r: ExecResult, after: HostStatus): void {
+  c.that(r.code === 0, 'R5.61', `${command} exited ${r.code}: ${commandOutput(r)}`);
+  const h = after.nibfinHost;
+  if (h?.installed === null) c.fail('R5.61', `the collaborator's nibfin-host could not be read after ${command}: ${hostText(after)}`);
+  else
+    c.that(
+      slotTotal(after) === 0 && h?.service !== 'active',
+      'R5.61',
+      `after ${command} the collaborator's nibfin-host must have no slot and not run; ${hostText(after)}`,
+    );
+}
+
+export function collaboratorRemove(kitFor: KitFor): Scenario {
+  return {
+    id: 'collaborator-remove',
+    rules: ['R5.61', 'R5.75'],
+    platforms: ['linux'],
+    requires: ['collaborator'],
+    run: (ctx) => run(ctx, kitFor(ctx)),
+  };
+}
+
+async function run(ctx: RunContext, kit: Kit): Promise<ScenarioOutcome> {
+  const c = new Check();
+  const who = collaboratorOf(ctx, kit);
+  const { execution, peer } = kit.sandbox;
+
+  const owner = await readOwner(kit);
+  const down = downProblem(owner.status);
+  if (down !== undefined) return precondition(`the Owner's nibfin-host does not serve before the collaborator's removal: ${down}; ${hostText(owner.status)}`);
+  const missing = unregistered(owner.status, [execution, peer]);
+  if (missing.length) return precondition(`the Owner's Worker does not list ${missing.join(' and ')} before the collaborator's removal`);
+  const refs = await refsOf(kit.github, execution);
+  // `runner remove` waits without a limit for running work, so nothing may run.
+  try {
+    await asPeer(who, () => waitForIdleRunners(who.host, PEER_RUNNER_COUNT));
+  } catch (error) {
+    if (kit.signal.aborted) throw error;
+    return precondition(message(error));
+  }
+
+  const command = `gh nibfin runner remove claude --yes as ${who.peer.login}`;
+  await asPeer(who, () => slotsToClaude(who.host));
+  const result = await asPeer(who, () => who.kit.ghNibfin(['runner', 'remove', 'claude', '--yes']));
+  await c.part('R5.61', async () => judgeRemoval(c, command, result, await asPeer(who, () => readHostStatus(who.kit.ghNibfin))));
+
+  await c.part('R5.75', async () => {
+    const status = await requireOwnerUnchanged(kit, owner.state, "the collaborator's runner remove");
+    const now = downProblem(status);
+    c.that(now === undefined, 'R5.75', `the Owner's nibfin-host no longer serves after ${command}: ${now}; ${hostText(status)}`);
+  });
+  await c.part('R5.61', async () => {
+    const gone = unregistered(await readHostStatus(kit.ghNibfin), [execution, peer]);
+    c.that(!gone.length, 'R5.61', `after ${command} the Owner's Worker no longer lists ${gone.join(' and ')}`);
+  });
+  await c.part('R5.61', async () => {
+    const now = await refsOf(kit.github, execution);
+    const changed = [...refs.filter((r) => !now.includes(r)).map((r) => `lost ${r}`), ...now.filter((r) => !refs.includes(r)).map((r) => `gained ${r}`)];
+    c.that(!changed.length, 'R5.61', `${command} changed the branches of ${execution}: ${changed.join(', ')}`);
+  });
+  return outcomeOf(
+    c,
+    kit,
+    `the collaborator's runner remove left its own nibfin-host without a slot and stopped; the Owner's nibfin-host is unchanged and connected, the Owner's Worker still lists both sandboxes, and the branches of ${execution} are the same`,
+  );
+}

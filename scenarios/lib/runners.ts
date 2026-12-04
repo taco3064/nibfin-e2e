@@ -23,19 +23,6 @@ export function runnerSlot(registrationName: string): string | undefined {
 }
 
 /**
- * The GitHub User ID in a registration name of the form `<node>-<hostid>-u<User ID>-<slot>`,
- * where `<hostid>` is 8 lowercase hex digits and the node part may be missing; undefined for
- * the older `<node>-<hostid>-<slot>` form and for any other name. Requiring the host ID right
- * before the `u<digits>` token keeps a host name that happens to contain `-u<digits>-` from
- * being read as a User ID. Only the collaborator scenarios still read it; their rewrite for
- * nibfin-host (#1132) removes it.
- */
-export function registrationUser(registrationName: string): number | undefined {
-  const m = /(?:^|-)[0-9a-f]{8}-u([1-9][0-9]*)-claude-[1-9][0-9]*$/.exec(registrationName);
-  return m ? Number(m[1]) : undefined;
-}
-
-/**
  * The names `claude-1` … `claude-<count>` for the Runner slots `runner add claude --count <count>`
  * gives nibfin-host. nibfin-host only counts its slots, so the names are ordinals for messages.
  */
@@ -52,15 +39,8 @@ export interface SlotGaps {
   missing: string[];
   /** The slots it has while its service or its link to the Worker is down, with the host's name and why. */
   offline: { slot: string; name: string; status: string }[];
-  /**
-   * Slots another account took over. Always empty: each GitHub user has their own nibfin-host
-   * (Proposal R5.75), so no other account's command changes the Owner's slots.
-   */
-  foreign: { slot: string; name: string; labels: string[]; want: string }[];
   /** The slots beyond the count. */
   extra: string[];
-  /** Slots an earlier step recorded as changed, which a restore re-creates even when they read healthy. */
-  recorded: string[];
   /** The nibfin-host state the gaps were read from (`hostText`). */
   seen: string;
 }
@@ -68,7 +48,7 @@ export interface SlotGaps {
 /**
  * The gaps between the status and `count` served slots, or undefined when nibfin-host has exactly
  * `count` slots in all, its service is active and it is connected to the Worker. Busy slots are
- * no gap. `recorded` is always empty here; `restoreOwnerSlots` fills it.
+ * no gap.
  */
 export function slotGaps(status: HostStatus, count: number): SlotGaps | undefined {
   const total = slotTotal(status);
@@ -77,15 +57,14 @@ export function slotGaps(status: HostStatus, count: number): SlotGaps | undefine
   const extra = slotsOf(total).slice(count);
   const offline = down === undefined ? [] : slotsOf(Math.min(total, count)).map((slot) => ({ slot, name: status.nibfinHost?.name ?? 'without a name', status: `not serving: ${down}` }));
   if (!missing.length && !offline.length && !extra.length && down === undefined) return undefined;
-  return { missing, offline, foreign: [], extra, recorded: [], seen: hostText(status) };
+  return { missing, offline, extra, seen: hostText(status) };
 }
 
-/** A gap as text: `missing: …; offline: …[; extra: …][; recorded changes: …]; read: …`. */
+/** A gap as text: `missing: …; offline: …[; extra: …]; read: …`. */
 export function gapText(gaps: SlotGaps): string {
   const offline = gaps.offline.map((o) => `${o.slot} (nibfin-host ${o.name} is ${o.status})`).join(', ') || 'none';
   const extra = gaps.extra.length ? `; extra: ${gaps.extra.join(', ')}` : '';
-  const recorded = gaps.recorded.length ? `; recorded changes: ${gaps.recorded.join(', ')}` : '';
-  return `missing: ${gaps.missing.join(', ') || 'none'}; offline: ${offline}${extra}${recorded}; read: ${gaps.seen}`;
+  return `missing: ${gaps.missing.join(', ') || 'none'}; offline: ${offline}${extra}; read: ${gaps.seen}`;
 }
 
 /**

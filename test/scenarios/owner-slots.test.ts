@@ -32,14 +32,12 @@ test('missing, surplus and unserved slots are each named by their ordinals', () 
   deepEqual(short, {
     missing: ['claude-3'],
     offline: ['claude-1', 'claude-2'].map((slot) => ({ slot, name: 'desk-1', status: down })),
-    foreign: [],
     extra: [],
-    recorded: [],
     seen,
   });
   equal(
-    gapText({ ...short, recorded: ['claude-1'] }),
-    `missing: claude-3; offline: claude-1 (nibfin-host desk-1 is ${down}), claude-2 (nibfin-host desk-1 is ${down}); recorded changes: claude-1; read: ${seen}`,
+    gapText(short),
+    `missing: claude-3; offline: claude-1 (nibfin-host desk-1 is ${down}), claude-2 (nibfin-host desk-1 is ${down}); read: ${seen}`,
   );
   deepEqual(slotGaps(status(), 1)?.extra, ['claude-2']);
 });

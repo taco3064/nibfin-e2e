@@ -1,1505 +1,680 @@
-import { deepEqual, equal, match, rejects, throws } from 'node:assert/strict';
-import { afterEach, beforeEach, test } from 'node:test';
-import type { HostServices } from '../src/host/services.ts';
-import { createProvisioning } from '../src/provisioning.ts';
-import { run } from '../src/run.ts';
-import { select } from '../src/select.ts';
-import { GitHubError } from '../src/host/github.ts';
-import type { GitHub } from '../src/host/github.ts';
-import type { PeerHandle } from '../src/host/peer.ts';
-import type { ProvisioningStep, RunContext, RunTarget } from '../src/types.ts';
-import { collaboratorScenarios, hookOutcome, requestScenarios, retiring, sharedHostProblems } from '../scenarios/collaborator/index.ts';
-import type { ProbeResult } from '../scenarios/collaborator/hook.ts';
-import type { Registered } from '../scenarios/collaborator/phases.ts';
-import { until } from '../scenarios/collaborator/observe.ts';
-import { mainDigest } from '../scenarios/lib/image.ts';
-import { classify, ownerChanges, publicRegistration, retire } from '../scenarios/collaborator/phases.ts';
-import { runnerEvents } from '../scenarios/lib/runners.ts';
-import {
-  checkStatus,
-  classifyJob,
-  parseRegistrationComment,
-  parseRequestBody,
-  peerImages,
-  pinnedDigest,
-  refusalProblem,
-  replaceDigest,
-  requestIssueCount,
-  rogueWorkflow,
-  tamperTemplate,
-  unsignedDigest,
-} from '../scenarios/collaborator/parse.ts';
-import type { Classified, Job } from '../scenarios/collaborator/parse.ts';
-import { RUNNER_REQUEST_TITLE } from '../src/host/config.ts';
-import { fakeHostContext, step } from './fixtures.ts';
-import { installFastClock } from './host/fakes.ts';
-import { testDataHome } from './scenarios/kit.ts';
-import { FakeNibfinHost } from './scenarios/nibfin-host.ts';
+// The collaborator scenarios over both accounts' nibfin-hosts, a GitHub that knows who writes, and a
+// simulated Nibfin Worker of the collaborator.
+import { deepEqual, equal, match, rejects } from 'node:assert/strict';
+import { test } from 'node:test';
+import { PEER_LOGIN, PEER_USER } from '../src/host/config.ts';
+import { createGitHub } from '../src/host/github.ts';
+import type { PeerFacts, PeerHandle } from '../src/host/peer.ts';
+import type { RunContext, ScenarioOutcome } from '../src/types.ts';
+import { collaboratorScenarios } from '../scenarios/collaborator/index.ts';
+import { shapeContainer } from '../scenarios/collaborator/issue.ts';
+import { restoreLabel, settingsChanges } from '../scenarios/collaborator/register.ts';
+import type { Settings } from '../scenarios/collaborator/register.ts';
+import { installSlugs } from '../scenarios/collaborator/support.ts';
+import { QUIET_MS } from '../scenarios/collaborator/withdraw.ts';
+import { approveApp, installationId, withdrawApp } from '../scenarios/lib/installation.ts';
+import { readFinishedJobs, readIssueJobs } from '../scenarios/lib/issue-jobs.ts';
+import type { Kit } from '../scenarios/lib/kit.ts';
+import { COLLABORATOR_IDS } from '../scenarios/index.ts';
+import { fakeExec } from './host/fakes.ts';
+import { context } from './scenarios/fake.ts';
+import { EXEC, PEER, fakeStream, setup, testDataHome } from './scenarios/kit.ts';
+import { FakeNibfinHost, eventLine, jobId } from './scenarios/nibfin-host.ts';
+import type { FakeContainer } from './scenarios/nibfin-host.ts';
 
-const SHA = 'b'.repeat(40);
-const DIGEST = 'sha256:' + 'd'.repeat(64);
+const ID = 2;
+const WORKER = `https://nibfin-${ID}.june.workers.dev`;
+const SLUG = 'nibfin-june-shoal';
+const BOT = `${SLUG}[bot]`;
+const LINK = `https://github.com/apps/${SLUG}/installations/new`;
+const HOME = `/home/${PEER_USER}`;
+const MAIN = 'c'.repeat(40);
+const INSTALLATION = 77;
+const REPO_ID = 501;
+const REQUEST = { name: 'request', color: 'ededed', description: 'a request' };
 
-test('request bodies: marker, one ssh-key-id and an optional deploy-key', () => {
-  deepEqual(parseRequestBody('Text\n<!-- nibfin:runner-request -->\nssh-key-id: 77\n'), {
-    marker: true,
-    sshKeyIds: ['77'],
-    deployKeys: [],
-  });
-  deepEqual(
-    parseRequestBody(
-      '<!-- nibfin:runner-request -->\r\nssh-key-id: 1\r\nssh-key-id: 2\r\ndeploy-key: ssh-ed25519 AAAA\r\n',
-    ),
-    {
-      marker: true,
-      sshKeyIds: ['1', '2'],
-      deployKeys: ['ssh-ed25519 AAAA'],
-    },
-  );
-  deepEqual(parseRequestBody(null), { marker: false, sshKeyIds: [], deployKeys: [] });
-});
+interface Issue {
+  number: number;
+  state: string;
+  labels: string[];
+  assignees: string[];
+  comments: { body: string; user: { login: string } }[];
+}
+type Answer = { status: number; data?: unknown };
 
-test('the registration answer is recognised only with its marker, its fields and an age block', () => {
-  const body = [
-    '<!-- nibfin:runner-registration -->',
-    'requester: peer-login',
-    'ssh-key-id: 77',
-    'expires-at: 2026-11-26T11:00:00Z',
-    '',
-    'Run runner add.',
-    '',
-    '```text',
-    '-----BEGIN AGE ENCRYPTED FILE-----',
-    'YWdl',
-    '-----END AGE ENCRYPTED FILE-----',
-    '```',
-  ].join('\n');
-  deepEqual(parseRegistrationComment(body), {
-    requester: 'peer-login',
-    sshKeyId: '77',
-    expiresAt: '2026-11-26T11:00:00Z',
-    armored: true,
-  });
-  equal(
-    parseRegistrationComment(
-      body.replace('<!-- nibfin:runner-registration -->', '<!-- nibfin:runner-request-refused -->'),
-    ),
-    undefined,
-  );
-  equal(parseRegistrationComment(body.replace('requester: peer-login\n', '')), undefined);
-  equal(parseRegistrationComment(body.replace(/-----BEGIN[\s\S]*FILE-----/, ''))?.armored, false);
-});
+interface Options {
+  installation?: string | null;
+  /** Without it the Worker asks for consent first (Proposal R4.26). */
+  noConsent?: boolean;
+}
 
-const job = (over: Partial<Job> = {}): Job => ({
-  id: 9,
-  run_id: 3,
-  status: 'completed',
-  conclusion: 'success',
-  labels: ['self-hosted', 'nibfin-4242'],
-  runner_name: 'host-claude-1',
-  head_sha: SHA,
-  ...over,
-});
-const ACCEPTED = `Set up runner\nNibfin hook: accepted o/exec@${SHA}, image ${DIGEST}\nNibfin image: ghcr.io/taco3064/nibfin@${DIGEST}\n`;
-const REFUSED =
-  'Set up runner\nNibfin hook: refused: the workflow is not nibfin-shared-runner.yml. Use the official template.\n';
-
-test('hook classification: accepted, refused, a step on a refused Job, no hook line, another runner', () => {
-  const mine = ['host-claude-1'];
-  deepEqual(classifyJob(job(), ACCEPTED, mine, ['Nibfin image:']), {
-    kind: 'accepted',
-    repo: 'o/exec',
-    sha: SHA,
-    digest: DIGEST,
-  });
-  deepEqual(classifyJob(job({ conclusion: 'failure' }), REFUSED, mine, ['Nibfin image:', 'e2e-rogue-step-n']), {
-    kind: 'refused',
-    reason: 'the workflow is not nibfin-shared-runner.yml. Use the official template.',
-  });
-  match(
-    String(
-      (
-        classifyJob(job({ conclusion: 'failure' }), REFUSED + 'e2e-rogue-step-n\n', mine, ['e2e-rogue-step-n']) as {
-          why: string;
-        }
-      ).why,
-    ),
-    /a step ran \(e2e-rogue-step-n\)/,
-  );
-  match(
-    String((classifyJob(job({ conclusion: 'success' }), REFUSED, mine, []) as { why: string }).why),
-    /refused but concluded success/,
-  );
-  match(String((classifyJob(job(), 'Set up runner\n', mine, []) as { why: string }).why), /no Nibfin hook line/);
-  match(
-    String((classifyJob(job({ runner_name: 'owner-claude-1' }), ACCEPTED, mine, []) as { why: string }).why),
-    /not on the collaborator's Runners/,
-  );
-  match(
-    String((classifyJob(job(), ACCEPTED.replace(/Nibfin image:.*\n/, ''), mine, []) as { why: string }).why),
-    /no step printed "Nibfin image:"/,
-  );
-  match(
-    String((classifyJob(job({ status: 'in_progress' }), ACCEPTED, mine, []) as { why: string }).why),
-    /in_progress/,
-  );
-  match(
-    String((classifyJob(job({ head_sha: 'c'.repeat(40) }), ACCEPTED, mine, []) as { why: string }).why),
-    /accepted for b+, not the run's head c+/,
-  );
-});
-
-test('the digest builder replaces exactly one IMAGE_REF digest and fails on zero or two', () => {
-  const yml = `env:\n  IMAGE: ghcr.io/taco3064/nibfin\n  IMAGE_REF: ghcr.io/taco3064/nibfin@${DIGEST}\njobs: {}\n`;
-  const fake = unsignedDigest('n1');
-  match(fake, /^sha256:[0-9a-f]{64}$/);
-  const out = replaceDigest(yml, fake);
-  equal(out, yml.replace(DIGEST, fake));
-  throws(() => replaceDigest('env: {}\n', fake), /has 0 IMAGE_REF lines/);
-  throws(() => replaceDigest(yml + `  IMAGE_REF: ghcr.io/taco3064/nibfin@${DIGEST}\n`, fake), /has 2 IMAGE_REF lines/);
-});
-
-test('the pinned digest is read from exactly one IMAGE_REF line', () => {
-  const yml = `env:\n  IMAGE_REF: ghcr.io/taco3064/nibfin@${DIGEST}\njobs: {}\n`;
-  equal(pinnedDigest(yml), DIGEST);
-  throws(() => pinnedDigest('env: {}\n'), /has 0 IMAGE_REF lines/);
-  throws(() => pinnedDigest(yml + `  IMAGE_REF: ghcr.io/taco3064/nibfin@${DIGEST}\n`), /has 2 IMAGE_REF lines/);
-});
-
-test('R5.58 names every request Issue found and the runner add window (Proposal R1.14)', () => {
-  const issue = (n: number, at: string, state: string, why: string | null) => ({
-    number: n,
-    created_at: at,
-    state,
-    state_reason: why,
-    user: { login: 'june-shoal' },
-  });
-  const started = Date.parse('2026-11-28T10:00:00Z');
-  const text = requestIssueCount(
-    [issue(11, '2026-11-28T10:00:05Z', 'closed', 'completed'), issue(12, '2026-11-28T10:01:30Z', 'open', null)],
-    'june-shoal',
-    started,
-    started + 180_000,
-  );
-  match(text, /^R5\.58: expected exactly one "Nibfin runner request" Issue by june-shoal, found 2: /);
-  match(text, /#11 \(created 2026-11-28T10:00:05Z, closed\/completed, by june-shoal\)/);
-  match(text, /#12 \(created 2026-11-28T10:01:30Z, open\/null, by june-shoal\)/);
-  match(text, /runner add ran from 2026-11-28T10:00:00\.000Z to 2026-11-28T10:03:00\.000Z$/);
-  match(requestIssueCount([], 'june-shoal', started, started), /found 0: none;/);
-  match(text, /; left out: none; runner add ran from /);
-});
-
-test('R5.58 names each request Issue left out of the count, with its creation time and why (Proposal R1.14)', () => {
-  const issue = (n: number, at: string) => ({
-    number: n,
-    created_at: at,
-    state: 'open',
-    state_reason: null,
-    user: { login: 'june-shoal' },
-  });
-  const started = Date.parse('2026-11-28T07:44:57Z');
-  const text = requestIssueCount(
-    [issue(792, '2026-11-28T07:45:01Z'), issue(793, '2026-11-28T07:45:20Z')],
-    'june-shoal',
-    started,
-    started + 55_000,
-    [
-      { issue: issue(791, '2026-11-28T07:44:15Z'), why: 'recorded by the public runner add' },
-      { issue: issue(790, '2026-11-28T07:44:20Z'), why: 'listed before the command' },
-    ],
-  );
-  match(text, /found 2: #792 \(created 2026-11-28T07:45:01Z, open\/null, by june-shoal\), #793 /);
-  match(
-    text,
-    /; left out: #791 \(created 2026-11-28T07:44:15Z, recorded by the public runner add\), #790 \(created 2026-11-28T07:44:20Z, listed before the command\); runner add ran from 2026-11-28T07:44:57\.000Z to 2026-11-28T07:45:52\.000Z$/,
-  );
-});
-
-const REF = (d: string) => `ghcr.io/taco3064/nibfin@${d}`;
-const OTHER = 'sha256:' + 'e'.repeat(64);
-const none = { code: 0, stdout: '', stderr: '' };
-const HOOK = '/home/p/.local/share/nibfin/hook';
-
-test("the peer's image is taken from grep's output whatever its exit code, else from runner add's output", () => {
-  deepEqual(peerImages({ code: 2, stdout: `${REF(DIGEST)}\n`, stderr: 'grep: x: Permission denied' }, none, HOOK), {
-    digests: [REF(DIGEST)],
-    where: `${HOOK} (grep also reported: grep: x: Permission denied)`,
-  });
-  deepEqual(peerImages({ code: 1, stdout: '', stderr: '' }, none, HOOK), {
-    unobserved: `no image reference in ${HOOK} or the runner add output`,
-  });
-  deepEqual(peerImages({ code: 2, stdout: '', stderr: `grep: ${HOOK}: No such file or directory` }, none, HOOK), {
-    unobserved: `no image reference in ${HOOK} or the runner add output; grep exited 2: grep: ${HOOK}: No such file or directory`,
-  });
-  deepEqual(
-    peerImages({ code: 1, stdout: '', stderr: '' }, { code: 0, stdout: `pulled ${REF(OTHER)}\n`, stderr: '' }, HOOK),
-    { digests: [REF(OTHER)], where: 'runner add output' },
-  );
-  // A missing hook directory stays visible when the reference came only from runner add's output.
-  deepEqual(
-    peerImages(
-      { code: 2, stdout: '', stderr: 'grep: hook: No such file or directory' },
-      { code: 0, stdout: '', stderr: `using ${REF(OTHER)}` },
-      HOOK,
-    ),
-    { digests: [REF(OTHER)], where: 'runner add output (grep also reported: grep: hook: No such file or directory)' },
-  );
-});
-
-const REASON = '.github/workflows/nibfin-job.yml differs from the official template runner add installed (line 12)';
-const peerSeen = { digests: [REF(OTHER)], where: HOOK };
-
-test('a refusal while GHCR :main equals main\'s pin is an R6.8 failure naming both digests and the full reason', () => {
-  const text = refusalProblem({
-    reason: REASON,
-    mainSha: SHA,
-    pinned: { digest: DIGEST, source: 'main' },
-    latest: { digest: DIGEST },
-    peer: peerSeen,
-  });
-  match(text, /^R6\.8: the official Job on main was refused: /);
-  equal(text.includes(REASON), true);
-  equal(text.includes(`main ${SHA} pins ${DIGEST} (main's nibfin-job.yml), GHCR :main is ${DIGEST}`), true, text);
-  equal(text.includes(`rendered from ${REF(OTHER)} (${HOOK})`), true, text);
-  match(text, /Next: /);
-});
-
-test('a refusal after GHCR :main moved past main\'s pin is run state naming both digests', () => {
-  const text = refusalProblem({
-    reason: REASON,
-    mainSha: SHA,
-    pinned: { digest: DIGEST, source: 'main' },
-    latest: { digest: OTHER },
-    peer: { unobserved: 'no image reference' },
-  });
-  match(text, /^run state: the official Job on main \(b{40}\) was refused: /);
-  equal(text.includes(REASON), true);
-  equal(text.includes(`GHCR :main is ${OTHER}, main pins ${DIGEST}`), true, text);
-  match(text, /could not be observed: no image reference/);
-  match(text, /Next: /);
-});
-
-test('a refusal whose GHCR :main read failed stays an R6.8 failure naming that cause', async () => {
-  const fail = (async () => new Response('', { status: 500 })) as typeof fetch;
-  let error = '';
-  await mainDigest(fail).catch((e: unknown) => (error = (e as Error).message));
-  equal(error, 'GHCR token request returned 500');
-  const text = refusalProblem({
-    reason: REASON,
-    mainSha: SHA,
-    pinned: { digest: DIGEST, source: 'init', note: 'GET contents returned 404' },
-    latest: { error },
-    peer: peerSeen,
-  });
-  match(text, /^R6\.8: /);
-  equal(text.includes('GHCR :main is could not be read: GHCR token request returned 500'), true, text);
-  equal(text.includes(`${DIGEST} (the init digest; reading main's nibfin-job.yml failed: GET contents returned 404)`), true);
-});
-
-test('the template tamper only appends one comment line; the rogue workflow targets the label and echoes the nonce', () => {
-  equal(tamperTemplate('a\nb\n', 'n'), 'a\nb\n# e2e tampered n\n');
-  equal(tamperTemplate('a', 'n'), 'a\n# e2e tampered n\n');
-  const rogue = rogueWorkflow('e2e-hook-rogue-n', 4242, 'n');
-  match(rogue, /branches: \["e2e-hook-rogue-n"\]/);
-  match(rogue, /runs-on: \[self-hosted, "nibfin-4242"\]/);
-  match(rogue, /run: echo e2e-rogue-step-n/);
-});
-
-const status = (runners: unknown[], needsAdmin: unknown = true) => ({
-  host: { runners: { repo: 'o/exec', runners, githubNeedsAdmin: needsAdmin } },
-});
-const local = {
-  slot: 'claude-1',
-  provider: 'claude',
-  name: 'peerhost-claude-1',
-  configured: true,
-  unit: true,
-  enabled: true,
-  active: true,
-  listed: false,
-  busy: false,
-};
-
-test('status --json for a collaborator: githubNeedsAdmin, only local Runners, no GitHub status', () => {
-  deepEqual(checkStatus(status([local]), 1, ['owner-claude-1']), []);
-  deepEqual(checkStatus(status([local], false), 1, []), ['.host.runners.githubNeedsAdmin is false, expected true']);
-  deepEqual(checkStatus(status([{ ...local, listed: true, status: 'online' }]), 1, []), [
-    '.host.runners.runners[0] (claude-1).listed is true, expected false',
-    '.host.runners.runners[0] (claude-1).status is "online", expected none (GitHub\'s state needs admin)',
-  ]);
-  deepEqual(checkStatus(status([local, { ...local, slot: 'x', name: 'owner-claude-1' }]), 1, ['owner-claude-1']), [
-    ".host.runners.runners lists 2 Runners, expected the collaborator's 1",
-    ".host.runners.runners[1] (x) is the Owner's registration owner-claude-1",
-  ]);
-  deepEqual(checkStatus(status([{ ...local, active: false }]), 1, []), [
-    '.host.runners.runners[0] (claude-1).active is false, expected true',
-  ]);
-  deepEqual(checkStatus({}, 1, []), ['status --json has no .host.runners']);
-});
-
-test('until returns the first value and fails at the deadline with the last observed state', async () => {
-  let t = 0;
-  const clock = { now: () => t, sleep: async (ms: number) => void (t += ms) };
-  let n = 0;
-  equal(await until('x', async () => ({ value: ++n >= 3 ? n : undefined, state: `n=${n}` }), 60_000, clock, 10_000), 3);
-  await rejects(
-    until('the run', async () => ({ state: `at ${t}` }), 30_000, clock, 10_000),
-    /the run: not observed within 30 s; last observed: at 50000/,
-  );
-});
-
-test('the collaborator step is blocked when nibfin failed, and its scenarios fail against it without teardown', async () => {
-  const services = { peerToken: () => 'never', env: {} } as unknown as HostServices;
-  const collaborator = createProvisioning(services).find((s) => s.id === 'collaborator') as ProvisioningStep;
-  const steps = [
-    step('gh-nibfin', { status: 'passed', reason: 'ok' }),
-    step('podman', { status: 'passed', reason: 'ok' }),
-    step('nibfin', { status: 'failed', reason: 'init failed' }),
-    collaborator,
-  ];
-  const entries = [...new Set(collaboratorScenarios.flatMap((s) => s.rules))].map((id) => ({
-    id,
-    platforms: ['linux' as const],
-    scenarios: collaboratorScenarios.filter((s) => s.rules.includes(id)).map((s) => s.id),
-  }));
-  const { selected } = select(entries, collaboratorScenarios, { all: true });
-  const target: RunTarget = { ghNibfinCommit: 'a'.repeat(40), platform: 'linux', realAi: false };
-  const r = await run({ selection: { all: true }, selected, steps, target, host: fakeHostContext, log: () => {} });
-  deepEqual(
-    r.provisioning.find((p) => p.id === 'collaborator'),
-    {
-      id: 'collaborator',
-      status: 'failed',
-      reason: 'provisioning step nibfin failed: init failed',
-      blockedBy: 'nibfin',
-    },
-  );
-  equal(r.scenarios.length, 5);
-  for (const s of r.scenarios)
-    deepEqual(
-      [s.reason, s.blockedBy],
-      ['provisioning step collaborator failed: provisioning step nibfin failed: init failed', 'collaborator'],
-    );
-  deepEqual(r.teardown, []);
-  const windows = await run({
-    selection: { all: true },
-    selected,
-    steps,
-    target: { ...target, platform: 'windows' },
-    host: fakeHostContext,
-    log: () => {},
-  });
-  deepEqual([windows.scenarios, windows.provisioning], [[], []]);
-});
-
-test('a run starts each collaborator scenario only to report that its registration is gone, before any command', async () => {
-  const untouched = new Proxy({} as RunContext, {
-    get: (_, key) => {
-      throw new Error(`the scenario used ctx.${String(key)}`);
-    },
-  });
-  for (const s of collaboratorScenarios) {
-    const out = await s.run(untouched);
-    equal(out.status, 'failed');
-    match(out.reason, /^precondition not reached: .*#1132$/);
-    equal('causedBy' in out, false);
-  }
-  const shape = (list: typeof requestScenarios) => list.map((s) => ({ ...s, run: undefined }));
-  deepEqual(shape(collaboratorScenarios), shape(requestScenarios));
-});
-
-/**
- * What the fake collaborator `runner add` does to GitHub: 'a' registers a new id with the
- * collaborator's label; 'b-labelled' replaces the Owner's id 1 with a new id of the same name
- * and the collaborator's label; 'b-unlabelled' adds a new id with the Owner's name and label;
- * 'c' puts the collaborator's label on the Owner's id 1; 'c+a' does 'c' and 'a'; 'none'
- * changes nothing and prints known text.
- */
-type AddEffect = 'a' | 'b-labelled' | 'b-unlabelled' | 'c' | 'c+a' | 'none';
-
-/**
- * A host with a collaborator whose `runner add` registers one online Runner; GitHub calls, peer
- * commands and the Owner's commands are recorded in order. `owner` names the Owner's
- * registration id 1 (by default its Runner slot claude-1, the one Runner the `nibfin` facts of
- * `runCollaborator` record) and `add` picks what `runner add` does to GitHub. With
- * `registers: false`, `runner add` exits 0, registers nothing and leaves no slot; with
- * `request` as well, it leaves an open request Issue #7 and a completed
- * nibfin-runner-request.yml run 9001 that failed. The collaborator's `runner remove` stops its
- * Runners, so the registrations with its label go offline; with `loseOwner` it also drops the
- * Owner's id 1 without any recorded cause. With `staleOwner`, GitHub keeps listing the Owner's
- * id 1 online after that remove: as it is (`'as-is'`) or with the Owner's own labels again
- * (`'owner-labels'`). The Owner's Runner slots are on a nibfin-host of its own, with one slot on
- * scripted (`ownerSlots: 0` starts it with none); `ownerAdd: 'refused'` fails the Owner's `runner add`.
- */
-function retireHost(
-  options: {
-    owner?: string;
-    add?: AddEffect;
-    registers?: boolean;
-    request?: boolean;
-    loseOwner?: boolean;
-    staleOwner?: 'as-is' | 'owner-labels';
-    ownerAdd?: 'refused';
-    ownerSlots?: 0;
-  } = {},
-) {
-  const ownerName = options.owner ?? 'host-1-claude-1';
+/** One shared machine and GitHub. A test changes what the product does through the fields. */
+function world(options: Options = {}) {
+  const s = setup({ runners: 4 });
+  const main = s.repo(EXEC);
+  main.branches.set('main', MAIN);
+  main.commits.set(MAIN, { tree: 'base-tree', parents: [] });
+  s.nibfin.repos = [EXEC, PEER];
   const dataHome = testDataHome();
-  const nibfin = new FakeNibfinHost({ dataHome, userId: 7 }).install({ scripted: options.ownerSlots ?? 1 });
-  const effect = options.add ?? 'a';
-  const registers = options.registers ?? true;
-  let requested = false;
-  const events: string[] = [];
-  const reg = (id: number, name: string, ...labels: string[]) => ({
-    id,
-    name,
-    status: 'online',
-    busy: false,
-    labels: labels.map((l) => ({ name: l })),
-  });
-  // The Owner (user 7) labels its registrations nibfin and its routing label nibfin-7.
-  let runners = [reg(1, ownerName, 'nibfin', 'nibfin-7')];
-  let local = 0;
-  const github: GitHub = {
-    ...fakeHostContext.github,
-    async rest<T>(method: string, path: string) {
-      events.push(`${method} ${path}`);
-      if (method === 'GET' && path.endsWith('/permission')) return { status: 200, data: { permission: 'write' } as T };
-      if (method === 'GET' && path === '/user') return { status: 200, data: { login: 'owner', id: 7 } as T };
-      const m = /\/actions\/runners\/(\d+)$/.exec(path);
-      if (method === 'DELETE' && m) {
-        runners = runners.filter((r) => r.id !== Number(m[1]));
-        return { status: 204, data: undefined as T };
+  const mine = new FakeNibfinHost({ dataHome, userId: ID, owner: PEER_LOGIN, worker: WORKER }).install({ scripted: 1 });
+  mine.repos = [EXEC, PEER];
+  const events = fakeStream();
+
+  const w = {
+    ...s,
+    mine,
+    labels: [{ ...REQUEST }, { name: 'scope', color: '111111', description: null as string | null }],
+    issues: [] as Issue[],
+    installed: true,
+    appOwner: { login: PEER_LOGIN, id: ID },
+    /** The author of the product's comments. */
+    author: BOT,
+    /** Every write as "<account> METHOD path". */
+    writes: [] as string[],
+    /** Answers a GitHub call before the world does. */
+    intercept: (() => undefined) as (as: string, call: string) => Answer | undefined,
+    /** What the collaborator's `gh nibfin init` does and prints. */
+    init: () => ({ code: 0, stdout: `registered\nInstall the App: ${LINK}\n`, stderr: '' }),
+    /** The volume and where it lies, as the Job container's mount shows it. */
+    mount: { Type: 'volume', Name: 'nibfin-home-scripted', Source: `${HOME}/.local/share/containers/storage/volumes/nibfin-home-scripted/_data`, Destination: '/nibfin/home' },
+    commit: MAIN,
+    log: 'shaped\n',
+    /** Runs when the Worker gets an event of the Issue while the App is installed. */
+    onEvent: (() => {}) as (i: Issue) => void,
+    /** Runs when the collaborator removed `pause`. */
+    onConsent: (() => {}) as (i: Issue) => void,
+    /** Steps of the product, one for each time the harness sleeps. */
+    later: [] as (() => void)[],
+    deferred: [] as (() => Promise<unknown>)[],
+    facts: {
+      login: PEER_LOGIN,
+      id: ID,
+      home: HOME,
+      commands: [
+        { args: ['init', '--yes'], code: 0, stdout: LINK, stderr: '' },
+        { args: ['init', '-R', PEER, '--yes'], code: 0, stdout: LINK, stderr: '' },
+      ],
+    } as PeerFacts,
+    onSleep: (): void => {},
+  };
+
+  let jobs = 0;
+  const run = (i: Issue, stage: string, host: FakeNibfinHost = mine): FakeContainer => {
+    const n = ++jobs;
+    const x: FakeContainer = { id: `${n}`.padStart(64, 'a'), repo: EXEC, issue: i.number, job: jobId(n), stage, startedAt: s.kit.now() + n, ...(stage === 'route' ? {} : { provider: 'scripted' }) };
+    host.containers.push(x);
+    host.logs.set(x.job, w.log);
+    (host === mine ? events : s.events).emitFor(EXEC, eventLine('start', x));
+    return x;
+  };
+  const end = (x: FakeContainer, result = 'success', host: FakeNibfinHost = mine) => {
+    x.endedAt = x.startedAt + 1000;
+    x.exitCode = 0;
+    const iso = (ms: number) => new Date(ms).toISOString();
+    host.records.push({ repo: EXEC, issue: x.issue, stage: x.stage, host: host.name, startedAt: iso(x.startedAt), endedAt: iso(x.endedAt), result });
+    (host === mine ? events : s.events).emitFor(EXEC, eventLine('died', x));
+  };
+  const comment = (i: Issue, marker: string, login = w.author) => i.comments.push({ body: `<!-- nibfin:${marker} -->\ntext`, user: { login } });
+  const shape = (i: Issue) => {
+    const x = run(i, 'shape');
+    w.later.push(() => {
+      comment(i, 'shape');
+      i.labels.push('shaped');
+      end(x);
+    });
+  };
+  w.onEvent = (i) => {
+    if (options.noConsent) return void w.later.push(() => shape(i));
+    w.later.push(() => {
+      const x = run(i, 'shape');
+      comment(i, 'consent');
+      i.labels.push('pause');
+      end(x);
+    });
+  };
+  w.onConsent = shape;
+
+  const route = (as: string, method: string, path: string, body: Record<string, unknown> | undefined): Answer | undefined => {
+    const call = `${method} ${path}`;
+    if (path === '/user' && as === PEER_LOGIN) return { status: 200, data: { login: PEER_LOGIN, id: ID } };
+    if (path === `/apps/${SLUG}`) return { status: 200, data: { owner: w.appOwner } };
+    if (call === `GET /repos/${EXEC}`) return { status: 200, data: { id: REPO_ID, ...main.settings } };
+    if (path === `/user/installations/${INSTALLATION}/repositories/${REPO_ID}`) {
+      const want = method === 'PUT';
+      if (w.installed === want) return { status: 304 };
+      w.installed = want;
+      return { status: 204 };
+    }
+    if (call === `GET /repos/${EXEC}/branches`) return { status: 200, data: [...main.branches].map(([name, sha]) => ({ name, commit: { sha } })) };
+    const r = new RegExp(`^/repos/${EXEC}/(.*)$`).exec(path)?.[1] ?? '';
+    if (r === 'labels') {
+      if (method === 'POST') w.labels.push(body as never);
+      return { status: method === 'POST' ? 201 : 200, data: w.labels };
+    }
+    if (r.startsWith('labels/') && method === 'DELETE') {
+      w.labels = w.labels.filter((l) => l.name !== r.slice('labels/'.length));
+      return { status: 204 };
+    }
+    if (r === 'issues' && method === 'POST') {
+      const i: Issue = { number: 10 + w.issues.length, state: 'open', labels: [...(body?.labels as string[])], assignees: body?.assignees as string[], comments: [] };
+      w.issues.push(i);
+      if (w.installed) w.onEvent(i);
+      return { status: 201, data: { number: i.number } };
+    }
+    const shown = (i: Issue) => ({ number: i.number, state: i.state, labels: i.labels.map((name) => ({ name })), assignees: i.assignees.map((login) => ({ login })) });
+    if (r === 'issues') return { status: 200, data: w.issues.filter((i) => i.state === 'open').map(shown) };
+    const m = /^issues\/(\d+)(?:\/(labels|comments)(?:\/(.+))?)?$/.exec(r);
+    const i = w.issues.find((x) => x.number === Number(m?.[1]));
+    if (!m || !i) return undefined;
+    if (m[2] === 'comments') return { status: 200, data: i.comments };
+    if (m[2] === 'labels') {
+      if (method === 'POST') {
+        for (const l of body?.labels as string[]) if (!i.labels.includes(l)) i.labels.push(l);
+        if ((body?.labels as string[]).includes('scope') && w.installed) w.onEvent(i);
       }
-      throw new Error(`unexpected ${method} ${path}`);
-    },
-    async list<T>(path: string) {
-      if (path.endsWith('/actions/runners')) return runners as T[];
-      const opened = new Date().toISOString();
-      if (requested && /\/issues\?state=all&creator=/.test(path))
-        return [
-          {
-            number: 7,
-            title: 'Nibfin runner request',
-            body: null,
-            state: 'open',
-            state_reason: null,
-            created_at: opened,
-            user: { login: 'peer-login' },
-          },
-        ] as T[];
-      if (requested && /\/actions\/runs\?event=issues/.test(path))
-        return [
-          {
-            id: 9001,
-            event: 'issues',
-            status: 'completed',
-            conclusion: 'failure',
-            head_sha: SHA,
-            head_branch: 'main',
-            path: '.github/workflows/nibfin-runner-request.yml@refs/heads/main',
-            created_at: opened,
-          },
-        ] as T[];
-      return [];
-    },
-  };
-  const peer: PeerHandle = {
-    login: 'peer-login',
-    id: 42,
-    keyId: 77,
-    home: '/home/e2epeer',
-    dir: '/home/e2epeer/sandbox',
-    dataHome: '/home/e2epeer/.local/share',
-    async ghNibfin(args) {
-      events.push(`peer gh nibfin ${args.join(' ')}`);
-      if (args[0] === 'runner' && args[1] === 'add' && !registers) {
-        requested = options.request === true;
-        return { code: 0, stdout: 'Requested a Runner registration\nwaiting for the answer', stderr: '' };
+      if (method === 'DELETE') {
+        i.labels = i.labels.filter((l) => l !== m[3]);
+        if (m[3] === 'pause' && as === PEER_LOGIN) w.onConsent(i);
       }
-      if (args[0] === 'runner' && args[1] === 'add') {
-        local = 1;
-        if (effect === 'b-labelled') runners = [...runners.filter((r) => r.id !== 1), reg(3, ownerName, 'nibfin-42')];
-        if (effect === 'b-unlabelled') runners = [...runners, reg(3, ownerName, 'nibfin')];
-        if (effect === 'c' || effect === 'c+a')
-          runners = runners.map((r) => (r.id === 1 ? { ...r, labels: [{ name: 'nibfin-42' }] } : r));
-        if (effect === 'a' || effect === 'c+a') runners = [...runners, reg(2, 'peer-1', 'nibfin-42')];
-        if (effect === 'none') return { code: 0, stdout: 'registering claude-1', stderr: 'warning: runner config said x' };
-        return { code: 0, stdout: '', stderr: '' };
-      }
-      if (args[0] === 'runner' && args[1] === 'remove') {
-        if (!local) return { code: 1, stdout: '', stderr: 'no_runners: no claude Runner on this host' };
-        local = 0;
-        runners = runners
-          .filter((r) => !(options.loseOwner && r.id === 1))
-          .map((r) => {
-            if (r.id === 1 && options.staleOwner === 'owner-labels') return reg(1, ownerName, 'nibfin', 'nibfin-7');
-            if (r.id === 1 && options.staleOwner === 'as-is') return r;
-            return r.labels.some((l) => l.name === 'nibfin-42') ? { ...r, status: 'offline' } : r;
-          });
-        return { code: 0, stdout: '', stderr: '' };
-      }
-      return { code: 0, stdout: '{}', stderr: '' };
-    },
-    async run(argv) {
-      events.push(`peer run ${argv[0] === 'sh' ? `sh ${argv.at(-1)}` : argv.join(' ')}`);
-      // The .env edit prints only the provider line it left.
-      return { code: 0, stdout: argv[0] === 'sh' ? 'NIBFIN_PROVIDER=scripted\n' : '', stderr: '' };
-    },
-    stat: async () => undefined,
-    // runner add leaves the slot directory claude-1 until runner remove.
-    list: async (d) => (local && d.endsWith('/runners') ? ['claude-1'] : []),
-    readPublic: async () => '',
-    units: async () => [],
-    github,
-    runnerHost: () => {
-      throw new Error("the earlier registration does not use the collaborator's nibfin-host");
-    },
+      return { status: 200, data: i.labels.map((name) => ({ name })) };
+    }
+    if (method === 'PATCH') i.state = String(body?.state);
+    return { status: 200, data: shown(i) };
   };
-  const ownerGhNibfin = async (args: string[]) => {
-    if (args[0] !== 'status') events.push(`owner gh nibfin ${args.join(' ')}`);
-    if (args[1] === 'add' && options.ownerAdd === 'refused') return { code: 1, stdout: '', stderr: 'runner add refused' };
-    return nibfin.ghNibfin(args);
-  };
-  const host = {
-    ...fakeHostContext,
-    github,
-    peer: () => peer,
-    ghNibfin: ownerGhNibfin,
-    exec: async (argv: string[]) => {
-      events.push(`exec ${argv.join(' ')}`);
-      return nibfin.respond(argv) ?? { code: 0, stdout: '', stderr: '' };
-    },
-    browserEnv: () => ({ XDG_DATA_HOME: dataHome }),
-  };
-  return { host, events, nibfin, runners: () => runners };
-}
-
-// The Owner's restore runs on the context's real clock; the settle after each restart polls every 10 s.
-let restoreClock: (() => void) | undefined;
-beforeEach(() => (restoreClock = installFastClock()));
-afterEach(() => restoreClock?.());
-
-/** Runs the collaborator scenarios the rules select, limited to `only` (scenario ids) when given. */
-async function runCollaborator(rules: string[], host: typeof fakeHostContext, only?: string[]) {
-  const scenarios = requestScenarios.filter((s) => !only || only.includes(s.id));
-  const entries = [...new Set(scenarios.flatMap((s) => s.rules))].map((id) => ({
-    id,
-    platforms: ['linux' as const],
-    scenarios: scenarios.filter((s) => s.rules.includes(id)).map((s) => s.id),
-  }));
-  const selection = { all: false as const, rules, sections: [] };
-  const { selected } = select(entries, scenarios, selection);
-  const target: RunTarget = { ghNibfinCommit: 'a'.repeat(40), platform: 'linux', realAi: false };
-  return run({
-    selection,
-    selected,
-    steps: [
-      step('nibfin', { status: 'passed', reason: 'ok', facts: { runnerCount: 1 } }),
-      step('collaborator', { status: 'passed', reason: 'ok' }, undefined, { requires: ['nibfin'] }),
-    ],
-    target,
-    host,
-    log: () => {},
-  });
-}
-
-test('a selection without the removal scenarios retires the collaborator once, after its last collaborator scenario', async () => {
-  const { host, events, runners } = retireHost();
-  const r = await runCollaborator(['R5.57', 'R5.64'], host);
-  deepEqual(
-    r.scenarios.map((s) => s.id),
-    ['collaborator-register', 'collaborator-status'],
-  );
-  // The registration is shared, so `runner add` ran once; the retirement came after status.
-  equal(events.filter((e) => e.startsWith('peer gh nibfin runner add')).length, 1);
-  const status = events.indexOf('peer gh nibfin status --json');
-  const removes = events.flatMap((e, i) => (e === 'peer gh nibfin runner remove claude --yes' ? [i] : []));
-  const deletes = events.flatMap((e, i) => (e === 'DELETE /repos/o/exec/actions/runners/2' ? [i] : []));
-  equal(removes.length, 1);
-  equal(deletes.length, 1);
-  equal(status >= 0 && status < (removes[0] as number) && (removes[0] as number) < (deletes[0] as number), true);
-  deepEqual(
-    runners().map((x) => x.name),
-    ['host-1-claude-1'],
-  );
-  // The Owner's slot stayed online, so no Owner command ran and no note was added.
-  equal(events.some((e) => e.startsWith('owner ')), false, events.join('\n'));
-  for (const s of r.scenarios) equal(/not retired|restored the Owner/.test(s.reason), false, s.reason);
-});
-
-test('a retirement that leaves a registration fails the last collaborator scenario with the reason', async () => {
-  const { host } = retireHost();
-  const github = {
-    ...host.github,
-    rest: async <T>(method: string, path: string, body?: unknown, allow?: number[]) =>
-      method === 'DELETE' ? { status: 403, data: undefined as T } : host.github.rest<T>(method, path, body, allow),
-  };
-  const peer = { ...host.peer(), github };
-  const r = await runCollaborator(['R5.57'], { ...host, github, peer: () => peer });
-  equal(r.scenarios[0]?.status, 'failed');
-  match(
-    r.scenarios[0]?.reason ?? '',
-    /setup: the collaborator's Runner was not retired after the collaborator scenarios: registration peer-1 is still on GitHub/,
-  );
-});
-
-test('no retirement when no collaborator phase started', async () => {
-  // The fake host has no collaborator and no GitHub: touching either would throw.
-  deepEqual(await retire({ ...fakeHostContext, github: { ...fakeHostContext.github } } as unknown as RunContext), {
-    problems: [],
-    notes: [],
-  });
-});
-
-test("the collaborator's new slot is put on the scripted provider through the peer user, then restarted (R8.27)", async () => {
-  const { host, events } = retireHost();
-  const r = await runCollaborator(['R5.57'], host);
-  const add = events.indexOf('peer gh nibfin runner add claude --count 1 --yes');
-  const set = events.indexOf('peer run sh /home/e2epeer/.local/share/nibfin/runners/claude-1/.env');
-  const restart = events.indexOf('peer run systemctl --user restart nibfin-runner-claude-1.service');
-  equal(add >= 0 && add < set && set < restart, true, events.join('\n'));
-  equal(/run state/.test(r.scenarios[0]?.reason ?? ''), false, r.scenarios[0]?.reason);
-
-  const wrong = retireHost();
-  const peer = {
-    ...wrong.host.peer(),
-    run: async (argv: string[]) => ({
-      code: 0,
-      stdout: argv[0] === 'sh' ? 'NIBFIN_PROVIDER=claude\n' : '',
-      stderr: '',
-    }),
-  };
-  const failed = await runCollaborator(['R5.57'], { ...wrong.host, peer: () => peer });
-  equal(failed.scenarios[0]?.status, 'failed');
-  match(
-    failed.scenarios[0]?.reason ?? '',
-    /run state: the collaborator's Runner claude-1's \.env has NIBFIN_PROVIDER=claude, expected scripted \(Proposal R8\.27\)/,
-  );
-});
-
-const SHARED = ['collaborator-status', 'collaborator-hook', 'collaborator-remove'];
-const OWN: Record<string, string> = {
-  'collaborator-status': 'R5.64',
-  'collaborator-hook': 'R6.7, R5.65',
-  'collaborator-remove': 'R5.63',
-};
-
-test('a runner add that exits 0 and registers nothing stops status, hook and remove as a precondition not reached, with what it observed (R1.14)', async () => {
-  const { host, events } = retireHost({ registers: false, request: true });
-  const r = await runCollaborator(['R5.64', 'R6.7', 'R5.63'], host, SHARED);
-  deepEqual(r.scenarios.map((s) => s.id).sort(), [...SHARED].sort());
-  equal(events.filter((e) => e.startsWith('peer gh nibfin runner add')).length, 1);
-  const rest = new Set<string>();
-  for (const s of r.scenarios) {
-    const own = OWN[s.id] as string;
-    equal(s.status, 'failed', s.reason);
-    match(s.reason, /^precondition not reached: /);
-    equal(s.reason.startsWith(`precondition not reached: ${own} not reached: `), true, s.reason);
-    match(s.reason, /registered no Runner with the collaborator's label nibfin-42/);
-    match(s.reason, /collaborator-register reports the registration itself \(R5\.60\)/);
-    match(s.reason, /runner add exited 0: Requested a Runner registration\nwaiting for the answer/);
-    match(s.reason, /registrations before: host-1-claude-1 \(online\); after: host-1-claude-1 \(online\)/);
-    match(s.reason, /request Issue: #7 open\/none/);
-    match(s.reason, /nibfin-runner-request\.yml run: 9001 failure/);
-    match(s.reason, /registration answer comment: not found/);
-    // The result names the scenario whose registration they needed, so the gate lists them in its request (R8.20).
-    equal(s.causedBy, 'collaborator-register', s.id);
-    rest.add(s.reason.replace(own, '<rules>'));
-  }
-  // One helper builds the text, so only the rule part differs.
-  equal(rest.size, 1, [...rest].join('\n'));
-});
-
-test('a runner add that registers nothing and opened no request reports none for the Issue and the run', async () => {
-  const { host } = retireHost({ registers: false });
-  const r = await runCollaborator(['R5.64'], host, SHARED);
-  const status = r.scenarios.find((s) => s.id === 'collaborator-status');
-  equal(status?.status, 'failed');
-  match(status?.reason ?? '', /^precondition not reached: R5\.64 not reached: /);
-  match(status?.reason ?? '', /request Issue: none; nibfin-runner-request\.yml run: none; registration answer comment: not found/);
-});
-
-/**
- * A host whose collaborator `runner add` exits with `code` and prints `stdout` and `stderr` but
- * registers nothing. With `seen`, the command also leaves a closed request Issue #7 and a
- * completed, successful request run 900 for it, as GitHub would list them.
- */
-function noRegistrationHost(code: number, stdout: string, stderr: string, seen: boolean) {
-  const { host, events } = retireHost();
-  const base = host.peer();
-  let added = false;
-  const now = new Date().toISOString();
-  const github: GitHub = {
-    ...host.github,
-    async list<T>(path: string, key?: string) {
-      if (seen && added && /\/issues\?state=all&creator=/.test(path))
-        return [
-          {
-            number: 7,
-            title: RUNNER_REQUEST_TITLE,
-            body: null,
-            state: 'closed',
-            state_reason: 'completed',
-            created_at: now,
-            user: { login: 'peer-login' },
-          },
-        ] as T[];
-      if (seen && added && /\/actions\/runs\?event=issues/.test(path))
-        return [
-          {
-            id: 900,
-            event: 'issues',
-            status: 'completed',
-            conclusion: 'success',
-            head_sha: SHA,
-            head_branch: 'main',
-            path: '.github/workflows/nibfin-runner-request.yml@refs/heads/main',
-            created_at: now,
-          },
-        ] as T[];
-      return host.github.list<T>(path, key);
-    },
-  };
-  const peer: PeerHandle = {
-    ...base,
-    github,
-    async ghNibfin(args) {
-      if (args[0] === 'runner' && args[1] === 'add') {
-        events.push(`peer gh nibfin ${args.join(' ')}`);
-        added = true;
-        return { code, stdout, stderr };
-      }
-      return base.ghNibfin(args);
-    },
-  };
-  return { host: { ...host, github, peer: () => peer }, events };
-}
-
-test("a zero exit that registered nothing names the shared public registration and quotes both of runner add's streams in status, hook and remove (R1.14)", async () => {
-  const { host, events } = noRegistrationHost(0, 'waiting for the answer\ndone', 'warning: answer not decrypted', true);
-  const r = await runCollaborator(['R5.64', 'R6.7', 'R5.63'], host, SHARED);
-  deepEqual(r.scenarios.map((s) => s.id).sort(), [...SHARED].sort());
-  equal(events.filter((e) => e.startsWith('peer gh nibfin runner add')).length, 1);
-  for (const s of r.scenarios) {
-    equal(s.status, 'failed', s.reason);
-    equal(s.reason.startsWith(`precondition not reached: ${OWN[s.id]} not reached: `), true, s.reason);
-    match(
-      s.reason,
-      /the shared public registration made for collaborator-register ran runner add, which registered no Runner with the collaborator's label nibfin-42/,
+  const githubOf = (as: string) =>
+    createGitHub(
+      () => 'tok',
+      async (input, init) => {
+        const { pathname: path, searchParams } = new URL(String(input));
+        const method = init?.method ?? 'GET';
+        if (method !== 'GET') w.writes.push(`${as} ${method} ${path}`);
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+        const a = w.intercept(as, `${method} ${path}`) ?? route(as, method, path, body);
+        if (!a) return s.fake.fetch(input, init);
+        const data = Array.isArray(a.data) && Number(searchParams.get('page') ?? '1') > 1 ? [] : a.data;
+        return new Response(a.status === 204 || a.status === 304 ? null : JSON.stringify(data ?? {}), { status: a.status });
+      },
     );
-    match(s.reason, /runner add exited 0: waiting for the answer\ndone \(stdout\); warning: answer not decrypted \(stderr\)/);
-    match(s.reason, /after: host-1-claude-1 \(online\); request Issue: #7 closed\/completed/);
-    match(s.reason, /nibfin-runner-request\.yml run: 900 success; registration answer comment: not found$/);
-  }
-});
 
-test('a nonzero exit that registered nothing gives its stderr and shows no request Issue or run', async () => {
-  const { host } = noRegistrationHost(1, '', 'request_failed: could not open the request Issue', false);
-  const r = await runCollaborator(['R5.64', 'R6.7', 'R5.63'], host, SHARED);
-  for (const s of r.scenarios) {
-    equal(s.status, 'failed', s.reason);
-    equal(s.reason.startsWith(`precondition not reached: ${OWN[s.id]} not reached: `), true, s.reason);
-    match(s.reason, /runner add exited 1: no output \(stdout\); request_failed: could not open the request Issue \(stderr\)/);
-    match(s.reason, /request Issue: none; nibfin-runner-request\.yml run: none; registration answer comment: not found/);
-  }
-});
-
-const r = (id: number, name: string, ...labels: string[]) => ({
-  id,
-  name,
-  status: 'online',
-  busy: false,
-  labels: labels.map((name) => ({ name })),
-});
-
-test("classify tells the collaborator's registration from a collision and a take-over of the Owner's", () => {
-  const owner = r(1, 'host-1-claude-1', 'self-hosted', 'nibfin');
-  const before = [owner, r(5, 'old-claude-1', 'nibfin-42')];
-  // (a) a new id with the collaborator's label and a name of its own.
-  const a = r(2, 'peer-claude-1', 'nibfin-42');
-  deepEqual(classify(before, [...before, a], 'nibfin-42'), { added: [a], collided: [], takenOver: [] });
-  // (b) labelled: the Owner's id is replaced by a new one with the same name.
-  const b = r(3, 'host-1-claude-1', 'nibfin-42');
-  deepEqual(classify(before, [before[1] as typeof owner, b], 'nibfin-42'), {
-    added: [b],
-    collided: [{ now: b, owner, ownerListed: false }],
-    takenOver: [],
+  const machine = (host: FakeNibfinHost, emit: ReturnType<typeof fakeStream>) => (argv: string[]) => {
+    const line = argv.join(' ');
+    if (line === `systemctl --user is-active ${host.unit}`) return { stdout: `${host.service}\n`, code: host.service === 'active' ? 0 : 3 };
+    if (line.startsWith('podman container inspect ')) return { stdout: JSON.stringify([{ Mounts: [w.mount], Config: { Labels: { 'io.github.taco3064.nibfin.provider': 'scripted' } } }]) };
+    if (line.startsWith('podman exec ') && line.endsWith('rev-parse HEAD')) return { stdout: `${w.commit}\n` };
+    if (line.startsWith('podman stop ')) {
+      const x = host.containers.find((y) => y.id === argv[2]);
+      if (x) {
+        x.endedAt = x.startedAt + 1;
+        emit.emitFor(EXEC, eventLine('died', x));
+      }
+      return {};
+    }
+    return host === mine && argv[2] === 'init' ? w.init() : host.respond(argv);
+  };
+  const owner = fakeExec(machine(s.nibfin, s.events));
+  const peerSide = fakeExec(machine(mine, events));
+  const id = options.installation === undefined ? String(INSTALLATION) : options.installation;
+  const kit: Kit = {
+    ...s.kit,
+    github: githubOf('owner'),
+    exec: owner.exec,
+    ghNibfin: (args) => owner.exec(['gh', 'nibfin', ...args]),
+    env: { ...s.kit.env, ...(id === null ? {} : { E2E_COLLABORATOR_INSTALLATION_ID: id }) },
+    sleep: async (ms) => {
+      await s.kit.sleep(ms);
+      w.later.shift()?.();
+      w.onSleep();
+    },
+  };
+  const peerGithub = githubOf(PEER_LOGIN);
+  const asPeer = { exec: peerSide.exec, ghNibfin: (args: string[]) => peerSide.exec(['gh', 'nibfin', ...args]) };
+  const peer: PeerHandle = {
+    login: PEER_LOGIN,
+    id: ID,
+    home: HOME,
+    dir: `${HOME}/sandbox`,
+    ghNibfin: asPeer.ghNibfin,
+    github: peerGithub,
+    runnerHost: (r) => ({ ...asPeer, env: { XDG_DATA_HOME: dataHome }, github: peerGithub, sandbox: { execution: EXEC }, platform: 'linux', facts: () => undefined, log: r.log, now: r.now, sleep: r.sleep, signal: r.signal }),
+    kit: (k) => ({ ...k, ...asPeer, stream: events.stream }),
+  };
+  const ctx: RunContext = context(kit.github, {
+    facts: (step) => (step === 'collaborator' ? (w.facts as Record<string, unknown>) : undefined),
+    peer: () => peer,
+    ownerLogin: async () => 'o',
+    ownerId: async () => 1,
+    defer: (fn) => void w.deferred.push(fn),
   });
-  // (b) unlabelled: a new id with the Owner's name next to the Owner's own.
-  const u = r(3, 'host-1-claude-1', 'nibfin');
-  deepEqual(classify(before, [...before, u], 'nibfin-42'), {
-    added: [],
-    collided: [{ now: u, owner, ownerListed: true }],
-    takenOver: [],
+  return Object.assign(w, {
+    run,
+    end,
+    comment,
+    kit,
+    peerCalls: peerSide.calls,
+    peerKit: peer.kit(kit),
+    scenario: (name: string): Promise<ScenarioOutcome> => {
+      const found = collaboratorScenarios(() => kit).find((x) => x.id === `collaborator-${name}`);
+      if (!found) throw new Error(`no scenario ${name}`);
+      return found.run(ctx);
+    },
+    /** What the runner does after the scenario. */
+    cleanups: async () => {
+      for (const fn of w.deferred.reverse()) await fn();
+    },
   });
-  // (c) the Owner's id now carries the collaborator's label; the old collaborator id 5 is not the Owner's.
-  const c = { ...owner, status: 'offline', labels: [{ name: 'nibfin-42' }] };
-  deepEqual(classify(before, [c, before[1] as typeof owner], 'nibfin-42'), {
-    added: [],
-    collided: [],
-    takenOver: [{ before: owner, after: c }],
-  });
-});
+}
+type World = ReturnType<typeof world>;
 
-const registerReason = async (add: AddEffect) => {
-  const { host } = retireHost({ owner: 'host-1-claude-1', add });
-  const out = await runCollaborator(['R5.60'], host);
-  const s = out.scenarios.find((x) => x.id === 'collaborator-register');
-  return { status: s?.status, reason: s?.reason ?? '' };
+const passes = async (w: World, name: string) => {
+  const out = await w.scenario(name);
+  equal(out.status, 'passed', out.reason);
+  return out.reason;
+};
+/** Runs the scenario, which must fail, and returns its reason. */
+const fails = async (w: World, name: string) => {
+  const out = await w.scenario(name);
+  equal(out.status, 'failed', out.reason);
+  return out.reason;
+};
+const ended = (w: World) => {
+  equal(w.issues.every((i) => i.state === 'closed'), true, 'every Issue is closed');
+  equal(w.installed, true, 'the App is installed');
+  equal(w.labels.some((l) => l.name === 'request'), true, 'the label is there');
 };
 
-test('R5.60 names a collision even when the collaborator registration appeared', async () => {
-  const { status, reason } = await registerReason('b-labelled');
-  equal(status, 'failed');
-  match(
-    reason,
-    /R5\.60: new registration host-1-claude-1 \(id 3, labels nibfin-42\) has the name of the Owner registration id 1 \(labels nibfin,nibfin-7\), which is no longer listed \(local slots: claude-1; runner add exit 0;/,
-  );
-  equal(/no new registration with the collaborator's label/.test(reason), false, reason);
+test('the scenarios have the ids their order is declared with', () => {
+  deepEqual(collaboratorScenarios(() => world().kit).map((s) => s.id), COLLABORATOR_IDS);
 });
 
-test('R5.60 names an unlabelled collision and a take-over with ids, labels and the local slot', async () => {
-  const b = await registerReason('b-unlabelled');
-  match(
-    b.reason,
-    /new registration host-1-claude-1 \(id 3, labels nibfin\) has the name of the Owner registration id 1 \(labels nibfin,nibfin-7\), which is still listed \(local slots: claude-1;/,
-  );
-  match(b.reason, /R5\.60: no new registration with the collaborator's label; registrations: .*; see the take-over or collision above; local slots: claude-1/);
-  const c = await registerReason('c');
-  match(
-    c.reason,
-    /R5\.60: the collaborator's runner add took over the Owner registration host-1-claude-1 \(id 1\): status online -> online, labels nibfin,nibfin-7 -> nibfin-42 \(local slots: claude-1;/,
-  );
+test('install links are read once for each App, and no other link of an App counts', () => {
+  deepEqual(installSlugs(`a ${LINK} b ${LINK}.\nhttps://github.com/apps/x/installations/newer https://github.com/apps/y`), [SLUG]);
 });
 
-test('R5.60 without any GitHub change says so and keeps runner add output on exit 0', async () => {
-  const { reason } = await registerReason('none');
-  match(
-    reason,
-    /R5\.60: no new registration with the collaborator's label; registrations: host-1-claude-1 \(online\); nothing changed on GitHub; local slots: claude-1; runner add exit 0; stdout: registering claude-1; stderr: warning: runner config said x/,
-  );
+test('register: an init that only registers passes, the label is put back as it was, and the fallback then writes nothing', async () => {
+  const w = world();
+  await passes(w, 'register');
+  deepEqual(w.labels.find((l) => l.name === 'request'), REQUEST);
+  const writes = [`owner DELETE /repos/${EXEC}/labels/request`, `owner POST /repos/${EXEC}/labels`];
+  deepEqual(w.writes, writes);
+  await w.cleanups();
+  deepEqual(w.writes, writes);
+  ended(w);
 });
 
-test('a normal registration has no collision or take-over at R5.60', async () => {
-  const { reason } = await registerReason('a');
-  equal(/took over|has the name of the Owner|no new registration/.test(reason), false, reason);
+test('register: what an init without admin must not do, or must do and did not, fails R5.87 and the label is still restored', async () => {
+  const cases: [string, (w: World) => void, RegExp][] = [
+    ['recreated label', (w) => w.labels.push({ ...REQUEST, color: '000000' }), /R5\.87: gh nibfin init --yes as june-shoal added the label request \{"color":"000000"/],
+    ['setting', (w) => Object.assign(w.repo(EXEC).settings, { allow_squash_merge: false }), /R5\.87: .*changed allow_squash_merge from true to false/],
+    ['variable', (w) => w.repo(EXEC).variables.push('NEW'), /R5\.87: .*added the variable NEW/],
+    ['pull request', (w) => w.repo(EXEC).pulls.push({ number: 9, state: 'open', head: { sha: 'x', ref: 'nibfin/init' } }), /R5\.87: .*opened pull request #9/],
+  ];
+  for (const [what, effect, want] of cases) {
+    const w = world();
+    const init = w.init;
+    w.init = () => {
+      effect(w);
+      return init();
+    };
+    match(await fails(w, 'register'), want, what);
+    ended(w);
+  }
+  const silent = world();
+  silent.init = () => ({ code: 0, stdout: 'registered', stderr: '' });
+  match(await fails(silent, 'register'), /R5\.87: gh nibfin init --yes as june-shoal printed no App install link, .*stdout: registered/);
+  const refused = world();
+  refused.init = () => ({ code: 1, stdout: LINK, stderr: 'worker_missing: no record' });
+  match(await fails(refused, 'register'), /R5\.87: gh nibfin init --yes as june-shoal exited 1: stderr: worker_missing: no record/);
+  const other = world();
+  (other.facts.commands ?? [])[1] = { args: ['init', '-R', PEER, '--yes'], code: 0, stdout: 'registered', stderr: '' };
+  match(await fails(other, 'register'), /R5\.87: gh nibfin init -R o\/peer --yes as june-shoal in the collaborator step printed no App install link/);
 });
 
-// R5.75 on a shared host: the Owner is user 333159609, the collaborator user 127829492 (#876's accounts).
-const OWNER_ID = 333159609;
-const PEER_ID = 127829492;
-const PEER_LABEL = `nibfin-${PEER_ID}`;
-const OWNER_LABELS = ['self-hosted', 'Linux', 'X64', 'nibfin', `nibfin-${OWNER_ID}`];
-const hostName = (user: number, n: number) => `ip-10-0-128-241-ca1872b2-u${user}-claude-${n}`;
-const added = { code: 0, stdout: 'registered claude-1', stderr: '' };
-
-/** A `Registered` with only what `sharedHostProblems` reads, classified like the scenario does. */
-function shared(before: ReturnType<typeof r>[], after: ReturnType<typeof r>[], command = added): Registered {
-  return {
-    before,
-    after,
-    ...classify(before, after, PEER_LABEL),
-    command,
-    localSlots: ['claude-1'],
-  } as unknown as Registered;
-}
-
-test('R5.75 passes when each account\'s names carry its User ID and no Owner registration changed', () => {
-  const before = [r(115, hostName(OWNER_ID, 1), ...OWNER_LABELS), r(116, hostName(OWNER_ID, 2), ...OWNER_LABELS)];
-  const mine = r(200, hostName(PEER_ID, 1), 'self-hosted', 'Linux', 'X64', PEER_LABEL);
-  deepEqual(sharedHostProblems(shared(before, [...before, mine]), OWNER_ID, PEER_ID), []);
-  // The Owner's labels read back in another order are not a relabel.
-  const reordered = { ...(before[0] as ReturnType<typeof r>), labels: [...(before[0] as ReturnType<typeof r>).labels].reverse() };
-  deepEqual(sharedHostProblems(shared(before, [reordered, before[1] as ReturnType<typeof r>, mine]), OWNER_ID, PEER_ID), []);
+test("register: another account's App, another Worker and an unregistered sandbox fail R5.57", async () => {
+  const app = world();
+  app.appOwner = { login: 'taco3064', id: 1 };
+  match(await fails(app, 'register'), /R5\.57: GitHub GET \/apps\/nibfin-june-shoal names taco3064 \(id 1\) as the App's owner, expected june-shoal \(id 2\)/);
+  const gone = world();
+  gone.mine.repos = [EXEC];
+  match(await fails(gone, 'register'), /R5\.57: gh nibfin status -R o\/peer --json, run as the collaborator, reports it as not registered/);
+  const unread = world();
+  unread.mine.repoStatus = () => ({ registeredError: { code: 'worker_unreachable', message: 'no answer' } });
+  match(await fails(unread, 'register'), /R5\.57: .*could not tell whether it is registered: worker_unreachable: no answer/);
 });
 
-test('R5.75 names each Owner and collaborator registration whose name has no User ID', () => {
-  const before = [r(1, 'myhost-1a2b3c4d-claude-1', ...OWNER_LABELS), r(2, 'myhost-1a2b3c4d-claude-2', ...OWNER_LABELS)];
-  const mine = r(3, 'peerhost-9f9f9f9f-claude-1', PEER_LABEL);
-  const problems = sharedHostProblems(shared(before, [...before, mine]), OWNER_ID, PEER_ID);
-  equal(problems.length, 3, problems.join('\n'));
-  match(
-    problems[0] ?? '',
-    /^R5\.75: the Owner registration myhost-1a2b3c4d-claude-1 \(id 1, labels self-hosted,Linux,X64,nibfin,nibfin-333159609\) read before the collaborator's runner add does not carry the Owner's User ID 333159609 in its name \(expected …-<hostid>-u333159609-<slot>\)$/,
-  );
-  match(problems[1] ?? '', /^R5\.75: the Owner registration myhost-1a2b3c4d-claude-2 \(id 2,/);
-  match(
-    problems[2] ?? '',
-    /^R5\.75: the collaborator's registration peerhost-9f9f9f9f-claude-1 \(id 3, labels nibfin-127829492\) does not carry the collaborator's User ID 127829492 in its name$/,
-  );
-  // A name with the other account's User ID is not the account's own.
-  const swapped = r(4, hostName(OWNER_ID, 1), PEER_LABEL);
-  match(
-    sharedHostProblems(shared([], [swapped]), OWNER_ID, PEER_ID).join('; '),
-    /the collaborator's registration ip-10-0-128-241-ca1872b2-u333159609-claude-1 \(id 4.*does not carry the collaborator's User ID 127829492/,
-  );
+test('register: a host on the wrong Worker, a stopped one and a changed Owner host fail R5.75', async () => {
+  const wrong = world();
+  wrong.mine.install({ scripted: 1 }, { worker: 'https://nibfin-1.test.workers.dev' }).worker = 'https://nibfin-1.test.workers.dev';
+  match(await fails(wrong, 'register'), /R5\.75: the nibfin-host of june-shoal .*registered with the Worker https:\/\/nibfin-1\.test\.workers\.dev, not with nibfin-2/);
+  const down = world();
+  down.mine.service = 'failed';
+  match(await fails(down, 'register'), /R5\.75: .*is-active nibfin-host-2\.service says failed; its service is failed/);
+  const changed = world();
+  const init = changed.init;
+  changed.init = () => {
+    changed.nibfin.install({ scripted: 3 });
+    return init();
+  };
+  match(await fails(changed, 'register'), /R5\.75: the Owner's nibfin-host changed during the collaborator's init, .*slots was scripted 4 and is scripted 3/);
 });
 
-test('R5.75 fails a take-over of the Owner registration, naming both label lists and runner add\'s output', () => {
-  // #876: the Owner's id 115 is relabelled with the collaborator's label by the collaborator's runner add.
-  // Here the collaborator is user 333159609 and the Owner user 127829492, as in #876.
-  const name = 'ip-10-0-128-241-ca1872b2-claude-1';
-  const before = [r(115, name, 'self-hosted', 'Linux', 'X64', 'nibfin', 'nibfin-127829492')];
-  const now = r(115, name, 'self-hosted', 'Linux', 'X64', 'nibfin-333159609');
-  const reg = {
-    ...shared([], []),
-    before,
-    after: [now],
-    ...classify(before, [now], 'nibfin-333159609'),
-    command: { code: 0, stdout: 'Runner claude-1 registered', stderr: '' },
-  } as Registered;
-  const problems = sharedHostProblems(reg, 127829492, 333159609);
-  const text = problems.join('\n');
-  match(
-    text,
-    /R5\.75: the collaborator's runner add took over the Owner registration ip-10-0-128-241-ca1872b2-claude-1 \(id 115\): status online -> online, labels self-hosted,Linux,X64,nibfin,nibfin-127829492 -> self-hosted,Linux,X64,nibfin-333159609 \(local slots: claude-1; runner add exit 0; stdout: Runner claude-1 registered; stderr: \(empty\)\)/,
-  );
-  equal(/not shown/.test(text), false, text);
+test('register: a failed restore fails the scenario with its cause, beside the problems found before it', async () => {
+  const refuse = (w: World) => (w.intercept = (_, call) => (call === `POST /repos/${EXEC}/labels` ? { status: 502, data: { message: 'bad gateway' } } : undefined));
+  const clean = world();
+  refuse(clean);
+  equal(await fails(clean, 'register'), `run state: restoring the label request of ${EXEC} failed: GitHub POST /repos/${EXEC}/labels returned 502: bad gateway`);
+  // The fallback creates what the scenario could not.
+  clean.intercept = () => undefined;
+  await clean.cleanups();
+  ended(clean);
+
+  const lost = world();
+  lost.intercept = (_, call) => (call === `POST /repos/${EXEC}/labels` ? { status: 201, data: {} } : undefined);
+  equal(await fails(lost, 'register'), `run state: restoring the label request of ${EXEC} failed: ${EXEC}: the label request reads back missing after it was created again`);
+
+  const both = world();
+  refuse(both);
+  both.init = () => ({ code: 0, stdout: '', stderr: '' });
+  match(await fails(both, 'register'), /^R5\.87: .*printed no App install link.*; run state: restoring the label request .*502/);
 });
 
-test('R5.75 fails a new registration with an Owner name, and a relabel that drops the Owner\'s label', () => {
-  const owner = r(1, hostName(OWNER_ID, 1), ...OWNER_LABELS);
-  const clash = r(3, hostName(OWNER_ID, 1), PEER_LABEL);
-  const collided = sharedHostProblems(shared([owner], [clash]), OWNER_ID, PEER_ID).join('\n');
-  match(
-    collided,
-    /R5\.75: new registration ip-10-0-128-241-ca1872b2-u333159609-claude-1 \(id 3, labels nibfin-127829492\) has the name of the Owner registration id 1 \(labels self-hosted,Linux,X64,nibfin,nibfin-333159609\), which is no longer listed \(local slots: claude-1; runner add exit 0;/,
-  );
-  // The collision text already names the shared name, so it is not reported twice.
-  equal(/has the name of an Owner registration/.test(collided), false, collided);
-
-  const relabelled = r(1, hostName(OWNER_ID, 1), 'self-hosted', 'Linux', 'X64', `nibfin-${OWNER_ID}`);
-  const mine = r(2, hostName(PEER_ID, 1), PEER_LABEL);
-  match(
-    sharedHostProblems(shared([owner], [relabelled, mine]), OWNER_ID, PEER_ID).join('\n'),
-    /R5\.75: the Owner registration ip-10-0-128-241-ca1872b2-u333159609-claude-1 \(id 1\) was renamed or relabelled by the collaborator's runner add: name ip-10-0-128-241-ca1872b2-u333159609-claude-1 -> ip-10-0-128-241-ca1872b2-u333159609-claude-1, labels self-hosted,Linux,X64,nibfin,nibfin-333159609 -> self-hosted,Linux,X64,nibfin-333159609 \(local slots: claude-1;/,
-  );
-  const renamed = r(1, 'other-name-claude-1', ...OWNER_LABELS);
-  match(
-    sharedHostProblems(shared([owner], [renamed, mine]), OWNER_ID, PEER_ID).join('\n'),
-    /renamed or relabelled by the collaborator's runner add: name ip-10-0-128-241-ca1872b2-u333159609-claude-1 -> other-name-claude-1/,
-  );
+test('register: without the label at the start nothing is written; restoreLabel creates a missing one after an abort', async () => {
+  const w = world();
+  w.labels = [];
+  match(await fails(w, 'register'), /^precondition not reached: o\/exec has no label request/);
+  deepEqual(w.writes, []);
+  await restoreLabel(w.kit.github, EXEC, { ...REQUEST, description: null });
+  deepEqual(w.labels, [{ ...REQUEST, description: '' }]);
 });
 
-test('R5.75 does not call a refused runner add a take-over, but the shared host is not shown', () => {
-  const before = [r(1, hostName(OWNER_ID, 1), ...OWNER_LABELS)];
-  const refused = { code: 1, stdout: '', stderr: 'A runner exists with the same name ip-10-0-128-241-ca1872b2-claude-1' };
-  const problems = sharedHostProblems(shared(before, [...before], refused), OWNER_ID, PEER_ID);
-  deepEqual(problems, [
-    "R5.75: not shown: the collaborator's runner add registered no Runner with nibfin-127829492 on the Owner's host and left the Owner's registrations unchanged (no take-over); runner add exit 1; stdout: (empty); stderr: A runner exists with the same name ip-10-0-128-241-ca1872b2-claude-1",
-  ]);
+test('settingsChanges names rulesets and protection, and of Secrets only the name', () => {
+  const base: Settings = { repository: {}, labels: [], rulesets: [{ id: 1, name: 'main', enforcement: 'active' }], protection: undefined, actions: { secrets: [], variables: new Map() } };
+  deepEqual(settingsChanges(base, structuredClone(base)), []);
+  const after: Settings = { ...base, rulesets: [{ id: 1, name: 'main', enforcement: 'disabled' }, { id: 2, name: 'x' }], protection: { a: 1 }, actions: { secrets: ['S'], variables: new Map() } };
+  deepEqual(settingsChanges(base, after).map((x) => x.split(' {')[0]), ['added the ruleset x (id 2)', 'changed the ruleset main (id 1) from', 'changed the branch protection of main from nothing to', 'added the Secret S']);
 });
 
-test("R5.75 names the GET /user error when the Owner's User ID cannot be read and still judges the rest", () => {
-  const before = [r(1, hostName(OWNER_ID, 1), ...OWNER_LABELS)];
-  const mine = r(2, 'peerhost-9f9f9f9f-claude-1', PEER_LABEL);
-  const problems = sharedHostProblems(shared(before, [...before, mine]), { error: 'HTTP 401 Bad credentials' }, PEER_ID);
-  equal(problems[0], "R5.75: the Owner's User ID could not be read (GET /user): HTTP 401 Bad credentials");
-  match(problems[1] ?? '', /the collaborator's registration peerhost-9f9f9f9f-claude-1 .* does not carry the collaborator's User ID/);
-  equal(problems.length, 2, problems.join('\n'));
+test("issue: the collaborator gives consent, its Worker shapes the Issue, and the Owner's side shows nothing of it", async () => {
+  const w = world();
+  // A light stage of the Owner's own Worker, for an event that names no Assignee.
+  const onConsent = w.onConsent;
+  w.onConsent = (i) => {
+    w.end(w.run(i, 'route', w.nibfin), 'success', w.nibfin);
+    onConsent(i);
+  };
+  await passes(w, 'issue');
+  ended(w);
+  const [i] = w.issues;
+  deepEqual(i?.assignees, [PEER_LOGIN]);
+  equal(w.writes.filter((x) => x.startsWith(PEER_LOGIN)).join(), `${PEER_LOGIN} DELETE /repos/${EXEC}/issues/10/labels/pause`);
+  equal(i?.labels.includes('pause'), true, 'no later stage follows');
+  const writes = w.writes.length;
+  await w.cleanups();
+  equal(w.writes.length, writes, 'the fallback has nothing left to do');
 });
 
-test('collaborator-register fails a take-over under both R5.60 and R5.75', async () => {
-  const { status, reason } = await registerReason('c');
-  equal(status, 'failed');
-  match(reason, /R5\.60: the collaborator's runner add took over the Owner registration host-1-claude-1 \(id 1\)/);
-  match(
-    reason,
-    /R5\.75: the collaborator's runner add took over the Owner registration host-1-claude-1 \(id 1\): status online -> online, labels nibfin,nibfin-7 -> nibfin-42 \(local slots: claude-1; runner add exit 0;/,
-  );
-  // The fake's names predate the User ID, so the Owner name check fails with the Owner's id 7 from GET /user.
-  match(reason, /R5\.75: the Owner registration host-1-claude-1 \(id 1, labels nibfin,nibfin-7\) .* does not carry the Owner's User ID 7/);
+test('issue: an Issue without a consent job passes too, and an installation left without the sandbox is repaired first', async () => {
+  const w = world({ noConsent: true });
+  w.installed = false;
+  await passes(w, 'issue');
+  equal(w.writes.some((x) => x.startsWith(PEER_LOGIN)), false);
+  ended(w);
 });
 
-test("clean-up deletes the collaborator's own registration and leaves a taken-over Owner registration in place, then the Owner's CLI restores the slot", async () => {
-  const { host, events, nibfin, runners } = retireHost({ add: 'c+a' });
-  const out = await runCollaborator(['R5.57'], host);
-  // The harness deleted only the collaborator's own id.
-  deepEqual(
-    events.filter((e) => e.startsWith('DELETE')),
-    ['DELETE /repos/o/exec/actions/runners/2'],
-  );
-  deepEqual(
-    events.filter((e) => e.startsWith('owner ')),
-    ['owner gh nibfin runner remove claude --yes', 'owner gh nibfin runner add claude --count 1 --yes'],
-  );
-  deepEqual(
-    runners().map((x) => x.id),
-    [1],
-  );
-  deepEqual(nibfin.loaded, { scripted: 1, claude: 0 });
-  const reason = out.scenarios[0]?.reason ?? '';
-  equal(out.scenarios[0]?.status, 'failed');
-  match(
-    reason,
-    /not retired after the collaborator scenarios: registration host-1-claude-1 \(id 1\) was the Owner's before the collaborator's runner add \(labels nibfin,nibfin-7\) and now carries nibfin-42 \(labels nibfin-42\): the collaborator took over an Owner registration; left in place/,
-  );
-  match(
-    reason,
-    /setup: restored the Owner's Runner slots after the collaborator scenarios: claude-1 had a recorded change: claude-1 after the public runner add in collaborator-register: taken over .*; restored \(read before the restore: nibfin-host /,
-  );
+test('issue: the consent container is never taken for the Shape', async () => {
+  const history = [
+    { container: 'late', stage: 'shape', startedAt: 9 },
+    { container: 'consent', stage: 'shape', startedAt: 1 },
+    { container: 'route', stage: 'route', startedAt: 20 },
+  ];
+  equal(shapeContainer(history, new Set(['consent']))?.container, 'late');
+  equal(shapeContainer(history.slice(1), new Set(['consent'])), undefined);
+
+  // The Shape runs on the Owner's host instead; the collaborator's Podman has only the consent job.
+  const w = world();
+  w.onConsent = (i) => {
+    const x = w.run(i, 'shape', w.nibfin);
+    w.later.push(() => {
+      w.comment(i, 'shape', 'nibfin-owner[bot]');
+      i.labels.push('shaped');
+      w.end(x, 'success', w.nibfin);
+    });
+  };
+  const reason = await fails(w, 'issue');
+  match(reason, /R5\.58: no Shape container of o\/exec#10 ran in the Podman of e2epeer, besides a consent job/);
+  match(reason, /R5\.58: the Owner's Podman ran shape container /);
+  match(reason, /R5\.57, R5\.59: Nibfin comments on o\/exec#10 must be by nibfin-june-shoal\[bot\], but there are shape by nibfin-owner\[bot\]/);
+  match(reason, /R5\.60: the Owner's status has a shape record/);
+  ended(w);
 });
 
-test("a recorded take-over is restored through the Owner's CLI while GitHub still lists the Owner's slot online after the collaborator's runner remove", async () => {
-  // As listed: id 1 still online, carrying only the collaborator's label.
-  const asIs = retireHost({ add: 'c+a', staleOwner: 'as-is' });
-  const out = await runCollaborator(['R5.57'], asIs.host);
-  deepEqual(
-    asIs.events.filter((e) => e.startsWith('owner ')),
-    ['owner gh nibfin runner remove claude --yes', 'owner gh nibfin runner add claude --count 1 --yes'],
-  );
-  deepEqual(
-    asIs.events.filter((e) => e.startsWith('DELETE')),
-    ['DELETE /repos/o/exec/actions/runners/2'],
-  );
-  const restored = runnerEvents(asIs.host.github).filter((e) => e.kind === 'restored');
-  equal(restored.length, 1);
-  match(
-    restored[0]?.text ?? '',
-    /^the Owner's slots were restored after collaborator-register: missing: none; offline: none; recorded changes: claude-1; read: nibfin-host desk-1a2b3c4d: /,
-  );
-  match(
-    out.scenarios[0]?.reason ?? '',
-    /setup: restored the Owner's Runner slots after the collaborator scenarios: claude-1 had a recorded change: claude-1 after the public runner add in collaborator-register: taken over .*; restored/,
-  );
+test("issue: the Owner's status must not name the collaborator's job or Worker, and must be readable in full", async () => {
+  const named = world();
+  named.onSleep = () => {
+    named.nibfin.jobs = [{ id: jobId(2), repo: PEER, issue: 99, stage: 'route', state: 'running', startedAt: '2026-12-01T00:00:00Z' }];
+    named.nibfin.others = [{ name: WORKER, online: false }];
+  };
+  const reason = await fails(named, 'issue');
+  match(reason, new RegExp(`R5\\.60: the Owner's status names the collaborator's job ${jobId(2)}`));
+  match(reason, /R5\.60: the Owner's status names the collaborator's Worker https:\/\/nibfin-2\.june\.workers\.dev/);
 
-  // As listed: id 1 online with the Owner's labels again, so only the recorded change shows it.
-  const stale = retireHost({ add: 'c+a', staleOwner: 'owner-labels' });
-  const again = await runCollaborator(['R5.57'], stale.host);
-  deepEqual(
-    stale.events.filter((e) => e.startsWith('owner ')),
-    ['owner gh nibfin runner remove claude --yes', 'owner gh nibfin runner add claude --count 1 --yes'],
-  );
-  match(
-    runnerEvents(stale.host.github).find((e) => e.kind === 'restored')?.text ?? '',
-    /^the Owner's slots were restored after collaborator-register: missing: none; offline: none; recorded changes: claude-1; read: nibfin-host desk-1a2b3c4d: /,
-  );
-  match(
-    again.scenarios[0]?.reason ?? '',
-    /setup: restored the Owner's Runner slots after the collaborator scenarios: claude-1 had a recorded change: claude-1 after the public runner add in collaborator-register: taken over \(carries the collaborator's label nibfin-42\); was host-1-claude-1 \(id 1, online, labels nibfin,nibfin-7\); now host-1-claude-1 \(id 1, online, labels nibfin-42\); the change appeared since the previous check; restored \(read before the restore: nibfin-host desk-1a2b3c4d: .*\)/,
-  );
+  const unread = world();
+  unread.nibfin.statusError = { code: 'worker_unreachable', message: 'no answer' };
+  match(await fails(unread, 'issue'), /R5\.60: the job records of the Nibfin Worker .* could not be read: worker_unreachable: no answer/);
+  const own = world();
+  own.mine.statusError = { code: 'worker_unreachable', message: 'no answer' };
+  match(await fails(own, 'issue'), /R5\.58: as june-shoal \(e2epeer\): the job records of the Nibfin Worker https:\/\/nibfin-2.* could not be read: worker_unreachable/);
 });
 
-test("a collision that cost the Owner's claude-1 is restored through the Owner's CLI on the scripted provider and named with both ids", async () => {
-  const { host, events, nibfin } = retireHost({ add: 'b-labelled' });
-  const out = await runCollaborator(['R5.57'], host);
-  // The collision's new id 3 carries the collaborator's label, so clean-up deletes it and claude-1 is gone.
-  deepEqual(
-    events.filter((e) => e.startsWith('DELETE') || e.startsWith('owner ') || e.startsWith('exec ')),
+test('issue: a failed Shape record, a secret in the log, another volume and another commit are each named', async () => {
+  const w = world();
+  w.log = 'x sandbox-token-value x';
+  w.mount.Source = '/home/runner/.local/share/containers/storage/volumes/nibfin-home-scripted/_data';
+  w.commit = 'd'.repeat(40);
+  w.onConsent = (i) => {
+    const x = w.run(i, 'shape');
+    w.later.push(() => {
+      i.labels.push('shaped');
+      w.end(x, 'AGENT_RUN_FAILED');
+    });
+  };
+  const reason = await fails(w, 'issue');
+  match(reason, /R5\.58: the collaborator's Worker must have a shape record .*AGENT_RUN_FAILED/);
+  match(reason, new RegExp(`R5\\.59: a secret value of the harness is in the output of the host log of job ${jobId(2)} \\(value not shown\\)`));
+  match(reason, /R5\.62: the Shape container .* \(below \/home\/e2epeer\) at \/nibfin\/home, but has nibfin-home-scripted from \/home\/runner/);
+  match(reason, /R5\.62: the Shape of o\/exec#10 worked on d{40}, expected main of the sandbox, c{40}/);
+  equal(reason.includes('sandbox-token-value'), false);
+});
+
+test('issue: pending, a closed Issue and a held job end the wait at once and name that state', async () => {
+  const cases: [string, (w: World, i: Issue) => void, RegExp][] = [
+    ['pending', (_, i) => i.labels.push('pending'), /R5\.58: o\/exec#10 has pending while waiting for the Shape .*labels \[scope, pending\]; latest comment: /],
+    ['closed', (_, i) => (i.state = 'closed'), /R5\.58: o\/exec#10 is closed while waiting for the Shape/],
     [
-      'DELETE /repos/o/exec/actions/runners/3',
-      'owner gh nibfin runner remove claude --yes',
-      'owner gh nibfin runner add claude --count 1 --yes',
-      'exec systemctl --user restart nibfin-host-7.service',
+      'held',
+      (w, i) => w.mine.jobs.push({ id: jobId(9), repo: EXEC, issue: i.number, stage: 'shape', state: 'held', code: 'JOB_TOKEN_REFUSED', startedAt: '2026-12-01T00:00:00Z' }),
+      /R5\.58: the collaborator's nibfin-host holds the shape job .* of o\/exec#10 with JOB_TOKEN_REFUSED/,
     ],
-  );
-  deepEqual(nibfin.loaded, { scripted: 1, claude: 0 });
-  const s = out.scenarios[0];
-  // The restore succeeded, so it is no retirement problem; the step check fails the scenario.
-  equal(/not retired/.test(s?.reason ?? ''), false, s?.reason);
-  equal(s?.status, 'failed');
-  match(
-    s?.reason ?? '',
-    /run state: the Owner's Runners changed during the collaborator scenarios \(Proposal R8\.19\): claude-1 after the public runner add in collaborator-register: replaced by another id with its name; was host-1-claude-1 \(id 1, online, labels nibfin,nibfin-7\); now host-1-claude-1 \(id 3, online, labels nibfin-42\); the change appeared since the previous check; next step: fix the named step's cause/,
-  );
-  // The restore's note cites the same slot and step and says it was restored.
-  match(
-    s?.reason ?? '',
-    /; setup: restored the Owner's Runner slots after the collaborator scenarios: claude-1 had a recorded change: claude-1 after the public runner add in collaborator-register: replaced .*\(id 1, .*\(id 3, .*; restored \(read before the restore: nibfin-host .*\)$/,
-  );
-  // A loss, then the restore, are recorded for the later scenarios' Runner precondition.
-  const kinds = runnerEvents(host.github).map((e) => e.kind);
-  deepEqual(kinds, ['lost', 'lost', 'restored']);
-  match(runnerEvents(host.github)[1]?.text ?? '', /^claude-1 after the retire in collaborator-register: missing; was host-1-claude-1 \(id 1/);
-  match(runnerEvents(host.github)[2]?.text ?? '', /^the Owner's slots were restored after collaborator-register: missing: none; offline: none; recorded changes: claude-1;/);
+  ];
+  for (const [what, effect, want] of cases) {
+    const w = world();
+    w.onConsent = (i) => effect(w, i);
+    const from = w.kit.now();
+    match(await fails(w, 'issue'), want, what);
+    equal(w.kit.now() - from < 60_000, true, what);
+    ended(w);
+  }
 });
 
-test('a passing last collaborator scenario fails on the changed Owner slot and still gains the restore note', async () => {
-  const { host } = retireHost({ add: 'b-labelled' });
-  const wrapped = retiring({
-    id: 'collaborator-register',
-    rules: ['R5.57'],
-    platforms: ['linux'],
-    run: async (ctx) => (await publicRegistration(ctx), { status: 'passed', reason: 'registered' }),
-  });
-  const ctx = {
-    ...host,
-    target: { ghNibfinCommit: 'a'.repeat(40), platform: 'linux', realAi: false },
-    log: () => {},
-    facts: (id: string) => (id === 'nibfin' ? { runnerCount: 1 } : undefined),
-    defer: () => {},
-    upcoming: () => [],
-  } as unknown as RunContext;
-  const out = await wrapped.run(ctx);
-  // The scenario's own checks passed, but a collaborator step changed claude-1 (Proposal R8.19).
-  equal(out.status, 'failed');
-  match(out.reason, /^run state: the Owner's Runners changed during the collaborator scenarios \(Proposal R8\.19\): claude-1 after the public runner add in collaborator-register: replaced/);
-  match(out.reason, /; setup: restored the Owner's Runner slots after the collaborator scenarios: claude-1 had a recorded change: claude-1 after the public runner add in collaborator-register: replaced/);
+test('issue: an Issue that is not picked up names the host last read and why the installation could not be repaired', async () => {
+  const w = world();
+  w.onEvent = () => {};
+  w.intercept = (_, call) => (call.startsWith('PUT /user/installations/') ? { status: 403, data: { message: 'Resource not accessible' } } : undefined);
+  const reason = await fails(w, 'issue');
+  match(reason, /R5\.58: timed out after 1200 s waiting for the collaborator's Worker to ask for consent .*nibfin-host desk-1a2b3c4d: service active/);
+  match(reason, /note: the App may not be installed on o\/exec: .*returned 403: Resource not accessible; next step: give E2E_SANDBOX_TOKEN/);
 });
 
-test('a missing Owner slot with no recorded collision or take-over is restored and named as of unknown cause', async () => {
-  const { host } = retireHost({ ownerSlots: 0 });
-  const out = await runCollaborator(['R5.57'], host);
-  match(
-    out.scenarios[0]?.reason ?? '',
-    /setup: restored the Owner's Runner slots after the collaborator scenarios: claude-1 was missing: cause unknown: no collision or take-over of an Owner registration ending in -claude-1 was recorded; Owner registrations before the first collaborator runner add: host-1-claude-1/,
-  );
+test('issue: a failed clean-up at the end fails the scenario, and a slot not on scripted stops it before an Issue', async () => {
+  const w = world();
+  w.intercept = (_, call) => (call === `PATCH /repos/${EXEC}/issues/10` ? { status: 500, data: { message: 'broken' } } : undefined);
+  match(await fails(w, 'issue'), /^run state: closing the fixture Issue of o\/exec and ending its containers failed: as june-shoal \(e2epeer\): GitHub PATCH .* returned 500: broken$/);
+
+  const claude = world();
+  claude.mine.install({ claude: 1 });
+  match(await fails(claude, 'issue'), /^precondition not reached: as june-shoal \(e2epeer\): run state: the Runner slots are 1 claude, not 1 scripted/);
+  deepEqual(claude.issues, []);
 });
 
-test("a restore that cannot reach exactly the Owner's slots fails the last collaborator scenario with the setup reason, naming the slots and what was listed", async () => {
-  const { host } = retireHost({ add: 'b-labelled', ownerAdd: 'refused' });
-  const out = await runCollaborator(['R5.57'], host);
-  equal(out.scenarios[0]?.status, 'failed');
-  match(
-    out.scenarios[0]?.reason ?? '',
-    /setup: the collaborator's Runner was not retired after the collaborator scenarios: run state: restoring the Owner's 1 Runner slots \(missing: none; offline: none; recorded changes: claude-1; read: .*\): gh nibfin runner add claude --count 1 --yes exited 1: stderr: runner add refused/,
-  );
+test('installation: the calls, an unchanged installation, a malformed id and each refusal with its next step', async () => {
+  const w = world();
+  await withdrawApp(w.kit.github, INSTALLATION, EXEC);
+  await withdrawApp(w.kit.github, INSTALLATION, EXEC);
+  equal(w.installed, false);
+  await approveApp(w.kit.github, INSTALLATION, EXEC);
+  equal(w.installed, true);
+  const call = `/user/installations/${INSTALLATION}/repositories/${REPO_ID}`;
+  deepEqual(w.writes, [`owner DELETE ${call}`, `owner DELETE ${call}`, `owner PUT ${call}`]);
+  for (const [status, next] of [[403, 'give E2E_SANDBOX_TOKEN'], [404, 'check that E2E_COLLABORATOR_INSTALLATION_ID'], [422, "set the installation of the collaborator's App to 'Only select"]] as const) {
+    w.intercept = (_, c) => (c.includes('/installations/') ? { status, data: { message: 'why' } } : undefined);
+    await rejects(withdrawApp(w.kit.github, INSTALLATION, EXEC), (e: Error) => e.message.includes(`DELETE ${call} returned ${status}: why; next step: ${next}`));
+  }
+  equal(installationId({}), undefined);
+  for (const bad of ['0', '-1', 'abc', '1/2', '1e3']) {
+    let reason = '';
+    try {
+      installationId({ E2E_COLLABORATOR_INSTALLATION_ID: bad });
+    } catch (error) {
+      reason = String(error);
+    }
+    match(reason, /not a positive integer/, bad);
+  }
 });
 
-test('ownerChanges names a missing, replaced, taken-over, offline and renamed Owner slot, and nothing for a healthy set', () => {
-  const one = r(1, 'host-1-claude-1', 'nibfin');
-  const two = r(2, 'host-1-claude-2', 'nibfin');
-  const owner = [one, two];
-  const label = 'nibfin-42';
-  const kinds = (now: ReturnType<typeof r>[]) => ownerChanges(owner, now, label, 2).map((c) => `${c.slot} ${c.kind}`);
-  deepEqual(kinds([one, two, r(5, 'peer-claude-1', label)]), []);
-  deepEqual(kinds([two]), ['claude-1 missing']);
-  const replacement = r(3, 'host-1-claude-1', label);
-  deepEqual(kinds([replacement, two]), ['claude-1 replaced']);
-  deepEqual(ownerChanges(owner, [replacement, two], label, 2)[0]?.now, [replacement]);
-  deepEqual(kinds([{ ...one, labels: [{ name: label }] }, two]), ['claude-1 taken over']);
-  deepEqual(kinds([one, { ...two, status: 'offline' }]), ['claude-2 offline']);
-  deepEqual(kinds([one, { ...two, name: 'host-9-claude-2' }]), ['claude-2 renamed']);
-  // A slot the Owner had no registration for before the first collaborator runner add.
-  deepEqual(ownerChanges([one], [one], label, 2).map((c) => `${c.slot} ${c.kind}`), ['claude-2 absent-before']);
+test('withdraw: without the id, or with a malformed one, nothing is written', async () => {
+  for (const installation of [null, 'x']) {
+    const w = world({ installation });
+    match(await fails(w, 'withdraw'), /^precondition not reached: .*E2E_COLLABORATOR_INSTALLATION_ID.*next step: set it to the number in the URL/);
+    deepEqual(w.writes, []);
+  }
 });
 
-test('a take-over of the Owner registration is named at the public runner add with the registration before and now', async () => {
-  const { host } = retireHost({ add: 'c+a' });
-  const out = await runCollaborator(['R5.57'], host);
-  const reason = out.scenarios[0]?.reason ?? '';
-  equal(out.scenarios[0]?.status, 'failed');
-  match(
-    reason,
-    /run state: the Owner's Runners changed during the collaborator scenarios \(Proposal R8\.19\): claude-1 after the public runner add in collaborator-register: taken over \(carries the collaborator's label nibfin-42\); was host-1-claude-1 \(id 1, online, labels nibfin,nibfin-7\); now host-1-claude-1 \(id 1, online, labels nibfin-42\)/,
-  );
-  // The restore's note for that slot cites the same step.
-  match(reason, /claude-1 had a recorded change: claude-1 after the public runner add in collaborator-register: .*; restored/);
+test('withdraw: five silent minutes and then the pick-up of the same Issue pass, and everything is put back', async () => {
+  const w = world();
+  let silent = 0;
+  w.onSleep = () => void (w.installed || (silent = w.kit.now()));
+  await passes(w, 'withdraw');
+  equal(silent >= QUIET_MS, true);
+  equal(w.issues.length, 1);
+  ended(w);
+  const writes = w.writes.length;
+  await w.cleanups();
+  equal(w.writes.length, writes);
 });
 
-test("an Owner id that the collaborator's runner remove made disappear points at the CLI (Proposal R5.63)", async () => {
-  const { host } = retireHost({ loseOwner: true });
-  const out = await runCollaborator(['R5.63'], host, ['collaborator-remove']);
-  const s = out.scenarios.find((x) => x.id === 'collaborator-remove');
-  equal(s?.status, 'failed');
-  match(
-    s?.reason ?? '',
-    /claude-1 after the public runner remove in collaborator-remove: missing; was host-1-claude-1 \(id 1, online, labels nibfin,nibfin-7\); now none; only the collaborator's gh nibfin runner remove ran between these two reads, and the harness deletes no Owner registration; this points to the CLI deleting a GitHub registration \(Proposal R5\.63\), a gh-nibfin defect reported here, not worked around/,
-  );
-  // Named once, at the step where it happened, not again at retire; the restore's note then quotes it.
-  const [checks = '', note = ''] = (s?.reason ?? '').split('; setup: ');
-  equal(checks.match(/claude-1 after the/g)?.length, 1, s?.reason);
-  match(note, /claude-1 had a recorded change: claude-1 after the public runner remove in collaborator-remove/);
-});
-
-test('a failed restore after the collaborator scenarios is recorded for the later scenarios', async () => {
-  const { host } = retireHost({ add: 'b-labelled', ownerAdd: 'refused' });
-  await runCollaborator(['R5.57'], host);
-  const events = runnerEvents(host.github);
-  equal(events.at(-1)?.kind, 'restore-failed');
-  match(
-    events.at(-1)?.text ?? '',
-    /^restoring the Owner's slots after collaborator-register failed: run state: restoring the Owner's 1 Runner slots/,
-  );
-});
-
-test('a healthy collaborator run records no Owner change and only the restore that found nothing missing', async () => {
-  const { host } = retireHost();
-  const out = await runCollaborator(['R5.57'], host);
-  equal(/Owner's Runners changed/.test(out.scenarios[0]?.reason ?? ''), false, out.scenarios[0]?.reason);
-  deepEqual(runnerEvents(host.github), [
-    { kind: 'restored', text: "the Owner's slots were restored after collaborator-register (nothing was missing)" },
-  ]);
-});
-
-/**
- * `retireHost` with what the private phase reads: the execution sandbox reads back private, main
- * is at SHA, and a probe on main dispatches run 123 whose Job ran on the collaborator's Runner
- * peer-1 and was accepted for o/exec@SHA. Every probe dispatch and Job read is recorded.
- */
-function privateHost(options: Parameters<typeof retireHost>[0] = {}) {
-  const { host, events, runners } = retireHost(options);
-  const base = host.github;
-  const github: GitHub = {
-    ...base,
-    async rest<T>(method: string, path: string, body?: unknown, allow?: number[]) {
-      if (method === 'GET' && path === '/repos/o/exec')
-        return (events.push(`${method} ${path}`), { status: 200, data: { visibility: 'private' } as T });
-      if (method === 'GET' && path === '/repos/o/exec/branches/main')
-        return (
-          events.push(`${method} ${path}`),
-          { status: 200, data: { commit: { sha: SHA, commit: { tree: { sha: 't'.repeat(40) } } } } as T }
-        );
-      if (method === 'POST' && path === '/repos/o/exec/issues')
-        return (events.push(`${method} ${path}`), { status: 201, data: { number: 5 } as T });
-      if (method === 'POST' && path.endsWith('/dispatches'))
-        return (events.push(`${method} ${path}`), { status: 200, data: { workflow_run_id: 123 } as T });
-      if (method === 'GET' && path === '/repos/o/exec/actions/runs/123')
-        return (events.push(`${method} ${path}`), { status: 200, data: { status: 'completed' } as T });
-      return base.rest<T>(method, path, body, allow);
-    },
-    async list<T>(path: string, key?: string) {
-      if (path.startsWith('/repos/o/exec/actions/runs/123/jobs')) {
-        events.push(`list ${path}`);
-        return [job({ id: 55, run_id: 123, labels: ['self-hosted', 'nibfin-42'], runner_name: 'peer-1' })] as T[];
-      }
-      return base.list<T>(path, key);
-    },
-    async download(path: string) {
-      events.push(`download ${path}`);
-      return { status: 200, text: ACCEPTED };
-    },
+test('withdraw: a comment or a label fails R5.59 and R5.61, a job alone fails R5.61 only', async () => {
+  const during = async (effect: (w: World, i: Issue) => void) => {
+    const w = world();
+    let done = false;
+    w.onSleep = () => {
+      const [i] = w.issues;
+      if (w.installed || done || !i) return;
+      done = true;
+      effect(w, i);
+    };
+    const reason = await fails(w, 'withdraw');
+    ended(w);
+    return reason;
   };
-  const peer: PeerHandle = { ...host.peer(), github };
-  return { host: { ...host, github, peer: () => peer }, events, runners };
-}
+  match(await during((w, i) => w.comment(i, 'consent')), /^R5\.59, R5\.61: while the collaborator's App was not installed, o\/exec#10 got a comment by nibfin-june-shoal\[bot\]: <!-- nibfin:consent -->\ntext$/);
+  match(await during((_, i) => i.labels.push('pause')), /^R5\.59, R5\.61: .* got the label pause$/);
+  const job = await during((w, i) => w.end(w.run(i, 'shape'), 'JOB_TOKEN_REFUSED'));
+  match(job, /^R5\.61: .* still ran on the collaborator's Worker or host: shape job .*JOB_TOKEN_REFUSED.*; the shape container /);
+  equal(job.includes('R5.59'), false);
+});
 
-/**
- * `privateHost` (a `runner add` that registers nothing and requests) whose request Issue list follows the collaborator's `runner add` calls: the
- * public one opens request #20 (created 42 s before it, inside the one-minute skew allowance
- * of the private read), the private one opens #21 (and #22 with `twoPrivate`). The read the
- * private `register` makes before its command misses #20, as the release gate's list did;
- * every other read lists all Issues opened so far. #20's body has two deploy-key lines, so
- * an R5.61 check reading it would fail; #21's is a well-formed private request.
- */
-function phasesHost(options: { twoPrivate?: boolean } = {}) {
-  const base = privateHost({ registers: false, request: true });
-  const inner = base.host.peer();
-  let adds = 0;
-  let readsSinceAdd = 0;
-  const opened: { number: number; created_at: string; body: string }[] = [];
-  const body = (...keys: string[]) =>
-    ['<!-- nibfin:runner-request -->', 'ssh-key-id: 77', ...keys.map((k) => `deploy-key: ssh-ed25519 ${k}`)].join('\n');
-  const github: GitHub = {
-    ...base.host.github,
-    async list<T>(path: string, key?: string) {
-      if (!/\/issues\?state=all&creator=/.test(path)) return base.host.github.list<T>(path, key);
-      readsSinceAdd++;
-      // The second read after the public add is the private register's before-command read.
-      const listed = adds === 1 && readsSinceAdd > 1 ? [] : opened;
-      return listed.map((i) => ({
-        ...i,
-        title: 'Nibfin runner request',
-        state: 'open',
-        state_reason: null,
-        user: { login: 'peer-login' },
-      })) as T[];
-    },
+test('withdraw: an Issue that stays silent after the App is back proves nothing, and is no pass for either rule', async () => {
+  const w = world();
+  w.onEvent = () => {};
+  match(await fails(w, 'withdraw'), /^run state: o\/exec#10 was not picked up after the App was installed again either, so the silence before proves nothing for R5\.59 and R5\.61: timed out/);
+  ended(w);
+});
+
+test('withdraw: a source that cannot be read fails with the account and the error, and the App is installed again', async () => {
+  const w = world();
+  w.onSleep = () => {
+    if (!w.installed) w.mine.statusError = { code: 'worker_unreachable', message: 'no answer' };
   };
-  const peer: PeerHandle = {
-    ...inner,
-    github,
-    async ghNibfin(args) {
-      const r = await inner.ghNibfin(args);
-      if (args[0] === 'runner' && args[1] === 'add') {
-        adds++;
-        readsSinceAdd = 0;
-        const now = Date.now();
-        if (adds === 1) opened.push({ number: 20, created_at: new Date(now - 42_000).toISOString(), body: body('AAAA', 'AAAB') });
-        if (adds === 2) {
-          opened.push({ number: 21, created_at: new Date(now).toISOString(), body: body('BBBB') });
-          if (options.twoPrivate) opened.push({ number: 22, created_at: new Date(now).toISOString(), body: body('CCCC') });
-        }
-      }
+  match(await fails(w, 'withdraw'), /^run state: as june-shoal \(e2epeer\): the job records .* could not be read: worker_unreachable: no answer$/);
+  ended(w);
+});
+
+test('withdraw: a refused removal and a failed restore are named, both restores are tried, and the fallback installs the App again', async () => {
+  const refused = world();
+  refused.intercept = (_, call) => (call.startsWith('DELETE /user/installations/') ? { status: 403, data: { message: 'Resource not accessible' } } : undefined);
+  match(await fails(refused, 'withdraw'), /^run state: removing o\/exec from the installation .*returned 403: Resource not accessible; next step: /);
+  deepEqual(refused.issues, []);
+
+  const w = world();
+  w.intercept = (_, call) => (call.startsWith('PUT /user/installations/') ? { status: 502, data: { message: 'bad gateway' } } : undefined);
+  match(await fails(w, 'withdraw'), /run state: installing the collaborator's App on o\/exec again failed: .*502: bad gateway/);
+  equal(w.issues[0]?.state, 'closed');
+  equal(w.installed, false);
+  w.intercept = () => undefined;
+  await w.cleanups();
+  ended(w);
+});
+
+test('withdraw: an abort during the quiet time still puts the installation back', async () => {
+  const w = world();
+  w.onSleep = () => {
+    if (!w.installed && w.kit.now() > 60_000) w.abort('time limit');
+  };
+  await fails(w, 'withdraw');
+  await w.cleanups();
+  ended(w);
+});
+
+test("remove: the collaborator's host ends and the Owner's is as before", async () => {
+  const w = world();
+  await passes(w, 'remove');
+  deepEqual([w.mine.slots(), w.mine.service], [{ scripted: 0, claude: 0 }, 'inactive']);
+  deepEqual([w.nibfin.slots(), w.nibfin.service], [{ scripted: 4 }, 'active']);
+  deepEqual(w.mine.loadedAtRemove, [{ scripted: 1 }], 'no job could run on Claude before the removal');
+  deepEqual(w.writes, []);
+});
+
+test('remove: a slot left, a changed Owner host, an unlisted sandbox and a changed branch are each named', async () => {
+  const during = async (effect: (w: World) => void) => {
+    const w = world();
+    const remove = w.mine.ghNibfin.bind(w.mine);
+    w.mine.ghNibfin = (args) => {
+      if (args[1] !== 'remove') return remove(args);
+      const r = remove(args);
+      effect(w);
       return r;
-    },
+    };
+    return fails(w, 'remove');
   };
-  return { ...base, host: { ...base.host, github, peer: () => peer } };
-}
-
-test("the private phase never counts the public runner add's request Issue, even one its before-command read missed (R5.58)", async () => {
-  const { host } = phasesHost();
-  const r = await runCollaborator(['R5.58', 'R6.8'], host, ['collaborator-register', 'collaborator-private']);
-  const priv = r.scenarios.find((s) => s.id === 'collaborator-private');
-  const reason = priv?.reason ?? '';
-  equal(/R5\.58: expected exactly one/.test(reason), false, reason);
-  equal(/R5\.58: request Issue/.test(reason), false, reason);
-  // #21, not #20, is the request the R5.61 deploy-key check read.
-  equal(/R5\.61: request has deploy-key lines/.test(reason), false, reason);
-  // The public phase still counts its own request as one.
-  const pub = r.scenarios.find((s) => s.id === 'collaborator-register');
-  equal(/R5\.58: expected exactly one/.test(pub?.reason ?? ''), false, pub?.reason);
+  match(await during((w) => w.mine.install({ claude: 1 })), /^R5\.61: after gh nibfin runner remove claude --yes as june-shoal the collaborator's nibfin-host must have no slot and not run; .*slots claude 1/);
+  match(await during((w) => w.nibfin.install({ scripted: 3 })), /^R5\.75: the Owner's nibfin-host changed during the collaborator's runner remove, .*slots was scripted 4 and is scripted 3/);
+  match(await during((w) => (w.nibfin.repos = [EXEC])), /^R5\.61: after .* the Owner's Worker no longer lists o\/peer$/);
+  match(await during((w) => w.repo(EXEC).branches.set('main', 'e'.repeat(40))), /^R5\.61: .* changed the branches of o\/exec: lost main c{40}, gained main e{40}$/);
 });
 
-test('two request Issues the private runner add opened still fail R5.58, naming the public request left out (R1.14)', async () => {
-  const { host } = phasesHost({ twoPrivate: true });
-  const r = await runCollaborator(['R5.58', 'R6.8'], host, ['collaborator-register', 'collaborator-private']);
-  const reason = r.scenarios.find((s) => s.id === 'collaborator-private')?.reason ?? '';
-  match(
-    reason,
-    /R5\.58: expected exactly one "Nibfin runner request" Issue by peer-login, found 2: #21 \(created [^)]+\), #22 \(created [^)]+\); left out: #20 \(created [^,]+, recorded by the public runner add\); runner add ran from /,
-  );
+test('remove: a collaborator without a served slot is a precondition, before anything is removed', async () => {
+  const w = world();
+  w.mine.install({ scripted: 0 });
+  match(await fails(w, 'remove'), /^precondition not reached: as june-shoal \(e2epeer\): the 1 Runner slots are not idle/);
+  deepEqual(w.mine.loadedAtRemove, []);
 });
 
-const PRIVATE_NOT_REACHED =
-  "precondition not reached: R6.8, R5.63 (the collaborator's registration stays on GitHub after runner remove) not reached: collaborator-private's private runner add registered no Runner with the collaborator's label nibfin-42, so the hook probe on main was skipped";
-
-test('a private runner add that registers nothing skips the hook probe and still removes, reads and cleans up', async () => {
-  const { host, events } = privateHost({ registers: false, request: true });
-  const r = await runCollaborator(['R6.8'], host, ['collaborator-private']);
-  deepEqual(
-    r.scenarios.map((s) => s.id),
-    ['collaborator-private'],
-  );
-  // No probe: no target Issue, no dispatch, no run or Job read.
-  for (const e of events)
-    equal(/\/issues$|dispatches|actions\/runs\/123|\/jobs|download/.test(e), false, events.join('\n'));
-  const add = events.indexOf('peer gh nibfin runner add claude --count 1 --yes');
-  const main = events.indexOf('GET /repos/o/exec/branches/main');
-  const remove = events.indexOf('peer gh nibfin runner remove claude --yes');
-  equal(add >= 0 && add < main && main < remove, true, events.join('\n'));
-  // The R5.63 reads after the remove ran: its exit failure is in the reason.
-  match(r.scenarios[0]?.reason ?? '', /R5\.63: runner remove exited 1: no_runners/);
-});
-
-test('a private runner add that registers nothing names the missing registration after the failures of the checks that ran (R1.14)', async () => {
-  const { host } = privateHost({ registers: false, request: true });
-  const r = await runCollaborator(['R6.8'], host, ['collaborator-private']);
-  const s = r.scenarios[0];
-  equal(s?.status, 'failed');
-  // Its own private runner add is not another scenario's product: no cause is named.
-  equal(s?.causedBy, undefined);
-  const reason = s?.reason ?? '';
-  // Ordinary failures of the checks that ran come first, then the precondition.
-  match(reason, /^R5\.58: /);
-  const at = reason.indexOf(PRIVATE_NOT_REACHED);
-  equal(at > 0, true, reason);
-  const before = reason.slice(0, at);
-  match(before, /R5\.61: no deploy key nibfin-runner-peer-login on the execution sandbox/);
-  match(before, /R5\.60: no new registration with the collaborator's label/);
-  match(before, /R5\.63: runner remove exited 1: no_runners/);
-  match(before, /R5\.63: deploy key nibfin-runner-peer-login is gone from GitHub after runner remove/);
-  equal(/R6\.8: |R5\.63: registration /.test(reason), false, reason);
-  const after = reason.slice(at);
-  equal(/collaborator-register/.test(after), false, after);
-  match(after, /runner add exited 0: Requested a Runner registration\nwaiting for the answer \(stdout\); no output \(stderr\)/);
-  match(after, /registrations before: host-1-claude-1 \(online\); after: host-1-claude-1 \(online\)/);
-  match(after, /request Issue: #7 open\/none; nibfin-runner-request\.yml run: 9001 failure; registration answer comment: not found/);
-  match(after, /; take-overs and collisions: none$/);
-
-  // A take-over the private runner add recorded is named in place of none.
-  const taken = privateHost({ add: 'c' });
-  const t = await runCollaborator(['R6.8'], taken.host, ['collaborator-private']);
-  const text = t.scenarios[0]?.reason ?? '';
-  const from = text.indexOf(PRIVATE_NOT_REACHED);
-  equal(from > 0, true, text);
-  match(
-    text.slice(from),
-    /take-overs and collisions: the collaborator's runner add took over the Owner registration host-1-claude-1 \(id 1\): status online -> online, labels nibfin,nibfin-7 -> nibfin-42/,
-  );
-});
-
-test('a private runner add that registered the Runner probes main and judges R6.8 as before', async () => {
-  const { host, events } = privateHost();
-  const r = await runCollaborator(['R6.8'], host, ['collaborator-private']);
-  const reason = r.scenarios[0]?.reason ?? '';
-  const dispatch = events.indexOf('POST /repos/o/exec/actions/workflows/nibfin-shared-runner.yml/dispatches');
-  const remove = events.indexOf('peer gh nibfin runner remove claude --yes');
-  equal(dispatch >= 0 && dispatch < remove, true, events.join('\n'));
-  equal(events.includes('download /repos/o/exec/actions/jobs/55/logs'), true, events.join('\n'));
-  equal(reason.includes('precondition not reached'), false, reason);
-  // The probe was accepted for main, so no R6.8 problem; the registration stays after remove.
-  equal(/R6\.8: |R5\.63: registration /.test(reason), false, reason);
-});
-
-test('a probe whose branch setup gets a GitHub 5xx is reported as run state naming the case, the step and the call, not as an R6.7 verdict (R1.14)', async () => {
-  const { host } = retireHost();
-  const job = `jobs:\n  run:\n    env:\n      IMAGE_REF: ghcr.io/x/nibfin@${DIGEST}\n`;
-  const github: GitHub = {
-    ...host.github,
-    async rest<T>(method: string, path: string, body?: unknown, allow?: number[]) {
-      if (method === 'GET' && path.endsWith('/branches/main'))
-        return { status: 200, data: { commit: { sha: SHA, commit: { tree: { sha: 'tree0' } } } } as T };
-      if (method === 'GET' && path.includes('/contents/')) {
-        const text = path.includes('nibfin-job.yml') ? job : 'name: shared\n';
-        return { status: 200, data: { content: Buffer.from(text).toString('base64') } as T };
-      }
-      if (method === 'POST' && path.endsWith('/git/trees'))
-        throw new GitHubError(method, path, 502, 'Server Error (after 3 tries)');
-      if (method === 'POST' && path.endsWith('/git/commits')) return { status: 201, data: { sha: 'c'.repeat(40) } as T };
-      if (method === 'POST' && path.endsWith('/git/refs')) return { status: 201, data: {} as T };
-      if (method === 'POST' && path.endsWith('/issues')) throw new GitHubError(method, path, 503, 'Unavailable');
-      return host.github.rest<T>(method, path, body, allow);
-    },
-  };
-  const peer = { ...host.peer(), github };
-  const r = await runCollaborator(['R6.7'], { ...host, github, peer: () => peer }, ['collaborator-hook']);
-  const hook = r.scenarios.find((s) => s.id === 'collaborator-hook');
-  equal(hook?.status, 'failed', hook?.reason);
-  const reason = hook?.reason ?? '';
-  match(reason, /^run state: hook probe main \(main\): creating the hook target Issue failed: GitHub POST \/repos\/[^ ]+\/issues returned 503: Unavailable;/);
-  match(
-    reason,
-    /run state: hook probe template \(e2e-hook-template-[0-9a-f]+\): creating branch e2e-hook-template-[0-9a-f]+: tree failed: GitHub POST \/repos\/[^ ]+\/git\/trees returned 502: Server Error \(after 3 tries\); the job-started hook was not exercised for this case/,
-  );
-  match(reason, /run state: hook probe control \(e2e-hook-control-[0-9a-f]+\): creating the hook target Issue failed/);
-  match(reason, /run state: hook probe rogue \(e2e-hook-rogue-[0-9a-f]+\): creating branch e2e-hook-rogue-[0-9a-f]+: tree failed/);
-  equal(/R6\.7 \w+: /.test(reason), false, reason);
-});
-
-const probeResult = (c: ProbeResult['case'], classified: Classified, extra: Partial<ProbeResult> = {}): ProbeResult => ({
-  case: c,
-  ref: c === 'main' ? 'main' : `e2e-hook-${c}-1`,
-  runId: 5,
-  classified,
-  ...extra,
-});
-const accepted: Classified = { kind: 'accepted', repo: 'o/exec', sha: SHA, digest: DIGEST };
-const refused: Classified = { kind: 'refused', reason: 'not the official template' };
-const expectedMain = { execution: 'o/exec', mainSha: SHA, digest: DIGEST };
-
-test('a Job that ran and was classified invalid is still an R6.7 problem', () => {
-  const out = hookOutcome(
-    [
-      probeResult('main', accepted),
-      probeResult('control', accepted),
-      probeResult('template', { kind: 'invalid', why: 'the hook printed no answer' }),
-      probeResult('digest', refused),
-      probeResult('rogue', refused),
-    ],
-    expectedMain,
-  );
-  equal(out.status, 'failed');
-  equal(out.reason, 'R6.7 template: expected refused, got invalid: the hook printed no answer');
-});
-
-test('run state comes first, the failed case gets no R6.7 verdict, and a control whose setup failed adds no isolation verdict', () => {
-  const setup = { step: 'creating branch e2e-hook-control-1: ref', cause: 'GitHub POST /repos/o/exec/git/refs returned 502: Server Error' };
-  const out = hookOutcome(
-    [
-      probeResult('main', accepted),
-      probeResult('control', { kind: 'invalid', why: setup.cause }, { runId: undefined, setup }),
-      probeResult('template', refused),
-      probeResult('digest', { kind: 'invalid', why: 'no hook line' }),
-      probeResult('rogue', refused),
-    ],
-    expectedMain,
-  );
-  equal(out.status, 'failed');
-  equal(
-    out.reason,
-    "run state: hook probe control (e2e-hook-control-1): creating branch e2e-hook-control-1: ref failed: GitHub POST /repos/o/exec/git/refs returned 502: Server Error; the job-started hook was not exercised for this case; next step: fix the named step's cause and run the scenario again; R6.7 digest: expected refused, got invalid: no hook line",
-  );
-  // A control that ran and was not accepted keeps the isolation verdict.
-  const ran = hookOutcome(
-    [
-      probeResult('main', accepted),
-      probeResult('control', refused),
-      probeResult('template', refused),
-      probeResult('digest', refused),
-      probeResult('rogue', refused),
-    ],
-    expectedMain,
-  );
-  match(ran.reason, /R6\.7 template: refused, but not isolated because the control dispatch on a branch was not accepted/);
+test("issue jobs are read from the Worker of the given account, and by default from the repository owner's", async () => {
+  const w = world();
+  const i: Issue = { number: 10, state: 'open', labels: [], assignees: [], comments: [] };
+  w.end(w.run(i, 'shape'));
+  const theirs = await readIssueJobs(w.peerKit, [EXEC], 0, PEER_LOGIN);
+  deepEqual(theirs.jobs.map((j) => [j.issue, j.id, j.result]), [[10, jobId(1), 'success']]);
+  equal((await readFinishedJobs(w.peerKit, [EXEC], 0, PEER_LOGIN)).length, 1);
+  await rejects(readIssueJobs(w.peerKit, [EXEC], 0), /lists no Nibfin Worker of o$/);
+  deepEqual((await readIssueJobs(w.kit, [EXEC], 0)).jobs, []);
 });

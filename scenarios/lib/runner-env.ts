@@ -15,18 +15,6 @@ import { readMachine, shQuote, vmExec } from './vm.ts';
 const dataDir = (env: Env) =>
   join(env.XDG_DATA_HOME?.trim() || join(env.HOME?.trim() || homedir(), '.local', 'share'), 'nibfin');
 
-/**
- * The value of the last `NIBFIN_PROVIDER=` line of a `.env` text, or undefined when it has none.
- * nibfin-host has no such file: only the collaborator scenarios still read one, and their rewrite
- * for nibfin-host (#1132) removes this.
- */
-export function providerOf(text: string): string | undefined {
-  let value: string | undefined;
-  for (const line of text.replace(/\r/g, '').split('\n'))
-    if (line.startsWith('NIBFIN_PROVIDER=')) value = line.slice('NIBFIN_PROVIDER='.length).trim();
-  return value;
-}
-
 /** The providers the harness writes: the test-only `scripted` one (Proposal R8.26) and Claude for real-AI runs. */
 export type SandboxProvider = 'scripted' | 'claude';
 
@@ -285,27 +273,16 @@ export async function removeClaudeSlots(host: RunnerHost): Promise<void> {
 
 /**
  * Restores the Owner's `count` Runner slots when nibfin-host has fewer or more of them, or its
- * service or link to the Worker is down, and also when `recorded` names a slot an earlier step
- * saw change. It uses the Owner's own commands: `runner remove claude` (after the slots were put
+ * service or link to the Worker is down. It uses the Owner's own commands: `runner remove claude` (after the slots were put
  * back on `claude`) ends nibfin-host and its key, `runner add claude --count <count>` installs and
  * registers it again, and the slots are put on the scripted provider (Proposal R8.27). Returns
  * the gaps it found before the restore, or undefined when there were none and nothing ran. A
  * failed step, or a gap still found after the restore, throws as run state naming each gap, what
  * was read and the step's own cause.
  */
-export async function restoreOwnerSlots(
-  host: RunnerHost,
-  count: number,
-  recorded: { slot: string; text: string }[] = [],
-): Promise<SlotGaps | undefined> {
-  const status = await readHostStatus(host.ghNibfin);
-  const changed = [...new Set(recorded.map((r) => r.slot))].filter((slot) => slotsOf(count).includes(slot));
-  const found = slotGaps(status, count);
-  if (!found && !changed.length) return undefined;
-  const gaps: SlotGaps = {
-    ...(found ?? { missing: [], offline: [], foreign: [], extra: [], seen: hostText(status) }),
-    recorded: changed,
-  };
+export async function restoreOwnerSlots(host: RunnerHost, count: number): Promise<SlotGaps | undefined> {
+  const gaps = slotGaps(await readHostStatus(host.ghNibfin), count);
+  if (!gaps) return undefined;
   host.log(`restoring the Owner's ${count} Runner slots through the CLI (${gapText(gaps)})`);
   try {
     await slotsToClaude(host);

@@ -43,8 +43,8 @@ const UNCHANGED_SINCE_SETUP = ['runner-add-setup', 'host-requirements', 'runner-
 
 /**
  * The scenarios after scenarios/index.ts run after the management scenarios and, so that none
- * starts while the collaborator scenarios hold the peer's Runners and the Owner's displaced slots,
- * after every collaborator scenario.
+ * starts while a collaborator scenario has changed the execution sandbox's labels or the installation
+ * of the collaborator's App, after every collaborator scenario.
  */
 const AFTER_COLLABORATORS = [...MANAGEMENT_IDS, ...COLLABORATOR_IDS];
 const late = (s: Scenario, after: string[] = []) => ordered(s, { after: [...AFTER_COLLABORATORS, ...after] });
