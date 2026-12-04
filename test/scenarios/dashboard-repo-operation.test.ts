@@ -650,11 +650,11 @@ const RUN_ENTRIES: Badged[] = [
   { name: 'taco3064/nibfin-e2e', badges: ['public', 'admin'] },
 ];
 const RUN_NAMES = [
+  'june-shoal/nibfin-e2e-sandbox',
+  'june-shoal/nibfin-e2e-sandbox-peer',
   'taco3064/gh-nibfin',
   'taco3064/nibfin-core',
   'taco3064/nibfin-e2e',
-  'june-shoal/nibfin-e2e-sandbox',
-  'june-shoal/nibfin-e2e-sandbox-peer',
 ];
 const SANDBOX = 'june-shoal/nibfin-e2e-sandbox';
 
