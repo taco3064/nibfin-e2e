@@ -229,10 +229,30 @@ test('the for of a duration gives no waiting reason', () => {
     'queued for about 1h 5m',
     'queued for 1 hour and 5 minutes',
     'waiting for 00:05:00',
+    'queued for about 5 minutes',
+    'queued about 5 minutes ago',
+    'queued less than a minute ago',
+    'queued for less than a minute',
+    'queued for a minute',
+    'queued for half an hour',
+    'queued for an hour and a half',
+    'queued a few seconds ago',
+    'waiting about 5m',
+    'waiting for a minute',
+    'waiting for an hour',
   ])
     match(queued(bare), /text output .*lack a waiting reason/, bare);
-  match(problems(judgeOffline, seen([left], `${EXEC}#12 shape running on ${HOST} for 5m`)), /text output .*lack a waiting reason/);
-  for (const why of [`waits for ${HOST}`, 'waiting for the route job', `waiting for ${HOST} for 5m`, 'queued for 5m: no free slot'])
+  for (const bare of ['for 5m', ', started about 5 minutes ago', ', started 5m ago', 'for less than a minute'])
+    match(problems(judgeOffline, seen([left], `${EXEC}#12 shape running on ${HOST} ${bare}`)), /text output .*lack a waiting reason/, bare);
+  for (const why of [
+    `waits for ${HOST}`,
+    'waiting for the route job',
+    'waiting for a free slot',
+    'waiting for a free slot for about a minute',
+    `waiting for ${HOST} for 5m`,
+    `waiting for ${HOST} about 5m`,
+    'queued for 5m: no free slot',
+  ])
     equal(queued(why), '', why);
 });
 
