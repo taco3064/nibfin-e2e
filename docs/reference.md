@@ -63,8 +63,9 @@ dashboard-resolution check the provider of all slots before they file a fixture 
 `run state: the Runner slots are …; expected scripted (Proposal R8.27)` and the host's state, so
 no fixture Job runs on real AI by accident.
 
-Fixtures that need a known result carry a script: image-switch holds Shape for 20 min so
-the old-image Job outlives the upgrade PR and its merge, dashboard-updates' fixture E holds
+Fixtures that need a known result carry a script: the hold fixture delays Shape, for 5 min in
+upgrade and image-switch so that its Job still runs while `gh nibfin upgrade` changes
+nibfin-host's settings, dashboard-updates' fixture E holds
 Shape for 8 min, long enough to check a busy Runner, and then ends by itself, and the dashboard-resolution fixtures script the
 blocked Shape, the repair decision with its options, the Shape choice and the invalid-config
 follow-up. Every other fixture runs on the defaults.
@@ -99,7 +100,7 @@ It ends the work earlier scenarios left in both sandboxes before it switches the
 `claude`, so none of that work runs on real Claude.
 
 Scenarios that change a Runner's provider put it back on `scripted`, and a failed restore
-fails them as run state: upgrade (its R5.40 check leaves `claude`), model-choice (with its model) and
+fails them as run state: model-choice (with its model) and
 dashboard-operations' runner cycle (it moves the slots to `claude` to remove them, and its new
 slots get `claude`; restored whether the cycle
 passed or failed, before its pause and resume part and the later Dashboard scenarios).
@@ -410,8 +411,8 @@ variables of the same names:
 
 | Secret                      | Account          | What it is for                                                                                        |
 | --------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------- |
-| `CLOUDFLARE_API_TOKEN`      | the test owner   | The Cloudflare sign-in of `gh nibfin upgrade` and of a `setup` rerun without a person (Proposal R5.92) |
-| `CLOUDFLARE_ACCOUNT_ID`     | the test owner   | The test owner's Cloudflare account, for the harness's own reads; the `setup` rerun does not get it   |
+| `CLOUDFLARE_API_TOKEN`      | the test owner   | The Cloudflare sign-in of `gh nibfin upgrade` and of a `setup` rerun without a person (Proposal R5.92), in the scenarios `setup`, `upgrade`, `image-switch` and `image-digest` |
+| `CLOUDFLARE_ACCOUNT_ID`     | the test owner   | The test owner's Cloudflare account, for the harness's own reads in the same scenarios; no command gets it |
 | `CLOUDFLARE_API_TOKEN_PEER` | the collaborator | The same sign-in for the collaborator's own Worker                                                    |
 
 `runner add`, `init` and `status` need none of them (R5.36, R5.89, R5.90), so provisioning reads
@@ -554,8 +555,7 @@ reused). A selected rule with no entry is a coverage gap that files a `request`
    rate-limit waits is added to its deadline up to `extendUntil`, and a window
    those waits used up fails as `run state:` naming each wait's method, path,
    seconds and resume time instead of a timeout; dashboard-resolution's
-   pending and record waits opt in), `readWorkflow`
-   (line-based workflow reads), `statusValidator` (gh-nibfin's
+   pending and record waits opt in), `statusValidator` (gh-nibfin's
    `schema/status.schema.json`, draft 2020-12, strict),
    `mainDigest`/`requireCurrentImage` (anonymous GHCR `:main`), the hold
    fixture (`startHold` in `hold.ts`: a fixture Issue whose scripted Shape
@@ -760,7 +760,39 @@ account, approved permissions and events equal to those the App declares, and a 
   the gist of an organization, which the gate does not have (R5.86); and that the App private key and webhook secret are stored *only* in the Worker (R5.84).
 - **What it hides.** Secret values, Cloudflare account ids and email addresses, in every reason.
 
-#### Owner maintenance change: Secrets for `setup`
+### The `upgrade` and `image-switch` scenarios
+
+Both need a nibfin-host that is behind, and every product command installs the latest image. So the
+harness makes that state itself (`scenarios/lib/host-image.ts`, Linux): it finds the nearest earlier
+nibfin-core `main` image whose attestation verifies, pulls it, names it in the test owner's
+`settings.json` and in the quadlet `${XDG_CONFIG_HOME:-~/.config}/containers/systemd/nibfin-host-<id>.container`
+(with one comment line more, so the whole file has to be aligned), reloads systemd, restarts nibfin-host and
+reads the image of the running container back. The image `gh nibfin status` names comes from the
+settings file and does not show what runs. A step that fails is `precondition not reached`.
+
+`upgrade` then starts a 5-minute hold and `gh nibfin upgrade --yes` beside it. `upgrade` writes the
+settings and the unit first and restarts nibfin-host once it is idle, so the scenario waits until the settings name the
+latest image while the hold still runs; when that was not seen, the rule is "not exercised" and fails.
+
+- `upgrade` checks that the hold ended well and nibfin-host restarted only after it, that it runs
+  the latest image with its settings and unit as before, that the Worker's `GET /live` reports the
+  latest image's commit and its variables and secret names are kept, that the login settings are kept, and
+  that neither sandbox changed. A second `upgrade --yes` must change nothing.
+- `image-switch` checks that the running hold keeps its container and image, and that a
+  second hold runs the latest image, with nothing built on or added to the host.
+- **The Worker is never put on an older version**, because it also serves the Owner's other repositories. When it
+  is already current, `upgrade` passes and says that no redeploy was seen.
+- **Missing App permissions.** GitHub has no API for them, so `upgrade` ends with `not_applied` and
+  prints a link. That is accepted only when nothing else is unconfirmed and the link is there.
+- **Teardown.** Whatever happened, both scenarios end the command and the holds and put the two files and the running
+  image back. A failed step is reported as `run state`. A scenario that was cut off writes the files and
+  restarts nibfin-host without waiting for anything first.
+
+`image-digest` runs `setup --yes` (behind the guard of the `setup` scenario) and `upgrade --yes` once more and
+judges the digest each names in its output, and the one `runner add` took, against GHCR `:main` read right before and after
+the command (Proposal R8.7).
+
+#### Owner maintenance change: Secrets for `setup`, `upgrade`, `image-switch` and `image-digest`
 
 `.github/workflows/e2e.yml` is a protected path, so the Owner applies this in a maintenance PR. In
 the `Run the harness` step, add to `env`:
@@ -771,14 +803,15 @@ CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 E2E_COLLABORATOR_TOKEN: ${{ secrets.E2E_COLLABORATOR_TOKEN }}
 ```
 
-Until then the `setup` scenario fails with `precondition not reached` and the missing variable's
-name.
+Until then these scenarios fail with `precondition not reached` and the missing variable's name.
 
 ### Run order
 
 The installation and management scenarios (`scenarios/management/`) run
 first, on the fresh host and the newly registered sandboxes; `upgrade` runs early so GHCR's main
-image has little time to move after `runner add`. `setup` comes before `upgrade`, which may redeploy the Worker; the two never overlap. `runner-always-on` follows `host-requirements`, `runner-location` and `runner-no-periodic` and adds a 5-minute idle
+image has little time to move after `runner add`. `setup` comes before `upgrade`, which may redeploy the Worker; the two never overlap.
+`image-switch` runs right after `upgrade`, and `image-digest` after all three, because its own `upgrade --yes` would
+otherwise take the Worker's update away from `upgrade`. `runner-always-on` follows `host-requirements`, `runner-location` and `runner-no-periodic` and adds a 5-minute idle
 wait with no command running (Proposal R5.11). Their fixture Issues are left paused or without `scope`. Then come the Issue #299 and site scenarios, then the
 four collaborator scenarios one after another (Linux), then the Dashboard scenarios. `runner-add-login` runs alone after them: it starts a Codex
 login through `runner add codex`, abandons it at the guide (Proposal R5.30),
