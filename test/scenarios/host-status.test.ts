@@ -87,6 +87,19 @@ const withWorker = (s: ReturnType<typeof gist> | typeof HOST, change: Record<str
 };
 const HELD = { id: 'j-1', repo: 'o/exec', issue: 7, stage: 'shape', provider: 'scripted', state: 'held', code: 'HOST_OFFLINE', startedAt: '2026-11-30T03:00:00Z' };
 
+/** A finished job as the Worker's records name it. */
+const RECORD = { repo: 'o/exec', issue: 7, stage: 'shape', host: 'desk-1', startedAt: '2026-11-30T03:00:00Z', endedAt: '2026-11-30T03:05:00Z', result: 'success' };
+
+test("the Worker's job records parse; records that were not read stay absent, with the reason", () => {
+  const commit = { ...RECORD, issue: undefined, sha: 'a'.repeat(40), stage: 'checks', result: 'JOB_FAILED' };
+  const w = withWorker(HOST, { records: [RECORD, commit] }).workers[0];
+  deepEqual(w?.records?.map((r) => [r.issue, r.sha, r.stage, r.result]), [[7, undefined, 'shape', 'success'], [undefined, 'a'.repeat(40), 'checks', 'JOB_FAILED']]);
+  deepEqual(withWorker(HOST, { records: [] }).workers[0]?.records, []);
+  const unread = withWorker(HOST, { statusError: { code: 'worker_unreachable', message: 'timed out' } }).workers[0];
+  equal(unread?.records, undefined);
+  equal(unread?.statusError?.code, 'worker_unreachable');
+});
+
 test('a connected host parses with its slots, link and Worker, and reads idle', () => {
   const s = parse(HOST);
   deepEqual([s.path, s.source, s.host, s.nibfinHost?.name, s.nibfinHost?.link?.since], ['worker', 'host', 'present', 'desk-1', '2026-11-30T03:00:01Z']);
@@ -105,6 +118,8 @@ test('a missing or malformed field throws naming it', () => {
     ['host.nibfinHost.jobs[0].stage is', (s) => (s.host.nibfinHost.jobs = [{ ...HELD, stage: undefined }])],
     ['host.nibfinHost.link.state is', (s) => (s.host.nibfinHost.link = {})],
     ['nibfin.workers[0].queue.hostsOnline is', (s) => ((s.nibfin.workers[0] as Record<string, unknown>).queue = { queued: 0, running: 0 })],
+    ['nibfin.workers[0].records[0].result is', (s) => ((s.nibfin.workers[0] as Record<string, unknown>).records = [{ ...RECORD, result: undefined }])],
+    ['nibfin.workers[0].records[0].issue is', (s) => ((s.nibfin.workers[0] as Record<string, unknown>).records = [{ ...RECORD, issue: '7' }])],
     ['nibfin.workers[0].hosts[0].online is', (s) => ((s.nibfin.workers[0] as Record<string, unknown>).hosts = [{ name: 'x' }])],
   ];
   for (const [field, change] of cases) {

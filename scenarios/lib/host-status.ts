@@ -40,6 +40,19 @@ export interface NibfinHost {
   error?: StatusError;
 }
 
+/** One finished job the Worker keeps for 24 hours (Proposal R4.58). It names no job id, provider or commit. */
+export interface WorkerRecord {
+  repo: string;
+  /** Absent for a job of a commit, which names `sha` instead. */
+  issue?: number;
+  sha?: string;
+  stage: string;
+  host: string;
+  startedAt: string;
+  endedAt: string;
+  result: string;
+}
+
 /** One Nibfin Worker status read (`nibfin.workers[]`). */
 export interface WorkerStatus {
   url: string;
@@ -47,6 +60,8 @@ export interface WorkerStatus {
   queue?: { queued: number; running: number; hostsOnline: number; hostsTotal: number };
   queueError?: StatusError;
   hosts?: { name: string; online: boolean }[];
+  /** Absent when they were not read (`statusError` says why), which is not the same as none. */
+  records?: WorkerRecord[];
   statusError?: StatusError;
   /** The registered repositories, as `owner/name`. */
   repos: string[];
@@ -159,6 +174,18 @@ function workerOf(w: Json, at: string): WorkerStatus {
         if (typeof h.online !== 'boolean') throw bad(`${f}.online`, 'a boolean');
         return { name: text(h, 'name', f), online: h.online };
       }),
+    ),
+    records: optional(w, 'records', () =>
+      list(w.records, `${at}.records`, (r, f) => ({
+        repo: text(r, 'repo', f),
+        issue: optional(r, 'issue', () => count(r, 'issue', f)),
+        sha: optionalText(r, 'sha', f),
+        stage: text(r, 'stage', f),
+        host: text(r, 'host', f),
+        startedAt: text(r, 'startedAt', f),
+        endedAt: text(r, 'endedAt', f),
+        result: text(r, 'result', f),
+      })),
     ),
     statusError: optionalError(w, 'statusError', at),
     repos: list(w.repos, `${at}.repos`, (r, f) => text(r, 'repo', f)),
