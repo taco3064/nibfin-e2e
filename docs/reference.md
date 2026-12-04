@@ -335,7 +335,8 @@ sandboxes are covered by each one's own App and Worker. The harness needs these 
 - `E2E_SANDBOX_TOKEN`: fine-grained token for both sandboxes. It also needs the account
   permission **Gists**: gh-nibfin finds the Worker through the record `setup` left in a secret
   gist (Proposal R5.89), and without it the `sandboxes` step fails with `worker_missing`. The
-  harness sends the token only in its own GitHub API calls and as `GH_TOKEN` to `gh`.
+  harness sends the token only in its own GitHub API calls, as `GH_TOKEN` to `gh`, and in the
+  `setup` scenario's one `GET /app/status` call to the test owner's own Worker (Proposal R5.88).
 - `E2E_CLAUDE_TOKEN`: the output of `claude setup-token`. It reaches the login
   volumes (the Owner's and `e2epeer`'s) only through a helper container's stdin.
 - `E2E_COLLABORATOR_TOKEN`: classic token of the collaborator account `june-shoal` with the
@@ -566,8 +567,9 @@ on them through this kit:
 
 `setup` (`scenarios/management/setup.ts`, Linux) reruns `gh nibfin setup --yes` for the test owner,
 whose App and Worker the Owner created once and also uses for other repositories. It checks that
-everything is in place, that the rerun changed and created nothing (Proposal R5.80, R5.82–R5.85), and
-that it did its Cloudflare steps with the API token and no device login (R5.92).
+everything is in place, that the rerun changed and created nothing (Proposal R5.80, R5.82–R5.85),
+that it did its Cloudflare steps with the API token and no device login (R5.92), and that the Worker's
+owner endpoint reports a usable App key and a matching webhook (R5.88).
 
 - **What it reads.** `setup`'s own read-back; the `workers.dev` subdomain and the Worker's owner and
   App variables, secret names and latest deployment through the Cloudflare API
@@ -584,7 +586,17 @@ that it did its Cloudflare steps with the API token and no device login (R5.92).
   R5.92 with that line quoted, and the subdomain and Worker items must be confirmed.
   `CLOUDFLARE_ACCOUNT_ID` is only for the harness's own reads, so the token must give access to exactly
   one account; with several, `setup` stops with `cloudflare_account_ambiguous` before it writes anything.
-- **What it does not prove.** The device login and the creation of the subdomain, which happen only in
+- **The owner endpoint.** After the command, also a failed one, the scenario calls the Worker's
+  `GET /app/status` once with the test owner's `gh` login (`scenarios/lib/app-status.ts`). The Worker's
+  URL is built from the owner id and the subdomain Cloudflare reports, and redirects are not followed.
+  `key` must be `usable`, `hook.url` this Worker's `/webhook` URL, and `hook.secret` either `match` or
+  `hidden` (GitHub does not show the secret; the result then says that the match is not proven). The
+  answer must have no key block and no field named like a secret. A field the answer lacks fails as
+  `not reachable`. The call only reads; the endpoint that writes the webhook settings is never called.
+- **What it does not prove.** The repair of a wrong webhook URL or secret (R5.85, R5.88), because a
+  mismatch would interrupt the Owner's live App; that the webhook secret matches, when GitHub hides it;
+  that the endpoint's answer has no secret value under an innocent name, because the harness does not
+  know the values; the device login and the creation of the subdomain, which happen only in
   the first, attended run (R5.83); a rerun with neither a token nor a login, which needs a person; and
   that the App private key and webhook secret are stored *only* in the Worker (R5.84).
 - **What it hides.** Secret values, Cloudflare account ids and email addresses, in every reason.
