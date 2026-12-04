@@ -4,17 +4,28 @@ import { readHostState, readTask } from '../../src/host/hoststate.ts';
 import type { HostRun } from '../../src/host/hoststate.ts';
 import { describeLimit, readCoreLimit, waitForCoreLimit } from '../../src/host/ratelimit.ts';
 import type { CoreLimit, CoreLimitWaited } from '../../src/host/ratelimit.ts';
-import type { Outcome, Scenario } from '../../src/types.ts';
-import { Check, message, precondition, redact, tail } from '../lib/check.ts';
+import type { Scenario } from '../../src/types.ts';
+import { Check, message, outcomeOf, tail } from '../lib/check.ts';
 import { parseRemaining } from '../lib/gh.ts';
-import { nibfinFacts, registrations } from '../lib/github.ts';
+import { nibfinFacts, whoami } from '../lib/github.ts';
 import type { StartTaskRecord, TaskSeen } from '../lib/github.ts';
 import { describeHold, finishHold, readHoldJob, removeHold, startHold } from '../lib/hold.ts';
 import type { Hold, HoldJob } from '../lib/hold.ts';
-import { runnerHostOf } from '../lib/runners.ts';
+import { hostText, readHostStatus, slotTotal } from '../lib/host-status.ts';
+import { slotsToClaude } from '../lib/runner-env.ts';
+import { hostContainer, hostUnit, runnerHostOf, waitForIdleRunners, withRunnerHistory } from '../lib/runners.ts';
 import { startsMachine } from '../lib/start-task.ts';
+import { tryExec } from '../lib/vm.ts';
 import { sleep } from '../lib/wait.ts';
-import { hostRun, newTasks, wslconfigChanges } from './runner-add-setup.ts';
+import { readWorkerLive } from '../lib/worker-live.ts';
+import type { LiveHosts } from '../lib/worker-live.ts';
+import { hostRun, newTasks, workerListing, wslconfigChanges } from './runner-add-setup.ts';
+
+/**
+ * How long the hold's Job runs. It must still run when the second removal starts, so it spans the
+ * first removal with its restart of nibfin-host and the reads between the two.
+ */
+const HOLD_SECONDS = 300;
 
 /** Each task's actions and trigger kinds; a failed read is kept on that task and the others are still read. */
 async function seen(run: HostRun, tasks: string[]): Promise<TaskSeen[]> {
@@ -93,16 +104,19 @@ export function noStartTaskReason(o: {
   return `runner add's scheduled task that runs podman machine start cannot be checked for removal: ${parts.join('; ')}`;
 }
 
-/** Checks the command's own read-back of the remaining count (Proposal R5.32). */
-function remaining(c: Check, stdout: string, expected: number, what: string): void {
+/** Checks the command's own read-back of the remaining slots, added up over all providers (Proposal R5.32). */
+export function checkRemaining(c: Check, stdout: string, expected: number, what: string): void {
   const r = parseRemaining(stdout);
-  if (r.error) c.fail('R5.32', `${what}: the remaining-count read-back is ${r.error}`);
-  else
-    c.that(
-      r.count === expected,
-      'R5.32',
-      `${what} reads back ${r.count === undefined ? 'no remaining count' : `remaining: ${r.count}`}, expected remaining: ${expected}`,
-    );
+  if ('error' in r) {
+    c.fail('R5.32', `${what}: the remaining-count read-back is ${r.error}`);
+    return;
+  }
+  const left = Object.entries(r.counts);
+  c.that(
+    left.reduce((n, [, count]) => n + count, 0) === expected,
+    'R5.32',
+    `${what} reads back remaining: ${left.map(([p, n]) => `${p} ${n}`).join(', ') || 'no provider'}, expected ${expected} in all`,
+  );
 }
 
 /** A `runner remove` that exited non-zero, with the core limit read right after it (or that read's error). */
@@ -191,7 +205,69 @@ export type HoldRead = HoldJob | { error: string };
 const describeHoldRead = (r: HoldRead) =>
   'error' in r
     ? `could not be read (${r.error})`
-    : `${r.status} (started_at ${r.startedAt ?? 'none'}, completed_at ${r.completedAt ?? 'none'})`;
+    : `${r.status}${r.conclusion === null ? '' : ` with ${r.conclusion}`} (started_at ${r.startedAt ?? 'none'}, completed_at ${r.completedAt ?? 'none'})`;
+
+const inProgress = (r: HoldRead | undefined) => r !== undefined && !('error' in r) && r.status === 'in_progress';
+
+/** The result of a Job that ended in any other way than by finishing its work; undefined for every other read. */
+const stoppedWith = (r: HoldRead): string | undefined =>
+  !('error' in r) && r.status === 'completed' && r.conclusion !== 'success' ? (r.conclusion ?? 'no result') : undefined;
+
+/**
+ * Whether the removal of the last slot waited for the busy Job (Proposal R5.32). `before` has the
+ * hold's job right before each try of the command, and `after` right after the last one. The Job
+ * must have been running when the command that removed the slot started; otherwise there was
+ * nothing to wait for, and that is never a pass.
+ */
+export function judgeBusyLast(o: {
+  hold: Pick<Hold, 'repo' | 'issue' | 'jobId' | 'host'>;
+  before: HoldRead[];
+  after: HoldRead;
+  command: string;
+}): { finished: true } | { problem: string } | { entry: string } {
+  const { after, command } = o;
+  const hold = describeHold(o.hold);
+  const entry = (why: string) => ({ entry: `${hold} ${why}; so this check was not reached: the busy Job finishes before its slot is removed (R5.32)` });
+  if (!inProgress(o.before[0])) return entry(`was not running right before ${command}: ${o.before[0] ? describeHoldRead(o.before[0]) : 'it was not read'}`);
+  const stopped = stoppedWith(after);
+  if (stopped !== undefined)
+    return { problem: `${command} stopped the busy Job instead of waiting for it: ${hold} ended with ${stopped}, expected success` };
+  if (inProgress(after)) return { problem: `${command} returned without waiting for the busy Job: ${hold} is still ${describeHoldRead(after)}` };
+  if ('error' in after) return entry(`could not be read right after ${command} (${after.error})`);
+  const last = o.before.at(-1) as HoldRead;
+  if (!inProgress(last)) return entry(`ended before the rerun of ${command} that removed the slot: ${describeHoldRead(last)}`);
+  return { finished: true };
+}
+
+/** One read of the Worker's host counts, or that read's error. */
+export type LiveRead = LiveHosts | { error: string };
+
+/**
+ * Whether the Worker has exactly this one host fewer than before the last removal (Proposal R5.32,
+ * R6.33). The counts are read without the host's key, which no longer works after its revocation.
+ * `listed` says that the Worker had this host before, without which a lower count proves nothing.
+ */
+export function judgeRevoked(o: {
+  name: string;
+  worker: string;
+  listed: boolean;
+  listing: string;
+  before: LiveRead;
+  after: LiveRead;
+}): { revoked: true } | { problem: string } | { entry: string } {
+  const entry = (why: string) => ({ entry: `${why}; so this check was not reached: the Worker ${o.worker} has the host ${o.name} no more (R5.32, R6.33)` });
+  if (!o.listed) return entry(`before the last removal ${o.listing}`);
+  if ('error' in o.before) return entry(`before the last removal, ${o.before.error}`);
+  if ('error' in o.after) return entry(`after the last removal, ${o.after.error}`);
+  if (o.after.total === o.before.total - 1) return { revoked: true };
+  return {
+    problem: `the Worker ${o.worker} had ${o.before.total} registered host(s) before the last removal and has ${o.after.total} after it, expected ${o.before.total - 1} without the revoked host ${o.name}`,
+  };
+}
+
+/** Whether the output confirms the revocation of this host's key: `[confirmed] revoke host key <name>: …`. */
+export const confirmsRevocation = (output: string, name: string): boolean =>
+  output.split(/\r?\n/).some((l) => `${l.trim()}:`.startsWith(`[confirmed] revoke host key ${name}:`));
 
 /** The core-limit wait made before the hold started, as a reason names it. */
 function describeHoldWait(w: CoreLimitWaited): string {
@@ -205,10 +281,10 @@ function describeHoldWait(w: CoreLimitWaited): string {
  * Whether the hold's Job was busy for the whole first `runner remove`: its reads right
  * before and right after the command both show `in_progress`, so the two reads bracket the
  * remove without comparing Podman's clock with the harness's. Otherwise the idle-first checks
- * (`left`) mean nothing, since an idle Runner could be any of them, and the one entry names
+ * (`left`) mean nothing, since every slot was then idle, and the one entry names
  * the hold's job and its host, the job at each read, when the remove ran, the limit wait
  * before the hold, and that the remove itself did not wait. It carries no rule id, so
- * `removeOutcome` reports it as a precondition not reached.
+ * `outcomeOf` reports it as a precondition not reached.
  */
 export function holdAcrossRemove(o: {
   hold: Pick<Hold, 'repo' | 'issue' | 'jobId' | 'host'>;
@@ -220,8 +296,7 @@ export function holdAcrossRemove(o: {
   command: string;
   left: string[];
 }): { across: true } | { entry: string } {
-  const busy = (r: HoldRead) => !('error' in r) && r.status === 'in_progress';
-  if (busy(o.before) && busy(o.after)) return { across: true };
+  if (inProgress(o.before) && inProgress(o.after)) return { across: true };
   return {
     entry:
       `${describeHold(o.hold)} was not seen busy for the whole ${o.command}: ` +
@@ -232,26 +307,18 @@ export function holdAcrossRemove(o: {
 }
 
 /**
- * The scenario's outcome from its rule problems and its not-reached entries: rule problems
- * only as `Check` gives them, entries only as a precondition not reached, and both as
- * `failed` with the problems first and the entries after, without a rule id.
+ * Destructive: removes every slot of nibfin-host and the login volume, so it runs last. The
+ * `nibfin` teardown then finds no slot left.
+ *
+ * The hold needs every slot on `scripted`, and `runner remove` takes only `claude` slots, because no
+ * option offers `scripted` (Proposal R8.26). So once the hold runs, the idle slots are moved to
+ * `claude` in nibfin-host's settings, and after their removal the last one too. The running
+ * nibfin-host keeps the slots it loaded until the command restarts it, and the Job runs on.
  */
-export function removeOutcome(c: Check, notReached: string[], summary: string): Outcome {
-  if (!notReached.length) return c.outcome(summary);
-  if (!c.problems.length) return precondition(notReached.join('; '));
-  return {
-    status: 'failed',
-    reason: `${c.problems.join('; ')}; precondition not reached: ${redact(notReached.join('; '))}`,
-  };
-}
 
-/**
- * Destructive: removes every local Runner and the login volume, so it runs last. The
- * `nibfin` teardown then finds no Runner left.
- */
 export const runnerRemove: Scenario = {
   id: 'runner-remove',
-  rules: ['R5.31', 'R5.32', 'R5.16', 'R6.23'],
+  rules: ['R5.31', 'R5.32', 'R5.16', 'R6.23', 'R6.33'],
   platforms: ['linux', 'windows'],
   requires: ['nibfin'],
   async run(ctx) {
@@ -291,24 +358,22 @@ export const runnerRemove: Scenario = {
       sleep,
       log: ctx.log,
     };
-    // The only limit wait for the first remove happens here, before the 120 s hold Job
-    // starts: a wait between the Job's start and the remove could outlast the Job and leave
-    // every Runner idle (R5.32 idle-first). 1000 calls, twice the per-command default, leave
-    // room for the hold's Issue and its status reads (one each 5 s for up to 10 min) plus the
-    // remove, which then runs without waiting again.
+    const host = runnerHostOf(ctx);
+    const { id } = await whoami(gh);
+    await withRunnerHistory(gh, () => waitForIdleRunners(host));
+    // The only limit wait for both removals happens here, before the hold's Job starts: a wait
+    // between the Job's start and a removal could outlast the Job and leave every slot idle
+    // (R5.32). 1000 calls, twice the per-command default, leave room for the hold's Issue and its
+    // status reads (one each 5 s for up to 10 min) plus the removals, which then run without
+    // waiting again.
     const holdWait = await waitForCoreLimit(gh, {
       log: ctx.log,
       what: 'the busy hold Job and gh nibfin runner remove',
       minRemaining: 1000,
     });
 
-    const host = runnerHostOf(ctx);
-    const hold = await startHold(host, execution, 120);
+    const hold = await startHold(host, execution, HOLD_SECONDS);
     try {
-      // Every Runner but one is removed while one is busy: the idle ones go first (R5.32), so only the busy one is left.
-      // Not rerun: after a partial removal, the same --count could take the busy Runner.
-      const idle = String(facts.runnerCount - 1);
-      const oneCmd = `runner remove claude --count ${idle} --yes`;
       const readJob = async (): Promise<HoldRead> => {
         try {
           return await readHoldJob(host, hold);
@@ -316,6 +381,11 @@ export const runnerRemove: Scenario = {
           return { error: message(error) };
         }
       };
+      // Every slot but one is removed while one is busy: the idle ones go first (R5.32), so the busy one is left.
+      // Not rerun: after a partial removal, the same --count could take the busy slot.
+      const idle = String(facts.runnerCount - 1);
+      const oneCmd = `runner remove claude --count ${idle} --yes`;
+      await slotsToClaude(host, 1);
       const jobBefore = await readJob();
       const removeStartedAt = new Date().toISOString();
       const one = await removeStep(deps, ['runner', 'remove', 'claude', '--count', idle, '--yes'], false, {
@@ -323,78 +393,128 @@ export const runnerRemove: Scenario = {
       });
       const removeEndedAt = new Date().toISOString();
       const jobAfter = await readJob();
-      const idleFirst = 'only the busy Runner registered, idle ones first (R5.32)';
-      const busyConclusion = "the busy Job's success conclusion after the remove-all (R5.32)";
-      const holdState = holdAcrossRemove({
-        hold,
-        before: jobBefore,
-        after: jobAfter,
-        removeStartedAt,
-        removeEndedAt,
-        limit: holdWait,
-        command: oneCmd,
-        // A failed remove already names its idle-first check in its own entry.
-        left: 'ok' in one ? [idleFirst, busyConclusion] : [busyConclusion],
-      });
-      const across = 'across' in holdState;
+      const idleFirst = 'the idle slots removed first while the busy one keeps its Job (R5.32)';
+      const stopped = inProgress(jobBefore) ? stoppedWith(jobAfter) : undefined;
+      if (stopped !== undefined)
+        c.fail('R5.32', `${describeHold(hold)} ended with ${stopped} during ${oneCmd}, which must remove only idle slots`);
       if ('ok' in one) {
-        remaining(c, one.ok.stdout, 1, `runner remove --count ${idle}`);
-        if (across) {
-          const left = await registrations(gh, execution);
+        checkRemaining(c, one.ok.stdout, 1, oneCmd);
+        await c.part('R5.32', async () => {
+          const status = await readHostStatus(host.ghNibfin);
           c.that(
-            left.length === 1 && left[0]?.name === hold.host,
+            slotTotal(status) === 1,
             'R5.32',
-            `after removing ${idle} of ${facts.runnerCount} Runners, ${execution} lists [${left.map((r) => r.name).join(', ')}]; expected only the busy Runner of ${describeHold(hold)} (idle Runners go first)`,
+            `after removing ${idle} of ${facts.runnerCount} slots while ${describeHold(hold)} was running, status reports ${slotTotal(status)} slot(s), expected the 1 busy one; ${hostText(status)}`,
           );
-        }
+        });
+        const holdState = holdAcrossRemove({
+          hold,
+          before: jobBefore,
+          after: jobAfter,
+          removeStartedAt,
+          removeEndedAt,
+          limit: holdWait,
+          command: oneCmd,
+          left: [idleFirst],
+        });
+        if ('entry' in holdState && stopped === undefined) notReached.push(holdState.entry);
       } else {
         if ('failed' in one) c.fail('R5.31', `${oneCmd} exited ${one.failed.result.code}: ${tail(one.failed.result)}`);
-        notReached.push(
-          notReachedEntry(oneCmd, one, [
-            'its read-back of remaining: 1 (R5.32)',
-            idleFirst,
-          ]),
-        );
+        notReached.push(notReachedEntry(oneCmd, one, ['its read-back of 1 remaining slot (R5.32)', idleFirst]));
       }
-      if ('entry' in holdState) notReached.push(holdState.entry);
 
-      // Removes every Runner, so it and its checks do not depend on the first removal.
-      // Safe to run again after a partial removal, so a rate-limited try is rerun once.
+      // Removes every slot that is left, so it and its checks do not depend on the first removal.
       const allCmd = 'runner remove claude --delete-login --yes';
-      const all = await removeStep(deps, ['runner', 'remove', 'claude', '--delete-login', '--yes'], true);
+      await slotsToClaude(host);
+      let worker = facts.nibfinHost?.worker ?? '';
+      let listing: ReturnType<typeof workerListing>;
+      try {
+        const status = await readHostStatus(host.ghNibfin);
+        worker = status.nibfinHost?.worker ?? worker;
+        listing = workerListing(status);
+      } catch (error) {
+        listing = { text: `the Worker's hosts could not be read: ${message(error)}` };
+      }
+      const readLive = async (): Promise<LiveRead> => {
+        try {
+          return await readWorkerLive(fetch, { workerUrl: worker, ownerId: id }, ctx.signal);
+        } catch (error) {
+          return { error: message(error) };
+        }
+      };
+      const liveBefore = await readLive();
+      // Safe to run again after a partial removal, so a rate-limited try is rerun once. The hold is
+      // read right before each try: during the wait for the limit its Job may end by itself.
+      const jobsBefore: HoldRead[] = [];
+      const all = await removeStep(
+        {
+          ...deps,
+          ghNibfin: async (args, opts) => {
+            jobsBefore.push(await readJob());
+            return deps.ghNibfin(args, opts);
+          },
+        },
+        ['runner', 'remove', 'claude', '--delete-login', '--yes'],
+        true,
+        { limitWaited: true },
+      );
       if (!('ok' in all)) {
         if ('failed' in all) c.fail('R5.31', `${allCmd} exited ${all.failed.result.code}: ${tail(all.failed.result)}`);
         // Nothing below runs: every remaining check needs the removal to have succeeded.
         notReached.push(
           notReachedEntry(allCmd, all, [
-            // The busy Job's conclusion is already named above when the hold was not busy throughout.
-            across ? "its read-back of remaining: 0 and the busy Job's conclusion (R5.32)" : 'its read-back of remaining: 0 (R5.32)',
-            'no Runner registered (R5.31)',
+            'its read-back of 0 remaining slots and the busy Job finished first (R5.32)',
+            'no slot left (R5.31)',
+            'nibfin-host stopped (R5.32) and its host key revoked (R5.32, R6.33)',
             'the login volume deleted (R6.23)',
             ...(windows ? ['the start task removed and .wslconfig kept (R5.16)'] : []),
           ]),
         );
-        return removeOutcome(c, notReached, '');
+        return outcomeOf(c, notReached, '');
       }
       if (all.retried) retriedNote = `; ${allCmd} passed on its rerun after one rate-limited try`;
-      remaining(c, all.ok.stdout, 0, 'runner remove --delete-login');
       // The last removal may stop the podman machine, and the reads below need it.
       if (windows) await ctx.exec(['podman', 'machine', 'start']);
-      // Always waited for, so no Job is left running; judged only when the Job was busy for the
-      // whole first remove.
-      const conclusion = await finishHold(host, hold);
-      if (across)
+      const jobEnd = await readJob();
+      const busy = judgeBusyLast({ hold, before: jobsBefore, after: jobEnd, command: allCmd });
+      if ('problem' in busy) c.fail('R5.32', busy.problem);
+      if ('entry' in busy) notReached.push(busy.entry);
+      checkRemaining(c, all.ok.stdout, 0, allCmd);
+
+      await c.part('R5.31', async () => {
+        const status = await readHostStatus(host.ghNibfin);
+        const h = status.nibfinHost;
         c.that(
-          conclusion === 'success',
-          'R5.32',
-          `${describeHold(hold)} ended ${conclusion}; removal must wait for it`,
+          h !== undefined && h.installed !== null && slotTotal(status) === 0,
+          'R5.31',
+          `after ${allCmd}, status must report nibfin-host with 0 slots; it reports ${slotTotal(status)}; ${hostText(status)}`,
         );
-      const none = await registrations(gh, execution);
+        c.that(h?.service !== 'active', 'R5.32', `after the last slot was removed, ${hostUnit(id)} is ${h?.service}, expected it stopped; ${hostText(status)}`);
+      });
+      await c.part('R5.32', async () => {
+        const argv = ['podman', 'container', 'exists', hostContainer(id)];
+        const r = await tryExec(host.exec, argv);
+        // Podman exits 1 for no such container, and with another code when it cannot tell.
+        if (r.code !== 1)
+          c.fail('R5.32', r.code === 0 ? `after the last slot was removed, the container ${hostContainer(id)} still exists` : `${argv.join(' ')} exited ${r.code}: ${tail(r, 300)}`);
+      });
+      // A rate-limited first try may have revoked the key already, and the rerun then has nothing to confirm.
+      const output = [all.retried?.result, all.ok].map((r) => (r ? `${r.stdout}\n${r.stderr}` : '')).join('\n');
       c.that(
-        none.length === 0,
-        'R5.31',
-        `after removing all Runners, ${execution} still lists [${none.map((r) => `${r.name} (${r.status})`).join(', ')}]`,
+        confirmsRevocation(output, hold.host),
+        'R6.33',
+        `${allCmd} printed no line "[confirmed] revoke host key ${hold.host}": ${tail(all.ok)}`,
       );
+      const revoked = judgeRevoked({
+        name: hold.host,
+        worker,
+        listed: listing.online !== undefined,
+        listing: listing.text,
+        before: liveBefore,
+        after: await readLive(),
+      });
+      if ('problem' in revoked) c.fail('R6.33', revoked.problem);
+      if ('entry' in revoked) notReached.push(revoked.entry);
 
       const vols = await ctx.exec(['podman', 'volume', 'ls', '--format', '{{.Name}}']);
       c.that(
@@ -429,14 +549,16 @@ export const runnerRemove: Scenario = {
           );
         }
       }
+      // Already a failure above; waited for only so that no Job is left running.
+      if (inProgress(jobEnd)) await c.part('R5.32', async () => void (await finishHold(host, hold)));
     } finally {
       await removeHold(host, hold);
     }
     const extra = windows ? ', removed the podman machine start scheduled task and kept .wslconfig unchanged' : '';
-    return removeOutcome(
+    return outcomeOf(
       c,
       notReached,
-      `runner remove took the ${facts.runnerCount - 1} idle Runner(s) first, waited for the busy one, read back 1 then 0, deleted the login volume${extra}${retriedNote}`,
+      `runner remove took the ${facts.runnerCount - 1} idle slot(s) first, waited for the busy one, read back 1 then 0, stopped nibfin-host, revoked its host key and deleted the login volume${extra}${retriedNote}`,
     );
   },
 };

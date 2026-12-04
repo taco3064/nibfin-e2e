@@ -21,7 +21,7 @@ export interface AppStatusAnswer {
 }
 
 /** The code, or else the message, of the innermost error in a chain of causes. */
-function lowestCause(error: unknown): string {
+export function lowestCause(error: unknown): string {
   let e = error as { code?: unknown; message?: unknown; cause?: unknown };
   while (isObject(e.cause)) e = e.cause;
   // A timeout's `code` is a legacy number that says nothing; its message does.

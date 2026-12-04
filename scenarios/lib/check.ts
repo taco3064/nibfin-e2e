@@ -56,3 +56,18 @@ export function precondition(reason: string, causedBy?: string): ScenarioOutcome
   if (causedBy !== undefined) out.causedBy = causedBy;
   return out;
 }
+
+/**
+ * A scenario's outcome from its rule problems and its not-reached entries, the checks whose
+ * condition could not be created or read: problems only as `Check` gives them, entries only as a
+ * precondition not reached, and both as `failed` with the problems first and the entries after,
+ * without a rule id.
+ */
+export function outcomeOf(c: Check, notReached: string[], summary: string): Outcome {
+  if (!notReached.length) return c.outcome(summary);
+  if (!c.problems.length) return precondition(notReached.join('; '));
+  return {
+    status: 'failed',
+    reason: `${c.problems.join('; ')}; precondition not reached: ${redact(notReached.join('; '))}`,
+  };
+}

@@ -10,12 +10,13 @@ import {
   requireProvider,
   restoreOwnerSlots,
   setRunnerProvider,
+  slotsToClaude,
   withLimits,
   withModel,
   withProviderSlots,
   withRestoredSettings,
 } from '../../scenarios/lib/runner-env.ts';
-import { hostUnit, restartHost, slotUnits, unitText } from '../../scenarios/lib/runners.ts';
+import { hostUnit, restartHost } from '../../scenarios/lib/runners.ts';
 import { EXEC, setup } from './kit.ts';
 
 test('providerOf reads the last NIBFIN_PROVIDER line and nothing else', () => {
@@ -346,43 +347,25 @@ test('a restore that fails, or still leaves a gap, throws as run state with the 
   );
 });
 
-test('on Windows the unit states are read in one VM script, parsed by marker and kept to the four properties', async () => {
-  const scripts: string[] = [];
-  const h = setup({
-    runners: 2,
-    respond: (argv) => {
-      if (argv.join(' ') === 'podman machine inspect')
-        return { stdout: JSON.stringify([{ Name: 'podman-machine-default', State: 'running' }]) };
-      if (argv[0] === 'podman' && argv[2] === 'ssh') {
-        scripts.push(argv[4] ?? '');
-        return {
-          stdout:
-            'banner\r\nnibfin-e2e-unit claude-10 0\r\nActiveState=failed\r\nnibfin-e2e-unit claude-1 0\r\nActiveState=active\r\nSubState=running\r\nNRestarts=3\r\nActiveEnterTimestamp=Mon 2026-11-30 03:00:20 UTC\r\nDescription=secret journal text\r\nnibfin-e2e-unit claude-2 4\r\n\r\n',
-        };
-      }
-      return undefined;
-    },
-  });
-  h.kit.platform = 'windows';
-  const units = await slotUnits(h.kit, ['claude-1', 'claude-2', 'claude-3']);
-  equal(scripts.length, 1);
-  const [script] = scripts;
-  match(script ?? '', /^export XDG_RUNTIME_DIR="\$\{XDG_RUNTIME_DIR:-\/run\/user\/\$\(id -u\)\}"; /);
-  match(
-    script ?? '',
-    /o=\$\(systemctl --user show -p ActiveState -p SubState -p NRestarts -p ActiveEnterTimestamp 'nibfin-runner-claude-2\.service' 2>\/dev\/null\); e=\$\?; printf '%s %s %s\\n' nibfin-e2e-unit 'claude-2' "\$e"/,
-  );
-  deepEqual(units.get('claude-1'), {
-    activeState: 'active',
-    subState: 'running',
-    nRestarts: '3',
-    activeEnterTimestamp: 'Mon 2026-11-30 03:00:20 UTC',
-  });
-  equal(unitText(units.get('claude-1')), 'active/running, NRestarts=3, active since Mon 2026-11-30 03:00:20 UTC');
-  equal(
-    unitText(units.get('claude-2')),
-    'unreadable: systemctl --user show nibfin-runner-claude-2.service exited 4 with no ActiveState',
-  );
-  equal(unitText(units.get('claude-3')), 'unreadable: podman machine podman-machine-default printed no state for nibfin-runner-claude-3.service');
-  equal([...units.values()].some((u) => JSON.stringify(u).includes('journal')), false);
+test('slotsToClaude moves every slot by default, or keeps some on scripted, without a restart', async () => {
+  const h = setup({ runners: 4 });
+  h.nibfin.install({ codex: 0, claude: 0, scripted: 4 }, { limits: { enabled: false } });
+  const settings = h.nibfin.settings();
+  settings.providers.claude = { slots: 0, model: 'haiku' };
+  writeFileSync(h.nibfin.file, JSON.stringify(settings));
+  await slotsToClaude(h.kit, 1);
+  const split = { ...settings, providers: { codex: { slots: 0 }, claude: { slots: 3, model: 'haiku' }, scripted: { slots: 1 } } };
+  equal(JSON.stringify(h.nibfin.settings()), JSON.stringify(split), 'other fields and the order stay');
+  await slotsToClaude(h.kit);
+  deepEqual(h.nibfin.slots(), { codex: 0, claude: 4, scripted: 0 });
+  deepEqual(h.nibfin.loaded, { codex: 0, claude: 0, scripted: 4 });
+  equal(h.calls.some((c) => c.argv[0] === 'systemctl'), false);
+
+  const before = readFileSync(h.nibfin.file, 'utf8');
+  for (const n of [5, -1, 1.5])
+    await rejects(slotsToClaude(h.kit, n), new RegExp(`cannot keep ${n} slot\\(s\\) on scripted: the settings of nibfin-host-1 have 4 slot\\(s\\)`));
+  equal(readFileSync(h.nibfin.file, 'utf8'), before);
+  rmSync(h.nibfin.file);
+  await slotsToClaude(h.kit);
+  await rejects(slotsToClaude(h.kit, 1), /have 0 slot\(s\)/);
 });

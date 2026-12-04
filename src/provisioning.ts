@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { IMAGE_DIGEST, KNOWN_VISIBILITY, SANDBOX } from './host/config.ts';
 import { MAX_REASON } from './gate/file.ts';
@@ -251,6 +252,26 @@ export async function readPeriodicBaseline(
     throw new Error(`podman machine stop after reading the VM baseline exited ${stop.code}: ${outputOf(stop)}`);
 }
 
+/**
+ * The host user's home directory, where `runner add` runs so that it has no Repository to read
+ * (Proposal R5.29: registering the host does not depend on the current directory's Repository).
+ * Throws naming the directory when it is in a Repository or when git cannot tell. Writes nothing.
+ */
+export async function outsideRepository(exec: HostServices['exec'], dir = homedir()): Promise<string> {
+  const argv = ['git', 'rev-parse', '--git-dir'];
+  const r = await exec(argv, { cwd: dir, env: { LC_ALL: 'C' } });
+  if (r.code === 0)
+    throw new Error(
+      `runner add must run outside any Repository, but the home directory ${dir} is in one (${argv.join(' ')} printed ${r.stdout.trim() || 'nothing'})`,
+    );
+  // Git also exits 128 for a Repository it refuses to read, so only this answer means there is none.
+  if (!/not a git repository/i.test(r.stderr))
+    throw new Error(
+      `whether the home directory ${dir} is in a Repository could not be read: ${argv.join(' ')} exited ${r.code}: ${outputOf(r) || 'no output'}`,
+    );
+  return dir;
+}
+
 /** Host provisioning, in the order the steps run (Issue #283). */
 export function createProvisioning(host: HostServices): ProvisioningStep[] {
   return [
@@ -296,8 +317,8 @@ export function createProvisioning(host: HostServices): ProvisioningStep[] {
       async run(ctx): Promise<StepOutcome> {
         const commands: { args: string[]; code: number; stdout: string; stderr: string }[] = [];
         const facts: Record<string, unknown> = { commands };
-        const nibfin = async (args: string[]) => {
-          const r = await ctx.ghNibfin(args);
+        const nibfin = async (args: string[], cwd?: string) => {
+          const r = await ctx.ghNibfin(args, cwd === undefined ? {} : { cwd });
           commands.push({ args, ...r });
           if (r.code !== 0) throw new Error(`gh nibfin ${args.join(' ')} exited ${r.code}: ${outputOf(r)}`);
         };
@@ -317,6 +338,8 @@ export function createProvisioning(host: HostServices): ProvisioningStep[] {
           facts.hostBefore = before;
           const count = RUNNER_COUNT[ctx.target.platform];
           facts.runnerCount = count;
+          const addDir = await outsideRepository(host.exec);
+          facts.runnerAddDir = addDir;
           facts.runnerAdd = true;
           // GHCR :main right before and right after runner add, which chooses the image nibfin-host
           // runs, so image-digest judges the newest main image as of then (Proposal R8.7) even when
@@ -324,7 +347,7 @@ export function createProvisioning(host: HostServices): ProvisioningStep[] {
           // fails this step.
           const mainAtInit: { before: MainReading; after?: MainReading } = { before: await readMain(host.fetch) };
           facts.mainAtInit = mainAtInit;
-          await nibfin(['runner', 'add', 'claude', '--count', String(count), '--yes']);
+          await nibfin(['runner', 'add', 'claude', '--count', String(count), '--yes'], addDir);
           mainAtInit.after = await readMain(host.fetch);
           // What runner add left on Windows, so runner-remove can tell which start task it must see removed.
           if (before.platform === 'windows')

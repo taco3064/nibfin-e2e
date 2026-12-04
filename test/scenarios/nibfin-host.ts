@@ -5,6 +5,15 @@ import type { ExecResult } from '../../src/host/exec.ts';
 export const WORKER = 'https://nibfin-1.test.workers.dev';
 export const IMAGE = `ghcr.io/taco3064/nibfin@sha256:${'d'.repeat(64)}`;
 
+/** The first lines of `/proc/net/tcp` and `/proc/net/tcp6`. */
+export const TCP_HEADER = '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode';
+export const TCP6_HEADER =
+  '  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode';
+
+/** One row of those tables. */
+export const socketRow = (local: string, state: string, remote = `${'0'.repeat(local.indexOf(':'))}:0000`) =>
+  `   0: ${local} ${remote} ${state} 00000000:00000000 00:00000000 00000000  1000        0 12345 1 0000000000000000 100 0 0 10 0`;
+
 export interface FakeHostOptions {
   /** The GitHub user id whose nibfin-host it is; the FakeGitHub's user is 1. */
   userId?: number;
@@ -119,6 +128,18 @@ export class FakeNibfinHost {
   loaded: Record<string, number> = {};
   /** The whole settings file as each `systemctl` restart loaded it, in order. */
   readonly restarts: ReturnType<FakeNibfinHost['settings']>[] = [];
+  /** What the removal of the last slot does to a running Job: waits for its end, stops it, or neither. */
+  lastRemoval: 'wait' | 'stop' | 'ignore' = 'wait';
+  /** Which providers are logged in on this machine. */
+  logins: Record<string, boolean> = { claude: true, codex: false };
+  /** Whether the Worker revoked this host's key; it then no longer has the host. */
+  revoked = false;
+  /** Whether removing the last slot revokes the key at the Worker. */
+  revokes = true;
+  /** The container's network mode, published ports and socket tables, as Podman and the kernel print them. */
+  network = 'slirp4netns';
+  portBindings: Record<string, unknown> = {};
+  sockets: Record<string, string> = { '/proc/net/tcp': `${TCP_HEADER}\n`, '/proc/net/tcp6': `${TCP6_HEADER}\n` };
   /** The slots the process had loaded at each `runner remove`. */
   readonly loadedAtRemove: Record<string, number>[] = [];
   private starts = 0;
@@ -137,6 +158,10 @@ export class FakeNibfinHost {
   /** The settings file as it is now. */
   settings(): { providers: Record<string, { slots: number; model?: string }>; [k: string]: unknown } {
     return JSON.parse(readFileSync(this.file, 'utf8'));
+  }
+
+  private total(): number {
+    return Object.values(this.slots()).reduce((n, s) => n + s, 0);
   }
 
   /** Slots by provider in the settings file. */
@@ -180,14 +205,15 @@ export class FakeNibfinHost {
       ...(running && this.link ? { link: this.link } : {}),
       ...(this.error ? { error: this.error } : {}),
     };
-    const own = this.installed ? [{ name: this.name, online: running }] : [];
-    const hosts = [...own, ...this.others].map((h) => ({ ...h, slots: null, busy: 0 }));
+    const hosts = this.registered().map((h) => ({ ...h, slots: null, busy: 0 }));
+    // Status reads the Worker's hosts with this host's key, which a revocation ends.
+    const keyed = this.installed && !this.revoked;
     const worker = {
       url: this.worker,
       owner: this.owner,
       ownerType: 'User',
       queue: { queued: this.queued, running: this.running, hostsOnline: hosts.filter((h) => h.online).length, hostsTotal: hosts.length },
-      ...(this.installed
+      ...(keyed
         ? this.statusError
           ? { statusError: this.statusError }
           : { hosts, ...(this.records.length ? { records: this.records } : {}) }
@@ -196,15 +222,32 @@ export class FakeNibfinHost {
     };
     return {
       schemaVersion: 2,
-      host: { host: { running: true }, nibfinHost },
+      host: {
+        host: { running: true },
+        providers: Object.entries(this.logins).map(([provider, loggedIn]) => ({ provider, loggedIn })),
+        nibfinHost,
+      },
       nibfin: {
         path: 'worker',
-        source: this.installed ? 'host' : 'gist',
+        source: keyed ? 'host' : 'gist',
         host: this.installed ? 'present' : 'absent',
         workers: [worker],
       },
     };
   }
+
+  /** The hosts the Worker has registered, this one first. */
+  private registered(): { name: string; online: boolean }[] {
+    const own = this.installed && !this.revoked ? [{ name: this.name, online: this.service === 'active' }] : [];
+    return [...own, ...this.others];
+  }
+
+  /** The Worker's `GET /live`; any other request is refused. */
+  readonly fetch: typeof fetch = async (input) => {
+    if (String(input) !== new URL('/live', this.worker).href) throw new Error(`unexpected request ${String(input)}`);
+    const hosts = this.registered();
+    return Response.json({ build: 'abc', hosts: { online: hosts.filter((h) => h.online).length, total: hosts.length } });
+  };
 
   /** The registration part of the repository view (`status -R`); a test may replace it. */
   repoStatus = (repo: string): Record<string, unknown> => {
@@ -232,29 +275,55 @@ export class FakeNibfinHost {
         this.save(s);
         this.start();
       }
-      return ok();
+      this.revoked = false;
+      return ok(`slots: ${this.total()}\nworker: ${this.worker}\nname: ${this.name}\nlink: ${this.link?.state}\n`);
     }
     if (a === 'runner' && b === 'remove') {
       this.loadedAtRemove.push({ ...this.loaded });
-      if (!this.installed || !this.slots().claude) return { code: 1, stdout: '', stderr: 'no_runners: no claude Runners' };
+      const provider = args[2] as string;
+      const have = this.installed ? (this.slots()[provider] ?? 0) : 0;
+      if (!have) return { code: 1, stdout: '', stderr: `no_runners: no ${provider} Runners` };
+      const n = args.includes('--count') ? Number(args[args.indexOf('--count') + 1]) : have;
       const s = this.settings();
-      s.providers.claude = { ...s.providers.claude, slots: 0 };
+      s.providers[provider] = { ...s.providers[provider], slots: Math.max(0, have - n) };
       this.save(s);
-      if (Object.values(this.slots()).every((n) => n === 0)) {
-        this.service = 'inactive';
-        this.link = undefined;
-      } else this.start();
-      return ok();
+      const remaining = `remaining: map[${Object.entries(this.slots()).sort().map(([p, c]) => `${p}:${c}`).join(' ')}]\n`;
+      if (this.total() > 0) {
+        this.start();
+        return ok(remaining);
+      }
+      if (this.lastRemoval !== 'ignore')
+        for (const c of this.containers.filter((x) => x.endedAt === undefined))
+          Object.assign(c, { endedAt: Date.now(), exitCode: this.lastRemoval === 'stop' ? 137 : 0 });
+      this.jobs = [];
+      this.service = 'inactive';
+      this.link = undefined;
+      this.revoked = this.revokes;
+      return ok(`[confirmed] stop nibfin-host: stopped\n[confirmed] revoke host key ${this.name}: revoked\n${remaining}`);
     }
+
     return ok();
   }
 
   /** The execution sandbox `init` without `-R` registers. */
   execution = 'o/exec';
 
-  /** Answers `podman events --stream=false`, `podman ps --quiet` and the host log command. */
+  /** Answers `podman events --stream=false`, `podman ps --quiet`, the host log command and the reads of nibfin-host's own container. */
   private podman(argv: string[]): ExecResult | undefined {
     const ok = (lines: string[]) => ({ code: 0, stdout: lines.map((l) => `${l}\n`).join(''), stderr: '' });
+    const container = this.unit.replace('.service', '');
+    if (argv[1] === 'container' && argv.at(-1) === container) {
+      const exists = this.service === 'active';
+      if (argv[2] === 'exists') return { code: exists ? 0 : 1, stdout: '', stderr: '' };
+      if (exists && argv[2] === 'inspect') return ok([JSON.stringify([this.network, this.portBindings])]);
+      return { code: 125, stdout: '', stderr: `Error: no such container ${container}` };
+    }
+    if (argv[1] === 'exec' && argv[2] === container && argv[3] === 'cat') {
+      const table = this.sockets[argv[4] as string];
+      return table === undefined
+        ? { code: 1, stdout: '', stderr: `cat: ${argv[4]}: No such file or directory` }
+        : { code: 0, stdout: table, stderr: '' };
+    }
     const mine = this.containers.filter((c) => argv.includes(`label=io.github.taco3064.nibfin.repo=${c.repo}`));
     if (argv[1] === 'events') {
       const since = Date.parse(argv[argv.indexOf('--since') + 1] as string);
@@ -266,7 +335,7 @@ export class FakeNibfinHost {
       return ok(lines);
     }
     if (argv[1] === 'ps' && argv.includes('--quiet')) return ok(mine.filter((c) => c.endedAt === undefined).map((c) => c.id));
-    const log = `podman exec ${this.unit.replace('.service', '')} nibfin host log `;
+    const log = `podman exec ${container} nibfin host log `;
     if (!argv.join(' ').startsWith(log)) return undefined;
     const text = this.logs.get(argv.at(-1) as string);
     return text === undefined

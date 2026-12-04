@@ -256,17 +256,24 @@ export async function requireProvider(
 }
 
 /**
- * Moves every slot in the settings file to `claude` without a restart, so a following `runner
- * remove claude` finds them: it answers `no_runners` for slots on `scripted` and would leave
- * nibfin-host and its key behind. The running nibfin-host keeps its slots until `runner remove`
- * restarts it with 0, so no job runs on Claude in between. A missing file, or no slot, is skipped.
+ * Moves the slots in the settings file to `claude` without a restart, all but `keepScripted` of
+ * them, which stay on `scripted`. A following `runner remove claude` then finds them: it answers
+ * `no_runners` for slots on `scripted` and would leave nibfin-host and its key behind. The running
+ * nibfin-host keeps its slots until `runner remove` restarts it. When that removes every `claude`
+ * slot, no job runs on Claude in between. A missing file, or no slot, is skipped; more slots to
+ * keep than the file has is an error.
  */
-export async function slotsToClaude(host: RunnerHost): Promise<void> {
+export async function slotsToClaude(host: RunnerHost, keepScripted = 0): Promise<void> {
   const { id } = await whoami(host.github);
   const settings = await readSettings(host, id);
-  if (!settings) return;
-  const total = Object.values(providersOf(settings)).reduce((n, p) => n + (typeof p.slots === 'number' ? p.slots : 0), 0);
-  if (total > 0) await writeSettings(host, id, withProviderSlots(settings, 'claude', total));
+  const total = Object.values(settings ? providersOf(settings) : {}).reduce((n, p) => n + (typeof p.slots === 'number' ? p.slots : 0), 0);
+  if (!Number.isInteger(keepScripted) || keepScripted < 0 || keepScripted > total)
+    throw new Error(`cannot keep ${keepScripted} slot(s) on scripted: the settings of nibfin-host-${id} have ${total} slot(s)`);
+  if (!settings || total === 0) return;
+  const next = withProviderSlots(settings, 'claude', total - keepScripted);
+  const providers = providersOf(next);
+  if (keepScripted > 0) providers.scripted = { ...providers.scripted, slots: keepScripted };
+  await writeSettings(host, id, next);
 }
 
 /** Removes every `claude` slot with the Owner's own command; `no_runners` means there was none left. */

@@ -55,6 +55,8 @@ export interface NibfinFacts {
   hostBefore: HostState;
   /** How many Runner slots the step added (`runner add claude --count <n>`). */
   runnerCount: number;
+  /** The directory `runner add` ran in, which is in no Repository. */
+  runnerAddDir?: string;
   /** Windows only; absent on Linux, and never required. */
   startTask?: StartTaskRecord;
   /** The settled switch of every slot to `scripted` before init; never required. */

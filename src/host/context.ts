@@ -26,7 +26,7 @@ export function createHostContext(host: HostServices): HostContext {
     ghNibfin: async (args, { limitWaited, ...options } = {}) => {
       // A caller that already waited right before (limitWaited) runs the command at once.
       if (!limitWaited) await limitWait(args);
-      return host.exec(['gh', 'nibfin', ...args], { ...options, cwd: executionDir, ghToken: host.sandboxToken() });
+      return host.exec(['gh', 'nibfin', ...args], { ...options, cwd: options.cwd ?? executionDir, ghToken: host.sandboxToken() });
     },
     gh: (args, options = {}) => host.exec(['gh', ...args], { ...options, ghToken: host.sandboxToken() }),
     workPath: (...parts) => join(host.workDir(), ...parts),

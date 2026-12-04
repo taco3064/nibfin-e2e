@@ -2,18 +2,27 @@ import { deepEqual, doesNotMatch, equal, match, ok } from 'node:assert/strict';
 import { test } from 'node:test';
 import type { ExecResult } from '../../src/host/exec.ts';
 import type { CoreLimit } from '../../src/host/ratelimit.ts';
-import { Check, tail } from '../../scenarios/lib/check.ts';
+import { Check, outcomeOf, tail } from '../../scenarios/lib/check.ts';
 import type { StartTaskRecord, TaskSeen } from '../../scenarios/lib/github.ts';
 import type { HoldJob } from '../../scenarios/lib/hold.ts';
+import type { Outcome } from '../../src/types.ts';
+import { readHostStatus } from '../../scenarios/lib/host-status.ts';
 import {
+  checkRemaining,
+  confirmsRevocation,
   holdAcrossRemove,
+  judgeBusyLast,
+  judgeRevoked,
   noStartTaskReason,
   notReachedEntry,
-  removeOutcome,
   removeStep,
+  runnerRemove,
   startTasksToCheck,
 } from '../../scenarios/management/runner-remove.ts';
 import type { RemoveDeps } from '../../scenarios/management/runner-remove.ts';
+import { withFastClock } from '../host/fakes.ts';
+import { EXEC, contextOf, setup } from './kit.ts';
+import { WORKER, jobId } from './nibfin-host.ts';
 
 const PODMAN = 'C:\\Program Files\\RedHat\\Podman\\podman.exe';
 const start = (name: string): TaskSeen => ({
@@ -147,7 +156,7 @@ test('removeStep: a rate-limited --count remove is not rerun and names the limit
   deepEqual(calls, ['gh nibfin runner remove claude --count 2 --yes', 'read limit']);
   const c = new Check();
   const entry = notReachedEntry('runner remove claude --count 2 --yes', r, ['read-back 1 (R5.32)', 'idle first (R5.32)']);
-  const o = removeOutcome(c, [entry], 'unused');
+  const o = outcomeOf(c, [entry], 'unused');
   equal(o.status, 'failed');
   match(o.reason, /^precondition not reached: runner remove claude --count 2 --yes failed under a GitHub rate limit, exiting 1: /);
   match(o.reason, /API rate limit exceeded for user/);
@@ -187,7 +196,7 @@ test('removeStep: a rerun that is still rate-limited gives one not-reached entry
   const { d } = deps([LIMITED, LIMITED], [empty, new Error('GitHub GET /rate_limit returned 500: Server Error')], 1000);
   const r = await removeStep(d, ALL, true);
   ok('rateLimited' in r);
-  const o = removeOutcome(new Check(), [notReachedEntry('runner remove claude --delete-login --yes', r, ALL_LEFT)], 'unused');
+  const o = outcomeOf(new Check(), [notReachedEntry('runner remove claude --delete-login --yes', r, ALL_LEFT)], 'unused');
   match(o.reason, /^precondition not reached: runner remove claude --delete-login --yes failed under a GitHub rate limit \(on its rerun after a rate-limited try\)/);
   match(o.reason, /the limit could not be read \(GitHub GET \/rate_limit returned 500: Server Error\)/);
   doesNotMatch(o.reason, /\bR(5\.31|5\.32|6\.23|5\.16):/);
@@ -201,7 +210,7 @@ test('removeStep: a failed remove with room left is not rerun: one R5.31 problem
   equal(calls.filter((x) => x.startsWith('gh nibfin')).length, 1);
   const c = new Check();
   c.fail('R5.31', `runner remove claude --delete-login --yes exited 1: ${tail(r.failed.result)}`);
-  const o = removeOutcome(c, [notReachedEntry('runner remove claude --delete-login --yes', r, ALL_LEFT)], 'unused');
+  const o = outcomeOf(c, [notReachedEntry('runner remove claude --delete-login --yes', r, ALL_LEFT)], 'unused');
   equal(o.status, 'failed');
   match(o.reason, /^R5\.31: runner remove claude --delete-login --yes exited 1: podman: no such container; precondition not reached: /);
   match(o.reason, /failed while the limit had room, exiting 1 \(the R5\.31 failure\); limit read after it: 4200 of 5000/);
@@ -209,13 +218,13 @@ test('removeStep: a failed remove with room left is not rerun: one R5.31 problem
   doesNotMatch(o.reason, /\bR(5\.32|6\.23|5\.16):/);
 });
 
-test('removeOutcome: with both removes passing the outcome is as Check gives it', async () => {
+test('outcomeOf: with both removes passing the outcome is as Check gives it', async () => {
   const r = await removeStep(deps([res(0, 'remaining: 1\n')]).d, COUNT, false);
   deepEqual(r, { ok: res(0, 'remaining: 1\n') });
-  deepEqual(removeOutcome(new Check(), [], 'all good'), { status: 'passed', reason: 'all good' });
+  deepEqual(outcomeOf(new Check(), [], 'all good'), { status: 'passed', reason: 'all good' });
   const c = new Check();
   c.fail('R6.23', 'the login volume still exists');
-  deepEqual(removeOutcome(c, [], 'all good'), { status: 'failed', reason: 'R6.23: the login volume still exists' });
+  deepEqual(outcomeOf(c, [], 'all good'), { status: 'failed', reason: 'R6.23: the login volume still exists' });
 });
 
 test('removeStep: limitWaited goes to the first try only; a rerun after a rate-limited try waits and runs normally', async () => {
@@ -267,7 +276,7 @@ test('holdAcrossRemove: a hold in_progress before and after the remove lets idle
   // Judged: a wrong Runner left is still an R5.32 problem.
   const c = new Check();
   c.fail('R5.32', 'after removing 3 of 4 Runners, o/exec lists [x-claude-4]; expected only the busy x-claude-3');
-  const o = removeOutcome(c, [], 'unused');
+  const o = outcomeOf(c, [], 'unused');
   equal(o.status, 'failed');
   match(o.reason, /^R5\.32: after removing 3 of 4 Runners/);
 });
@@ -281,12 +290,12 @@ test('holdAcrossRemove: a hold that ended during the remove names the job, Issue
   const e = r.entry;
   match(e, /^the hold job 0b5f7a52-3c1e-4d2a-9e41-000000000003 of o\/exec#77 on desk-1a2b3c4d was not seen busy for the whole runner remove claude --count 3 --yes: /);
   match(e, /right before it the job was in_progress \(started_at 2026-11-28T08:35:20Z, completed_at none\)/);
-  match(e, /right after it completed \(started_at 2026-11-28T08:35:20Z, completed_at 2026-11-28T08:37:21Z\)/);
+  match(e, /right after it completed with success \(started_at 2026-11-28T08:35:20Z, completed_at 2026-11-28T08:37:21Z\)/);
   match(e, /the remove ran from 2026-11-28T08:35:30\.000Z to 2026-11-28T08:36:10\.000Z/);
   match(e, /before the hold it waited 1662 s for the core REST limit \(read: 274 of 5000 core REST calls left, resetting at 2026-11-28T18:00:00\.000Z\)/);
   match(e, /the remove itself did not wait for the limit/);
   match(e, /not reached: only the busy Runner registered, idle ones first \(R5\.32\), the busy Job's success conclusion after the remove-all \(R5\.32\)$/);
-  const o = removeOutcome(new Check(), [e], 'unused');
+  const o = outcomeOf(new Check(), [e], 'unused');
   equal(o.status, 'failed');
   match(o.reason, /^precondition not reached: the hold job 0b5f7a52-/);
   doesNotMatch(o.reason, /\bR5\.32:/);
@@ -295,7 +304,7 @@ test('holdAcrossRemove: a hold that ended during the remove names the job, Issue
 test('holdAcrossRemove: a hold already completed before the remove, or an unreadable job, gives one not-reached entry', () => {
   const done = across({ before: job('completed', '2026-11-28T08:37:21Z'), after: job('completed', '2026-11-28T08:37:21Z') });
   ok('entry' in done);
-  match(done.entry, /right before it the job was completed \(started_at 2026-11-28T08:35:20Z, completed_at 2026-11-28T08:37:21Z\)/);
+  match(done.entry, /right before it the job was completed with success \(started_at 2026-11-28T08:35:20Z, completed_at 2026-11-28T08:37:21Z\)/);
   match(done.entry, /before the hold it did not wait for the core REST limit \(read: 4200 of 5000/);
 
   const unread = across({
@@ -311,7 +320,141 @@ test('holdAcrossRemove: a hold already completed before the remove, or an unread
   // Appended after other rule problems, without a rule id of its own.
   const c = new Check();
   c.fail('R6.23', 'the login volume nibfin-home-claude still exists after --delete-login');
-  const o = removeOutcome(c, [done.entry], 'unused');
+  const o = outcomeOf(c, [done.entry], 'unused');
   match(o.reason, /^R6\.23: the login volume .*; precondition not reached: the hold job 0b5f7a52-/);
   doesNotMatch(o.reason, /\bR5\.32:/);
+});
+
+test('the remaining slots are added up over all providers', () => {
+  const problems = (out: string, want: number) => {
+    const c = new Check();
+    checkRemaining(c, out, want, 'CMD');
+    return c.problems;
+  };
+  deepEqual(problems('remaining: map[claude:0 scripted:1]\n', 1), []);
+  deepEqual(problems('remaining: map[claude:0 scripted:1]\n', 0), ['R5.32: CMD reads back remaining: claude 0, scripted 1, expected 0 in all']);
+  deepEqual(problems('remaining: 1\n', 1), ['R5.32: CMD: the remaining-count read-back is the malformed line "remaining: 1"']);
+});
+
+test('judgeBusyLast: only a Job that ran when the last removal started and then succeeded is a pass', () => {
+  const running = job('in_progress');
+  const done = job('completed', '2026-11-28T08:40:00Z');
+  const killed: HoldJob = { ...done, conclusion: 'exit code 137' };
+  const judge = (before: Parameters<typeof judgeBusyLast>[0]['before'], after: Parameters<typeof judgeBusyLast>[0]['after']) =>
+    judgeBusyLast({ hold: HOLD, before, after, command: 'CMD' });
+  const problem = (r: ReturnType<typeof judge>) => ('problem' in r ? r.problem : '');
+  const entry = (r: ReturnType<typeof judge>) => ('entry' in r ? r.entry : '');
+  deepEqual(judge([running], done), { finished: true });
+  match(problem(judge([running], running)), /^CMD returned without waiting for the busy Job: the hold job .* is still in_progress/);
+  match(problem(judge([running], killed)), /^CMD stopped the busy Job instead of waiting for it: the hold job .* ended with exit code 137, expected success$/);
+  // Killed by a rate-limited first try: the rerun does not hide it.
+  match(problem(judge([running, killed], killed)), /ended with exit code 137/);
+  for (const before of [done, killed])
+    match(entry(judge([before], before)), /was not running right before CMD: completed with (success|exit code 137) \(started_at .*; so this check was not reached: /);
+  match(entry(judge([{ error: 'podman broke' }], done)), /right before CMD: could not be read \(podman broke\)/);
+  match(entry(judge([running], { error: 'podman broke' })), /could not be read right after CMD \(podman broke\)/);
+  match(entry(judge([running, done], done)), /ended before the rerun of CMD that removed the slot: completed with success/);
+});
+
+test('judgeRevoked: the Worker must have exactly this one host fewer; an unread or unlisted host is not reached', () => {
+  const judge = (before: number, after: number, o: Partial<Parameters<typeof judgeRevoked>[0]> = {}) =>
+    judgeRevoked({ name: 'desk', worker: 'https://w', listed: true, listing: 'L', before: { online: 1, total: before }, after: { online: 0, total: after }, ...o });
+  deepEqual(judge(3, 2), { revoked: true });
+  for (const after of [3, 1, 4])
+    deepEqual(judge(3, after), {
+      problem: `the Worker https://w had 3 registered host(s) before the last removal and has ${after} after it, expected 2 without the revoked host desk`,
+    });
+  match((judge(3, 2, { listed: false }) as { entry: string }).entry, /^before the last removal L; so this check was not reached/);
+  match((judge(3, 2, { before: { error: 'GET x returned 500' } }) as { entry: string }).entry, /^before the last removal, GET x returned 500; /);
+  match((judge(3, 2, { after: { error: 'GET x returned 500' } }) as { entry: string }).entry, /^after the last removal, GET x returned 500; /);
+});
+
+test('the revocation line must name this host exactly', () => {
+  equal(confirmsRevocation('plan\r\n  [confirmed] revoke host key desk: revoked\r\n', 'desk'), true);
+  equal(confirmsRevocation('[confirmed] revoke host key desk-2: revoked', 'desk'), false);
+  equal(confirmsRevocation('[failed] revoke host key desk: refused', 'desk'), false);
+});
+
+type Harness = ReturnType<typeof setup>;
+
+/** Runs the scenario on four `scripted` slots; nibfin-host starts the hold's Job as soon as its Issue exists. */
+async function run(change: (h: Harness) => void = () => {}, afterRemove: (h: Harness, n: number) => void = () => {}) {
+  const h = setup({ runners: 4, respond: (argv) => (argv[1] === 'volume' ? { stdout: 'other\n' } : undefined) });
+  h.nibfin.others = [{ name: 'other', online: false }];
+  const ctx = contextOf(h, { hostBefore: { platform: 'linux', units: [] } });
+  const removes: { args: string; loaded: Record<string, number>; slots: Record<string, number>; running: boolean }[] = [];
+  ctx.ghNibfin = async (args) => {
+    const issue = h.repo(EXEC).issues.at(-1)?.number;
+    if (issue !== undefined && !h.nibfin.containers.length) {
+      const startedAt = Date.now();
+      h.nibfin.containers.push({ id: 'shape1', repo: EXEC, issue, job: jobId(2), stage: 'shape', provider: 'scripted', startedAt });
+      h.nibfin.jobs = [{ id: jobId(2), repo: EXEC, issue, stage: 'shape', provider: 'scripted', state: 'running', startedAt: new Date(startedAt).toISOString() }];
+    }
+    const remove = args[1] === 'remove';
+    if (remove)
+      removes.push({ args: args.join(' '), loaded: h.nibfin.loaded, slots: h.nibfin.slots(), running: h.nibfin.containers[0]?.endedAt === undefined });
+    const r = await h.kit.ghNibfin(args);
+    if (remove) afterRemove(h, removes.length);
+    return r;
+  };
+  change(h);
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = h.nibfin.fetch;
+  let out: Outcome;
+  try {
+    out = await withFastClock(() => runnerRemove.run(ctx));
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  return { h, out, removes };
+}
+
+test('runner-remove removes the idle slots while the hold runs, then the busy one, and the Worker has one host fewer', async () => {
+  const { h, out, removes } = await run();
+  equal(out.status, 'passed', out.reason);
+  match(out.reason, /^runner remove took the 3 idle slot\(s\) first, waited for the busy one, read back 1 then 0, stopped nibfin-host, revoked its host key/);
+  deepEqual(removes, [
+    // The running nibfin-host still has the scripted slots it loaded; only the file was split.
+    { args: 'runner remove claude --count 3 --yes', loaded: { scripted: 4 }, slots: { scripted: 1, claude: 3 }, running: true },
+    { args: 'runner remove claude --delete-login --yes', loaded: { scripted: 1, claude: 0 }, slots: { scripted: 0, claude: 1 }, running: true },
+  ]);
+  equal(h.repo(EXEC).issues[0]?.state, 'closed');
+  equal((await readHostStatus(h.kit.ghNibfin)).source, 'gist', 'status can no longer read the Worker with the host key');
+});
+
+test('a removal that stops the busy Job, does not wait for it or does not revoke the key fails naming it', async () => {
+  const stop = await run((h) => (h.nibfin.lastRemoval = 'stop'));
+  equal(stop.out.status, 'failed');
+  match(stop.out.reason, /^R5\.32: runner remove claude --delete-login --yes stopped the busy Job instead of waiting for it: the hold job .* ended with exit code 137, expected success$/);
+
+  const ignore = await run((h) => (h.nibfin.lastRemoval = 'ignore'));
+  match(ignore.out.reason, /^R5\.32: runner remove claude --delete-login --yes returned without waiting for the busy Job: .* is still in_progress/);
+
+  const key = await run((h) => (h.nibfin.revokes = false));
+  equal(
+    key.out.reason,
+    `R6.33: the Worker ${WORKER} had 2 registered host(s) before the last removal and has 2 after it, expected 1 without the revoked host desk-1a2b3c4d`,
+  );
+});
+
+test('a nibfin-host that still runs after the last removal fails naming its service and container', async () => {
+  const { out } = await run(
+    () => {},
+    (h, n) => {
+      if (n === 2) h.nibfin.service = 'active';
+    },
+  );
+  match(out.reason, /^R5\.32: after the last slot was removed, nibfin-host-1\.service is active, expected it stopped; .*; R5\.32: after the last slot was removed, the container nibfin-host-1 still exists/);
+});
+
+test('a hold that ended before the last removal is not reached and never a pass; one the first removal stopped is a failure', async () => {
+  const end = (exitCode: number) => (h: Harness, n: number) => {
+    if (n === 1) Object.assign(h.nibfin.containers[0] as object, { endedAt: Date.now(), exitCode });
+  };
+  const done = await run(() => {}, end(0));
+  equal(done.out.status, 'failed');
+  match(done.out.reason, /^precondition not reached: the hold job .* was not seen busy for the whole runner remove claude --count 3 --yes: .*was not running right before runner remove claude --delete-login --yes: completed with success/);
+  doesNotMatch(done.out.reason, /\bR5\.32:/);
+  const killed = await run(() => {}, end(137));
+  match(killed.out.reason, /^R5\.32: the hold job .* ended with exit code 137 during runner remove claude --count 3 --yes, which must remove only idle slots; precondition not reached: .* completed with exit code 137/);
 });

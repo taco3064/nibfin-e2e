@@ -1,6 +1,6 @@
 import { deepEqual, equal, match, rejects } from 'node:assert/strict';
 import { mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { requireEnv } from '../src/host/config.ts';
@@ -52,7 +52,10 @@ function harness(opts: { exec?: Exec; env?: Record<string, string>; fetch?: type
   const base = opts.exec ?? recorded.exec;
   const exec: Exec = async (argv, o) => {
     const r = await base(argv, o);
-    return r.code === 0 && !r.stdout ? (nibfin.respond(argv) ?? r) : r;
+    if (r.code !== 0 || r.stdout) return r;
+    // The home directory is in no Repository unless a test says otherwise.
+    if (argv[0] === 'git' && argv[1] === 'rev-parse') return { code: 128, stdout: '', stderr: 'fatal: not a git repository (or any of the parent directories): .git' };
+    return nibfin.respond(argv) ?? r;
   };
   const services: HostServices = {
     env,
@@ -229,12 +232,14 @@ test('nibfin: runner add, the switch to scripted, then init on both sandboxes, w
     'gh nibfin init --yes',
     `gh nibfin init -R ${PEER} --yes`,
   ]);
-  equal(
-    h.calls
-      .filter((c) => c.argv[0] === 'gh')
-      .every((c) => c.options.ghToken === 'sbx-token' && c.options.cwd?.endsWith(join('.e2e-work', 'sandbox'))),
-    true,
-  );
+  // Only runner add runs outside the clone: registering the host must not depend on a Repository (R5.29).
+  for (const c of h.calls.filter((x) => x.argv[0] === 'gh')) {
+    equal(c.options.ghToken, 'sbx-token');
+    equal(c.options.cwd === homedir(), c.argv[3] === 'add', c.argv.join(' '));
+    equal(c.options.cwd?.endsWith(join('.e2e-work', 'sandbox')), c.argv[3] !== 'add', c.argv.join(' '));
+  }
+  const probe = h.calls.find((c) => c.argv.join(' ') === 'git rev-parse --git-dir');
+  deepEqual([probe?.options.cwd, probe?.options.ghToken, out.facts?.runnerAddDir], [homedir(), undefined, homedir()]);
   equal(h.calls[0]?.options.ghToken, undefined);
   deepEqual(h.nibfin.loaded, { claude: 0, scripted: 4 });
 
@@ -242,7 +247,7 @@ test('nibfin: runner add, the switch to scripted, then init on both sandboxes, w
   deepEqual(
     (f.commands as { args: string[]; code: number; stdout: string }[]).map((c) => [c.args.join(' '), c.code, c.stdout]),
     [
-      ['runner add claude --count 4 --yes', 0, ''],
+      ['runner add claude --count 4 --yes', 0, `slots: 4\nworker: ${WORKER}\nname: ${h.nibfin.name}\nlink: connected\n`],
       ['init --yes', 0, 'registered'],
       [`init -R ${PEER} --yes`, 0, 'registered'],
     ],
@@ -268,6 +273,25 @@ test('nibfin: runner add, the switch to scripted, then init on both sandboxes, w
   );
   // The harness itself writes nothing to either sandbox here.
   deepEqual(h.fake.writes, []);
+});
+
+test('nibfin: a home directory in a Repository, or one git cannot judge, fails the step before runner add naming it', async () => {
+  const cases: [Partial<ExecResult>, RegExp][] = [
+    [{ stdout: '.git\n' }, /^runner add must run outside any Repository, but the home directory (.*) is in one \(git rev-parse --git-dir printed \.git\)$/],
+    [
+      { code: 128, stderr: "fatal: detected dubious ownership in repository at '/home'" },
+      /^whether the home directory (.*) is in a Repository could not be read: git rev-parse --git-dir exited 128: fatal: detected dubious ownership/,
+    ],
+  ];
+  for (const [answer, want] of cases) {
+    const { exec, calls } = fakeExec((argv) => (argv[1] === 'rev-parse' ? answer : undefined));
+    const h = harness({ exec });
+    const out = await h.runStep('nibfin');
+    equal(out.status, 'failed');
+    equal(want.exec(out.reason)?.[1], homedir(), out.reason);
+    equal(lines(calls).some((c) => c.startsWith('gh nibfin runner')), false);
+    equal((await h.teardown('nibfin'))?.reason, 'runner add did not run; nothing to remove');
+  }
 });
 
 test('nibfin: each thing init must not leave, or must register, fails the step naming the Repository and what was found', async () => {

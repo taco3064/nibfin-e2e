@@ -591,25 +591,9 @@ export async function withFastClock<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-/** What a running Runner unit's `systemctl --user show` prints in the fakes unless a test answers otherwise. */
-export const ACTIVE_UNIT =
-  'ActiveState=active\nSubState=running\nNRestarts=0\nActiveEnterTimestamp=Mon 2026-11-30 03:00:20 UTC\n';
-
-/**
- * The fakes' default answer to the Runner unit-state reads (`slotUnits`): every unit active
- * and running, on the host or, for the VM script that marks each unit, inside the podman machine.
- */
-function unitDefault(argv: string[]): Partial<ExecResult> | undefined {
-  if (argv[0] === 'systemctl' && argv[2] === 'show') return { stdout: ACTIVE_UNIT };
-  const script = argv[0] === 'podman' && argv[2] === 'ssh' ? (argv[4] ?? '') : '';
-  const slots = [...script.matchAll(/nibfin-e2e-unit '(claude-[0-9]+)'/g)].map((m) => m[1]);
-  if (!slots.length) return undefined;
-  return { stdout: slots.map((slot) => `nibfin-e2e-unit ${slot} 0\n${ACTIVE_UNIT}`).join('') };
-}
-
 /**
  * Records every call; `respond` answers by the joined argv (first match by prefix). A call it
- * does not answer exits 0 with no output, except the Runner unit-state reads (`unitDefault`).
+ * does not answer exits 0 with no output.
  */
 export function fakeExec(
   respond: (argv: string[], options: ExecOptions) => Partial<ExecResult> | undefined = () => undefined,
@@ -617,7 +601,7 @@ export function fakeExec(
   const calls: Call[] = [];
   const exec: Exec = async (argv, options = {}) => {
     calls.push({ argv, options });
-    return { code: 0, stdout: '', stderr: '', ...(respond(argv, options) ?? unitDefault(argv)) };
+    return { code: 0, stdout: '', stderr: '', ...respond(argv, options) };
   };
   return { exec, calls };
 }
