@@ -198,7 +198,8 @@ jobs:
         env:
           E2E_SANDBOX_TOKEN: ${{ secrets.E2E_SANDBOX_TOKEN }}
           E2E_CLAUDE_TOKEN: ${{ secrets.E2E_CLAUDE_TOKEN }}
-          E2E_COLLABORATOR_TOKEN: ${{ secrets.E2E_COLLABORATOR_TOKEN }}
+          # The collaborator june-shoal's classic token (scopes repo and gist), stored under its older name.
+          E2E_COLLABORATOR_TOKEN: ${{ secrets.E2E_PEER_GITHUB_TOKEN }}
           COMMIT: ${{ needs.select.outputs.commit }}
         run: |
           set -uo pipefail
