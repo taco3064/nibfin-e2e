@@ -358,20 +358,7 @@ variables of the same names:
 none. A scenario's host gets them for one command with `cloudflareEnv('owner')` or
 `cloudflareEnv('peer')` (`src/host/services.ts`), which fails naming a missing variable only when
 it is called. Passing the Secrets to the gate's jobs changes `.github/workflows/`, which is a
-separate maintenance change.
-
-### Owner maintenance change: Cloudflare Secrets for `setup`
-
-`.github/workflows/e2e.yml` is a protected path, so the Owner applies this in a maintenance PR. In
-the `Run the harness` step, add to `env`:
-
-```yaml
-CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-```
-
-Until then the `setup` scenario fails with `precondition not reached` and the missing variable's
-name.
+separate maintenance change (see [the `setup` scenario](#the-setup-scenario)).
 
 Commands as `e2epeer` run through `sudo -u e2epeer -H` (passwordless on hosted
 Linux runners), so they get none of the harness's environment. The harness reads
@@ -584,12 +571,25 @@ everything is in place and that the rerun changed and created nothing (Proposal 
   in the Worker (R5.84).
 - **What it hides.** Secret values, Cloudflare account ids and email addresses, in every reason.
 
+#### Owner maintenance change: Cloudflare Secrets for `setup`
+
+`.github/workflows/e2e.yml` is a protected path, so the Owner applies this in a maintenance PR. In
+the `Run the harness` step, add to `env`:
+
+```yaml
+CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+```
+
+Until then the `setup` scenario fails with `precondition not reached` and the missing variable's
+name.
+
 ### Run order
 
 The installation and management scenarios (`scenarios/management/`) run
 first, on the fresh host and the newly registered sandboxes; `upgrade` runs early so GHCR's main
-image has little time to move after `runner add`. `runner-always-on` follows `host-requirements`, `runner-location` and `runner-no-periodic` and adds a 5-minute idle
-wait with no command running (Proposal R5.11). `setup` comes before `upgrade`, which may redeploy the Worker; the two never overlap. Their fixture Issues are left paused or without `scope`. Then come the Issue #299 and site scenarios, then the
+image has little time to move after `runner add`. `setup` comes before `upgrade`, which may redeploy the Worker; the two never overlap. `runner-always-on` follows `host-requirements`, `runner-location` and `runner-no-periodic` and adds a 5-minute idle
+wait with no command running (Proposal R5.11). Their fixture Issues are left paused or without `scope`. Then come the Issue #299 and site scenarios, then the
 Dashboard scenarios. `runner-add-login` runs alone after them: it starts a Codex
 login through `runner add codex`, abandons it at the guide (Proposal R5.30) and
 removes what the attempt created. `runner-remove` comes last because it removes every
