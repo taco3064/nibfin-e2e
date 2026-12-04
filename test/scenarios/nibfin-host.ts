@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { takesSlot } from '../../scenarios/lib/host-status.ts';
 import type { ExecResult } from '../../src/host/exec.ts';
 
 export const WORKER = 'https://nibfin-1.test.workers.dev';
@@ -120,6 +121,7 @@ export class FakeNibfinHost {
   image = IMAGE;
   service = 'inactive';
   link: { state: string; since?: string } | undefined;
+  /** The busy slots of each provider that no listed job explains; the listed jobs add their own. */
   busy: Record<string, number> = {};
   jobs: FakeJob[] = [];
   error: { code: string; message: string } | undefined;
@@ -267,10 +269,15 @@ export class FakeNibfinHost {
     this.onRestart();
   }
 
+  /** The busy slots of `provider`: the unexplained ones and one for each listed job that takes one, not capped at the total. */
+  busyOf(provider: string): number {
+    return (this.busy[provider] ?? 0) + this.jobs.filter((j) => takesSlot(j, provider)).length;
+  }
+
   status(): Record<string, unknown> {
     const running = this.service === 'active';
     const slots = this.installed
-      ? Object.entries(this.slots()).map(([provider, total]) => ({ provider, total, busy: running ? (this.busy[provider] ?? 0) : 0 }))
+      ? Object.entries(this.slots()).map(([provider, total]) => ({ provider, total, busy: running ? this.busyOf(provider) : 0 }))
       : [];
     const nibfinHost = {
       installed: this.installed,
@@ -335,7 +342,7 @@ export class FakeNibfinHost {
       name: this.name,
       user: 1,
       worker: this.link,
-      slots: Object.fromEntries(Object.entries(this.loaded).map(([p, total]) => [p, { total, busy: this.busy[p] ?? 0 }])),
+      slots: Object.fromEntries(Object.entries(this.loaded).map(([p, total]) => [p, { total, busy: this.busyOf(p) }])),
       jobs: this.jobs,
     };
   }

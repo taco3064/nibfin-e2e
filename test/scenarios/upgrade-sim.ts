@@ -180,7 +180,6 @@ export function upgradeSim(d: Deviations = {}) {
     };
     nibfin.containers.push(c);
     nibfin.jobs = [{ id: c.job, repo: EXEC, issue, stage: 'shape', provider: 'scripted', state: 'running', startedAt: new Date(c.startedAt).toISOString() }];
-    nibfin.busy = { scripted: 1 };
     nibfin.logs.set(c.job, `Nibfin image: ${image}\n`);
     ends.set(c, kit.now() + (d.jobSeconds ?? seconds) * 1000);
   };
@@ -196,7 +195,6 @@ export function upgradeSim(d: Deviations = {}) {
       if (kit.now() < (ends.get(c) ?? 0)) continue;
       c.endedAt = kit.now();
       nibfin.jobs = [];
-      nibfin.busy = {};
     }
   };
 

@@ -264,8 +264,33 @@ test('only held jobs whose sandbox Issue answers 410 are left out, and the statu
   equal(got.unconfirmed.size, 0);
   deepEqual(calls, ['GET /repos/o/exec/issues/7', 'GET /repos/o/peer/issues/8']);
   deepEqual(clone(s), before);
-  // Nothing but the job list differs.
-  deepEqual({ ...got.status, nibfinHost: { ...got.status.nibfinHost, jobs: [] } }, { ...s, nibfinHost: { ...s.nibfinHost, jobs: [] } });
+  // Nothing but the job list and the busy counts differs.
+  const rest = { jobs: [], slots: [] };
+  deepEqual({ ...got.status, nibfinHost: { ...got.status.nibfinHost, ...rest } }, { ...s, nibfinHost: { ...s.nibfinHost, ...rest } });
+});
+
+test('each left-out agent job takes its slot off its own provider, never below zero, and every other busy slot stays', async () => {
+  const job = (id: string, over: Record<string, unknown> = {}) => ({ ...HELD, id, ...over });
+  // Issue 9 is open; every other Issue read is deleted.
+  const github = createGitHub(() => 'tok', async (input) => (String(input).endsWith('/issues/9') ? json(200, { state: 'open' }) : json(410, {}))());
+  const stay = [job('running', { state: 'running', code: undefined }), job('unconfirmed', { issue: 9 }), job('other', { repo: 'o/else' })];
+  // The jobs, then the busy counts of claude and scripted as read and as returned.
+  const cases: [ReturnType<typeof job>[], [number, number], [number, number]][] = [
+    [[job('one')], [1, 2], [1, 1]],
+    [[job('claude', { provider: 'claude' })], [1, 2], [0, 2]],
+    [[job('one'), job('two', { stage: 'deliver' })], [1, 2], [1, 0]],
+    [[job('route', { stage: 'route' }), job('finish', { stage: 'finish' })], [1, 2], [1, 2]],
+    [[job('nobody', { provider: undefined })], [1, 2], [1, 2]],
+    [[job('one'), job('two')], [0, 1], [0, 0]],
+    [[job('one'), ...stay], [0, 4], [0, 3]],
+  ];
+  for (const [jobs, [claude, scripted], expected] of cases) {
+    const s = withHost({ slots: [{ provider: 'claude', total: 2, busy: claude }, { provider: 'scripted', total: 4, busy: scripted }], jobs });
+    const before = clone(s);
+    const got = await withoutDeletedIssueJobs(github, SANDBOXES, s);
+    deepEqual(got.status.nibfinHost?.slots.map((x) => x.busy), expected, jobs.map((j) => j.id).join());
+    deepEqual(clone(s), before);
+  }
 });
 
 test('a held job stays, with the reason, when its Issue is not confirmed as deleted', async () => {
