@@ -134,6 +134,49 @@ test('config-rejections: a non-R7.7 case whose comment lacks .nibfin.json still 
   );
 });
 
+/** The R7.13 cases, each with the wrong name its comment must hold and the product's line for it. */
+const MODELS = [
+  { name: 'unknown models provider', wrong: 'claud', line: '$.models.claud: unknown key' },
+  { name: 'unknown models item', wrong: 'delivr', line: '$.models.claude.delivr: unknown key' },
+];
+
+/** Runs the scenario with the given comment on each R7.13 case's Issue; every other case is rejected properly. */
+async function withModelsComments(comment: (m: (typeof MODELS)[number]) => string) {
+  let n = 0;
+  const sim = simulate(() => {
+    const i = n++;
+    const m = MODELS.find((x) => caseIndex(x.name) === i);
+    return { labels: ['pending'], comments: [m ? comment(m) : `.nibfin.json ${ALL_NAMES}`], log: '' };
+  });
+  return configRejections(() => sim.kit).run(ctxFor());
+}
+
+test('config-rejections: the R7.13 cases pass when the comment names the wrong provider or item, without the valid names', async () => {
+  deepEqual(
+    CASES.filter((k) => k.rule === 'R7.13').map((k) => k.name),
+    MODELS.map((m) => m.name),
+  );
+  const out = await withModelsComments((m) => `CONFIG_INVALID: .nibfin.json is invalid:\n${m.line}`);
+  equal(out.status, 'passed', out.reason);
+  for (const m of MODELS) ok(out.reason.includes(`R7.13: ${m.name}: the comment names .nibfin.json, ${m.wrong}`), out.reason);
+});
+
+for (const [what, comment] of [
+  ['only models', 'CONFIG_INVALID: .nibfin.json is invalid: $.models: unknown key'],
+  ['only the correct spellings', 'CONFIG_INVALID: .nibfin.json is invalid: models takes claude and deliver'],
+] as const)
+  test(`config-rejections: an R7.13 case whose comment names ${what} fails naming the missing name and the comment`, async () => {
+    const out = await withModelsComments(() => comment);
+    equal(out.status, 'failed');
+    for (const m of MODELS)
+      ok(
+        out.reason.includes(
+          `R7.13: ${m.name}: the comment names .nibfin.json, ${m.wrong} (observed: missing ${m.wrong}; read 1 comment: #1 no marker "${comment}"; read 300 s after`,
+        ),
+        out.reason,
+      );
+  });
+
 test('host-memory-check: a token in the comment is not printed in the passed result', async () => {
   const sim = simulate(() => ({
     memory: 0,
