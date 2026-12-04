@@ -324,6 +324,10 @@ const same = (a: string | undefined, b: string) => a?.toLowerCase() === b.toLowe
 export const workerOfOwner = (status: HostStatus, owner: string): WorkerStatus | undefined =>
   status.workers.find((w) => same(w.owner, owner));
 
+/** The Worker with this address that status listed; a trailing slash makes no difference. */
+export const workerAt = (status: HostStatus, url: string | undefined): WorkerStatus | undefined =>
+  status.workers.find((w) => sameUrl(w.url, url));
+
 /** Whether the Worker lists the repository as registered; GitHub names ignore case. */
 export const listsRepo = (w: WorkerStatus, repo: string): boolean => w.repos.some((r) => same(r, repo));
 

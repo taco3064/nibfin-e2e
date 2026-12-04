@@ -26,6 +26,7 @@ export function createHostOperations(host: HostServices): HostOperations {
       for (const name of [
         'E2E_SANDBOX_TOKEN',
         'E2E_CLAUDE_TOKEN',
+        'E2E_COLLABORATOR_TOKEN',
         'CLOUDFLARE_API_TOKEN',
         'CLOUDFLARE_API_TOKEN_PEER',
       ] as const) {

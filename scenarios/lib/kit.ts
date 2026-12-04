@@ -57,6 +57,7 @@ export function createKit(host: HostServices, ctx: RunContext): Kit {
       [
         host.env.E2E_SANDBOX_TOKEN,
         host.env.E2E_CLAUDE_TOKEN,
+        host.env.E2E_COLLABORATOR_TOKEN,
         host.env.CLOUDFLARE_API_TOKEN,
         host.env.CLOUDFLARE_API_TOKEN_PEER,
       ]

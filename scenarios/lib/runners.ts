@@ -167,13 +167,26 @@ export async function slotServiceStates(
 }
 
 /**
+ * Access to the files of the OS user nibfin-host runs as, for a user whose home the harness's own
+ * user cannot reach. Errors say what failed; the caller adds the path.
+ */
+export interface HostFiles {
+  /** The file's text, or undefined only when it does not exist. */
+  read(path: string): Promise<string | undefined>;
+  /** Replaces the whole file (mode 0600) at once: at any moment it is the old or the new one. */
+  replace(path: string, text: string): Promise<void>;
+}
+
+/**
  * What the Runner helpers below need from the host: a Kit has all of it, and so does a
  * scenario's RunContext through `runnerHostOf`. `exec` runs a command without any secret.
  */
 export interface RunnerHost {
   exec: (argv: string[], options?: { env?: Record<string, string> }) => Promise<ExecResult>;
-  /** `gh nibfin …` as the test owner, in the clone of the execution sandbox. */
+  /** `gh nibfin …` as the account nibfin-host belongs to, in its clone of the execution sandbox. */
   ghNibfin: (args: string[]) => Promise<ExecResult>;
+  /** Set when nibfin-host belongs to another OS user (Linux only); otherwise the harness reads and writes its files directly. */
+  files?: HostFiles;
   env: Env;
   github: GitHub;
   sandbox: { execution: string };

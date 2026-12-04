@@ -8,7 +8,7 @@ import { GitHubError } from '../src/host/github.ts';
 import type { GitHub } from '../src/host/github.ts';
 import type { PeerHandle } from '../src/host/peer.ts';
 import type { ProvisioningStep, RunContext, RunTarget } from '../src/types.ts';
-import { collaboratorScenarios, hookOutcome, retiring, sharedHostProblems } from '../scenarios/collaborator/index.ts';
+import { collaboratorScenarios, hookOutcome, requestScenarios, retiring, sharedHostProblems } from '../scenarios/collaborator/index.ts';
 import type { ProbeResult } from '../scenarios/collaborator/hook.ts';
 import type { Registered } from '../scenarios/collaborator/phases.ts';
 import { until } from '../scenarios/collaborator/observe.ts';
@@ -391,6 +391,22 @@ test('the collaborator step is blocked when nibfin failed, and its scenarios fai
   deepEqual([windows.scenarios, windows.provisioning], [[], []]);
 });
 
+test('a run starts each collaborator scenario only to report that its registration is gone, before any command', async () => {
+  const untouched = new Proxy({} as RunContext, {
+    get: (_, key) => {
+      throw new Error(`the scenario used ctx.${String(key)}`);
+    },
+  });
+  for (const s of collaboratorScenarios) {
+    const out = await s.run(untouched);
+    equal(out.status, 'failed');
+    match(out.reason, /^precondition not reached: .*#1132$/);
+    equal('causedBy' in out, false);
+  }
+  const shape = (list: typeof requestScenarios) => list.map((s) => ({ ...s, run: undefined }));
+  deepEqual(shape(collaboratorScenarios), shape(requestScenarios));
+});
+
 /**
  * What the fake collaborator `runner add` does to GitHub: 'a' registers a new id with the
  * collaborator's label; 'b-labelled' replaces the Owner's id 1 with a new id of the same name
@@ -535,6 +551,9 @@ function retireHost(
     readPublic: async () => '',
     units: async () => [],
     github,
+    runnerHost: () => {
+      throw new Error("the earlier registration does not use the collaborator's nibfin-host");
+    },
   };
   const ownerGhNibfin = async (args: string[]) => {
     if (args[0] !== 'status') events.push(`owner gh nibfin ${args.join(' ')}`);
@@ -562,7 +581,7 @@ afterEach(() => restoreClock?.());
 
 /** Runs the collaborator scenarios the rules select, limited to `only` (scenario ids) when given. */
 async function runCollaborator(rules: string[], host: typeof fakeHostContext, only?: string[]) {
-  const scenarios = collaboratorScenarios.filter((s) => !only || only.includes(s.id));
+  const scenarios = requestScenarios.filter((s) => !only || only.includes(s.id));
   const entries = [...new Set(scenarios.flatMap((s) => s.rules))].map((id) => ({
     id,
     platforms: ['linux' as const],
