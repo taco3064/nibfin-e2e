@@ -223,10 +223,17 @@ jobs:
           set -uo pipefail
           mkdir -p leg
           [[ -f result.json ]] && cp result.json leg/
-          npm run --silent gate -- report --leg --results leg > leg-report.json
+          # --requests-out writes, as data, every request this leg files (README "Requests file").
+          npm run --silent gate -- report --leg --results leg --requests-out requests.json > leg-report.json
           code=$?
           jq -r '.summary // empty' leg-report.json >> "$GITHUB_STEP_SUMMARY" || cat leg-report.json
           exit $code
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: requests-${{ matrix.os }}
+          path: requests.json
+          if-no-files-found: ignore
 
   # Files one request per root failure, failed job without a result and plan gap.
   # Runs even when earlier jobs fail, time out or are cancelled.
@@ -265,7 +272,14 @@ jobs:
           mkdir -p results
           plan=()
           [[ -f gate/plan.json ]] && plan=(--plan gate/plan.json)
-          npm run --silent gate -- report "${plan[@]}" --results results > report.json
+          # --requests-out writes, as data, every request this run files (README "Requests file").
+          npm run --silent gate -- report "${plan[@]}" --results results --requests-out requests.json > report.json
           code=$?
           jq -r '.summary // empty' report.json >> "$GITHUB_STEP_SUMMARY" || cat report.json
           exit $code
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: requests
+          path: requests.json
+          if-no-files-found: ignore
