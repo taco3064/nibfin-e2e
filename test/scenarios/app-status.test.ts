@@ -1,6 +1,6 @@
 import { deepEqual, doesNotMatch, equal, match, ok, rejects } from 'node:assert/strict';
 import { test } from 'node:test';
-import { judgeAppStatus, readAppStatus } from '../../scenarios/lib/app-status.ts';
+import { judgeAppStatus, judgeApproval, readAppStatus } from '../../scenarios/lib/app-status.ts';
 import { Check } from '../../scenarios/lib/check.ts';
 
 const WORKER_URL = 'https://nibfin-42.sub.workers.dev';
@@ -20,8 +20,10 @@ const usable = {
   installed: true,
   repository_selection: 'all',
   permissions: { contents: 'write', secrets: 'read' },
-  events: ['issues'],
+  events: ['issues', 'push'],
 };
+/** The App as GitHub reports it, with the same permissions and events. */
+const app = { slug: SLUG, permissions: usable.permissions, events: usable.events };
 
 /** A `fetch` that always answers the same and records what it was asked. */
 function answering(body: string, status = 200, headers: Record<string, string> = {}) {
@@ -102,9 +104,84 @@ test('no response names the lowest cause, and an aborted run rethrows its reason
 
 function judged(data: Record<string, unknown>) {
   const c = new Check();
-  const secret = judgeAppStatus(c, { text: JSON.stringify(data), data }, WORKER_URL, SLUG);
+  const secret = judgeAppStatus(c, { text: JSON.stringify(data), data }, WORKER_URL, app);
   return { secret, problems: c.problems };
 }
+
+/** The problems of an endpoint's answer and an App that differ from the equal ones by the given fields. */
+function approval(answer: Record<string, unknown>, declared: Record<string, unknown> = {}): string[] {
+  const c = new Check();
+  judgeApproval(c, { ...usable, ...answer }, WORKER_URL, { ...app, ...declared });
+  return c.problems;
+}
+const waiting = (items: string) =>
+  `R5.88: ${CALL}: the installation has not approved everything the App declares (GET /apps/${SLUG}): ${items}. ` +
+  "It is waiting for the Owner's approval (R5.40) at https://github.com/settings/installations";
+const undeclared = (items: string) =>
+  `R5.88: ${CALL}: the answer has approved items that the App does not declare (GET /apps/${SLUG}): ${items}`;
+
+test('approved permissions and events equal to the declared ones pass, in any order', () => {
+  deepEqual(approval({}), []);
+  deepEqual(approval({ permissions: { secrets: 'read', contents: 'write' }, events: ['push', 'issues', 'push'] }), []);
+  deepEqual(approval({ permissions: {}, events: [] }, { permissions: {}, events: [] }), []);
+});
+
+test('what the App declares and the installation lacks waits for the approval, all in one failure', () => {
+  deepEqual(approval({ permissions: { contents: 'write' } }), [waiting('secrets: read (approved: none)')]);
+  deepEqual(approval({ events: ['issues'] }), [waiting('event push')]);
+  deepEqual(approval({ permissions: { contents: 'read', secrets: 'read' } }), [waiting('contents: write (approved: read)')]);
+  deepEqual(approval({ permissions: { contents: 'read' }, events: [] }), [
+    waiting('contents: write (approved: read), secrets: read (approved: none), event issues, event push'),
+  ]);
+  // A name that every object inherits is still missing.
+  deepEqual(approval({}, { permissions: { ...app.permissions, constructor: 'read' } }), [
+    waiting('constructor: read (approved: none)'),
+  ]);
+});
+
+test('an approved item or level the App does not declare is a failure of its own', () => {
+  const permissions = { contents: 'admin', secrets: 'read', checks: 'read' };
+  deepEqual(approval({ permissions: { ...usable.permissions, checks: 'read' } }), [undeclared('checks: read (declared: none)')]);
+  deepEqual(approval({ events: ['issues', 'push', 'label'] }), [undeclared('event label')]);
+  deepEqual(approval({ permissions }), [undeclared('contents: admin (declared: write), checks: read (declared: none)')]);
+  deepEqual(approval({ permissions, events: ['issues'] }), [
+    waiting('event push'),
+    undeclared('contents: admin (declared: write), checks: read (declared: none)'),
+  ]);
+});
+
+const MALFORMED = {
+  permissions: [null, 'private-value', ['contents'], { contents: 'private-value' }, { contents: null }, { 'private-value': 'read' }],
+  events: [null, 'private-value', { push: true }, ['private-value'], [7]],
+};
+
+test('a missing or malformed field is named without its value, and the other field is still judged', () => {
+  for (const [field, other, lack, problem] of [
+    ['permissions', 'events', { events: ['issues'] }, waiting('event push')],
+    ['events', 'permissions', { permissions: { contents: 'write' } }, waiting('secrets: read (approved: none)')],
+  ] as const) {
+    const missing = `R5.88: ${CALL}: not reachable: the answer has no ${field}`;
+    deepEqual(approval({ [field]: undefined }), [missing]);
+    deepEqual(approval({ ...lack, [field]: undefined }), [missing, problem], `${other} is judged`);
+    const notCompared = `R5.88: ${CALL}: ${field} was not compared, because GitHub's answer to GET /apps/${SLUG} has`;
+    deepEqual(approval({}, { [field]: undefined }), [`${notCompared} no ${field}`]);
+    deepEqual(approval(lack, { [field]: undefined }), [`${notCompared} no ${field}`, problem], `${other} is judged`);
+    for (const value of MALFORMED[field]) {
+      deepEqual(approval({ ...lack, [field]: value }), [
+        `R5.88: ${CALL}: ${field} is an undocumented value (not shown)`,
+        problem,
+      ]);
+      deepEqual(approval(lack, { [field]: value }), [`${notCompared} ${field} of an undocumented form (not shown)`, problem]);
+    }
+  }
+});
+
+test('the approval is judged only for an installed App, and its failure keeps the state of the webhook secret', () => {
+  const none = { permissions: undefined, events: undefined };
+  equal(judged({ ...usable, ...none, installed: false }).problems.length, 1);
+  equal(judged({ ...usable, ...none, key: 'invalid' }).problems.length, 1);
+  deepEqual(judged({ ...usable, events: ['issues'] }), { secret: 'match', problems: [waiting('event push')] });
+});
 
 test('a usable key with this webhook passes, with a matching or a hidden secret', () => {
   for (const secret of ['match', 'hidden'])
@@ -192,6 +269,7 @@ test('a key block or a field named like a secret fails with its place and never 
   });
   const at = (what: string, where: string) => `R5.88: ${CALL}: the answer has ${what} at ${where} (value not shown)`;
   deepEqual(problems.sort(), [
+    `R5.88: ${CALL}: permissions is an undocumented value (not shown)`,
     at('a field named like a secret', 'hook.token'),
     at('a field named like a secret', 'permissions.nested.secret'),
     at('a field named like a secret', 'webhook_secret'),

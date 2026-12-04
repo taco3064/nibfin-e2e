@@ -50,12 +50,16 @@ const VARS = {
 const SECRETS = ['NIBFIN_APP_PRIVATE_KEY', 'NIBFIN_WEBHOOK_SECRET'];
 const deployment = (id: string) => ({ id, created_on: '2026-12-01T00:00:00Z' });
 
+/** What the App declares on GitHub and its installation has approved. */
+const GRANTS = { permissions: { checks: 'read', contents: 'write' }, events: ['issues', 'push'] };
+
 /** What the Worker's owner endpoint answers when everything is in place. */
 const appStatus = (secret = 'match') => ({
   key: 'usable',
   installed: true,
   hook: { url: `https://${WORKER}.sub.workers.dev/webhook`, url_matches: true, secret },
   app: { slug: SLUG, id: 7 },
+  ...GRANTS,
 });
 
 /** Gist ids have the form of a Cloudflare account id, which the hider replaces. */
@@ -173,7 +177,7 @@ test('an account id or Worker name that does not fit a path is refused before an
   deepEqual(a.calls, []);
 });
 
-const APP = { status: 200, id: 7, slug: SLUG, clientId: 'Iv23made-up', ownerId: 42 } as const;
+const APP = { status: 200, id: 7, slug: SLUG, clientId: 'Iv23made-up', ownerId: 42, ...GRANTS } as const;
 
 test('the guard lets only a complete account through and names what differs', () => {
   equal(rerunBlocker(SNAPSHOT, APP, OWNER), undefined);
@@ -345,7 +349,7 @@ test('the hider removes secret values, 32-hex ids and email addresses, and keeps
 const peerRoutes = (over: Record<string, Handler | object> = {}) =>
   routes({
     'GET /user': { login: 'peer', id: 43 },
-    [`GET /apps/${SLUG}`]: { id: 7, client_id: VARS.NIBFIN_APP_CLIENT_ID, slug: SLUG, owner: { login: 'Owner', id: 42 } },
+    [`GET /apps/${SLUG}`]: { id: 7, client_id: VARS.NIBFIN_APP_CLIENT_ID, slug: SLUG, owner: { login: 'Owner', id: 42 }, ...GRANTS },
     ...over,
   });
 
@@ -406,8 +410,9 @@ test('setup reruns once with the token as its only Cloudflare value and passes o
   match(r.out.reason, /Worker nibfin-42 and the App nibfin-owner in place: all 7 account items.*no device login\. The test owner's one secret gist is the same as before and names this Worker and this App\. The Worker's owner endpoint/);
   match(
     r.out.reason,
-    /usable App private key, the App's slug, the App as installed on the test owner's account and this Worker's webhook URL, and that the webhook secret matches\. Not proven: the reported installation against GitHub/,
+    /usable App private key, the App's slug, the App as installed on the test owner's account, approved permissions and events equal to those the App declares on GitHub and this Worker's webhook URL, and that the webhook secret matches\. Not proven: the reported installation against GitHub/,
   );
+  match(r.out.reason, /the installation's pending-approval state, .* \(R5\.40, R5\.81\)/);
   match(r.out.reason, /nothing was out of date \(R5\.89\).*no organization \(R5\.86\)/);
 });
 
@@ -430,6 +435,20 @@ test('a refused or wrong answer of the owner endpoint fails R5.88 and shows no t
   const notInstalled = await run({ cloudflare: account({ [STATUS]: { ...appStatus(), installed: false } }) });
   equal(notInstalled.out.status, 'failed');
   match(notInstalled.out.reason, /^R5\.88: GET https:\/\/nibfin-42\.sub\.workers\.dev\/app\/status: installed is false, expected true/);
+});
+
+test('an installation that has not approved what the App declares fails R5.88 with the item', async () => {
+  const r = await run({ cloudflare: account({ [STATUS]: { ...appStatus(), permissions: { contents: 'write' } } }) });
+  equal(r.out.status, 'failed');
+  match(r.out.reason, /^R5\.88: GET .*\/app\/status: .*\(GET \/apps\/nibfin-owner\): checks: read \(approved: none\)\. .*approval \(R5\.40\)/);
+});
+
+test('an App answer without permissions and events lets setup run and then fails R5.88', async () => {
+  const bare = { id: 7, client_id: VARS.NIBFIN_APP_CLIENT_ID, slug: SLUG, owner: { login: 'Owner', id: 42 } };
+  const r = await run({ peer: peerRoutes({ [`GET /apps/${SLUG}`]: bare }) });
+  equal(r.calls.length, 1);
+  equal(r.out.status, 'failed');
+  match(r.out.reason, /^R5\.88: .*GET \/apps\/nibfin-owner has no permissions; R5\.88: .*GET \/apps\/nibfin-owner has no events$/);
 });
 
 test('each host gets only its own token: GitHub and the Worker a GitHub login, Cloudflare the Cloudflare token', async () => {
@@ -532,7 +551,7 @@ test('a change Cloudflare or GitHub shows after setup fails although the read-ba
   let apps = 0;
   const replaced = await run({
     peer: peerRoutes({
-      [`GET /apps/${SLUG}`]: () => ({ data: { id: ++apps, slug: SLUG, client_id: VARS.NIBFIN_APP_CLIENT_ID, owner: { id: 42 } } }),
+      [`GET /apps/${SLUG}`]: () => ({ data: { id: ++apps, slug: SLUG, client_id: VARS.NIBFIN_APP_CLIENT_ID, owner: { id: 42 }, ...GRANTS } }),
     }),
   });
   match(replaced.out.reason, /^R5\.85: the App nibfin-owner was id 1, .* and is id 2, /);
@@ -670,7 +689,7 @@ test('a gist replaced during setup fails R5.89, and the final reason tells the t
 
 test('the gist and the endpoint are compared with the App read before setup when the read after it fails', async () => {
   let reads = 0;
-  const answer = { id: 7, client_id: VARS.NIBFIN_APP_CLIENT_ID, slug: SLUG, owner: { login: 'Owner', id: 42 } };
+  const answer = { id: 7, client_id: VARS.NIBFIN_APP_CLIENT_ID, slug: SLUG, owner: { login: 'Owner', id: 42 }, ...GRANTS };
   const r = await run({
     peer: peerRoutes({ [`GET /apps/${SLUG}`]: () => (++reads === 1 ? { data: answer } : { status: 404, data: {} }) }),
   });

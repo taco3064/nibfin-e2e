@@ -40,9 +40,13 @@ export const accountItems = (owner: Owner) => ({
   record: 'record in your secret gist Nibfin Worker record',
 });
 
-/** The App as an account that does not own it reads it; 403 and 404 mean that account cannot see it. */
+/**
+ * The App as an account that does not own it reads it; 403 and 404 mean that account cannot see it.
+ * `permissions` and `events` are as received, because only the owner endpoint's judge needs them and
+ * a malformed one must not keep `setup` from running.
+ */
 export type AppRead =
-  | { status: 200; id: number; slug: string; clientId: string; ownerId: number }
+  | { status: 200; id: number; slug: string; clientId: string; ownerId: number; permissions: unknown; events: unknown }
   | { status: 403 | 404 };
 
 /** The App when it could be read. */
@@ -56,9 +60,11 @@ async function readApp(github: GitHub, slug: string): Promise<AppRead> {
       slug?: unknown;
       client_id?: unknown;
       owner?: { id?: unknown } | null;
+      permissions?: unknown;
+      events?: unknown;
     }>('GET', path, undefined, [404]);
     if (status === 404) return { status };
-    const { id, slug: reported, client_id: clientId } = data;
+    const { id, slug: reported, client_id: clientId, permissions, events } = data;
     const ownerId = data.owner?.id;
     if (
       typeof id !== 'number' ||
@@ -67,7 +73,7 @@ async function readApp(github: GitHub, slug: string): Promise<AppRead> {
       typeof ownerId !== 'number'
     )
       throw new Error(`GitHub GET ${path} returned ${status} without the App's id, slug, client id and owner`);
-    return { status: 200, id, slug: reported, clientId, ownerId };
+    return { status: 200, id, slug: reported, clientId, ownerId, permissions, events };
   } catch (error) {
     // GitHub also answers a used-up rate limit with 403, which says nothing about the App.
     if (error instanceof GitHubError && error.status === 403 && !/rate limit/i.test(error.message))
@@ -405,7 +411,7 @@ async function rerun(
   let webhookSecret: ReturnType<typeof judgeAppStatus>;
   await c.part('R5.88', async () => {
     const answer = await readAppStatus(host.fetch, { workerUrl, ownerId: owner.id, token: host.sandboxToken() }, ctx.signal);
-    webhookSecret = judgeAppStatus(c, answer, workerUrl, reported.slug);
+    webhookSecret = judgeAppStatus(c, answer, workerUrl, reported);
   });
   if (ctx.signal.aborted) throw ctx.signal.reason;
   c.that(
@@ -424,12 +430,15 @@ async function rerun(
       'The Cloudflare steps finished with the API token from the environment and no device login. ' +
       "The test owner's one secret gist is the same as before and names this Worker and this App. " +
       "The Worker's owner endpoint reports a usable App private key, the App's slug, the App as installed on the " +
-      "test owner's account and this Worker's webhook URL, and " +
+      "test owner's account, approved permissions and events equal to those the App declares on GitHub and this " +
+      "Worker's webhook URL, and " +
       (webhookSecret === 'match'
         ? 'that the webhook secret matches. '
         : 'GitHub hides the webhook secret, so its match is not proven. ') +
       'Not proven: ' +
       "the reported installation against GitHub, because only the App's own key can read it there (R5.88), " +
+      "the installation's pending-approval state, which would need a version that asks for a new permission and a " +
+      'manual click on GitHub (R5.40, R5.81), ' +
       'that a rerun with something to update writes it into the same gist, because nothing was out of date (R5.89), ' +
       "an organization's gist, because the gate has no organization (R5.86), " +
       'that the App private key and webhook secret are only in the Worker (R5.84), and the first attended run (device ' +
@@ -450,8 +459,8 @@ async function rerun(
  *
  * The Worker's owner endpoint is then read with the test owner's `gh` login: it must report a usable
  * App private key, the App's slug as GitHub reports it, the App as installed on the test owner's
- * account, this Worker's webhook URL, a webhook secret that matches or that GitHub hides, and no key or
- * secret (R5.88).
+ * account, approved permissions and events equal to those the App declares on GitHub, this Worker's
+ * webhook URL, a webhook secret that matches or that GitHub hides, and no key or secret (R5.88).
  *
  * The test owner's gist with the Worker record is read before and after the command. It must be one
  * secret gist, the same one both times, that names the Worker and the App as Cloudflare and GitHub
@@ -460,10 +469,11 @@ async function rerun(
  * Not covered: the repair of a wrong webhook URL or secret (R5.85, R5.88), because the endpoint can
  * only write the correct values and a mismatch would interrupt the Owner's live App; that the webhook
  * secret matches, when GitHub hides it; a comparison of the reported installation with GitHub, which
- * shows it only to the App's own key (R5.88); the endpoint's "not installed" answer and the install
- * page that `setup` then reopens (R5.85), which would need the App uninstalled and a manual click to
- * install it again (R5.81); the device login and the creation of the subdomain (R5.83),
- * which happen only in the first, attended run; a rerun with neither a token nor a login, which needs
+ * shows it only to the App's own key (R5.88); the installation's pending-approval state, which would
+ * need a version that asks for a new permission and a manual click on GitHub (R5.40, R5.81); the
+ * endpoint's "not installed" answer and the install page that `setup` then reopens (R5.85), which would
+ * need the App uninstalled and a manual click to install it again (R5.81); the device login and the
+ * creation of the subdomain (R5.83), which happen only in the first, attended run; a rerun with neither a token nor a login, which needs
  * a person for the device login; that a rerun with something to update writes it into the same gist
  * (R5.89), because nothing is out of date here and the scenario never damages the gist; the gist of an
  * organization, which the gate does not have (R5.86); and that the two secrets are nowhere but in the
