@@ -1,3 +1,4 @@
+import { secretValuesOf } from './secrets.ts';
 import type { HostServices } from './services.ts';
 
 /** Host reads the scenarios share: the secret values for redaction and the sandbox token's owner. */
@@ -21,20 +22,7 @@ export function createHostOperations(host: HostServices): HostOperations {
     ));
 
   return {
-    secretValues() {
-      const out: string[] = [];
-      for (const name of [
-        'E2E_SANDBOX_TOKEN',
-        'E2E_CLAUDE_TOKEN',
-        'E2E_COLLABORATOR_TOKEN',
-        'CLOUDFLARE_API_TOKEN',
-        'CLOUDFLARE_API_TOKEN_PEER',
-      ] as const) {
-        const v = host.env[name]?.trim();
-        if (v) out.push(v);
-      }
-      return out;
-    },
+    secretValues: () => secretValuesOf(host),
 
     ownerLogin: async () => (await me()).login,
     ownerId: async () => (await me()).id,

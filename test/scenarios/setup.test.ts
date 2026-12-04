@@ -32,6 +32,7 @@ const CF = `/client/v4/accounts/${ACCOUNT}`;
 const SCRIPT = `${CF}/workers/scripts/${WORKER}`;
 const KEY_VALUE = 'a-private-key-value';
 const GH_TOKEN = 'gh-login-made-up-value';
+const APP_TOKEN = 'ghs_made-up-app-read-token';
 const STATUS = 'GET /app/status';
 
 const cf = (result: unknown) => ({ data: { success: true, errors: [], messages: [], result } });
@@ -205,7 +206,7 @@ test('the guard lets only a complete account through and names what differs', ()
   for (const status of [403, 404] as const)
     match(
       rerunBlocker(SNAPSHOT, { status }, OWNER)?.reason ?? '',
-      new RegExp(`^R5\\.82: the App ${SLUG} is not readable by another account.*answered ${status}`),
+      new RegExp(`^R5\\.82: the App ${SLUG} is not readable with the run's own token.*answered ${status}`),
     );
 });
 
@@ -346,9 +347,9 @@ test('the hider removes secret values, 32-hex ids and email addresses, and keeps
   );
 });
 
-const peerRoutes = (over: Record<string, Handler | object> = {}) =>
+/** GitHub as the run's installation token reaches it: only the App. */
+const appRoutes = (over: Record<string, Handler | object> = {}) =>
   routes({
-    'GET /user': { login: 'peer', id: 43 },
     [`GET /apps/${SLUG}`]: { id: 7, client_id: VARS.NIBFIN_APP_CLIENT_ID, slug: SLUG, owner: { login: 'Owner', id: 42 }, ...GRANTS },
     ...over,
   });
@@ -357,25 +358,28 @@ const peerRoutes = (over: Record<string, Handler | object> = {}) =>
 async function run(
   options: {
     cloudflare?: ReturnType<typeof account>;
-    peer?: ReturnType<typeof routes>;
+    app?: ReturnType<typeof routes>;
+    /** The value of `E2E_APP_READ_TOKEN`; `null` leaves it out. */
+    appToken?: string | null;
     result?: Partial<ExecResult>;
     env?: Record<string, string>;
   } = {},
 ) {
   const calls: { args: string[]; options?: GhNibfinOptions }[] = [];
   const cloudflare = options.cloudflare ?? account();
-  const peer = options.peer ?? peerRoutes();
-  const env = options.env ?? {
-    CLOUDFLARE_API_TOKEN: TOKEN,
-    CLOUDFLARE_ACCOUNT_ID: ACCOUNT,
-    E2E_SANDBOX_TOKEN: GH_TOKEN,
+  const app = options.app ?? appRoutes();
+  const appToken = options.appToken === undefined ? APP_TOKEN : options.appToken;
+  const env = {
+    ...(options.env ?? { CLOUDFLARE_API_TOKEN: TOKEN, CLOUDFLARE_ACCOUNT_ID: ACCOUNT, E2E_SANDBOX_TOKEN: GH_TOKEN }),
+    ...(appToken === null ? {} : { E2E_APP_READ_TOKEN: appToken }),
   };
   const logs: string[] = [];
   const services = createServices('/none', (m) => logs.push(m), env);
   const scenario = setup({
     cloudflareEnv: services.cloudflareEnv,
     fetch: cloudflare.fetchFn,
-    peerGithub: peer.github,
+    appReadToken: services.appReadToken,
+    appGithub: app.github,
     sandboxToken: services.sandboxToken,
   });
   const out = await scenario.run(
@@ -390,7 +394,7 @@ async function run(
       },
     }),
   );
-  return { out, calls, cloudflare, peer, logs };
+  return { out, calls, cloudflare, app, logs };
 }
 
 test('setup reruns once with the token as its only Cloudflare value and passes on an unchanged account', async () => {
@@ -406,7 +410,9 @@ test('setup reruns once with the token as its only Cloudflare value and passes o
   equal(r.cloudflare.calls.length, 15);
   equal(r.cloudflare.calls.filter((c) => c === `GET /gists/${GIST}`).length, 2);
   equal(r.cloudflare.calls.filter((c) => c === STATUS).length, 1);
-  ok([...r.cloudflare.calls, ...r.peer.calls].every((c) => c.startsWith('GET ')));
+  ok(r.cloudflare.calls.every((c) => c.startsWith('GET ')));
+  // The run's token reads the App before and after the command, and calls nothing else.
+  deepEqual(r.app.calls, [`GET /apps/${SLUG}`, `GET /apps/${SLUG}`]);
   match(r.out.reason, /Worker nibfin-42 and the App nibfin-owner in place: all 7 account items.*no device login\. The test owner's one secret gist is the same as before and names this Worker and this App\. The Worker's owner endpoint/);
   match(
     r.out.reason,
@@ -445,7 +451,7 @@ test('an installation that has not approved what the App declares fails R5.88 wi
 
 test('an App answer without permissions and events lets setup run and then fails R5.88', async () => {
   const bare = { id: 7, client_id: VARS.NIBFIN_APP_CLIENT_ID, slug: SLUG, owner: { login: 'Owner', id: 42 } };
-  const r = await run({ peer: peerRoutes({ [`GET /apps/${SLUG}`]: bare }) });
+  const r = await run({ app: appRoutes({ [`GET /apps/${SLUG}`]: bare }) });
   equal(r.calls.length, 1);
   equal(r.out.status, 'failed');
   match(r.out.reason, /^R5\.88: .*GET \/apps\/nibfin-owner has no permissions; R5\.88: .*GET \/apps\/nibfin-owner has no events$/);
@@ -480,7 +486,7 @@ test('a missing Cloudflare variable is a named precondition before any call', as
     status: 'failed',
     reason: 'precondition not reached: missing environment variable CLOUDFLARE_ACCOUNT_ID',
   });
-  deepEqual([r.calls, r.cloudflare.calls, r.peer.calls], [[], [], []]);
+  deepEqual([r.calls, r.cloudflare.calls, r.app.calls], [[], [], []]);
 });
 
 test('setup is not run on an account that is not in place', async () => {
@@ -492,11 +498,11 @@ test('setup is not run on an account that is not in place', async () => {
     [{ cloudflare: account({ [`GET ${SCRIPT}/settings`]: cfError(404, 10007, 'none') }) }, /^precondition.*no Worker nibfin-42/],
     [{ cloudflare: account({ [`GET ${SCRIPT}/secrets`]: cf([]) }) }, /^precondition.*secrets \[NIBFIN_APP_PRIVATE_KEY, /],
     [{ cloudflare: account({ [`GET ${CF}/workers/subdomain`]: cfError(404, 10007, 'none') }) }, /^precondition.*workers\/subdomain returned 404: 10007/],
-    [{ peer: peerRoutes({ [`GET /apps/${SLUG}`]: { status: 404, data: {} } }) }, /^R5\.82: .*not public or no longer exists/],
-    [{ peer: peerRoutes({ [`GET /apps/${SLUG}`]: { status: 403, data: { message: 'Forbidden' } } }) }, /^R5\.82: .*answered 403/],
+    [{ app: appRoutes({ [`GET /apps/${SLUG}`]: { status: 404, data: {} } }) }, /^R5\.82: .*not public or no longer exists/],
+    [{ app: appRoutes({ [`GET /apps/${SLUG}`]: { status: 403, data: { message: 'Forbidden' } } }) }, /^R5\.82: .*answered 403/],
     // A used-up rate limit is no statement about the App.
-    [{ peer: peerRoutes({ [`GET /apps/${SLUG}`]: limited }) }, /^precondition.*rate limit exceeded/],
-    [{ peer: peerRoutes({ 'GET /user': { login: 'Owner', id: 42 } }) }, /^precondition.*second account is the test owner/],
+    [{ app: appRoutes({ [`GET /apps/${SLUG}`]: limited }) }, /^precondition.*rate limit exceeded/],
+    [{ app: appRoutes({ [`GET /apps/${SLUG}`]: { status: 429, data: { message: 'Too Many Requests' } } }) }, /^precondition.*returned 429/],
   ];
   for (const [options, why] of cases) {
     const r = await run(options);
@@ -504,6 +510,30 @@ test('setup is not run on an account that is not in place', async () => {
     match(r.out.reason, why);
     deepEqual(r.calls, []);
     ok(!r.cloudflare.calls.includes(STATUS));
+  }
+});
+
+test('without the App read token, or with another kind of value, nothing is read and setup is not run', async () => {
+  const cases: [string | null, RegExp][] = [
+    [null, /^precondition not reached: missing environment variable E2E_APP_READ_TOKEN; setup was not run$/],
+    ['  ', /^precondition not reached: missing environment variable E2E_APP_READ_TOKEN; setup was not run$/],
+    // A user's token, such as the owner's own, would read a private App too.
+    ['ghp_madeUpUserToken', /^precondition not reached: E2E_APP_READ_TOKEN must hold the run's own github\.token.*; setup was not run$/],
+    ['github_pat_madeUpUserToken', /^precondition not reached: E2E_APP_READ_TOKEN must hold the run's own github\.token.*; setup was not run$/],
+  ];
+  for (const [appToken, why] of cases) {
+    const r = await run({ appToken });
+    equal(r.out.status, 'failed');
+    match(r.out.reason, why);
+    if (appToken?.trim()) ok(!r.out.reason.includes(appToken), r.out.reason);
+    deepEqual([r.calls, r.cloudflare.calls, r.app.calls], [[], [], []]);
+  }
+});
+
+test('both formats of an installation token are accepted', async () => {
+  for (const appToken of ['ghs_madeUpShortToken', 'ghs_12345_eyJhbGciOi.eyJpc3Mi.c2lnbmF0-_']) {
+    const r = await run({ appToken });
+    equal(r.out.status, 'passed', r.out.reason);
   }
 });
 
@@ -550,7 +580,7 @@ test('a change Cloudflare or GitHub shows after setup fails although the read-ba
   match(redeployed.out.reason, /^R5\.85: the latest deployment of nibfin-42 was d1 .* and is d2 /);
   let apps = 0;
   const replaced = await run({
-    peer: peerRoutes({
+    app: appRoutes({
       [`GET /apps/${SLUG}`]: () => ({ data: { id: ++apps, slug: SLUG, client_id: VARS.NIBFIN_APP_CLIENT_ID, owner: { id: 42 }, ...GRANTS } }),
     }),
   });
@@ -691,8 +721,8 @@ test('the gist and the endpoint are compared with the App read before setup when
   let reads = 0;
   const answer = { id: 7, client_id: VARS.NIBFIN_APP_CLIENT_ID, slug: SLUG, owner: { login: 'Owner', id: 42 }, ...GRANTS };
   const r = await run({
-    peer: peerRoutes({ [`GET /apps/${SLUG}`]: () => (++reads === 1 ? { data: answer } : { status: 404, data: {} }) }),
+    app: appRoutes({ [`GET /apps/${SLUG}`]: () => (++reads === 1 ? { data: answer } : { status: 404, data: {} }) }),
   });
-  match(r.out.reason, /^R5\.82: the App nibfin-owner is not readable by another account after setup/);
+  match(r.out.reason, /^R5\.82: the App nibfin-owner is not readable with the run's own token after setup/);
   doesNotMatch(r.out.reason, /R5\.8[89]/);
 });

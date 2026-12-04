@@ -1,10 +1,10 @@
 import { join } from 'node:path';
-import { PEER_LOGIN, PEER_RUNNER_COUNT, PEER_USER, SANDBOX, requireEnv } from './config.ts';
+import { PEER_RUNNER_COUNT, PEER_USER, SANDBOX, requireEnv } from './config.ts';
 import { mustRun } from './exec.ts';
 import type { Exec, ExecResult, Stream } from './exec.ts';
 import type { GitHub } from './github.ts';
 import { writeClaudeToken } from './login.ts';
-import type { HostServices } from './services.ts';
+import type { CollaboratorAccount, HostServices } from './services.ts';
 import { quiesceSandbox } from '../../scenarios/lib/fixture.ts';
 import {
   commandOutput,
@@ -231,6 +231,17 @@ export function peerStream(exec: Exec, stream: Stream, log: (message: string) =>
   };
 }
 
+/** The account the starter gave the host, its token trimmed; throws, saying what to give, without one. */
+function accountOf(host: HostServices): CollaboratorAccount {
+  const account = host.collaborator;
+  const token = account?.token.trim();
+  if (!account || !token)
+    throw new Error(
+      `the collaborator's ${account ? 'token is blank' : 'account is missing'}; next step: whoever starts the collaborator scenarios must give the collaborator's account: its login, token and GitHub client`,
+    );
+  return { ...account, token };
+}
+
 const cloneDir = (home: string) => join(home, 'sandbox');
 const dataHomeOf = (home: string) => join(home, '.local', 'share');
 
@@ -241,12 +252,13 @@ const dataHomeOf = (home: string) => join(home, '.local', 'share');
  */
 export function peerRunnerHost(host: HostServices, home: string, run: HostRun): RunnerHost {
   const { exec } = host;
+  const account = accountOf(host);
   return {
     exec: (argv) => peerExec(exec, argv),
-    ghNibfin: (args) => peerExec(exec, ['gh', 'nibfin', ...args], { cwd: cloneDir(home), token: host.peerToken() }),
+    ghNibfin: (args) => peerExec(exec, ['gh', 'nibfin', ...args], { cwd: cloneDir(home), token: account.token }),
     files: peerFiles(exec),
     env: { HOME: home, XDG_DATA_HOME: dataHomeOf(home) },
-    github: host.peerGithub,
+    github: account.github,
     sandbox: { execution: SANDBOX.execution, peer: SANDBOX.peer },
     platform: 'linux',
     facts: () => undefined,
@@ -267,17 +279,16 @@ export function peerKit(host: HostServices, home: string, kit: Kit): Kit {
   return { ...kit, exec, ghNibfin, stream: peerStream(host.exec, kit.stream, kit.log) };
 }
 
-export function createPeerHandle(
-  host: HostServices,
-  who: { login: string; id: number; home: string },
-): PeerHandle {
+export function createPeerHandle(host: HostServices, who: { id: number; home: string }): PeerHandle {
   const { exec } = host;
+  const account = accountOf(host);
   const dir = cloneDir(who.home);
   return {
     ...who,
+    login: account.login,
     dir,
-    ghNibfin: (args) => peerExec(exec, ['gh', 'nibfin', ...args], { cwd: dir, token: host.peerToken() }),
-    github: host.peerGithub,
+    ghNibfin: (args) => peerExec(exec, ['gh', 'nibfin', ...args], { cwd: dir, token: account.token }),
+    github: account.github,
     runnerHost: (r) => peerRunnerHost(host, who.home, r),
     kit: (kit) => peerKit(host, who.home, kit),
   };
@@ -361,17 +372,12 @@ export async function requireOwnerUnchanged(
 
 /** Who the collaborator is and what it may do on both sandboxes; only reads, and a failure says what to do. */
 async function preflight(host: HostServices): Promise<{ login: string; id: number }> {
-  try {
-    host.peerToken();
-  } catch (error) {
+  const account = accountOf(host);
+  const { data: me } = await account.github.rest<{ login: string; id: number }>('GET', '/user');
+  if (me.login !== account.login)
     throw new Error(
-      `${message(error)}; next step: store a classic token of ${PEER_LOGIN} with the scopes repo and gist as the Secret E2E_COLLABORATOR_TOKEN and pass it to the gate's run job`,
-      { cause: error },
+      `the collaborator's token belongs to ${me.login}, expected ${account.login}; next step: give a token of ${account.login}`,
     );
-  }
-  const { data: me } = await host.peerGithub.rest<{ login: string; id: number }>('GET', '/user');
-  if (me.login !== PEER_LOGIN)
-    throw new Error(`E2E_COLLABORATOR_TOKEN belongs to ${me.login}, expected ${PEER_LOGIN}; next step: store a token of ${PEER_LOGIN}`);
   hostUnit(me.id); // Refuses an id that cannot form a path or a unit name.
   const problems: string[] = [];
   for (const repo of [SANDBOX.execution, SANDBOX.peer]) {
@@ -428,7 +434,7 @@ export async function preparePeer(host: HostServices, kit: Kit, facts: PeerFacts
   const { exec } = host;
   const claudeToken = requireEnv(host.env, 'E2E_CLAUDE_TOKEN');
   const me = await preflight(host);
-  const token = host.peerToken();
+  const { token } = accountOf(host);
   facts.login = me.login;
   facts.id = me.id;
 
@@ -527,7 +533,7 @@ export async function preparePeer(host: HostServices, kit: Kit, facts: PeerFacts
   });
   await requireOwnerUnchanged(kit, owner, "the collaborator's preparation");
 
-  host.peer = createPeerHandle(host, { login: me.login, id: me.id, home });
+  host.peer = createPeerHandle(host, { id: me.id, home });
   return `${PEER_USER} (uid ${uid}) is signed in as ${me.login} (write); its nibfin-host ${facts.nibfinHost?.name ?? ''} has ${PEER_RUNNER_COUNT} Runner on scripted; ${facts.registered.join(' and ')} registered with ${facts.nibfinHost?.worker ?? ''}; the Owner's nibfin-host is unchanged`;
 }
 
@@ -542,6 +548,12 @@ const TEARDOWN_QUIESCE_MS = 2 * 60_000;
  */
 export async function teardownPeer(host: HostServices, kit: Kit, facts: PeerFacts | undefined): Promise<string[]> {
   if (facts?.runnerAdd !== true || facts.home === undefined) return [];
+  // Without the collaborator's account nothing can run as it, so nothing is touched.
+  try {
+    accountOf(host);
+  } catch (error) {
+    return [message(error)];
+  }
   const { exec } = host;
   const problems: string[] = [];
   const attempt = async <T>(fn: () => Promise<T>): Promise<T | undefined> => {

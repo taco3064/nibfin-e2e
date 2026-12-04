@@ -423,14 +423,17 @@ test('the projection keeps the Issue label and the start time, and leaves them o
   equal(bare !== undefined && 'startedAt' in bare, false);
 });
 
-test('a kit redacts the sandbox, Claude and both Cloudflare tokens, and leaves out what is not set', () => {
+test("a kit redacts the sandbox, Claude, App read, Cloudflare and a handed-in collaborator's token, and leaves out what is not set", () => {
   const env = {
     E2E_SANDBOX_TOKEN: 's',
     E2E_CLAUDE_TOKEN: ' ',
     CLOUDFLARE_API_TOKEN: 'cf',
     CLOUDFLARE_ACCOUNT_ID: 'account',
+    E2E_APP_READ_TOKEN: 'ghs_app-read',
     CLOUDFLARE_API_TOKEN_PEER: 'cf-peer',
   };
   const host = { env, workDir: () => '/tmp/none' } as unknown as HostServices;
-  deepEqual(createKit(host, ctxFor()).secrets(), ['s', 'cf', 'cf-peer']);
+  deepEqual(createKit(host, ctxFor()).secrets(), ['s', 'ghs_app-read', 'cf']);
+  host.collaborator = { login: 'someone', token: 'handed-in', github: {} as HostServices['github'] };
+  deepEqual(createKit(host, ctxFor()).secrets(), ['s', 'ghs_app-read', 'cf', 'handed-in']);
 });

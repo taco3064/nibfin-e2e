@@ -1,4 +1,4 @@
-import { deepEqual, equal, match, ok } from 'node:assert/strict';
+import { deepEqual, doesNotMatch, equal, match, ok } from 'node:assert/strict';
 import { test } from 'node:test';
 import type { ExecResult } from '../../src/host/exec.ts';
 import { createServices } from '../../src/host/services.ts';
@@ -25,6 +25,10 @@ interface Options {
   main?: (string | number)[];
   gh?: RunContext['gh'];
   env?: Record<string, string>;
+  /** The value of `E2E_APP_READ_TOKEN`; `null` leaves it out. */
+  appToken?: string | null;
+  /** The answer to the read of the App. */
+  app?: object;
   secrets?: { name: string }[];
 }
 
@@ -45,14 +49,18 @@ async function run(o: Options = {}) {
       return typeof now === 'number' ? { status: now } : { status: 200, headers: { 'docker-content-digest': now as string } };
     },
   });
-  const peer = routes({ 'GET /user': { login: 'peer', id: 2 }, 'GET /apps/app': { id: 7, slug: 'app', client_id: 'Iv1', owner: { id: 1 } } });
-  const env = o.env ?? { CLOUDFLARE_API_TOKEN: TOKEN, CLOUDFLARE_ACCOUNT_ID: ACCOUNT };
-  const { cloudflareEnv } = createServices('/none', () => {}, env);
+  const app = routes({ 'GET /apps/app': o.app ?? { id: 7, slug: 'app', client_id: 'Iv1', owner: { id: 1 } } });
+  const appToken = o.appToken === undefined ? 'ghs_made-up-app-read-token' : o.appToken;
+  const env = {
+    ...(o.env ?? { CLOUDFLARE_API_TOKEN: TOKEN, CLOUDFLARE_ACCOUNT_ID: ACCOUNT }),
+    ...(appToken === null ? {} : { E2E_APP_READ_TOKEN: appToken }),
+  };
+  const { cloudflareEnv, appReadToken } = createServices('/none', () => {}, env);
   const commands: { args: string[]; options?: GhNibfinOptions }[] = [];
   const verified: string[] = [];
   const mainAtInit = 'mainAtInit' in o ? o.mainAtInit : same(PIN);
   const facts = { commands: [], hostBefore: {}, runnerCount: 4, imageDigest: PIN, ...(mainAtInit === undefined ? {} : { mainAtInit }) };
-  const ctx = context(peer.github, {
+  const ctx = context(web.github, {
     facts: () => facts,
     secretValues: () => [TOKEN],
     ghNibfin: async (args, options) => {
@@ -64,9 +72,9 @@ async function run(o: Options = {}) {
       return o.gh ? o.gh(args, options) : { code: 0, stdout: '', stderr: '' };
     },
   });
-  const out = await imageDigest({ cloudflareEnv, fetch: web.fetchFn, peerGithub: peer.github }).run(ctx);
+  const out = await imageDigest({ cloudflareEnv, fetch: web.fetchFn, appReadToken, appGithub: app.github }).run(ctx);
   ok(!out.reason.includes(TOKEN));
-  return { out, ran: commands.map((c) => c.args.join(' ')), commands, verified };
+  return { out, ran: commands.map((c) => c.args.join(' ')), commands, verified, appCalls: app.calls };
 }
 
 const verify = (d: string) => `attestation verify oci://${ref(d)} --repo taco3064/nibfin-core`;
@@ -128,6 +136,29 @@ test('image-digest: setup is not run on an account that is not in place, and nei
   const none = await run({ env: {} });
   deepEqual([none.ran, none.verified], [[], [verify(PIN)]]);
   equal(none.out.reason, 'precondition not reached: missing environment variable CLOUDFLARE_API_TOKEN; setup and upgrade were not run');
+});
+
+test('image-digest: setup is not run unless the App was shown public with an installation token; upgrade still runs', async () => {
+  const cases: [Parameters<typeof run>[0], RegExp, string[]][] = [
+    [{ appToken: null }, /^precondition not reached: missing environment variable E2E_APP_READ_TOKEN; setup was not run$/, []],
+    [{ appToken: 'ghp_madeUpUserToken' }, /^precondition not reached: E2E_APP_READ_TOKEN must hold the run's own github\.token/, []],
+    [{ appToken: 'github_pat_madeUpUserToken' }, /^precondition not reached: E2E_APP_READ_TOKEN must hold the run's own github\.token/, []],
+    [{ app: { status: 404, data: {} } }, /^R5\.82: .*not public or no longer exists.*setup was not run$/, ['GET /apps/app']],
+    [{ app: { status: 403, data: { message: 'API rate limit exceeded' } } }, /^precondition not reached: .*rate limit exceeded/, ['GET /apps/app']],
+  ];
+  for (const [options, why, appCalls] of cases) {
+    const r = await run(options);
+    deepEqual(r.ran, ['upgrade --yes']);
+    equal(r.out.status, 'failed');
+    match(r.out.reason, why);
+    doesNotMatch(r.out.reason, /ghp_|github_pat_/);
+    deepEqual(r.appCalls, appCalls);
+  }
+  for (const appToken of ['ghs_madeUpShortToken', 'ghs_12345_eyJhbGciOi.eyJpc3Mi.c2lnbmF0-_']) {
+    const r = await run({ appToken });
+    equal(r.out.status, 'passed', r.out.reason);
+    deepEqual(r.appCalls, ['GET /apps/app']);
+  }
 });
 
 test('image-digest: a failed attestation verify is reported, also next to a precondition', async () => {

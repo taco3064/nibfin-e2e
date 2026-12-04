@@ -2,8 +2,11 @@
 // simulated Nibfin Worker of the collaborator.
 import { deepEqual, equal, match, rejects } from 'node:assert/strict';
 import { test } from 'node:test';
-import { PEER_LOGIN, PEER_USER } from '../src/host/config.ts';
+import { validateRegistry } from '../src/coverage.ts';
+import { PEER_USER } from '../src/host/config.ts';
 import { createGitHub } from '../src/host/github.ts';
+import { createServices } from '../src/host/services.ts';
+import { collaboratorStep, createProvisioning } from '../src/provisioning.ts';
 import type { PeerFacts, PeerHandle } from '../src/host/peer.ts';
 import type { RunContext, ScenarioOutcome } from '../src/types.ts';
 import { collaboratorScenarios } from '../scenarios/collaborator/index.ts';
@@ -15,13 +18,14 @@ import { QUIET_MS } from '../scenarios/collaborator/withdraw.ts';
 import { approveApp, installationId, withdrawApp } from '../scenarios/lib/installation.ts';
 import { readFinishedJobs, readIssueJobs } from '../scenarios/lib/issue-jobs.ts';
 import type { Kit } from '../scenarios/lib/kit.ts';
-import { COLLABORATOR_IDS } from '../scenarios/index.ts';
 import { fakeExec } from './host/fakes.ts';
 import { context } from './scenarios/fake.ts';
 import { EXEC, PEER, fakeStream, setup, testDataHome } from './scenarios/kit.ts';
 import { FakeNibfinHost, eventLine, jobId } from './scenarios/nibfin-host.ts';
 import type { FakeContainer } from './scenarios/nibfin-host.ts';
 
+/** The collaborator's login in these tests. */
+const LOGIN = 'june-shoal';
 const ID = 2;
 const WORKER = `https://nibfin-${ID}.june.workers.dev`;
 const SLUG = 'nibfin-june-shoal';
@@ -56,7 +60,7 @@ function world(options: Options = {}) {
   main.commits.set(MAIN, { tree: 'base-tree', parents: [] });
   s.nibfin.repos = [EXEC, PEER];
   const dataHome = testDataHome();
-  const mine = new FakeNibfinHost({ dataHome, userId: ID, owner: PEER_LOGIN, worker: WORKER }).install({ scripted: 1 });
+  const mine = new FakeNibfinHost({ dataHome, userId: ID, owner: LOGIN, worker: WORKER }).install({ scripted: 1 });
   mine.repos = [EXEC, PEER];
   const events = fakeStream();
 
@@ -66,7 +70,7 @@ function world(options: Options = {}) {
     labels: [{ ...REQUEST }, { name: 'scope', color: '111111', description: null as string | null }],
     issues: [] as Issue[],
     installed: true,
-    appOwner: { login: PEER_LOGIN, id: ID },
+    appOwner: { login: LOGIN, id: ID },
     /** The author of the product's comments. */
     author: BOT,
     /** Every write as "<account> METHOD path". */
@@ -87,7 +91,7 @@ function world(options: Options = {}) {
     later: [] as (() => void)[],
     deferred: [] as (() => Promise<unknown>)[],
     facts: {
-      login: PEER_LOGIN,
+      login: LOGIN,
       id: ID,
       home: HOME,
       commands: [
@@ -136,7 +140,7 @@ function world(options: Options = {}) {
 
   const route = (as: string, method: string, path: string, body: Record<string, unknown> | undefined): Answer | undefined => {
     const call = `${method} ${path}`;
-    if (path === '/user' && as === PEER_LOGIN) return { status: 200, data: { login: PEER_LOGIN, id: ID } };
+    if (path === '/user' && as === LOGIN) return { status: 200, data: { login: LOGIN, id: ID } };
     if (path === `/apps/${SLUG}`) return { status: 200, data: { owner: w.appOwner } };
     if (call === `GET /repos/${EXEC}`) return { status: 200, data: { id: REPO_ID, ...main.settings } };
     if (path === `/user/installations/${INSTALLATION}/repositories/${REPO_ID}`) {
@@ -174,7 +178,7 @@ function world(options: Options = {}) {
       }
       if (method === 'DELETE') {
         i.labels = i.labels.filter((l) => l !== m[3]);
-        if (m[3] === 'pause' && as === PEER_LOGIN) w.onConsent(i);
+        if (m[3] === 'pause' && as === LOGIN) w.onConsent(i);
       }
       return { status: 200, data: i.labels.map((name) => ({ name })) };
     }
@@ -226,10 +230,10 @@ function world(options: Options = {}) {
       w.onSleep();
     },
   };
-  const peerGithub = githubOf(PEER_LOGIN);
+  const peerGithub = githubOf(LOGIN);
   const asPeer = { exec: peerSide.exec, ghNibfin: (args: string[]) => peerSide.exec(['gh', 'nibfin', ...args]) };
   const peer: PeerHandle = {
-    login: PEER_LOGIN,
+    login: LOGIN,
     id: ID,
     home: HOME,
     dir: `${HOME}/sandbox`,
@@ -282,8 +286,13 @@ const ended = (w: World) => {
   equal(w.labels.some((l) => l.name === 'request'), true, 'the label is there');
 };
 
-test('the scenarios have the ids their order is declared with', () => {
-  deepEqual(collaboratorScenarios(() => world().kit).map((s) => s.id), COLLABORATOR_IDS);
+test('the scenarios keep their ids, and with their step form a valid registry by themselves', () => {
+  const list = collaboratorScenarios(() => world().kit);
+  const ids = ['collaborator-register', 'collaborator-issue', 'collaborator-withdraw', 'collaborator-remove'];
+  deepEqual(list.map((s) => s.id), ids);
+  deepEqual(list.map((s) => s.order?.after), ids.map((_, i) => ids.slice(0, i)));
+  const host = createServices('/none', () => {}, {});
+  deepEqual(validateRegistry(list, [...createProvisioning(host), collaboratorStep(host)]), []);
 });
 
 test('install links are read once for each App, and no other link of an App counts', () => {
@@ -404,8 +413,8 @@ test("issue: the collaborator gives consent, its Worker shapes the Issue, and th
   await passes(w, 'issue');
   ended(w);
   const [i] = w.issues;
-  deepEqual(i?.assignees, [PEER_LOGIN]);
-  equal(w.writes.filter((x) => x.startsWith(PEER_LOGIN)).join(), `${PEER_LOGIN} DELETE /repos/${EXEC}/issues/10/labels/pause`);
+  deepEqual(i?.assignees, [LOGIN]);
+  equal(w.writes.filter((x) => x.startsWith(LOGIN)).join(), `${LOGIN} DELETE /repos/${EXEC}/issues/10/labels/pause`);
   equal(i?.labels.includes('pause'), true, 'no later stage follows');
   const writes = w.writes.length;
   await w.cleanups();
@@ -416,7 +425,7 @@ test('issue: an Issue without a consent job passes too, and an installation left
   const w = world({ noConsent: true });
   w.installed = false;
   await passes(w, 'issue');
-  equal(w.writes.some((x) => x.startsWith(PEER_LOGIN)), false);
+  equal(w.writes.some((x) => x.startsWith(LOGIN)), false);
   ended(w);
 });
 
@@ -742,7 +751,7 @@ test('remove: a collaborator without a served slot is a precondition, before any
 
 test("remove: a held job of a deleted Issue is confirmed with the collaborator's credential, never the Owner's", async () => {
   const path = `GET /repos/${EXEC}/issues/99`;
-  for (const reader of [PEER_LOGIN, 'owner']) {
+  for (const reader of [LOGIN, 'owner']) {
     const w = world();
     const asked: string[] = [];
     w.mine.jobs = [{ id: jobId(50), repo: EXEC, issue: 99, stage: 'shape', provider: 'scripted', state: 'held', code: 'GITHUB_READ_FAILED', startedAt: '2026-12-01T10:00:00Z' }];
@@ -753,8 +762,8 @@ test("remove: a held job of a deleted Issue is confirmed with the collaborator's
     };
     const out = await w.scenario('remove');
     const blocked = /the 1 Runner slots are not idle .*issues\/99 returned 404/.test(out.reason);
-    equal(blocked, reader !== PEER_LOGIN, out.reason);
-    deepEqual([...new Set(asked)], [PEER_LOGIN]);
+    equal(blocked, reader !== LOGIN, out.reason);
+    deepEqual([...new Set(asked)], [LOGIN]);
   }
 });
 
@@ -762,9 +771,9 @@ test("issue jobs are read from the Worker of the given account, and by default f
   const w = world();
   const i: Issue = { number: 10, state: 'open', labels: [], assignees: [], comments: [] };
   w.end(w.run(i, 'shape'));
-  const theirs = await readIssueJobs(w.peerKit, [EXEC], 0, PEER_LOGIN);
+  const theirs = await readIssueJobs(w.peerKit, [EXEC], 0, LOGIN);
   deepEqual(theirs.jobs.map((j) => [j.issue, j.id, j.result]), [[10, jobId(1), 'success']]);
-  equal((await readFinishedJobs(w.peerKit, [EXEC], 0, PEER_LOGIN)).length, 1);
+  equal((await readFinishedJobs(w.peerKit, [EXEC], 0, LOGIN)).length, 1);
   await rejects(readIssueJobs(w.peerKit, [EXEC], 0), /lists no Nibfin Worker of o$/);
   deepEqual((await readIssueJobs(w.kit, [EXEC], 0)).jobs, []);
 });

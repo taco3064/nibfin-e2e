@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import { COLLABORATOR_IDS, MANAGEMENT_IDS, createScenarios } from '../scenarios/index.ts';
+import { MANAGEMENT_IDS, OTHER_IDS, createScenarios } from '../scenarios/index.ts';
 import { createKit } from '../scenarios/lib/kit.ts';
 import { createHostContext } from './host/context.ts';
 import { createServices } from './host/services.ts';
@@ -42,16 +42,14 @@ const services = createServices(fileURLToPath(new URL('..', import.meta.url)), (
 const UNCHANGED_SINCE_SETUP = ['runner-add-setup', 'host-requirements', 'runner-location', 'runner-no-periodic'];
 
 /**
- * The scenarios after scenarios/index.ts run after the management scenarios and, so that none
- * starts while a collaborator scenario has changed the execution sandbox's labels or the installation
- * of the collaborator's App, after every collaborator scenario.
+ * The scenarios listed after those of scenarios/index.ts run after the management scenarios and
+ * after every scenario of that file.
  */
-const AFTER_COLLABORATORS = [...MANAGEMENT_IDS, ...COLLABORATOR_IDS];
-const late = (s: Scenario, after: string[] = []) => ordered(s, { after: [...AFTER_COLLABORATORS, ...after] });
+const late = (s: Scenario, after: string[] = []) => ordered(s, { after: [...MANAGEMENT_IDS, ...OTHER_IDS, ...after] });
 
 // Explicit lists, in registry order (consecutive `concurrent` scenarios start together, see
 // `Scenario.concurrent`). Scenario modules live under `scenarios/`; `scenarios/index.ts`
-// imports and lists the login volume, model, `.nibfin.json`, host memory, image and collaborator
+// imports and lists the login volume, model, `.nibfin.json`, host memory and image
 // ones (Issues #299 and #300), and the others are listed here. The installation and
 // management scenarios run first: they read the fresh host and the sandboxes as init left them, and
 // upgrade runs early so GHCR's main image has little time to move after runner add. It puts nibfin-host on an

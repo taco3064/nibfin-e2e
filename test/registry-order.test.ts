@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { validateRegistry } from '../src/coverage.ts';
 import { orderScenarios } from '../src/order.ts';
 import { provisioning, scenarios } from '../src/registry.ts';
-import { COLLABORATOR_IDS, MANAGEMENT_IDS } from '../scenarios/index.ts';
+import { MANAGEMENT_IDS, OTHER_IDS } from '../scenarios/index.ts';
 import type { Platform, Scenario } from '../src/types.ts';
 
 const legs: Platform[] = ['linux', 'windows'];
@@ -22,18 +22,24 @@ test('every order declaration of the registry resolves, forms no cycle and holds
   );
 });
 
-test('with one scenario scored high, no other scenario starts between two collaborator scenarios', () => {
-  const collaborators = new Set(COLLABORATOR_IDS);
-  equal(collaborators.size, 4);
-  for (const p of legs)
-    for (const s of onLeg(p)) {
-      if (collaborators.has(s.id)) continue;
-      const order = runOrder(onLeg(p), s.id);
-      const at = order.flatMap((id, i) => (collaborators.has(id) ? [i] : []));
-      if (!at.length) continue;
-      const span = order.slice(at[0], (at[at.length - 1] ?? 0) + 1);
-      deepEqual(span, COLLABORATOR_IDS, `${s.id} scored high on ${p}: ${order.join(' ')}`);
-    }
+test('no registered scenario requires the collaborator step, and no registered step is it', () => {
+  deepEqual(scenarios.filter((s) => s.requires?.includes('collaborator')), []);
+  equal(provisioning.some((s) => s.id === 'collaborator'), false);
+});
+
+test('with any one scenario scored high, every later scenario still runs after those of scenarios/index.ts', () => {
+  const list = onLeg('linux');
+  const registered = scenarios.map((s) => s.id);
+  const others = new Set(OTHER_IDS);
+  deepEqual(registered.filter((id) => others.has(id)), OTHER_IDS);
+  const late = registered.slice(registered.indexOf(OTHER_IDS.at(-1) as string) + 1);
+  ok(late.includes('live-page') && late.includes('login-command'), late.join(' '));
+  for (const s of list) {
+    const order = runOrder(list, s.id);
+    const lastOther = Math.max(...OTHER_IDS.map((id) => order.indexOf(id)));
+    for (const id of late.filter((x) => order.includes(x)))
+      ok(order.indexOf(id) > lastOther, `${id} with ${s.id} scored high: ${order.join(' ')}`);
+  }
 });
 
 test('with any one scenario scored high, the fixed places hold on each leg', () => {

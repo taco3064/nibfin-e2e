@@ -9,6 +9,14 @@ import type { PeerHandle } from './peer.ts';
 import { createRateLimitTracker } from './ratelimit.ts';
 import type { RateLimitTracker } from './ratelimit.ts';
 
+/** The collaborator's account as whoever starts the collaborator scenarios gives it (Proposal R8.32). */
+export interface CollaboratorAccount {
+  login: string;
+  token: string;
+  /** GitHub REST as that account. */
+  github: GitHub;
+}
+
 /** What the host steps use to reach the machine and GitHub. Tests replace each part. */
 export interface HostServices {
   /** The host environment children inherit (minus `E2E_*`); steps may extend `PATH`. */
@@ -24,17 +32,24 @@ export interface HostServices {
   /** `<repo root>/.e2e-work/`: deleted and recreated on first use in this process. */
   workDir(): string;
   sandboxToken(): string;
-  /** GitHub REST as the collaborator account (`E2E_COLLABORATOR_TOKEN`): the `collaborator` step's own calls and the `setup` scenario's read of the test owner's App. */
-  peerGithub: GitHub;
-  peerToken(): string;
   /**
-   * The Cloudflare variables for one command that signs in to Cloudflare without a person
-   * (Proposal R5.92), as the test owner or the collaborator. Pass them as that command's `env`;
-   * no other child gets them. A missing variable throws naming it, and only when this is called.
+   * The run's own `github.token` from `E2E_APP_READ_TOKEN`, which only the read of the test owner's
+   * App uses. Throws when the variable is missing, naming it, or when its value is no installation
+   * token, without showing it: an owner's login reads a private App too.
    */
-  cloudflareEnv(account: 'owner' | 'peer'): Record<string, string>;
+  appReadToken(): string;
+  /** GitHub REST with `appReadToken()`, only for `GET /apps/{slug}`. */
+  appGithub: GitHub;
+  /**
+   * The test owner's Cloudflare variables for one command that signs in to Cloudflare without a
+   * person (Proposal R5.92). Pass them as that command's `env`; no other child gets them. A missing
+   * variable throws naming it, and only when this is called.
+   */
+  cloudflareEnv(): Record<string, string>;
   /** The harness log (stderr): one line per message, never a credential. */
   log(message: string): void;
+  /** The collaborator's account, given by whoever starts the collaborator scenarios; `createServices` sets none. */
+  collaborator?: CollaboratorAccount;
   /** Set by the `collaborator` step once the peer user is ready. */
   peer?: PeerHandle;
 }
@@ -46,7 +61,15 @@ export function createServices(
 ): HostServices {
   let fresh = false;
   const sandboxToken = () => requireEnv(env, 'E2E_SANDBOX_TOKEN');
-  const peerToken = () => requireEnv(env, 'E2E_COLLABORATOR_TOKEN');
+  const appReadToken = () => {
+    const token = requireEnv(env, 'E2E_APP_READ_TOKEN');
+    // GitHub starts every installation access token with `ghs_` and a user's token otherwise.
+    if (!token.startsWith('ghs_'))
+      throw new Error(
+        "E2E_APP_READ_TOKEN must hold the run's own github.token, an installation access token (ghs_…); it holds another kind of value",
+      );
+    return token;
+  };
   const rateLimits = createRateLimitTracker();
   return {
     env,
@@ -66,16 +89,12 @@ export function createServices(
       return dir;
     },
     sandboxToken,
-    peerGithub: createGitHub(peerToken, fetch, undefined, { log }, { log }),
-    peerToken,
-    // The account id is the test owner's; the collaborator's token reaches only its own account.
-    cloudflareEnv: (account): Record<string, string> =>
-      account === 'owner'
-        ? {
-            CLOUDFLARE_API_TOKEN: requireEnv(env, 'CLOUDFLARE_API_TOKEN'),
-            CLOUDFLARE_ACCOUNT_ID: requireEnv(env, 'CLOUDFLARE_ACCOUNT_ID'),
-          }
-        : { CLOUDFLARE_API_TOKEN: requireEnv(env, 'CLOUDFLARE_API_TOKEN_PEER') },
+    appReadToken,
+    appGithub: createGitHub(appReadToken, fetch, undefined, { log }, { log }),
+    cloudflareEnv: () => ({
+      CLOUDFLARE_API_TOKEN: requireEnv(env, 'CLOUDFLARE_API_TOKEN'),
+      CLOUDFLARE_ACCOUNT_ID: requireEnv(env, 'CLOUDFLARE_ACCOUNT_ID'),
+    }),
     log,
   };
 }

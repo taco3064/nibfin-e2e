@@ -26,7 +26,7 @@ export function takenDigests(stdout: string): { item?: string; line?: string } {
  * name their digest only in their own output: `setup` only when there is nothing for it to repair,
  * and `upgrade` only when it would not move nibfin-host to another image.
  */
-export function imageDigest(host: Pick<HostServices, 'cloudflareEnv' | 'fetch' | 'peerGithub'>): Scenario {
+export function imageDigest(host: Pick<HostServices, 'cloudflareEnv' | 'fetch' | 'appReadToken' | 'appGithub'>): Scenario {
   return {
     id: 'image-digest',
     rules: ['R8.7'],

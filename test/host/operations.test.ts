@@ -20,8 +20,8 @@ function services(
     workDir: () => '/tmp/none',
     sandboxToken: () => 'sbx-token',
     start: () => fakeRunning(),
-    peerGithub: createGitHub(() => 'peer-token', fetchFn),
-    peerToken: () => 'peer-token',
+    appReadToken: () => 'ghs_app-read',
+    appGithub: createGitHub(() => 'ghs_app-read', fetchFn),
     cloudflareEnv: () => ({}),
     log: () => {},
   };
@@ -33,9 +33,19 @@ test('secretValues returns the set tokens; ownerLogin and ownerId read GET /user
     calls++,
     new Response(JSON.stringify({ login: 'owner', id: 42 }), { status: 200 })
   );
-  const env = { E2E_SANDBOX_TOKEN: 'a', E2E_CLAUDE_TOKEN: ' ', E2E_COLLABORATOR_TOKEN: 'c' };
-  const ops = createHostOperations(services(fakeExec().exec, env, fetchFn));
-  deepEqual(ops.secretValues(), ['a', 'c']);
+  const env = {
+    E2E_SANDBOX_TOKEN: 'a',
+    E2E_CLAUDE_TOKEN: ' ',
+    E2E_APP_READ_TOKEN: ' ghs_c ',
+    // Neither is read any more.
+    E2E_COLLABORATOR_TOKEN: 'old',
+    CLOUDFLARE_API_TOKEN_PEER: 'old-peer',
+  };
+  const host = services(fakeExec().exec, env, fetchFn);
+  const ops = createHostOperations(host);
+  deepEqual(ops.secretValues(), ['a', 'ghs_c']);
+  host.collaborator = { login: 'someone', token: ' handed-in ', github: host.github };
+  deepEqual(ops.secretValues(), ['a', 'ghs_c', 'handed-in']);
   deepEqual([await ops.ownerLogin(), await ops.ownerId(), calls], ['owner', 42, 1]);
 });
 
