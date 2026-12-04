@@ -26,6 +26,7 @@ import { runnerAlwaysOn } from '../scenarios/management/runner-always-on.ts';
 import { runnerAddLogin } from '../scenarios/management/runner-add-login.ts';
 import { runnerNoPeriodic } from '../scenarios/management/runner-no-periodic.ts';
 import { runnerRemove } from '../scenarios/management/runner-remove.ts';
+import { setup } from '../scenarios/management/setup.ts';
 import { statusViews } from '../scenarios/management/status-views.ts';
 import { upgrade } from '../scenarios/management/upgrade.ts';
 import { imageSwitch } from '../scenarios/management/image-switch.ts';
@@ -95,6 +96,9 @@ export const scenarios: Scenario[] = [
   statusViews,
   pauseResume,
   confirmPreview,
+  // Compares the Worker before and after its own command only. Scenarios run one at a time, so
+  // upgrade, which may redeploy the Worker, never overlaps it.
+  setup(services),
   upgrade,
   // Right after upgrade, moving with it (see above).
   ordered(

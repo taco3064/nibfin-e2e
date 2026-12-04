@@ -24,7 +24,7 @@ export interface HostServices {
   /** `<repo root>/.e2e-work/`: deleted and recreated on first use in this process. */
   workDir(): string;
   sandboxToken(): string;
-  /** GitHub REST as the collaborator account (`E2E_PEER_GITHUB_TOKEN`): its own SSH keys and the `review-events` PR reviews. */
+  /** GitHub REST as the collaborator account (`E2E_PEER_GITHUB_TOKEN`): its own SSH keys, the `review-events` PR reviews and the `setup` scenario's read of the test owner's App. */
   peerGithub: GitHub;
   peerToken(): string;
   /**

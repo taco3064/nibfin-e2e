@@ -339,10 +339,11 @@ by the Owner's own App and Worker. The harness needs these environment variables
 - `E2E_PEER_GITHUB_TOKEN`: classic token (`repo`, `admin:public_key`) of the
   second GitHub account, a write collaborator on the execution sandbox. The
   harness sends it only in its own `/user` and `/user/keys` calls, in its own
-  calls submitting the `review-events` PR reviews on the execution sandbox, and
+  calls submitting the `review-events` PR reviews on the execution sandbox, in
+  the `setup` scenario's read of the test owner's App (`GET /apps/<slug>`), and
   as `GH_TOKEN` to `e2epeer`'s `gh`, on the first stdin line of the `sudo`
-  wrapper, never as an argument. Only the collaborator scenarios and
-  `review-events` need it.
+  wrapper, never as an argument. Only the collaborator scenarios,
+  `review-events` and `setup` need it.
 
 The test environment's Cloudflare credentials are Actions Secrets of this repository, read from
 variables of the same names:
@@ -358,6 +359,19 @@ none. A scenario's host gets them for one command with `cloudflareEnv('owner')` 
 `cloudflareEnv('peer')` (`src/host/services.ts`), which fails naming a missing variable only when
 it is called. Passing the Secrets to the gate's jobs changes `.github/workflows/`, which is a
 separate maintenance change.
+
+### Owner maintenance change: Cloudflare Secrets for `setup`
+
+`.github/workflows/e2e.yml` is a protected path, so the Owner applies this in a maintenance PR. In
+the `Run the harness` step, add to `env`:
+
+```yaml
+CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+```
+
+Until then the `setup` scenario fails with `precondition not reached` and the missing variable's
+name.
 
 Commands as `e2epeer` run through `sudo -u e2epeer -H` (passwordless on hosted
 Linux runners), so they get none of the harness's environment. The harness reads
@@ -550,12 +564,32 @@ on them through this kit:
 - A rule whose triggering situation did not happen is reported `failed` as
   "not exercised", never `passed`.
 
+### The `setup` scenario
+
+`setup` (`scenarios/management/setup.ts`, Linux) reruns `gh nibfin setup --yes` for the test owner,
+whose App and Worker the Owner created once and also uses for other repositories. It checks that
+everything is in place and that the rerun changed and created nothing (Proposal R5.80, R5.82–R5.85).
+
+- **What it reads.** `setup`'s own read-back; the `workers.dev` subdomain and the Worker's owner and
+  App variables, secret names and latest deployment through the Cloudflare API
+  (`scenarios/lib/cloudflare.ts`, `GET` only, never a secret value); and the App as the second
+  account, which can read it only while it is public. Cloudflare and GitHub are read before and after
+  the command and compared.
+- **The guard.** `setup` runs only when the Worker, its variables, both secrets and the App are there
+  and belong to the test owner. On a broken account an unattended rerun could deploy to the live
+  Worker and wait for a click, so the scenario fails instead, naming the item and what was read. Run
+  `gh nibfin setup` by hand then.
+- **What it does not prove.** The device login and the creation of the subdomain, which happen only in
+  the first, attended run (R5.83), and that the App private key and webhook secret are stored *only*
+  in the Worker (R5.84).
+- **What it hides.** Secret values, Cloudflare account ids and email addresses, in every reason.
+
 ### Run order
 
 The installation and management scenarios (`scenarios/management/`) run
 first, on the fresh host and the newly registered sandboxes; `upgrade` runs early so GHCR's main
 image has little time to move after `runner add`. `runner-always-on` follows `host-requirements`, `runner-location` and `runner-no-periodic` and adds a 5-minute idle
-wait with no command running (Proposal R5.11). Their fixture Issues are left paused or without `scope`. Then come the Issue #299 and site scenarios, then the
+wait with no command running (Proposal R5.11). `setup` comes before `upgrade`, which may redeploy the Worker; the two never overlap. Their fixture Issues are left paused or without `scope`. Then come the Issue #299 and site scenarios, then the
 Dashboard scenarios. `runner-add-login` runs alone after them: it starts a Codex
 login through `runner add codex`, abandons it at the guide (Proposal R5.30) and
 removes what the attempt created. `runner-remove` comes last because it removes every
