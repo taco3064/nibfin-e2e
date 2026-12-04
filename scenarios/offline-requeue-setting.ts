@@ -91,6 +91,23 @@ export function listedRepositories(data: unknown): Set<string> {
   return out;
 }
 
+/**
+ * Records every repository a JSON output names, those that stand only as a key included, so that
+ * `hideRepos` knows the repositories of other owners. Output that is not JSON names none this way.
+ */
+function learnRepos(stdout: string, names: RepoNames): void {
+  let data: unknown;
+  try {
+    data = JSON.parse(stdout);
+  } catch {
+    return;
+  }
+  for (const repo of listedRepositories(data)) names.seen.add(repo);
+}
+
+/** A schema error with its JSON Pointer's escapes undone: `owner~1name` would hide a repository name from `hideRepos`. */
+const unescapePointer = (error: string) => error.replace(/~1/g, '/').replace(/~0/g, '~');
+
 export interface Matches {
   /** The strings or lines that name the setting and are the execution sandbox's: its diagnostic. */
   mine: string[];
@@ -231,7 +248,8 @@ async function readStatus(kit: Kit, repo: string, names: RepoNames): Promise<Sta
     const outputs: ExecResult[] = [];
     for (const args of [['status', '--json'], ['status']]) {
       const r = await kit.ghNibfin(args);
-      // Learns the other repositories the JSON lists, before anything of this read can be quoted.
+      // Learns the other repositories the JSON names, before anything of this read can be quoted.
+      learnRepos(r.stdout, names);
       const hidden = hideOutput(r, names);
       if (r.code !== 0)
         return { unusable: `gh nibfin ${args.join(' ')} exited ${r.code}: ${excerpt(redactTokens(hidden.stderr.trim()), 600, kit.secrets()) || 'no error output'}` };
@@ -269,6 +287,7 @@ function guarded(kit: Kit, names: RepoNames): Kit {
     ...kit,
     ghNibfin: async (args) => {
       const r = await kit.ghNibfin(args);
+      learnRepos(r.stdout, names);
       return hideOutput({ ...r, stdout: r.code === 0 && isJson(r.stdout) ? r.stdout : '' }, names);
     },
   };
@@ -414,7 +433,7 @@ async function runPhase(
     const observed = `${showBoth(last, names, kit.secrets())}${unread}`;
     try {
       const errors = schemaValidator(readStatusSchema(ctx.workPath('gh-nibfin')))(last.data);
-      r.c.that(!errors.length, 'R7.14', `${at}: gh nibfin status --json does not match status.schema.json: ${errors.join('; ')}; ${observed}`);
+      r.c.that(!errors.length, 'R7.14', `${at}: gh nibfin status --json does not match status.schema.json: ${errors.map(unescapePointer).join('; ')}; ${observed}`);
     } catch (error) {
       r.notReached.push(`${at}: the JSON output could not be checked against status.schema.json: ${message(error)}`);
     }
