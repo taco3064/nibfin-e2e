@@ -799,10 +799,45 @@ function walk(
   else if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) walk(x, visit, k, key);
 }
 
+/**
+ * The values of one Live message that say what is being worked on, by the object that holds them: the
+ * title of any Issue (an object with a numeric `number` or `issue`), and the Repository (`OWNER/REPO`)
+ * and stage of each `runners.jobs` entry. The Live page is meant to show them (Proposal R9.11), so a
+ * Runner name that is part of one is no leak.
+ */
+function liveWork(message: unknown): Map<object, Set<string>> {
+  const out = new Map<object, Set<string>>();
+  const leave = (o: object, key: string) => out.set(o, (out.get(o) ?? new Set()).add(key));
+  walk(message, (key, value, parentKey) => {
+    if (!value || typeof value !== 'object') return;
+    const o = value as Record<string, unknown>;
+    if ((typeof o.number === 'number' || typeof o.issue === 'number') && typeof o.title === 'string') leave(o, 'title');
+    if (key !== 'jobs' || parentKey !== 'runners' || !Array.isArray(value)) return;
+    for (const job of value as unknown[]) {
+      if (!job || typeof job !== 'object') continue;
+      const { repo, stage } = job as Record<string, unknown>;
+      if (typeof repo === 'string' && /^[\w.-]+\/[\w.-]+$/.test(repo)) leave(job, 'repo');
+      if (typeof stage === 'string') leave(job, 'stage');
+    }
+  });
+  return out;
+}
+
+/** The Issue titles and job Repositories of one Live message that `liveLeaks` does not search. */
+export function liveWorkNames(message: unknown): string[] {
+  return [...liveWork(message)].flatMap(([o, keys]) =>
+    [...keys].filter((k) => k !== 'stage').map((k) => (o as Record<string, string>)[k] as string),
+  );
+}
+
 /** Runner names and host names in one Live message (Proposal R9.11); messages are parsed JSON. */
 export function liveLeaks(message: unknown, runnerNames: string[]): string[] {
   const out: string[] = [];
-  const text = JSON.stringify(message);
+  const work = liveWork(message);
+  const text =
+    JSON.stringify(message, function (this: object, key: string, value: unknown) {
+      return work.get(this)?.has(key) ? '' : value;
+    }) ?? '';
   for (const n of runnerNames) if (n && text.includes(n)) out.push(`Runner name ${n} appears`);
   walk(message, (key, value, parentKey) => {
     const filled =

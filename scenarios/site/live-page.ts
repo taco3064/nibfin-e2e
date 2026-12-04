@@ -1,12 +1,24 @@
-// Proposal R9.40, R9.44 and R9.11: the public site's Live page.
+// Proposal R9.40, R9.44, R9.11 and R9.57: the public site's Live page.
 import type { GitHub } from '../../src/host/github.ts';
-import { TOKEN_PATTERN, check, liveLeaks, messageKind, snapshotOpenIssues, snapshotRepos } from '../dashboard/checks.ts';
-import { openIssues, sleep } from '../dashboard/github.ts';
-import { bodyText, defineScenario, openPage } from '../dashboard/support.ts';
+import {
+  TOKEN_PATTERN,
+  check,
+  liveLeaks,
+  liveWorkNames,
+  messageKind,
+  snapshotOpenIssues,
+  snapshotRepos,
+} from '../dashboard/checks.ts';
+import { openIssues, sleep, until } from '../dashboard/github.ts';
+import { bodyText, defineScenario, openPage, readRunnerRows } from '../dashboard/support.ts';
+import { dataProblems, pageJobs, pageProblems, pageStep, runnerSummary, watchJobs } from './live-runners.ts';
+import type { PageWatch } from './live-runners.ts';
 
 export const LIVE_URL = 'https://taco3064.github.io/gh-nibfin/live/';
 export const NIBFIN_REPOS = ['nibfin-core', 'gh-nibfin', 'nibfin-e2e'];
 const OWNER = 'taco3064';
+/** How long the page has to show a job of the latest data. */
+const PAGE_JOB_MS = 10_000;
 
 /** Self-hosted runner names from the three repositories' recent Nibfin job records. */
 async function selfHostedRunnerNames(gh: GitHub): Promise<string[]> {
@@ -27,12 +39,20 @@ async function selfHostedRunnerNames(gh: GitHub): Promise<string[]> {
   return [...names];
 }
 
+/** The page text without the Issue titles and Repositories the Live data names, which are no Runner names. */
+export function withoutWork(text: string, messages: unknown[]): string {
+  const spaced = (s: string) => s.replace(/\s+/g, ' ').trim();
+  const names = [...new Set(messages.flatMap(liveWorkNames).map(spaced))].filter(Boolean);
+  // The longest first, so a title that holds another one is taken out whole.
+  return names.sort((a, b) => b.length - a.length).reduce((out, n) => out.split(n).join(' '), spaced(text));
+}
+
 export const livePage = defineScenario({
   id: 'live-page',
   // Only reads taco3064/gh-nibfin's workflows, runs and jobs and the public Live page in its own browser
   // profile; it writes no Issue, Runner, label, setting or branch, so it runs alongside the other site scenario.
   concurrent: true,
-  rules: ['R9.40', 'R9.44', 'R9.11'],
+  rules: ['R9.40', 'R9.44', 'R9.11', 'R9.57'],
   async run(ctx) {
     const { page } = await openPage(ctx);
     const sockets: string[] = [];
@@ -60,8 +80,32 @@ export const livePage = defineScenario({
     });
     await page.goto(LIVE_URL, { waitUntil: 'networkidle' });
     const kinds = () => frames.map((f) => messageKind(f.data));
+    const latest = () => [...frames].reverse().find((f) => messageKind(f.data) === 'snapshot')?.data;
+    // R9.11: a busy Runner on the page. Jobs come and go, so it is tried whenever the latest data has
+    // one the page can be judged for, until one try has judged a job.
+    let judged: PageWatch | undefined;
+    const judgePage = async () => {
+      const jobs = pageJobs(latest());
+      if (judged || !jobs.length) return;
+      let watch = watchJobs(jobs);
+      await until(
+        async () => {
+          const rows = await readRunnerRows(page);
+          watch = pageStep(watch, rows, latest());
+          return watch;
+        },
+        (w) => !w.waiting.length,
+        PAGE_JOB_MS,
+        1000,
+      );
+      if (watch.shown || watch.waiting.length) judged = watch;
+    };
     const end = Date.now() + 90_000;
-    while (Date.now() < end && frames.filter((f) => messageKind(f.data) === 'checked').length < 2) await sleep(1000);
+    while (Date.now() < end && frames.filter((f) => messageKind(f.data) === 'checked').length < 2) {
+      await judgePage();
+      await sleep(1000);
+    }
+    await judgePage();
 
     // R9.44: the Worker pushes over WebSocket; no token reaches the browser.
     check(sockets.length, 'R9.44', 'the Live page to open a WebSocket', 'none');
@@ -74,7 +118,8 @@ export const livePage = defineScenario({
       );
     const snapIdx = kinds().indexOf('snapshot');
     check(snapIdx >= 0, 'R9.44', 'a snapshot message', `kinds ${kinds().join(', ') || 'none'}`);
-    const checked = frames.filter((f) => messageKind(f.data) === 'checked');
+    // A page check may run past the watch; a message that arrived after it does not count.
+    const checked = frames.filter((f) => messageKind(f.data) === 'checked' && f.at <= end);
     check(
       checked.length >= 1 && frames.indexOf(checked[0] as (typeof frames)[number]) > snapIdx,
       'R9.44',
@@ -107,7 +152,6 @@ export const livePage = defineScenario({
       check(!TOKEN_PATTERN.test(text), 'R9.44', `no GitHub token in the ${where}`, 'a token pattern was found');
     }
     const snapshots = frames.filter((f) => messageKind(f.data) === 'snapshot');
-    const latest = () => [...frames].reverse().find((f) => messageKind(f.data) === 'snapshot')?.data;
     const diff = async () => {
       const got = snapshotOpenIssues(latest(), NIBFIN_REPOS);
       const out: string[] = [];
@@ -123,8 +167,8 @@ export const livePage = defineScenario({
     let mismatch = await diff();
     if (mismatch.length) {
       const n = frames.length;
-      const until = Date.now() + 90_000;
-      while (Date.now() < until && !frames.slice(n).some((f) => messageKind(f.data) === 'checked')) await sleep(1000);
+      const deadline = Date.now() + 90_000;
+      while (Date.now() < deadline && !frames.slice(n).some((f) => messageKind(f.data) === 'checked')) await sleep(1000);
       mismatch = await diff();
     }
     check(
@@ -147,11 +191,30 @@ export const livePage = defineScenario({
     const ops = page.getByRole('button', { name: /^(pause|resume|init|upgrade|(runner )?(add|remove)|log ?in)\b/i });
     check((await ops.count()) === 0, 'R9.40', 'no operation controls', `${await ops.count()} controls`);
     check((await page.getByRole('dialog').count()) === 0, 'R9.40', 'no dialog', 'a dialog');
-    // R9.11: no Runner or host names in the data.
+    // R9.57, R9.11: the Runner data of every snapshot, the busy Runner on the page, and no Runner or
+    // host name in either. All their failures are reported together.
+    const failures: string[] = [];
+    const failed = (rule: string, expected: string, observed: string[]) => {
+      if (observed.length) failures.push(`${rule}: expected ${expected}; observed ${[...new Set(observed)].join('; ')}`);
+    };
+    const received = frames.filter((f) => messageKind(f.data) === 'snapshot').map((f) => f.data);
+    failed(
+      'R9.57',
+      'busy or idle for each Runner slot, the queued and running counts, and the Repository, Issue number, Issue title and stage of a busy Runner in the Live data',
+      received.flatMap((data) => dataProblems(data, NIBFIN_REPOS)),
+    );
+    failed(
+      'R9.11',
+      'the page to show the Repository, Issue number, Issue title and stage of a busy Runner',
+      judged ? pageProblems(judged, NIBFIN_REPOS) : [],
+    );
     const runnerNames = await selfHostedRunnerNames(ctx.github);
-    const leaks = frames.flatMap((f) => (f.data === undefined ? [] : liveLeaks(f.data, runnerNames)));
-    for (const n of runnerNames) if (text.includes(n)) leaks.push(`Runner name ${n} on the page`);
-    check(!leaks.length, 'R9.11', 'no Runner name or host name in Live data', [...new Set(leaks)].join('; '));
-    return `Live page: ${frames.length} messages (${checked.length} checked) from ${new URL(sockets[0] as string).host}; three read-only repo views; open Issues match; no token, Runner or host names (${runnerNames.length} self-hosted names checked)`;
+    const messages = frames.flatMap((f) => (f.data === undefined ? [] : [f.data]));
+    const leaks = messages.flatMap((m) => liveLeaks(m, runnerNames));
+    const shownText = withoutWork(text, messages);
+    for (const n of runnerNames) if (shownText.includes(n)) leaks.push(`Runner name ${n} on the page`);
+    failed('R9.11', 'no Runner name or host name in Live data', leaks);
+    if (failures.length) throw new Error(failures.join(' | '));
+    return `Live page: ${frames.length} messages (${checked.length} checked) from ${new URL(sockets[0] as string).host}; three read-only repo views; open Issues match; no token, Runner or host names (${runnerNames.length} self-hosted names checked); ${runnerSummary(received, Boolean(judged))}`;
   },
 });
