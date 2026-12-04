@@ -98,8 +98,9 @@ export class FakeNibfinHost {
   busy: Record<string, number> = {};
   jobs: FakeJob[] = [];
   error: { code: string; message: string } | undefined;
-  /** The Worker's job records; undefined when they cannot be read, with `statusError`. */
-  records: FakeRecord[] | undefined = [];
+  /** The Worker's job records; status leaves the list out when it is empty, as the product does. */
+  records: FakeRecord[] = [];
+  /** Why the Worker could not be read through nibfin-host; status then prints neither hosts nor records. */
   statusError: { code: string; message: string } | undefined;
   queued = 0;
   /** Every Job container Podman's event log still knows. */
@@ -183,7 +184,9 @@ export class FakeNibfinHost {
       ownerType: 'User',
       queue: { queued: this.queued, running: 0, hostsOnline: hosts.filter((h) => h.online).length, hostsTotal: hosts.length },
       ...(this.installed
-        ? { hosts, ...(this.records ? { records: this.records } : {}), ...(this.statusError ? { statusError: this.statusError } : {}) }
+        ? this.statusError
+          ? { statusError: this.statusError }
+          : { hosts, ...(this.records.length ? { records: this.records } : {}) }
         : { statusError: { code: 'host_missing', message: 'this machine has no nibfin-host yet' } }),
       repos: this.repos.map((repo) => ({ repo, worker: this.worker })),
     };

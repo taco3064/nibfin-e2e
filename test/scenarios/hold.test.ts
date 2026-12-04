@@ -130,7 +130,7 @@ test('finishHold waits for the died event: exit code 0 in either Podman form is 
         ? { code: 0, stdout: [eventLine('start', c), eventLine('died', c, extra)].join('\n'), stderr: '' }
         : exec(argv, o);
     // The records are of no use after the last Runner is gone, so the end has to come from Podman alone.
-    h.nibfin.records = undefined;
+    h.nibfin.statusError = { code: 'host_missing', message: 'this machine has no nibfin-host yet' };
     equal(await finishHold(h.kit, hold), want);
   }
 });

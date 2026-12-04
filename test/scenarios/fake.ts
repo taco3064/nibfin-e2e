@@ -58,7 +58,8 @@ export function jobsHost(shows: () => HostShows): Pick<RunContext, 'ghNibfin' | 
         url: WORKER,
         owner: 'o',
         queue: { queued: s.queued ?? 0, running: 0, hostsOnline: 1, hostsTotal: 1 },
-        records: s.records ?? [],
+        // The product leaves an empty list out.
+        ...(s.records?.length ? { records: s.records } : {}),
         repos: [],
         ...s.worker,
       };

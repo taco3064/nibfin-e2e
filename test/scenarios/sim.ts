@@ -151,7 +151,7 @@ export function simulate(
     else later.push({ at: h.kit.now() + p.resultsAfterMs, show });
     timeline.push(`died ${number}`);
     h.nibfin.logs.set(job, p.log ?? '');
-    h.nibfin.records?.push({
+    h.nibfin.records.push({
       repo,
       issue: number,
       stage: 'shape',

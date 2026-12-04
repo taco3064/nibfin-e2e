@@ -73,16 +73,28 @@ test('a job that is listed and already has a record counts once, as done; the ot
 
 test('records that could not be read, and a missing Worker, throw with the reason and are never taken for none', async () => {
   const h = setup();
-  h.nibfin.records = undefined;
   h.nibfin.statusError = { code: 'worker_unreachable', message: 'timed out' };
   await rejects(
     readIssueJobs(h.kit, [EXEC, PEER], 0),
     new RegExp(`^Error: the job records of the Nibfin Worker ${WORKER} could not be read: worker_unreachable: timed out$`),
   );
   h.nibfin.statusError = undefined;
-  await rejects(readIssueJobs(h.kit, [EXEC], 0), /could not be read: status reports none and no error$/);
   const status = parseHostStatus(JSON.stringify(h.nibfin.status()));
   throws(() => issueJobs(status, [], 'someone'), /^Error: gh nibfin status --json lists no Nibfin Worker of someone/);
+});
+
+test('a Worker without a record of the last 24 hours gives no finished job, and the first running or held ones', async () => {
+  const h = setup();
+  h.nibfin.install({ scripted: 2 });
+  const worker = (h.nibfin.status().nibfin as { workers: object[] }).workers[0] as object;
+  deepEqual(['records' in worker, 'statusError' in worker], [false, false]);
+  deepEqual(await readIssueJobs(h.kit, [EXEC, PEER], 0), { jobs: [], queued: 0 });
+  h.nibfin.jobs = [
+    { id: jobId(1), repo: EXEC, issue: 7, stage: 'shape', provider: 'scripted', state: 'running', startedAt: iso(0) },
+    { id: jobId(2), repo: PEER, issue: 8, stage: 'shape', provider: 'scripted', state: 'held', code: 'RESULT_NOT_SENT', startedAt: iso(5) },
+  ];
+  const { jobs } = await readIssueJobs(h.kit, [EXEC, PEER], 0);
+  deepEqual(jobs.map((j) => [j.id, j.state, j.code]), [[jobId(1), 'running', undefined], [jobId(2), 'held', 'RESULT_NOT_SENT']]);
 });
 
 test('readIssueJobs reads the status before the containers of each repository, and gives the queue', async () => {

@@ -530,7 +530,8 @@ Scenarios that run fixture Issues use the shared library in `scenarios/lib/`:
 - `readIssueJobs` (`issue-jobs.ts`) lists the jobs of the fixture Issues with stage, state, start,
   end and result. It joins the Worker's job records (kept 24 hours) and nibfin-host's running and
   held jobs, both from `gh nibfin status --json`, with `containerHistory`, which gives a finished
-  job its id and exit code. Records that cannot be read throw with the reason; they are never taken for none.
+  job its id and exit code. Records that cannot be read throw with the reason; they are never taken for
+  none. Status prints no list when the Worker was read and has none, which counts as empty.
 - `readHostLog` (`issue-jobs.ts`) reads a job's log by its id with `nibfin host log` in the test
   owner's nibfin-host container (kept 7 days).
 - `jobLog` (`joblog.ts`) waits until nibfin-host has finished a job, then returns its log and its

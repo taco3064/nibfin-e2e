@@ -5,7 +5,7 @@ import { tail } from './check.ts';
 import { containerHistory } from './containers.ts';
 import type { JobContainer } from './containers.ts';
 import { whoami } from './github.ts';
-import { errorLine, readHostStatus, workerOfOwner } from './host-status.ts';
+import { errorLine, readHostStatus, workerOfOwner, workerRecords } from './host-status.ts';
 import type { HostStatus, WorkerRecord, WorkerStatus } from './host-status.ts';
 import { hostContainer } from './runners.ts';
 import type { RunnerHost } from './runners.ts';
@@ -64,10 +64,7 @@ export function workerFor(status: HostStatus, owner: string): WorkerStatus {
  */
 export function issueJobs(status: HostStatus, history: JobContainer[], owner: string): IssueJob[] {
   const w = workerFor(status, owner);
-  if (!w.records)
-    throw new Error(
-      `the job records of the Nibfin Worker ${w.url} could not be read: ${w.statusError ? errorLine(w.statusError) : 'status reports none and no error'}`,
-    );
+  const known = workerRecords(status, w);
   const listed = status.nibfinHost?.jobs ?? [];
   const candidates: Candidate[] = [];
   for (const c of history)
@@ -76,7 +73,7 @@ export function issueJobs(status: HostStatus, history: JobContainer[], owner: st
   for (const j of listed)
     if (!candidates.some((c) => c.id === j.id)) candidates.push({ ...j, from: Date.parse(j.startedAt), to: Infinity });
 
-  const records = w.records.filter((r): r is WorkerRecord & { issue: number } => r.issue !== undefined);
+  const records = known.filter((r): r is WorkerRecord & { issue: number } => r.issue !== undefined);
   const pairs = records
     .flatMap((r) =>
       candidates

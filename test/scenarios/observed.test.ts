@@ -122,7 +122,7 @@ async function simulate(probe = PROBE, opts: SimOptions = {}) {
   const start = (c: FakeContainer) => (h.nibfin.containers.push(c), h.events.emit(eventLine('start', c)));
   const end = (c: FakeContainer) => {
     c.endedAt = h.kit.now();
-    h.nibfin.records?.push({
+    h.nibfin.records.push({
       repo: EXEC, issue: issue.number, stage: c.stage, host: h.nibfin.name, result: 'success',
       startedAt: new Date(c.startedAt).toISOString(), endedAt: new Date(c.endedAt).toISOString(),
     });
