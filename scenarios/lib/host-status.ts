@@ -60,7 +60,10 @@ export interface WorkerStatus {
   queue?: { queued: number; running: number; hostsOnline: number; hostsTotal: number };
   queueError?: StatusError;
   hosts?: { name: string; online: boolean }[];
-  /** Absent when they were not read (`statusError` says why), which is not the same as none. */
+  /**
+   * As status printed them. It leaves the list out both when the Worker has none and when they were
+   * not read; `workerRecords` tells the two apart.
+   */
   records?: WorkerRecord[];
   statusError?: StatusError;
   /** The registered repositories, as `owner/name`. */
@@ -354,6 +357,20 @@ export const workerOfOwner = (status: HostStatus, owner: string): WorkerStatus |
 /** The Worker with this address that status listed; a trailing slash makes no difference. */
 export const workerAt = (status: HostStatus, url: string | undefined): WorkerStatus | undefined =>
   status.workers.find((w) => sameUrl(w.url, url));
+
+/**
+ * The Worker's job records of the last 24 hours. Status reads them only through this machine's
+ * nibfin-host (source `host`), says in `statusError` when that failed, and prints no list when the
+ * Worker has none. So an absent list is empty only after a read that worked; otherwise this throws
+ * with the reason.
+ */
+export function workerRecords(status: HostStatus, w: WorkerStatus): WorkerRecord[] {
+  const unread = (why: string) => new Error(`the job records of the Nibfin Worker ${w.url} could not be read: ${why}`);
+  if (w.statusError) throw unread(errorLine(w.statusError));
+  if (status.source !== 'host')
+    throw unread(`status read the Worker from source ${status.source ?? 'unknown'}, not through nibfin-host`);
+  return w.records ?? [];
+}
 
 /** Whether the Worker lists the repository as registered; GitHub names ignore case. */
 export const listsRepo = (w: WorkerStatus, repo: string): boolean => w.repos.some((r) => same(r, repo));

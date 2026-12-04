@@ -11,7 +11,9 @@ import {
   readRegistration,
   restProblem,
   sameUrl,
+  workerRecords,
 } from '../../scenarios/lib/host-status.ts';
+import type { WorkerStatus } from '../../scenarios/lib/host-status.ts';
 
 const URL = 'https://nibfin-1.x.workers.dev';
 const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
@@ -90,14 +92,18 @@ const HELD = { id: 'j-1', repo: 'o/exec', issue: 7, stage: 'shape', provider: 's
 /** A finished job as the Worker's records name it. */
 const RECORD = { repo: 'o/exec', issue: 7, stage: 'shape', host: 'desk-1', startedAt: '2026-11-30T03:00:00Z', endedAt: '2026-11-30T03:05:00Z', result: 'success' };
 
-test("the Worker's job records parse; records that were not read stay absent, with the reason", () => {
+test("the Worker's job records parse; an absent list is empty only when the Worker was read through nibfin-host", () => {
   const commit = { ...RECORD, issue: undefined, sha: 'a'.repeat(40), stage: 'checks', result: 'JOB_FAILED' };
   const w = withWorker(HOST, { records: [RECORD, commit] }).workers[0];
   deepEqual(w?.records?.map((r) => [r.issue, r.sha, r.stage, r.result]), [[7, undefined, 'shape', 'success'], [undefined, 'a'.repeat(40), 'checks', 'JOB_FAILED']]);
-  deepEqual(withWorker(HOST, { records: [] }).workers[0]?.records, []);
-  const unread = withWorker(HOST, { statusError: { code: 'worker_unreachable', message: 'timed out' } }).workers[0];
-  equal(unread?.records, undefined);
-  equal(unread?.statusError?.code, 'worker_unreachable');
+  const read = (s: ReturnType<typeof parse>) => workerRecords(s, s.workers[0] as WorkerStatus);
+  equal(read(withWorker(HOST, { records: [RECORD] })).length, 1);
+  // The product prints no `records` key when the Worker has none.
+  deepEqual(read(parse(HOST)), []);
+  const statusError = { code: 'worker_unreachable', message: 'timed out' };
+  throws(() => read(withWorker(HOST, { statusError })), /^Error: the job records of the Nibfin Worker \S+ could not be read: worker_unreachable: timed out$/);
+  throws(() => read(parse(gist(1))), /could not be read: host_missing: no nibfin-host$/);
+  throws(() => read(withWorker(gist(1), { statusError: undefined })), /could not be read: status read the Worker from source gist, not through nibfin-host$/);
 });
 
 test('a connected host parses with its slots, link and Worker, and reads idle', () => {

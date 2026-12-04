@@ -256,7 +256,6 @@ test('jobLog: a job list that could not be read is not taken for an ended job', 
 
 test('jobLog: the log is returned also when the record cannot be read, with why', async () => {
   const { h, kit, ref } = finishedJob();
-  h.nibfin.records = undefined;
   h.nibfin.statusError = { code: 'worker_unreachable', message: 'timed out' };
   const got = await jobLog(kit, ref, 'x');
   equal(got.text, 'the log\n');
