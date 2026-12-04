@@ -86,6 +86,18 @@ export const CASES: RejectionCase[] = [
     ],
     names: ['.nibfin.json', 'provider', 'token', 'workflow', 'scripts'],
   },
+  {
+    name: 'unknown models provider',
+    rule: 'R7.13',
+    files: [{ path: '.nibfin.json', content: json({ models: { claud: { scope: 'sonnet' } } }) }],
+    names: ['.nibfin.json', 'claud'],
+  },
+  {
+    name: 'unknown models item',
+    rule: 'R7.13',
+    files: [{ path: '.nibfin.json', content: json({ models: { claude: { delivr: 'sonnet' } } }) }],
+    names: ['.nibfin.json', 'delivr'],
+  },
 ];
 
 /** Whether the text names the item as a whole word (`shap` inside `shape` does not count). */
@@ -436,8 +448,8 @@ async function runCases(kit: Kit, repo: string, limit: number, workEndsAt?: numb
 }
 
 /**
- * Proposal R7.1, R7.2, R7.4, R7.5, R7.7, R7.10: an invalid `.nibfin.json` rejects the Job with a
- * readable diagnostic. The cases' Jobs run together, never more than the Owner Runner count at
+ * Proposal R7.1, R7.2, R7.4, R7.5, R7.7, R7.10, R7.13: an invalid `.nibfin.json` rejects the Job
+ * with a readable diagnostic. The cases' Jobs run together, never more than the Owner Runner count at
  * once; the next case is written only once the previous attempt pinned its run and head commit
  * from GitHub. Each case is judged on a Job whose run's head commit that case wrote, so on the
  * `.nibfin.json` that Job read, whichever case's Issue started it; a Job that cannot be paired
@@ -447,7 +459,7 @@ async function runCases(kit: Kit, repo: string, limit: number, workEndsAt?: numb
 export function configRejections(kitFor: KitFor): Scenario {
   return {
     id: 'config-rejections',
-    rules: ['R7.1', 'R7.2', 'R7.4', 'R7.5', 'R7.7', 'R7.10'],
+    rules: ['R7.1', 'R7.2', 'R7.4', 'R7.5', 'R7.7', 'R7.10', 'R7.13'],
     platforms: ['linux'],
     requires: ['nibfin'],
     async run(ctx) {
