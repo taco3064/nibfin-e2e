@@ -7,7 +7,7 @@ import type { CoreLimit, CoreLimitWaited } from '../../src/host/ratelimit.ts';
 import type { Outcome, Scenario } from '../../src/types.ts';
 import { Check, message, precondition, redact, tail } from '../lib/check.ts';
 import { parseRemaining } from '../lib/gh.ts';
-import { nibfinFacts, openPulls, registrations } from '../lib/github.ts';
+import { nibfinFacts, registrations } from '../lib/github.ts';
 import type { StartTaskRecord, TaskSeen } from '../lib/github.ts';
 import { finishHold, readHoldJob, removeHold, startHold } from '../lib/hold.ts';
 import type { Hold, HoldJob } from '../lib/hold.ts';
@@ -250,13 +250,13 @@ export function removeOutcome(c: Check, notReached: string[], summary: string): 
  */
 export const runnerRemove: Scenario = {
   id: 'runner-remove',
-  rules: ['R5.31', 'R5.32', 'R5.16', 'R5.36', 'R6.23'],
+  rules: ['R5.31', 'R5.32', 'R5.16', 'R6.23'],
   platforms: ['linux', 'windows'],
   requires: ['nibfin'],
   async run(ctx) {
     const c = new Check();
     const gh = ctx.github;
-    const { execution, peer } = ctx.sandbox;
+    const { execution } = ctx.sandbox;
     const facts = nibfinFacts(ctx);
     const run = hostRun(ctx);
 
@@ -362,7 +362,7 @@ export const runnerRemove: Scenario = {
       const all = await removeStep(deps, ['runner', 'remove', 'claude', '--delete-login', '--yes'], true);
       if (!('ok' in all)) {
         if ('failed' in all) c.fail('R5.31', `${allCmd} exited ${all.failed.result.code}: ${tail(all.failed.result)}`);
-        // Nothing below runs: with local Runners left, init could even open a PR on the peer sandbox.
+        // Nothing below runs: every remaining check needs the removal to have succeeded.
         notReached.push(
           notReachedEntry(allCmd, all, [
             // The busy Job's conclusion is already named above when the hold was not busy throughout.
@@ -370,7 +370,6 @@ export const runnerRemove: Scenario = {
             'no Runner registered (R5.31)',
             'the login volume deleted (R6.23)',
             ...(windows ? ['the start task removed and .wslconfig kept (R5.16)'] : []),
-            'init refused without local Runners (R5.36)',
           ]),
         );
         return removeOutcome(c, notReached, '');
@@ -427,18 +426,6 @@ export const runnerRemove: Scenario = {
           );
         }
       }
-
-      // R5.36: init needs local Runners; it installs none and logs nothing in.
-      const prs = (await openPulls(gh, peer)).map((p) => p.number);
-      const init = await ctx.ghNibfin(['init', '-R', peer, '--yes']);
-      c.that(init.code !== 0, 'R5.36', `init -R ${peer} without local Runners exited 0: ${tail(init, 300)}`);
-      const newPrs = (await openPulls(gh, peer)).map((p) => p.number).filter((n) => !prs.includes(n));
-      c.that(!newPrs.length, 'R5.36', `init without local Runners opened PR ${newPrs.map((n) => `#${n}`).join(', ')}`);
-      c.that(
-        (await registrations(gh, execution)).length === 0,
-        'R5.36',
-        'init without local Runners registered a Runner',
-      );
     } finally {
       await removeHold(gh, execution);
     }
@@ -446,7 +433,7 @@ export const runnerRemove: Scenario = {
     return removeOutcome(
       c,
       notReached,
-      `runner remove took the ${facts.runnerCount - 1} idle Runner(s) first, waited for the busy one, read back 1 then 0, deleted the login volume${host}; init then refused${retriedNote}`,
+      `runner remove took the ${facts.runnerCount - 1} idle Runner(s) first, waited for the busy one, read back 1 then 0, deleted the login volume${host}${retriedNote}`,
     );
   },
 };

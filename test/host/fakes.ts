@@ -105,9 +105,20 @@ const lostResponse = () =>
     cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }),
   });
 
+/** A gist of the fake's user; the list leaves out the file contents, as GitHub does. */
+export interface FakeGist {
+  id: string;
+  description: string;
+  public: boolean;
+  owner: { login: string; id: number };
+  created_at: string;
+  files: Record<string, { filename: string; content: string; truncated: boolean }>;
+}
+
 /** A GitHub REST/GraphQL fake behind `fetch`. Records every write as "METHOD path". */
 export class FakeGitHub {
   repos = new Map<string, FakeRepo>();
+  gists: FakeGist[] = [];
   writes: string[] = [];
   auth: string[] = [];
   urls: string[] = [];
@@ -226,6 +237,16 @@ export class FakeGitHub {
           };
     }
     if (path === '/user') return { status: 200, data: { login: 'owner', id: 1 } };
+    if (method === 'GET' && path === '/gists')
+      return {
+        status: 200,
+        data: this.gists.map((g) => ({
+          ...g,
+          files: Object.fromEntries(Object.keys(g.files).map((filename) => [filename, { filename }])),
+        })),
+      };
+    const gist = method === 'GET' ? this.gists.find((g) => path === `/gists/${g.id}`) : undefined;
+    if (gist) return { status: 200, data: gist };
     const m = /^\/repos\/([^/]+\/[^/]+)(\/.*)?$/.exec(path);
     const repo = m && this.repos.get(m[1] as string);
     if (!m || !repo) return { status: 404, data: { message: 'Not Found' } };

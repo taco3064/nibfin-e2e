@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { GitHub } from '../../src/host/github.ts';
 import { branchProtection, branchRules, describeRulesets, rulesets } from '../../src/host/sandbox.ts';
 import type { BranchRule } from '../../src/host/sandbox.ts';
+import type { ExecResult } from '../../src/host/exec.ts';
 import type { RunContext, Scenario } from '../../src/types.ts';
 import { Check, message, tail } from '../lib/check.ts';
 import { LIBRARY_VARIABLES, RULESET_FIELDS, removeInitWrites, rulesetBody, writeFixtureContent } from '../lib/fixture.ts';
@@ -13,6 +14,7 @@ import type { HostStatus } from '../lib/host-status.ts';
 import { initWrites, oldWorkflowsOnMain } from '../lib/init.ts';
 import type { InitWrites } from '../lib/init.ts';
 import type { Kit, KitFor } from '../lib/kit.ts';
+import { detectCloudflareLogin, ghNibfinWithoutCloudflare, readWorkerGist, recordFileName } from '../lib/worker-gist.ts';
 
 export const FLOW_LABELS = ['request', 'scope', 'shaped', 'delivered', 'pause', 'pending'];
 
@@ -57,8 +59,8 @@ export function actionsConfigChanges(before: ActionsConfig, after: ActionsConfig
 }
 
 /**
- * What a running `init` must leave alone on this host (Proposal R5.36): nibfin-host's name, Worker,
- * image and slot totals as one line. A host that is missing or could not be read throws, so two
+ * This host's own settings, which `init` must leave alone (Proposal R5.36): nibfin-host's name, Worker,
+ * image and slot totals as one line. The hosts the Worker has are `registeredHosts`. A host that is missing or could not be read throws, so two
  * unreadable reads never count as unchanged.
  */
 export function hostSettings(status: HostStatus): string {
@@ -66,6 +68,77 @@ export function hostSettings(status: HostStatus): string {
   if (h?.installed !== true) throw new Error(hostText(status));
   const slots = h.slots.map((x) => `${x.provider} ${x.total}`).sort();
   return `name ${h.name ?? 'none'}, Worker ${h.worker ?? 'none'}, image ${h.image ?? 'none'}, slots ${slots.join(', ') || 'none'}`;
+}
+
+/**
+ * The names of the hosts registered with the Worker this host's nibfin-host uses, sorted; `init`
+ * installs no Runner, so it must leave them alone (Proposal R5.36). Whether a host is online is left
+ * out, because it changes by itself. A list that could not be read, or that lacks this host, throws,
+ * so two unreadable reads never count as unchanged.
+ */
+export function registeredHosts(status: HostStatus): string[] {
+  const h = status.nibfinHost;
+  if (h?.installed !== true) throw new Error(hostText(status));
+  const worker = status.workers.find((w) => sameUrl(w.url, h.worker));
+  if (!worker) {
+    const listed = status.workers.map((w) => w.url).join(', ') || 'none';
+    const why = status.error ? `; ${errorLine(status.error)}` : '';
+    throw new Error(`gh nibfin status --json does not list the Worker ${h.worker ?? '(none named)'} of this host's nibfin-host (Workers listed: ${listed})${why}`);
+  }
+  if (worker.statusError || !worker.hosts)
+    throw new Error(
+      `the hosts registered with ${worker.url} could not be read from gh nibfin status --json: ${worker.statusError ? errorLine(worker.statusError) : 'it reports neither hosts nor an error'}`,
+    );
+  const names = worker.hosts.map((x) => x.name).sort();
+  if (h.name === undefined || !names.includes(h.name))
+    throw new Error(
+      `this host's nibfin-host ${h.name ?? '(without a name)'} is not among the hosts gh nibfin status --json lists for ${worker.url}: ${names.join(', ') || 'none'}`,
+    );
+  return names;
+}
+
+/**
+ * Judges one `init` that ran with every Cloudflare credential variable set empty: it must succeed
+ * and show no Cloudflare sign-in (Proposal R5.36). `command` names the run in a failure.
+ */
+export function checkNoCloudflare(c: Check, command: string, result: ExecResult): void {
+  c.that(
+    result.code === 0,
+    'R5.36',
+    `${command}, run with no Cloudflare credential, exited ${result.code}; init needs no Cloudflare login: ${tail(result)}`,
+  );
+  const login = detectCloudflareLogin(`${result.stdout}\n${result.stderr}`);
+  if (login)
+    c.fail('R5.36', `${command} shows a Cloudflare login in the line "${login.line}"; init does not log in to Cloudflare: ${tail(result)}`);
+}
+
+/**
+ * Judges that `repo` is registered with the Worker the owner's gist names (Proposal R5.89). On a
+ * machine with nibfin-host, status takes the Worker from that host's settings and not from the gist,
+ * so the two URLs come from separate sources.
+ */
+export async function checkGistWorker(c: Check, kit: Kit, repo: string): Promise<void> {
+  await c.part('R5.89', async () => {
+    const gist = await readWorkerGist(kit.github);
+    const { workerUrl, problems } = gist.record;
+    if (!workerUrl) {
+      c.fail('R5.89', `the owner's gist names no Worker: ${problems.join(', ')}`);
+      return;
+    }
+    const command = `gh nibfin status -R ${repo} --json`;
+    const { registered, worker, error } = await readRegistration(kit.ghNibfin, repo);
+    if (error || !registered) {
+      const read = error ? errorLine(error) : `registered is ${registered ?? 'absent'}`;
+      c.fail('R5.89', `${command} does not report ${repo} as registered after init, so its Worker cannot be compared with the gist's: ${read}`);
+      return;
+    }
+    const file = gist.owner.id === undefined ? 'record file' : recordFileName(gist.owner.id);
+    c.that(
+      worker !== undefined && sameUrl(worker, workerUrl),
+      'R5.89',
+      `${command} reports registration.worker ${worker ?? '(none)'}, but workerUrl in ${file} of the owner's gist is ${workerUrl}; init registers with the Worker the gist names`,
+    );
+  });
 }
 
 /**
@@ -650,6 +723,7 @@ export function initSettings(kitFor: KitFor): Scenario {
       'R5.76',
       'R5.77',
       'R5.78',
+      'R5.89',
     ],
     platforms: ['linux'],
     requires: ['nibfin'],
@@ -768,6 +842,7 @@ async function run(ctx: RunContext, kit: Kit) {
 
   // The pull requests and branches before any init of this scenario; every restore removes what came after.
   const refs: RepoRefs = await repoRefs(gh, execution);
+  const initWithoutCloudflare = async () => (await ghNibfinWithoutCloudflare(ctx, ['init', '--yes'])).result;
   const judgeWrites = (run: InitWrites, old: string[], when: string) => {
     for (const change of run.changes)
       c.fail('R5.35', `init --yes on ${execution} ${when} ${change}; init writes no file: ${tail(run.result)}`);
@@ -812,13 +887,15 @@ async function run(ctx: RunContext, kit: Kit) {
     }
     const rulesetIdsBefore = (await rulesets(gh, execution)).map((x) => x.id).sort((a, b) => a - b);
 
-    const hostBefore = hostSettings(await readHostStatus(kit.ghNibfin));
+    const statusBefore = await readHostStatus(kit.ghNibfin);
+    const hostBefore = hostSettings(statusBefore);
     const configBefore = await actionsConfig(gh, execution);
     const volsBefore = await volumes(ctx);
     const old = await oldWorkflowsOnMain(gh, execution);
-    const second = await initWrites(gh, execution, refs, () => ctx.ghNibfin(['init', '--yes']));
+    const second = await initWrites(gh, execution, refs, initWithoutCloudflare);
     const again = second.result;
     c.that(again.code === 0, 'R5.35', `init --yes on a drifted ${execution} exited ${again.code}: ${tail(again)}`);
+    checkNoCloudflare(c, `init --yes on a drifted ${execution}`, again);
     const { data } = await gh.rest<{ delete_branch_on_merge?: boolean; pull_request_creation_policy?: string }>(
       'GET',
       r,
@@ -847,16 +924,35 @@ async function run(ctx: RunContext, kit: Kit) {
         `init --yes on ${execution} ${changes.join(', ')}; init sets no Secret or variable`,
       );
     });
+    let statusAfter: HostStatus | undefined;
     await c.part('R5.36', async () => {
-      const hostAfter = hostSettings(await readHostStatus(kit.ghNibfin));
-      c.that(hostAfter === hostBefore, 'R5.36', `init changed nibfin-host from [${hostBefore}] to [${hostAfter}]`);
+      statusAfter = await readHostStatus(kit.ghNibfin);
+      const hostAfter = hostSettings(statusAfter);
+      c.that(
+        hostAfter === hostBefore,
+        'R5.36',
+        `init --yes on ${execution} changed the nibfin-host settings in gh nibfin status --json from [${hostBefore}] to [${hostAfter}]`,
+      );
     });
+    // A status that could not be read at all is already a problem of the part above.
+    const hostsAfter = statusAfter;
+    if (hostsAfter)
+      await c.part('R5.36', async () => {
+        const was = registeredHosts(statusBefore);
+        const now = registeredHosts(hostsAfter);
+        c.that(
+          isDeepStrictEqual(now, was),
+          'R5.36',
+          `init --yes on ${execution} changed the hosts registered with the Worker in gh nibfin status --json from [${was.join(', ')}] to [${now.join(', ')}]; init installs no Runner`,
+        );
+      });
     const volsAfter = await volumes(ctx);
     c.that(
       volsAfter.join(',') === volsBefore.join(','),
       'R5.36',
       `init changed the Podman volumes from [${volsBefore.join(', ')}] to [${volsAfter.join(', ')}]`,
     );
+    await checkGistWorker(c, kit, execution);
 
     await rebaseOnly(c, gh, execution, 'after init --yes on a drift that re-enabled squash and merge commit');
     await c.part('R5.76', async () => {
@@ -968,13 +1064,14 @@ async function run(ctx: RunContext, kit: Kit) {
     await writeFixtureContent(kit, execution, [{ path: CI_WORKFLOW, delete: true }]);
     await deleteCovering(gh, execution, 'before the no-CI-job init');
     const old = await oldWorkflowsOnMain(gh, execution);
-    const third = await initWrites(gh, execution, refs, () => ctx.ghNibfin(['init', '--yes']));
+    const third = await initWrites(gh, execution, refs, initWithoutCloudflare);
     const noCi = third.result;
     c.that(
       noCi.code === 0,
       'R5.35',
       `init --yes on ${execution} with no CI workflow on main exited ${noCi.code}: ${tail(noCi)}`,
     );
+    checkNoCloudflare(c, `init --yes on ${execution} with no CI workflow on main`, noCi);
     judgeWrites(third, old, 'with no CI workflow on main');
     await c.part('R5.77', async () => {
       const read = await covering(gh, execution);
@@ -997,6 +1094,6 @@ async function run(ctx: RunContext, kit: Kit) {
   await finish('the no-CI-job step', noCiFailure);
 
   return c.outcome(
-    `both sandboxes registered with the gh login's Worker, which this host uses; labels, PR creation policy, rebase-only merge and settings link set on both, with no Secret or variable from init; the public one got the default-branch ruleset with every R5.76 rule and the private one, without rulesets on its plan, none and no protection; a second init converged without writing to main, opening a PR, creating a branch or changing nibfin-host, restored rebase-only, completed a seeded ruleset in place and turned off only the up-to-date requirement of it and of branch protection; with no CI workflow init created the ruleset without required checks and said so; init's rulesets were restored`,
+    `both sandboxes registered with the gh login's Worker, which this host uses; labels, PR creation policy, rebase-only merge and settings link set on both, with no Secret or variable from init; the public one got the default-branch ruleset with every R5.76 rule and the private one, without rulesets on its plan, none and no protection; a second init converged without writing to main, opening a PR, creating a branch or changing nibfin-host or the Worker's hosts, left the sandbox registered with the Worker the owner's gist names, restored rebase-only, completed a seeded ruleset in place and turned off only the up-to-date requirement of it and of branch protection; with no CI workflow init created the ruleset without required checks and said so; both of these inits ran with no Cloudflare credential and showed no Cloudflare login; init's rulesets were restored`,
   );
 }

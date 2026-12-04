@@ -138,7 +138,7 @@ const empty = { limit: 5000, remaining: 0, resetAt: RESET };
 const room = { limit: 5000, remaining: 4200, resetAt: RESET };
 const COUNT = ['runner', 'remove', 'claude', '--count', '2', '--yes'];
 const ALL = ['runner', 'remove', 'claude', '--delete-login', '--yes'];
-const ALL_LEFT = ['read-back 0 (R5.32)', 'registrations (R5.31)', 'volume (R6.23)', 'start task (R5.16)', 'init (R5.36)'];
+const ALL_LEFT = ['read-back 0 (R5.32)', 'registrations (R5.31)', 'volume (R6.23)', 'start task (R5.16)'];
 
 test('removeStep: a rate-limited --count remove is not rerun and names the limit read', async () => {
   const { d, calls } = deps([LIMITED], [empty]);
@@ -190,8 +190,8 @@ test('removeStep: a rerun that is still rate-limited gives one not-reached entry
   const o = removeOutcome(new Check(), [notReachedEntry('runner remove claude --delete-login --yes', r, ALL_LEFT)], 'unused');
   match(o.reason, /^precondition not reached: runner remove claude --delete-login --yes failed under a GitHub rate limit \(on its rerun after a rate-limited try\)/);
   match(o.reason, /the limit could not be read \(GitHub GET \/rate_limit returned 500: Server Error\)/);
-  doesNotMatch(o.reason, /\bR(5\.31|5\.32|6\.23|5\.16|5\.36):/);
-  match(o.reason, /read-back 0 \(R5\.32\), registrations \(R5\.31\), volume \(R6\.23\), start task \(R5\.16\), init \(R5\.36\)$/);
+  doesNotMatch(o.reason, /\bR(5\.31|5\.32|6\.23|5\.16):/);
+  match(o.reason, /read-back 0 \(R5\.32\), registrations \(R5\.31\), volume \(R6\.23\), start task \(R5\.16\)$/);
 });
 
 test('removeStep: a failed remove with room left is not rerun: one R5.31 problem plus one not-reached entry', async () => {
@@ -206,7 +206,7 @@ test('removeStep: a failed remove with room left is not rerun: one R5.31 problem
   match(o.reason, /^R5\.31: runner remove claude --delete-login --yes exited 1: podman: no such container; precondition not reached: /);
   match(o.reason, /failed while the limit had room, exiting 1 \(the R5\.31 failure\); limit read after it: 4200 of 5000/);
   equal(o.reason.match(/\bR5\.31:/g)?.length, 1);
-  doesNotMatch(o.reason, /\bR(5\.32|6\.23|5\.16|5\.36):/);
+  doesNotMatch(o.reason, /\bR(5\.32|6\.23|5\.16):/);
 });
 
 test('removeOutcome: with both removes passing the outcome is as Check gives it', async () => {
