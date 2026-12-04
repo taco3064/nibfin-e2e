@@ -860,10 +860,12 @@ Proposal fixes no wording; neither is a text layout (`status-job-checks.ts`):
   otherwise it is the line of that stage with the lines below it, up to a later stage name on it. The
   stage and the reason must stand in the part; the host in the part or the less indented lines above
   it. A reason is a word left after the known facts, times (also in words, as `an hour`, with the `for`, `about` or `less than` before them), the provider,
-  label lists, state words and the words that label a fact are removed, or text after a word starting
-  with `wait`. Words that only join the facts are removed too: `of`, `for` or `in` between a fact (or
-  `queued`, `running`) and a Repository, Issue or other fact, and `is` between a fact and a state, as in
-  `shape job of owner/name#12 is queued`; elsewhere, as in `its host is offline`, they stay.
+  label lists, state words, the words that label a fact, articles and words such as `this`, `and` or
+  `already` are removed, or text after a word starting with `wait`. Words that only join the facts are
+  removed too: a preposition such as `of`, `in`, `on` or `for` before a fact or its label (not the
+  `for` or `on` after a word starting with `wait`), and `is`, `was` or `has been` said of the job, as
+  in `the shape job of owner/name#12 has been queued`; elsewhere, as in `its host is offline`, they
+  stay.
 
 **Not created.** With another host online on the Worker, or without a running hold, nothing is judged
 (`precondition not reached`). The first two situations need the hold to run before and after their

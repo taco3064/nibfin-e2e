@@ -288,6 +288,38 @@ test('words that only join the facts of a job give no waiting reason', () => {
     equal(offline(`shape of ${EXEC}#12 running on ${HOST}: ${why.replace('${HOST}', HOST)}`), '', why);
 });
 
+test('articles, auxiliaries and prepositions around the facts give no waiting reason', () => {
+  const queued = (t: string) => problems(judgeQueued, seen([queuedJob], t));
+  const offline = (t: string) => problems(judgeOffline, seen([left], t));
+  for (const bare of [
+    `the shape job of ${EXEC}#12 is queued`,
+    `${EXEC}#12 in stage shape is queued`,
+    `${EXEC}#12 in the stage shape is queued`,
+    `${EXEC}#12 is in stage shape, queued`,
+    `${EXEC}#12 shape was queued 5m ago`,
+    `${EXEC}#12 shape has been queued for 5m`,
+    `${EXEC}#12 shape has now been waiting for 5m`,
+    `${EXEC}#12 shape: is already queued`,
+    `${EXEC}#12 shape queued and has been for 5m`,
+    `this job is queued: ${EXEC}#12 shape`,
+    `${EXEC}#12 shape is waiting in the stage shape`,
+  ]) {
+    match(queued(bare), /text output .*lack a waiting reason/, bare);
+    equal(queued(`${bare}: no free slot`), '', bare);
+  }
+  for (const bare of [
+    `the shape job of ${EXEC}#12 is running on ${HOST}`,
+    `shape job of ${EXEC}#12 running on the host ${HOST}`,
+    `shape job of ${EXEC}#12 running on its host ${HOST}`,
+    `${EXEC}#12 shape was running on ${HOST}`,
+    `${EXEC}#12 shape has been running on the host ${HOST} for an hour`,
+  ]) {
+    match(offline(bare), /text output .*lack a waiting reason/, bare);
+    for (const why of ['its host is offline', 'the host is offline', 'waits for the host', `waits for ${HOST}`, 'waiting for the route job', 'waiting: host offline', `waiting on ${HOST}`, 'no free slot'])
+      equal(offline(`${bare}: ${why}`), '', `${bare}: ${why}`);
+  }
+});
+
 test('the labels of an Issue make its line no job line and give no waiting reason', () => {
   for (const labels of ['[scope]', '[scope, pause]', '(pause, scope)', 'labels: scope, pause', 'scope, pause']) {
     const grouped = (shape: string) => problems(judgeOffline, seen([left], `${EXEC}#12 ${labels}\n  ${shape}`));
