@@ -65,7 +65,7 @@ no fixture Job runs on real AI by accident.
 
 Fixtures that need a known result carry a script: image-switch holds Shape for 20 min so
 the old-image Job outlives the upgrade PR and its merge, dashboard-updates' fixture E holds
-Shape until the scenario cancels it, and the dashboard-resolution fixtures script the
+Shape for 8 min, long enough to check a busy Runner, and then ends by itself, and the dashboard-resolution fixtures script the
 blocked Shape, the repair decision with its options, the Shape choice and the invalid-config
 follow-up. Every other fixture runs on the defaults.
 
@@ -100,7 +100,8 @@ It ends the work earlier scenarios left in both sandboxes before it switches the
 
 Scenarios that change a Runner's provider put it back on `scripted`, and a failed restore
 fails them as run state: upgrade (its R5.40 check leaves `claude`), model-choice (with its model),
-dashboard-operations' runner cycle (its new slots get `claude`; restored whether the cycle
+dashboard-operations' runner cycle (it moves the slots to `claude` to remove them, and its new
+slots get `claude`; restored whether the cycle
 passed or failed, before its pause and resume part and the later Dashboard scenarios) and
 collaborator-register (the collaborator's new slot, through the peer user's own commands).
 host-memory-check changes no provider, but a failed restore of its limits fails it the same way.
@@ -461,12 +462,21 @@ text only, and the Dashboard's responses are never mocked or intercepted.
   with `pause` or `pending` in the create call, so none of them is dispatched;
   only fixture E (created by `dashboard-updates`) starts one local Job.
 - `dashboard-updates` requires earlier work in the sandboxes to have settled:
-  no running Nibfin container, no unpaused `scope` or `request` Issue other than
-  the fixtures, and no open pull request or queued or in-progress run in the
-  execution sandbox. Otherwise it fails with a precondition reason naming what is
-  still active, and asserts nothing about the product.
-- `dashboard-operations` removes and re-adds the claude Runners through the
-  Dashboard, leaving two online Runners as provisioning did.
+  no running Job container of either sandbox, no job nibfin-host runs or holds, none
+  waiting in the Worker's queue, no unpaused `scope` or `request` Issue other than
+  the fixtures, and no open pull request in the execution sandbox. nibfin-host's own
+  container always runs and does not count. A source that cannot be read is not quiet.
+  Otherwise it fails with a precondition reason naming what is still active, and
+  asserts nothing about the product.
+- `dashboard-updates` creates fixture E only when every Runner slot is idle on
+  `scripted`. The start and end of E's job are those of its container in Podman's
+  events. If the job ends before the checks of a busy Runner are done, the scenario
+  fails as a harness failure with both times and asserts nothing about the product.
+- `dashboard-operations` starts its runner cycle from the idle `scripted` slots. It
+  moves them to `claude` in `settings.json`, because `runner remove` takes one named
+  provider and the Dashboard offers no `scripted`. It removes them through the
+  Dashboard, checks the setup guide, adds the provisioned count again and reads each
+  step back from `gh nibfin status --json`. Then the slots go back to `scripted`.
 
 ## Coverage map
 
