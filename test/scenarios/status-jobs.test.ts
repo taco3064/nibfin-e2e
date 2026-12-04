@@ -168,6 +168,38 @@ test('only the shape job is judged beside a queued route job of the same Issue, 
   equal(problems(judgeOffline, seen([left, { ...routeJob, waiting: undefined }], `${OFFLINE_TEXT}\n${EXEC}#12 route queued`)), '');
 });
 
+test('a line below another job belongs to that job, whatever its reason says', () => {
+  const route = { ...routeJob, host: HOST };
+  const reasons = ['an earlier shape job runs first', 'behind the shape job', 'blocked by shape', 'because: the shape job runs', `shape of ${EXEC}#12 runs first on ${HOST}`];
+  const layouts: Record<string, (shape: boolean, reason: string) => string[]> = {
+    flat: (shape, reason) => [...(shape ? [`${EXEC}#12 shape running on ${HOST}`] : []), `${EXEC}#12 route queued on ${HOST}`, `  ${reason}`],
+    grouped: (shape, reason) => [`${EXEC}#12`, ...(shape ? [`  shape running on ${HOST}`] : []), `  route queued on ${HOST}`, `    ${reason}`],
+    byHost: (shape, reason) => [`Host ${HOST} offline`, `  ${EXEC}#12`, ...(shape ? ['    shape running'] : []), '    route queued', `      ${reason}`],
+    otherIssue: (shape, reason) => [...(shape ? [`${EXEC}#12 shape running on ${HOST}`] : []), `${EXEC}#13 route queued on ${HOST}`, `  #12: ${reason}`],
+  };
+  for (const [layout, lines] of Object.entries(layouts))
+    for (const reason of reasons) {
+      const at = `${layout}, ${reason}`;
+      const without = problems(judgeOffline, seen([{ ...left, waiting: undefined }, route], lines(true, reason).join('\n')));
+      match(without, /text output .*lack a waiting reason/, at);
+      const gone = problems(judgeOffline, seen([route], lines(false, reason).join('\n')));
+      match(gone, /text output .*it has no lines of that job/, at);
+      for (const judge of [judgeQueued, judgeRunning])
+        match(problems(judge, seen([route], lines(false, reason).join('\n'))), /text output .*it has no lines of that job/, at);
+    }
+  // A line below the Shape job that names another stage is still the Shape job's reason.
+  equal(problems(judgeOffline, seen([left], `${OFFLINE_TEXT.split(',')[0]}\n  behind the route job`)), '');
+});
+
+test('the labels of an Issue make its line no job line and give no waiting reason', () => {
+  for (const labels of ['[scope]', '[scope, pause]', '(pause, scope)', 'labels: scope, pause', 'scope, pause']) {
+    const grouped = (shape: string) => problems(judgeOffline, seen([left], `${EXEC}#12 ${labels}\n  ${shape}`));
+    equal(grouped(`shape running on ${HOST}: its host is gone`), '', labels);
+    match(grouped(`shape running on ${HOST}`), /text output .*lack a waiting reason/, labels);
+    match(problems(judgeOffline, seen([left], `${EXEC}#12 ${labels} shape running on ${HOST}`)), /text output .*lack a waiting reason/, labels);
+  }
+});
+
 // --- The scenario ----------------------------------------------------------------------------
 
 interface World {
