@@ -85,7 +85,7 @@ const vmSettings = (userId: number) => `"\${XDG_DATA_HOME:-$HOME/.local/share}/n
  * VM the text is printed as base64 on a marked line, so nothing a login shell prints is read as
  * part of it. Only this file is read, never the `host-key` beside it.
  */
-async function readSettings(host: RunnerHost, userId: number): Promise<HostSettings | undefined> {
+export async function readSettings(host: RunnerHost, userId: number): Promise<HostSettings | undefined> {
   hostUnit(userId); // Refuses an id that cannot form a path.
   let where: string;
   let text: string;

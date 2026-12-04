@@ -655,6 +655,29 @@ on them through this kit:
 - A rule whose triggering situation did not happen is reported `failed` as
   "not exercised", never `passed`.
 
+### The `status-views` scenario
+
+`status-views` reads `gh nibfin status` and `gh nibfin status -R <execution sandbox>`, each as JSON
+and as text, and compares them with what else shows the same facts:
+
+| Rule | Compared with |
+| --- | --- |
+| R5.42 | Both sandboxes on GitHub and nibfin-host's `settings.json` before and after the calls. A change while a sandbox job overlapped is measured again, up to three times |
+| R5.43 | `settings.json`, `systemctl --user is-active` and `nibfin host status` on the host |
+| R5.44 | The fixture's blockers, the Worker's record of its `route` job and that container's exit code in Podman's event log |
+| R5.46 | The Worker's registrations in the same output, and `GET /repos/{owner}/{repo}` with the same login |
+| R5.49 | The fixture Issues, and the newest of the Worker's records of the Repository |
+| R5.50 | The sandboxes, registered without a Nibfin workflow file, and a public Repository of their owner that is not registered, chosen at run time |
+
+Three things it cannot show: it never unregisters a sandbox, as `gh nibfin` has no command for that;
+the Worker's queue count is required but cannot be checked, as nothing else shows it; and private
+repositories other than the sandboxes are not requested from GitHub, so a missing one or a wrong
+permission is not judged. A part that could not be exercised fails as `not exercised`.
+
+Its reasons, and the log lines of the helpers it calls, name only the sandboxes and the repositories
+GitHub lists as public for their owner. `hideRepos` (`status-view-checks.ts`) replaces any other name
+with `<owner>/another-repository` and keeps the code, HTTP status, message, stage and job id.
+
 ### The `setup` scenario
 
 `setup` (`scenarios/management/setup.ts`, Linux) reruns `gh nibfin setup --yes` for the test owner,

@@ -57,11 +57,6 @@ export function parseRemaining(stdout: string): { counts: Record<string, number>
   return { counts: Object.fromEntries(counts) };
 }
 
-/** Whether a workflow run's title has the Nibfin prefix and the Issue number as a whole number (Proposal R5.5). */
-export function isNibfinRunFor(title: string, issue: number): boolean {
-  return title.startsWith('Nibfin') && new RegExp(`(?<!\\d)${issue}(?!\\d)`).test(title);
-}
-
 /** Every command's `--help`, from the root down, keyed by its path (`""` for the root, `runner add`, …). */
 export async function allHelp(
   run: (args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>,

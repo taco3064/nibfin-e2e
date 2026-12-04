@@ -1,109 +1,41 @@
 import type { GitHub } from '../../src/host/github.ts';
-import type { RunContext, Scenario } from '../../src/types.ts';
-import { Check, precondition, redact, tail } from '../lib/check.ts';
-import { isNibfinRunFor } from '../lib/gh.ts';
-import { createIssue, deleteFile, json, nibfinFacts, putFile, readFile, registrations, whoami } from '../lib/github.ts';
+import { userRuntimeDir } from '../../src/host/hoststate.ts';
+import type { RunContext, Scenario, ScenarioOutcome } from '../../src/types.ts';
+import { Check, message, precondition, redact, tail } from '../lib/check.ts';
+import { createIssue, runnerCount, whoami } from '../lib/github.ts';
 import type { Issue } from '../lib/github.ts';
+import { commandOutput, parseHostStatus, readHostStatus } from '../lib/host-status.ts';
+import { oldWorkflowsOnMain } from '../lib/init.ts';
+import { describeJob, readFinishedJobs } from '../lib/issue-jobs.ts';
+import type { IssueJob } from '../lib/issue-jobs.ts';
+import { readSettings } from '../lib/runner-env.ts';
+import { hostContainer, hostUnit, runnerHostOf, waitForIdleRunners } from '../lib/runners.ts';
+import type { RunnerHost } from '../lib/runners.ts';
 import { statusValidator } from '../lib/schema.ts';
+import { tryExec } from '../lib/vm.ts';
 import { waitFor } from '../lib/wait.ts';
+import {
+  changedFields,
+  hideOutput,
+  hideRepos,
+  judgeAdopted,
+  judgeHost,
+  judgeHostText,
+  judgeIssue,
+  judgeIssueText,
+  judgeRepoView,
+  judgeRepos,
+  judgeUnregistered,
+  overlappingJobs,
+  parseHostFeed,
+  permissionOf,
+  registeredRepos,
+  sandboxJobs,
+  unregisteredRepo,
+} from './status-view-checks.ts';
+import type { Access, PersonView, PublicRepo, Read, RepoNames, RepoView, View } from './status-view-checks.ts';
 
-const ISSUE_WF = '.github/workflows/nibfin-issue.yml';
-
-interface StatusIssue {
-  number: number;
-  blockedBy?: { repo: string; number: number; state: string }[] | null;
-  runs?: { url: string }[] | null;
-}
-
-interface NibfinRepo {
-  repo: string;
-  execution: boolean | null;
-}
-
-interface Host {
-  host: { running: boolean };
-  runners: { runners: { provider: string; active?: boolean; status?: string }[] | null };
-  providers: { provider: string; loggedIn: boolean }[] | null;
-}
-
-interface PersonView {
-  host: Host;
-  repos: { repo: string; permission: string | null; issues: StatusIssue[] | null }[] | null;
-  nibfinRepos: NibfinRepo[] | null;
-}
-
-interface RepoView {
-  host: Host;
-  issues: StatusIssue[] | null;
-  permission: string | null;
-  nibfinRun: { usesNibfin: boolean; commit?: string; succeeded: boolean };
-  nibfinRepos: NibfinRepo[] | null;
-}
-
-export interface Run {
-  id: number;
-  run_attempt: number;
-  display_title: string;
-  status: string;
-  conclusion: string | null;
-  created_at: string;
-  html_url: string;
-}
-
-const runs = async (gh: GitHub, repo: string, since: string) =>
-  (
-    await gh.rest<{ workflow_runs: Run[] }>(
-      'GET',
-      `/repos/${repo}/actions/runs?per_page=100&created=${encodeURIComponent('>=' + since)}`,
-    )
-  ).data.workflow_runs;
-
-const isNibfin = (r: Run) => r.display_title.startsWith('Nibfin');
-
-/** The statuses of a run that is not finished; the API filter takes one value per call. */
-const UNFINISHED = ['queued', 'in_progress', 'waiting', 'pending', 'requested'];
-
-/** Every Nibfin run of `repo` that is queued, in progress or otherwise not finished. */
-async function unfinishedRuns(gh: GitHub, repo: string): Promise<Run[]> {
-  const out: Run[] = [];
-  for (const s of UNFINISHED)
-    out.push(...(await gh.list<Run>(`/repos/${repo}/actions/runs?status=${s}`, 'workflow_runs')).filter(isNibfin));
-  return out;
-}
-
-/** Every Nibfin run of `repo` created at or after `since` (a GitHub timestamp), all pages. */
-async function nibfinRunsSince(gh: GitHub, repo: string, since: string): Promise<Run[]> {
-  return (
-    await gh.list<Run>(`/repos/${repo}/actions/runs?created=${encodeURIComponent('>=' + since)}`, 'workflow_runs')
-  ).filter(isNibfin);
-}
-
-/** A run attempt's identity: a re-run keeps the id and raises `run_attempt`. */
-const runKey = (r: Pick<Run, 'id' | 'run_attempt'>) => `${r.id}:${r.run_attempt}`;
-
-/** The keys of the runs that were completed when `runs` was read; unfinished runs are left out. */
-export function completedKeys(runs: Run[]): Set<string> {
-  return new Set(runs.filter((r) => r.status === 'completed').map(runKey));
-}
-
-/**
- * The runs that may have written during the window: every run not completed at the
- * baseline read (its key is missing) and every run not completed now. Leans toward
- * overlap, because an overlap only leads to a retry or a reported failure, never a pass.
- */
-export function overlapping(baseline: Set<string>, runs: Run[]): Run[] {
-  const seen = new Set<string>();
-  const out: Run[] = [];
-  for (const r of runs) {
-    const key = runKey(r);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    if (!baseline.has(key) || r.status !== 'completed') out.push(r);
-  }
-  return out;
-}
-
-export const FIELDS = ['labels', 'issues', 'pulls', 'secrets', 'variables', 'runners'] as const;
+export const FIELDS = ['labels', 'issues', 'pulls', 'secrets', 'variables'] as const;
 export type Field = (typeof FIELDS)[number];
 export type Snapshot = Record<string, Partial<Record<Field, string[]>>>;
 
@@ -133,30 +65,30 @@ export function snapshotDiff(before: Snapshot, after: Snapshot): string[] {
 
 export type R542Decision = { kind: 'pass' } | { kind: 'retry' } | { kind: 'fail'; reason: string };
 
-/** What one R5.42 measurement means: an unexplained change fails at once; a change while Nibfin runs overlapped is measured again. */
+/** What one R5.42 measurement means: an unexplained change fails at once; a change while Nibfin jobs overlapped is measured again. */
 export function r542Decision(m: {
   diff: string[];
-  overlapUrls: string[];
+  overlaps: string[];
   attempt: number;
   maxAttempts: number;
 }): R542Decision {
   if (!m.diff.length) return { kind: 'pass' };
-  if (!m.overlapUrls.length) {
+  if (!m.overlaps.length) {
     return {
       kind: 'fail',
-      reason: `status changed GitHub state of the sandboxes with no Nibfin run overlapping: ${m.diff.join('; ')}`,
+      reason: `status changed the sandboxes on GitHub or nibfin-host's settings with no Nibfin job overlapping: ${m.diff.join('; ')}`,
     };
   }
   if (m.attempt < m.maxAttempts) return { kind: 'retry' };
   return {
     kind: 'fail',
-    reason: `GitHub state of the sandboxes changed across two status calls while Nibfin runs overlapped (cause not shown to be status): ${m.diff.join('; ')}; overlapping runs: ${m.overlapUrls.join(', ')}`,
+    reason: `the sandboxes on GitHub or nibfin-host's settings changed across the status calls while Nibfin jobs overlapped (cause not shown to be status): ${m.diff.join('; ')}; overlapping jobs: ${m.overlaps.join(', ')}`,
   };
 }
 
 const MAX_ATTEMPTS = 3;
 
-/** Everything `status` must leave as it is (Proposal R5.42); runner busy/online state is GitHub's own and not compared. */
+/** Everything `status` must leave as it is (Proposal R5.42). */
 async function snapshot(gh: GitHub, repos: string[]): Promise<Snapshot> {
   const out: Snapshot = {};
   for (const repo of repos) {
@@ -181,261 +113,321 @@ async function snapshot(gh: GitHub, repos: string[]): Promise<Snapshot> {
       variables: (await gh.list<{ name: string; value: string }>(`${r}/actions/variables`, 'variables'))
         .map((v) => `${v.name}=${v.value}`)
         .sort(),
-      runners: (await registrations(gh, repo))
-        .map(
-          (x) =>
-            `${x.id}:${x.name}:${x.labels
-              .map((l) => l.name)
-              .sort()
-              .join('+')}`,
-        )
-        .sort(),
     };
   }
   return out;
 }
 
-async function status<T>(ctx: RunContext, args: string[]): Promise<T> {
-  const r = await ctx.ghNibfin(['status', ...args, '--json']);
-  if (r.code !== 0) throw new Error(`gh nibfin status ${args.join(' ')} --json exited ${r.code}: ${tail(r)}`);
-  return json<T>(r.stdout, 'status --json');
+/** How long the fixture Issue's `route` job may take to leave a record. */
+const JOB_DEADLINE_MS = 10 * 60_000;
+
+/** Runs the scenario on `base`, whose clock tests replace; every reason leaves through `hideRepos`. */
+export async function runStatusViews(ctx: RunContext, base: RunnerHost = runnerHostOf(ctx)): Promise<ScenarioOutcome> {
+  const { execution, peer } = ctx.sandbox;
+  const names: RepoNames = {
+    owner: execution.split('/')[0] as string,
+    nameable: new Set([execution, peer].map((r) => r.toLowerCase())),
+    seen: new Set(),
+  };
+  try {
+    const out = await checkViews(ctx, base, names);
+    return { ...out, reason: hideRepos(out.reason, names) };
+  } catch (error) {
+    if (ctx.signal.aborted) throw error;
+    return { status: 'failed', reason: hideRepos(message(error), names) };
+  }
 }
 
-const lower = (s: unknown) => String(s).toLowerCase();
+async function checkViews(ctx: RunContext, base: RunnerHost, names: RepoNames): Promise<ScenarioOutcome> {
+  const c = new Check();
+  const gh = ctx.github;
+  const { execution, peer } = ctx.sandbox;
+  const sandboxes = [execution, peer];
+  const validate = statusValidator(ctx.workPath('gh-nibfin'));
+  const count = runnerCount(ctx.facts);
+  const me = await whoami(gh);
+
+  /** The shared helpers get outputs without other repositories' names, so their messages and log lines have none. */
+  const host: RunnerHost = { ...base, ghNibfin: async (args) => hideOutput(await base.ghNibfin(args), names) };
+  /** A read whose failure is reported with the comparison that needs it; an abort ends the scenario. */
+  const attempt = async <T>(read: () => Promise<T>): Promise<Read<T>> => {
+    try {
+      return { value: await read() };
+    } catch (error) {
+      if (ctx.signal.aborted) throw error;
+      return { error: message(error) };
+    }
+  };
+
+  // Read before any status, so the first output that is quoted already keeps the public names.
+  const publicRepos = await attempt(async () =>
+    (await gh.list<PublicRepo & { private: boolean }>(`/users/${names.owner}/repos`)).filter((r) => r.private === false),
+  );
+  if ('value' in publicRepos) for (const r of publicRepos.value) names.nameable.add(r.full_name.toLowerCase());
+  const publicError =
+    'error' in publicRepos ? `the public repositories of the sandboxes' owner could not be listed: ${publicRepos.error}` : undefined;
+
+  /** One status call. The output stays as printed for the comparisons; only a quoted one is changed first. */
+  const status = async (args: string[]) => {
+    const command = ['gh nibfin status', ...args].join(' ');
+    const r = await base.ghNibfin(['status', ...args]);
+    const shown = hideOutput(r, names);
+    if (r.code !== 0) throw new Error(`${command} exited ${r.code}: ${commandOutput(shown)}`);
+    return { command, stdout: r.stdout, shown };
+  };
+  const statusJson = async <T>(args: string[]): Promise<{ command: string; data: T; stdout: string }> => {
+    const { command, stdout, shown } = await status([...args, '--json']);
+    try {
+      return { command, stdout, data: JSON.parse(stdout) as T };
+    } catch {
+      throw new Error(`${command} did not print JSON: ${commandOutput(shown)}`);
+    }
+  };
+
+  // Fixtures: A (scope + pause, so no agent stage starts, Proposal R4.12) is blocked by C (open) and B (closed, in peer).
+  const issueC = await createIssue(gh, execution, { title: 'e2e status: open blocker' });
+  const issueA = await createIssue(gh, execution, {
+    title: 'e2e status: blocked Issue',
+    labels: ['scope', 'pause'],
+    assignees: [me.login],
+  });
+  const issueB = await createIssue(gh, peer, { title: 'e2e status: closed blocker in peer' });
+  await gh.rest('PATCH', `/repos/${peer}/issues/${issueB.number}`, { state: 'closed' });
+  for (const blocker of [issueC, issueB]) {
+    await gh.rest('POST', `/repos/${execution}/issues/${issueA.number}/dependencies/blocked_by`, {
+      issue_id: blocker.id,
+    });
+  }
+  const issueP: Issue = await createIssue(gh, execution, {
+    title: 'e2e status: assigned without scope',
+    assignees: [me.login],
+  });
+
+  const ready = await finishedJob(host, execution, issueA);
+  if ('error' in ready) return precondition(ready.error);
+  const job = ready.value;
+
+  // R5.42 measures only the status calls: start with every slot idle, and count every sandbox job
+  // that ran since the baseline as overlapping the window.
+  const settings = () => attempt(() => readSettings(base, me.id));
+  const feedArgv = ['podman', 'exec', hostContainer(me.id), 'nibfin', 'host', 'status'];
+  const feed = () =>
+    attempt(async () => {
+      const r = hideOutput(await tryExec(base.exec, feedArgv), names);
+      if (r.code !== 0) throw new Error(`${feedArgv.join(' ')} exited ${r.code}: ${tail(r) || 'no output'}`);
+      return parseHostFeed(r.stdout);
+    });
+  let measured!: Awaited<ReturnType<typeof measure>>;
+  const measure = async () => {
+    const baseline = await readHostStatus(host.ghNibfin);
+    const before = await snapshot(gh, sandboxes);
+    const settingsBefore = await settings();
+    const feedBefore = await feed();
+    const person = await statusJson<PersonView>([]);
+    const repo = await statusJson<RepoView>(['-R', execution]);
+    const texts = [await attempt(() => status([])), await attempt(() => status(['-R', execution]))];
+    const feedAfter = await feed();
+    const settingsAfter = await settings();
+    const diff = snapshotDiff(before, await snapshot(gh, sandboxes));
+    return { baseline, person, repo, texts, feeds: [feedBefore, feedAfter], settingsBefore, settingsAfter, diff };
+  };
+  for (let n = 1; ; n++) {
+    try {
+      await waitForIdleRunners(host, count);
+    } catch (error) {
+      if (ctx.signal.aborted) throw error;
+      return precondition(message(error));
+    }
+    measured = await measure();
+    const { settingsBefore, settingsAfter, diff } = measured;
+    const unread = [settingsBefore, settingsAfter].find((s) => 'error' in s);
+    if (unread && 'error' in unread) c.fail('R5.42', `nibfin-host's settings before and after the status calls were not compared: ${unread.error}`);
+    else if ('value' in settingsBefore && 'value' in settingsAfter) {
+      const changed = changedFields(settingsBefore.value, settingsAfter.value);
+      if (changed.length) diff.push(`nibfin-host's settings.json: changed ${changed.join(', ')}`);
+    }
+    let overlaps: string[] = [];
+    if (diff.length) {
+      const { baseline, person, repo } = measured;
+      const read = await attempt(async () => {
+        const later = [parseHostStatus(person.stdout), parseHostStatus(repo.stdout), await readHostStatus(host.ghNibfin)];
+        return overlappingJobs(sandboxJobs(baseline, sandboxes), later.map((s) => sandboxJobs(s, sandboxes)));
+      });
+      if ('error' in read) {
+        c.fail('R5.42', `the sandboxes on GitHub or nibfin-host's settings changed across the status calls, and whether a Nibfin job overlapped is not known (${read.error}): ${diff.join('; ')}`);
+        break;
+      }
+      overlaps = read.value;
+    }
+    const decision = r542Decision({ diff, overlaps, attempt: n, maxAttempts: MAX_ATTEMPTS });
+    if (decision.kind === 'retry') continue;
+    if (decision.kind === 'fail') c.fail('R5.42', decision.reason);
+    break;
+  }
+
+  const { person, repo: repoView } = measured;
+  for (const v of [person, repoView]) {
+    const errors = validate(v.data);
+    c.that(!errors.length, 'R5.47', `${v.command} does not match status.schema.json: ${errors.join('; ')}`);
+  }
+  const parsed = <T>(v: { command: string; data: T; stdout: string }) =>
+    attempt(async () => ({ command: v.command, data: v.data, status: parseHostStatus(v.stdout) }));
+  const personRead = await parsed(person);
+  const repoRead = await parsed(repoView);
+  for (const [v, read] of [[person, personRead], [repoView, repoRead]] as const)
+    if ('error' in read) c.fail('R5.43', `${v.command}: ${read.error}; its host, jobs and registrations were not judged`);
+  const views: View[] = [personRead, repoRead].flatMap((r) => ('value' in r ? [r.value] : []));
+
+  // R5.43
+  const unit = hostUnit(me.id);
+  const runtime = userRuntimeDir(base.env);
+  const serviceArgv = ['systemctl', '--user', 'is-active', unit];
+  const service = await attempt(async () => {
+    const r = await tryExec(base.exec, serviceArgv, runtime === undefined ? {} : { env: { XDG_RUNTIME_DIR: runtime } });
+    // The exit code only repeats the state, which the command prints for every unit it could ask about.
+    const state = r.stdout.trim();
+    if (!state) throw new Error(`${serviceArgv.join(' ')} exited ${r.code} without a state: ${tail(r) || 'no output'}`);
+    return state;
+  });
+  for (const v of views)
+    judgeHost(c, v, {
+      count,
+      settings: measured.settingsAfter,
+      service,
+      serviceCommand: serviceArgv.join(' '),
+      feeds: measured.feeds,
+      feedCommand: feedArgv.join(' '),
+    });
+
+  // R5.44
+  const want = {
+    repo: execution,
+    number: issueA.number,
+    blockers: [
+      { repo: execution, number: issueC.number, state: 'open' },
+      { repo: peer, number: issueB.number, state: 'closed' },
+    ],
+    job,
+  };
+  const execRepo = (person.data.repos ?? []).find((r) => r.repo === execution);
+  if ('value' in personRead) judgeIssue(c, personRead.value, execRepo?.issues, want);
+  if ('value' in repoRead) judgeIssue(c, repoRead.value, repoView.data.issues, want);
+  for (const [i, text] of measured.texts.entries()) {
+    const json = i === 0 ? personRead : repoRead;
+    if ('error' in text) c.fail('R5.43', `the text output was not judged: ${text.error}`);
+    else {
+      if ('value' in json) judgeHostText(c, text.value.command, text.value.stdout, json.value.status);
+      judgeIssueText(c, text.value.command, text.value.stdout, want);
+    }
+  }
+
+  // R5.45 and R5.48
+  const listed = (execRepo?.issues ?? []).map((i) => i.number);
+  c.that(
+    listed.includes(issueA.number) && !listed.includes(issueP.number),
+    'R5.48',
+    `the person view lists ${execution} Issues [${listed.join(', ')}]; expected #${issueA.number} (scope, assigned) and not #${issueP.number} (no scope)`,
+  );
+  for (const [name, permission] of [['person', execRepo?.permission], ['repo', repoView.data.permission]] as const)
+    c.that(
+      String(permission).toLowerCase() === 'admin',
+      'R5.45',
+      `the ${name} view shows permission ${String(permission)} on ${execution}, expected admin`,
+    );
+
+  // R5.46: only nameable repositories are requested, so no other name enters a path, an error or a retry log line.
+  const registrations = views.map(registeredRepos);
+  const registered = registrations.flatMap((r) => ('value' in r ? r.value : []));
+  const access = new Map<string, Read<Access>>();
+  for (const repo of registered) {
+    const key = repo.toLowerCase();
+    if (!names.nameable.has(key) || access.has(key)) continue;
+    access.set(
+      key,
+      await attempt(async () => {
+        const r = await gh.rest<{ permissions?: Record<string, boolean> }>('GET', `/repos/${repo}`, undefined, [404]);
+        return r.status === 404 ? 'gone' : { permission: permissionOf(r.data.permissions) };
+      }),
+    );
+  }
+  for (const v of views) judgeRepos(c, v, sandboxes, names, access);
+  if (publicError !== undefined) c.fail('R5.46', `nibfinRepos was compared with GitHub only for the sandboxes: ${publicError}`);
+
+  // R5.49
+  if ('value' in repoRead)
+    judgeRepoView(c, repoRead.value, execution, [issueA.number, issueC.number, issueP.number], job);
+
+  // R5.50: registered means adopted, whatever files the Repository has.
+  for (const repo of sandboxes) {
+    const old = await attempt(() => oldWorkflowsOnMain(gh, repo));
+    if ('error' in old) c.fail('R5.50', `whether ${repo} has a Nibfin workflow file could not be read: ${old.error}`);
+    else if (old.value.length)
+      c.fail('R5.50', `not exercised: ${repo} has ${old.value.join(', ')} on main, so it does not show that registration alone means adopted`);
+    else for (const v of views) judgeAdopted(c, v, repo, names);
+  }
+  const unlisted = registrations.find((r) => 'error' in r);
+  if (publicError !== undefined) c.fail('R5.50', `not exercised for a Repository that is not registered: ${publicError}`);
+  else if (!views.length || (unlisted && 'error' in unlisted))
+    c.fail('R5.50', `not exercised for a Repository that is not registered: the registrations are not known${unlisted && 'error' in unlisted ? `: ${unlisted.error}` : ''}`);
+  else if ('value' in publicRepos) {
+    const other = unregisteredRepo(publicRepos.value, registered, sandboxes);
+    if (other === undefined)
+      c.fail('R5.50', 'not exercised for a Repository that is not registered: nibfin.workers[].repos has every public repository GitHub lists for the sandboxes\' owner');
+    else {
+      const own = await attempt(() => statusJson<RepoView>(['-R', other]));
+      if ('error' in own) c.fail('R5.50', own.error);
+      else {
+        const errors = validate(own.value.data);
+        c.that(!errors.length, 'R5.47', `${own.value.command} does not match status.schema.json: ${errors.join('; ')}`);
+        judgeUnregistered(c, other, own.value, views);
+      }
+    }
+  }
+  return c.outcome(
+    'both status views match the schema and agree with the host, GitHub and the Worker on nibfin-host, its slots, the login, the queue, Issues, blockers, jobs, permissions and registrations; status wrote nothing',
+  );
+}
+
+/**
+ * Waits until Nibfin finished a job of the Issue that has the Worker's record and, from Podman, its
+ * id and exit code. Only this Issue's jobs reach the wait, so its timeout can quote no other one.
+ */
+async function finishedJob(host: RunnerHost, repo: string, issue: Issue): Promise<Read<IssueJob>> {
+  const complete = (j: IssueJob) => j.id !== undefined && j.exitCode !== undefined;
+  const succeeded = (j: IssueJob) => complete(j) && j.exitCode === 0 && j.result === 'success';
+  const what = `a finished Nibfin job of ${repo}#${issue.number} with a record in nibfin.workers[].records of gh nibfin status --json and an exit code in Podman's event log`;
+  let last: IssueJob[] = [];
+  let failed: string | undefined;
+  try {
+    last = await waitFor(
+      async () => {
+        failed = undefined;
+        try {
+          const jobs = await readFinishedJobs(host, [repo], Date.parse(issue.created_at) - 60_000);
+          return (last = jobs.filter((j) => j.repo.toLowerCase() === repo.toLowerCase() && j.issue === issue.number));
+        } catch (error) {
+          failed = message(error);
+          throw error;
+        }
+      },
+      (jobs) => jobs.some(complete),
+      { what, deadlineMs: JOB_DEADLINE_MS, intervalMs: 15_000, signal: host.signal, now: () => host.now(), sleep: (ms) => host.sleep(ms) },
+    );
+  } catch (error) {
+    if (host.signal.aborted) throw error;
+    const seen = last.at(-1);
+    const why = failed !== undefined ? `the last read failed: ${failed}` : seen ? `last seen: ${describeJob(seen)}` : 'it had none';
+    return { error: `timed out after ${JOB_DEADLINE_MS / 1000} s waiting for ${what}; ${why}` };
+  }
+  const good = last.find(succeeded);
+  if (good) return { value: good };
+  return { error: `no Nibfin job of ${repo}#${issue.number} ended with success and exit code 0; last seen: ${describeJob(last.filter(complete).at(-1) as IssueJob)}` };
+}
 
 export const statusViews: Scenario = {
   id: 'status-views',
   rules: ['R5.42', 'R5.43', 'R5.44', 'R5.45', 'R5.46', 'R5.47', 'R5.48', 'R5.49', 'R5.50'],
   platforms: ['linux'],
   requires: ['nibfin'],
-  async run(ctx) {
-    const c = new Check();
-    const gh = ctx.github;
-    const { execution, peer } = ctx.sandbox;
-    const validate = statusValidator(ctx.workPath('gh-nibfin'));
-    const runners = nibfinFacts(ctx).runnerCount;
-    const me = await whoami(gh);
-
-    // Fixtures: A (scope + pause, so Nibfin starts no work, Proposal R4.12) is blocked by C (open) and B (closed, in peer).
-    const issueC = await createIssue(gh, execution, { title: 'e2e status: open blocker' });
-    const issueA = await createIssue(gh, execution, {
-      title: 'e2e status: blocked Issue',
-      labels: ['scope', 'pause'],
-      assignees: [me.login],
-    });
-    const issueB = await createIssue(gh, peer, { title: 'e2e status: closed blocker in peer' });
-    await gh.rest('PATCH', `/repos/${peer}/issues/${issueB.number}`, { state: 'closed' });
-    for (const blocker of [issueC, issueB]) {
-      await gh.rest('POST', `/repos/${execution}/issues/${issueA.number}/dependencies/blocked_by`, {
-        issue_id: blocker.id,
-      });
-    }
-    const issueP: Issue = await createIssue(gh, execution, {
-      title: 'e2e status: assigned without scope',
-      assignees: [me.login],
-    });
-
-    const run = (await waitFor(
-      async () =>
-        (await runs(gh, execution, issueA.created_at)).find(
-          (r) => r.status === 'completed' && isNibfinRunFor(r.display_title, issueA.number),
-        ),
-      (r) => r !== undefined,
-      {
-        what: `a completed Nibfin run for #${issueA.number} on ${execution}`,
-        deadlineMs: 10 * 60_000,
-        intervalMs: 15_000,
-        signal: ctx.signal,
-      },
-    )) as Run;
-    const { data: commits } = await gh.rest<{ sha: string; commit: { committer: { date: string } } }[]>(
-      'GET',
-      `/repos/${execution}/commits?sha=main&path=${encodeURIComponent(ISSUE_WF)}&per_page=1`,
-    );
-    const lastChange = commits[0];
-    if (!lastChange)
-      return {
-        status: 'failed',
-        reason: `precondition not reached: no commit on ${execution} main touched ${ISSUE_WF}`,
-      };
-    await waitFor(
-      async () =>
-        (await runs(gh, execution, lastChange.commit.committer.date)).find(
-          (r) => r.conclusion === 'success' && r.display_title.startsWith('Nibfin'),
-        ),
-      (r) => r !== undefined,
-      {
-        what: `a successful Nibfin run on ${execution} after ${lastChange.sha.slice(0, 7)}`,
-        deadlineMs: 10 * 60_000,
-        intervalMs: 15_000,
-        signal: ctx.signal,
-      },
-    );
-
-    // R5.42 measures only the two status calls: start with no Nibfin run unfinished, and count
-    // every run not completed at the baseline read as overlapping the window.
-    const sandboxes = [execution, peer];
-    const since = issueA.created_at;
-    let person!: PersonView;
-    let repoView!: RepoView;
-    for (let attempt = 1; ; attempt++) {
-      try {
-        await waitFor(
-          async () => (await Promise.all(sandboxes.map((r) => unfinishedRuns(gh, r)))).flat().map((r) => r.html_url),
-          (urls) => urls.length === 0,
-          {
-            what: `no unfinished Nibfin run on ${execution} or ${peer}`,
-            deadlineMs: 10 * 60_000,
-            intervalMs: 15_000,
-            signal: ctx.signal,
-          },
-        );
-      } catch (error) {
-        if (ctx.signal.aborted) throw error;
-        return precondition(error instanceof Error ? error.message : String(error));
-      }
-      const baseline = completedKeys((await Promise.all(sandboxes.map((r) => nibfinRunsSince(gh, r, since)))).flat());
-      const before = await snapshot(gh, sandboxes);
-      person = await status<PersonView>(ctx, []);
-      repoView = await status<RepoView>(ctx, ['-R', execution]);
-      const after = await snapshot(gh, sandboxes);
-      const diff = snapshotDiff(before, after);
-      const listing = (
-        await Promise.all(
-          sandboxes.map(async (r) => [...(await nibfinRunsSince(gh, r, since)), ...(await unfinishedRuns(gh, r))]),
-        )
-      ).flat();
-      const overlapUrls = overlapping(baseline, listing).map((r) => r.html_url);
-      const decision = r542Decision({ diff, overlapUrls, attempt, maxAttempts: MAX_ATTEMPTS });
-      if (decision.kind === 'retry') continue;
-      if (decision.kind === 'fail') c.fail('R5.42', decision.reason);
-      break;
-    }
-
-    for (const [name, v] of [
-      ['person', person],
-      ['repo', repoView],
-    ] as const) {
-      const errors = validate(v);
-      c.that(!errors.length, 'R5.47', `the ${name} view does not match status.schema.json: ${errors.join('; ')}`);
-      const host = v.host;
-      c.that(host?.host?.running === true, 'R5.43', `the ${name} view shows the host not running`);
-      const claude = (host?.runners?.runners ?? []).filter((r) => r.provider === 'claude');
-      c.that(
-        claude.length === runners && claude.every((r) => r.active === true && r.status === 'online'),
-        'R5.43',
-        `the ${name} view lists ${claude.length} claude Runners (${claude.map((r) => `${r.active ? 'active' : 'inactive'}/${r.status}`).join(', ')}), expected ${runners} active and online`,
-      );
-      const login = (host?.providers ?? []).find((p) => p.provider === 'claude');
-      c.that(
-        login?.loggedIn === true,
-        'R5.43',
-        `the ${name} view shows claude ${login ? 'not logged in' : 'missing from providers'}`,
-      );
-      const repos = v.nibfinRepos ?? [];
-      const ex = repos.find((r) => r.repo === execution);
-      const pe = repos.find((r) => r.repo === peer);
-      c.that(
-        !!ex && !!pe,
-        'R5.46',
-        `the ${name} view's nibfinRepos lists [${repos.map((r) => r.repo).join(', ')}], expected both sandboxes`,
-      );
-      c.that(
-        ex?.execution === true && pe?.execution !== true,
-        'R5.46',
-        `nibfinRepos marks execution ${String(ex?.execution)} for ${execution} and ${String(pe?.execution)} for ${peer}`,
-      );
-    }
-
-    const execRepo = (person.repos ?? []).find((r) => r.repo === execution);
-    const listed = (execRepo?.issues ?? []).map((i) => i.number);
-    c.that(
-      listed.includes(issueA.number) && !listed.includes(issueP.number),
-      'R5.48',
-      `the person view lists ${execution} Issues [${listed.join(', ')}]; expected #${issueA.number} (scope, assigned) and not #${issueP.number} (no scope)`,
-    );
-    c.that(
-      lower(execRepo?.permission) === 'admin',
-      'R5.45',
-      `the person view shows permission ${String(execRepo?.permission)} on ${execution}, expected admin`,
-    );
-    c.that(
-      lower(repoView.permission) === 'admin',
-      'R5.45',
-      `the repo view shows permission ${String(repoView.permission)}, expected admin`,
-    );
-
-    const a = (execRepo?.issues ?? []).find((i) => i.number === issueA.number);
-    const blockers = a?.blockedBy ?? [];
-    const hasC = blockers.some((b) => b.repo === execution && b.number === issueC.number && lower(b.state) === 'open');
-    const hasB = blockers.some((b) => b.repo === peer && b.number === issueB.number && lower(b.state) === 'closed');
-    c.that(
-      hasC && hasB,
-      'R5.44',
-      `#${issueA.number} blockedBy is ${JSON.stringify(blockers)}; expected ${execution}#${issueC.number} open and ${peer}#${issueB.number} closed`,
-    );
-    c.that(
-      (a?.runs ?? []).some((r) => r.url === run.html_url),
-      'R5.44',
-      `#${issueA.number} runs do not include ${run.html_url}`,
-    );
-
-    const repoListed = (repoView.issues ?? []).map((i) => i.number);
-    for (const n of [issueA.number, issueC.number, issueP.number])
-      c.that(repoListed.includes(n), 'R5.49', `the repo view does not list open Issue #${n}`);
-    const nr = repoView.nibfinRun;
-    const commit = nr?.commit ?? '';
-    c.that(
-      nr?.usesNibfin === true && nr.succeeded === true,
-      'R5.49',
-      `the repo view's nibfinRun is ${JSON.stringify(nr)}, expected usesNibfin and succeeded`,
-    );
-    c.that(
-      commit.length >= 7 && lastChange.sha.startsWith(commit),
-      'R5.49',
-      `nibfinRun.commit is ${commit || 'empty'}, expected ${lastChange.sha} (last change of ${ISSUE_WF})`,
-    );
-
-    // R5.50: a repository uses Nibfin exactly while its default branch has nibfin-issue.yml, whoever wrote it.
-    const file = await readFile(gh, peer, ISSUE_WF);
-    if (!file) {
-      c.fail('R5.50', `${peer} has no ${ISSUE_WF} on main`);
-      return c.outcome('');
-    }
-    let restored = false;
-    try {
-      await deleteFile(gh, peer, ISSUE_WF, 'nibfin-e2e: remove nibfin-issue.yml to check status');
-      await c.part('R5.50', async () => {
-        await waitFor(
-          () => status<PersonView>(ctx, []),
-          (v) => !(v.nibfinRepos ?? []).some((r) => r.repo === peer),
-          {
-            what: `nibfinRepos without ${peer} after deleting its ${ISSUE_WF}`,
-            deadlineMs: 2 * 60_000,
-            signal: ctx.signal,
-            intervalMs: 15_000,
-          },
-        );
-      });
-      await putFile(gh, peer, ISSUE_WF, file.text, 'nibfin-e2e: restore nibfin-issue.yml by hand');
-      restored = true;
-      await c.part('R5.50', async () => {
-        await waitFor(
-          () => status<PersonView>(ctx, []),
-          (v) => (v.nibfinRepos ?? []).some((r) => r.repo === peer),
-          {
-            what: `nibfinRepos with ${peer} after committing ${ISSUE_WF} by hand`,
-            deadlineMs: 2 * 60_000,
-            signal: ctx.signal,
-            intervalMs: 15_000,
-          },
-        );
-      });
-    } finally {
-      if (!restored) await putFile(gh, peer, ISSUE_WF, file.text, 'nibfin-e2e: restore nibfin-issue.yml by hand');
-    }
-    return c.outcome(
-      `both status views match the schema and report host, Runners, login, Issues, blockers, runs, permission and Nibfin repositories; status wrote nothing`,
-    );
-  },
+  run: (ctx) => runStatusViews(ctx),
 };

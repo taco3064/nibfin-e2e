@@ -144,13 +144,6 @@ export async function putFile(gh: GitHub, repo: string, file: string, text: stri
   });
 }
 
-/** Deletes a file from main; a missing file is already the result. */
-export async function deleteFile(gh: GitHub, repo: string, file: string, message: string): Promise<void> {
-  const existing = await readFile(gh, repo, file);
-  if (!existing) return;
-  await gh.rest('DELETE', `/repos/${repo}/contents/${path(file)}`, { message, sha: existing.sha, branch: 'main' });
-}
-
 export const openPulls = (gh: GitHub, repo: string) =>
   gh.list<{ number: number; merged_at: string | null; head: { sha: string; ref: string } }>(
     `/repos/${repo}/pulls?state=open`,
