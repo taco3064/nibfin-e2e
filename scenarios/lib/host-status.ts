@@ -2,6 +2,7 @@ import { throwIfAborted } from '../../src/abort.ts';
 import type { ExecResult } from '../../src/host/exec.ts';
 import type { GitHub } from '../../src/host/github.ts';
 import { message, redact } from './check.ts';
+import { LIGHT_STAGES } from './containers.ts';
 
 /** An error object of `gh nibfin status --json`. */
 export interface StatusError {
@@ -351,11 +352,18 @@ export function restProblem(status: HostStatus): string | undefined {
   return idleProblem(status, total);
 }
 
+/**
+ * Whether a job nibfin-host lists takes one of the slots of `provider`, as nibfin-host counts
+ * `busy`: every job of that provider outside the light stages, whatever its state, so a held one too.
+ */
+export const takesSlot = (job: Pick<HostJob, 'provider' | 'stage'>, provider: string): boolean =>
+  job.provider === provider && !LIGHT_STAGES.includes(job.stage);
+
 const same = (a: string | undefined, b: string) => a?.toLowerCase() === b.toLowerCase();
 
 /** A status without the held jobs whose sandbox Issue GitHub confirms as deleted. */
 export interface WithoutDeletedIssueJobs {
-  /** A copy of the status that lacks only the jobs in `deleted`. */
+  /** A copy of the status that lacks the jobs in `deleted` and the slots they take. */
   status: HostStatus;
   /** The jobs left out. */
   deleted: HostJob[];
@@ -364,12 +372,13 @@ export interface WithoutDeletedIssueJobs {
 }
 
 /**
- * Leaves out the jobs nibfin-host holds for an Issue that no longer exists: the Worker keeps a job
- * until a host reports it done, so a host can receive one whose Issue a sandbox reset deleted. Only
- * a 410 for the Issue confirms that; GitHub also answers 404 to a reader without access. `github`
- * must be the client of the account whose nibfin-host gave the status. A failed read keeps the job
- * with the reason, except after `signal` aborted, which rejects with the abort reason. Messages
- * must quote the original status, which is not changed.
+ * Leaves out the jobs nibfin-host holds for an Issue that no longer exists, and takes the slot each
+ * of them takes off the busy count of its provider; every other busy slot stays. The Worker keeps a
+ * job until a host reports it done, so a host can receive one whose Issue a sandbox reset deleted.
+ * Only a 410 for the Issue confirms that; GitHub also answers 404 to a reader without access.
+ * `github` must be the client of the account whose nibfin-host gave the status. A failed read keeps
+ * the job with the reason, except after `signal` aborted, which rejects with the abort reason.
+ * Messages must quote the original status, which is not changed.
  */
 export async function withoutDeletedIssueJobs(
   github: GitHub,
@@ -402,7 +411,11 @@ export async function withoutDeletedIssueJobs(
   }
   if (!status.nibfinHost || !deleted.length) return { status, deleted, unconfirmed };
   const jobs = status.nibfinHost.jobs.filter((j) => !deleted.includes(j));
-  return { status: { ...status, nibfinHost: { ...status.nibfinHost, jobs } }, deleted, unconfirmed };
+  const slots = status.nibfinHost.slots.map((s) => ({
+    ...s,
+    busy: Math.max(0, s.busy - deleted.filter((j) => takesSlot(j, s.provider)).length),
+  }));
+  return { status: { ...status, nibfinHost: { ...status.nibfinHost, slots, jobs } }, deleted, unconfirmed };
 }
 
 /** Logs the jobs a wait or check left out as `withoutDeletedIssueJobs` found them; without one it logs nothing. */

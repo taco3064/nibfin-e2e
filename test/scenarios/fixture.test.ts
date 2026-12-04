@@ -11,6 +11,7 @@ import {
   writeFixtureContent,
   writeMainFiles,
 } from '../../scenarios/lib/fixture.ts';
+import { readHostStatus } from '../../scenarios/lib/host-status.ts';
 import { project } from '../../scenarios/lib/containers.ts';
 import type { Projection } from '../../scenarios/lib/containers.ts';
 import type { FixtureState } from '../../scenarios/lib/fixture.ts';
@@ -75,7 +76,7 @@ const NOT_IDLE: { make: (n: Host) => void; end: (n: Host) => void; says: RegExp 
   { make: (n) => (n.busy = { scripted: 1 }), end: (n) => (n.busy = {}), says: /busy: 1 of 2 scripted/ },
   { make: (n) => (n.link = { state: 'connecting' }), end: (n) => n.connect(), says: /its link to the Worker is connecting/ },
   { make: (n) => (n.service = 'failed'), end: (n) => n.connect(), says: /its service is failed/ },
-  // A light stage or a held job takes no slot, but is still work on this host.
+  // A job of a light stage takes no slot, and a held job of an agent stage takes one; either is work on this host.
   { make: (n) => (n.jobs = [{ ...JOB, state: 'held', code: 'WORKER_UNREACHABLE' }]), end: (n) => (n.jobs = []), says: /jobs: shape of o\/exec#7 \(job j-1, scripted, held with WORKER_UNREACHABLE, started / },
   { make: (n) => (n.error = { code: 'podman_failed', message: '1 job left out' }), end: (n) => (n.error = undefined), says: /it reports podman_failed: 1 job left out/ },
 ];
@@ -130,6 +131,27 @@ test('a held job of a deleted sandbox Issue does not keep the slots from being i
   ok(h.fake.writes.length > 0);
 });
 
+test('the failed run: one held shape job of a deleted Issue is all that keeps 1 of 2 slots busy, and the slots are idle', async () => {
+  const h = setup();
+  h.repo(EXEC).deletedIssues = [7];
+  h.nibfin.jobs = [LEFTOVER];
+  const read = await readHostStatus((args) => h.kit.ghNibfin(args));
+  deepEqual(read.nibfinHost?.slots.filter((s) => s.total > 0), [{ provider: 'scripted', total: 2, busy: 1 }]);
+  await waitForIdleRunners(h.kit);
+  equal(h.kit.now(), 0);
+  equal(notCounted(h.logs).length, 1);
+});
+
+test('the fake host counts the same busy slots in status and in its feed: agent jobs, held or running, and unexplained ones', () => {
+  const h = setup();
+  h.nibfin.busy = { scripted: 1 };
+  h.nibfin.jobs = [LEFTOVER, { ...JOB, id: 'j-2' }, { ...JOB, id: 'j-3', stage: 'route' }];
+  const status = h.nibfin.status() as { host: { nibfinHost: { slots: { provider: string; busy: number }[] } } };
+  const feed = h.nibfin.feed() as { slots: Record<string, { busy: number }> };
+  equal(status.host.nibfinHost.slots.find((s) => s.provider === 'scripted')?.busy, 3);
+  equal(feed.slots.scripted?.busy, 3);
+});
+
 test('a job of a deleted Issue blocks while it runs and no longer once it is held', async () => {
   const h = setup();
   h.repo(EXEC).deletedIssues = [7];
@@ -150,8 +172,8 @@ test('beside a held job of a deleted Issue everything else still blocks, and the
     [(n) => n.install({ scripted: 1 }), /: it has 1 slot\(s\), expected 2; last read/],
     [(n) => (n.error = { code: 'podman_failed', message: 'x' }), /: it reports podman_failed: x; last read/],
     [(n) => (n.link = { state: 'connecting' }), /: its link to the Worker is connecting; last read/],
-    [(n) => n.jobs.push({ ...JOB, id: 'j-2', issue: 8 }), /: jobs: shape of o\/exec#8 \(job j-2, scripted, running, started [^)]*\); last read/],
-    [(n) => n.jobs.push({ ...LEFTOVER, id: 'j-3', repo: 'o/else' }), /: jobs: shape of o\/else#7 \(job j-3, [^)]*\); last read/],
+    [(n) => n.jobs.push({ ...JOB, id: 'j-2', issue: 8 }), /: busy: 1 of 2 scripted; jobs: shape of o\/exec#8 \(job j-2, scripted, running, started [^)]*\); last read/],
+    [(n) => n.jobs.push({ ...LEFTOVER, id: 'j-3', repo: 'o/else' }), /: busy: 1 of 2 scripted; jobs: shape of o\/else#7 \(job j-3, [^)]*\); last read/],
   ];
   for (const [change, says] of cases) {
     const h = setup();
@@ -161,6 +183,8 @@ test('beside a held job of a deleted Issue everything else still blocks, and the
     const err = String(await waitForIdleRunners(h.kit).catch((e: Error) => e.message));
     match(err, says);
     match(err, /last read: .*jobs shape of o\/exec#7 \(job j-1, /);
+    // The last read is quoted whole, so it also counts the slot of the left-out job beside another busy one.
+    if (String(says).includes('busy: 1 of 2')) match(err, /last read: .*scripted 2 \(2 busy\)/);
     equal(h.kit.now(), DEADLINE.quiesce);
     equal(notCounted(h.logs).length, 1);
   }
@@ -172,7 +196,7 @@ test('a held job whose Issue is not confirmed as deleted blocks until the deadli
     if (state) h.repo(EXEC).issues.push({ number: 7, node_id: 'I7', state });
     h.nibfin.jobs = [LEFTOVER];
     const err = String(await waitForIdleRunners(h.kit).catch((e: Error) => e.message));
-    match(err, /^the 2 Runner slots are not idle \(after waiting 900 s\): jobs: shape of o\/exec#7 .*, its Issue is not confirmed as deleted: .*; last read: nibfin-host .*jobs shape of o\/exec#7/);
+    match(err, /^the 2 Runner slots are not idle \(after waiting 900 s\): busy: 1 of 2 scripted; jobs: shape of o\/exec#7 .*, its Issue is not confirmed as deleted: .*; last read: nibfin-host .*jobs shape of o\/exec#7/);
     match(err, says);
     match(h.logs.find((l) => l.startsWith('waiting for')) ?? '', says);
     deepEqual(notCounted(h.logs), []);

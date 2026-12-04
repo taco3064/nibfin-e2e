@@ -122,7 +122,7 @@ function harness() {
     return v;
   };
   const text = () => {
-    const slots = Object.entries(n.slots()).map(([p, t]) => `  slots ${p}: ${t} (${n.busy[p] ?? 0} busy)`);
+    const slots = Object.entries(n.slots()).map(([p, t]) => `  slots ${p}: ${t} (${n.busyOf(p)} busy)`);
     return hooks.text([
       `nibfin-host: ${n.name}, service ${n.service}, image ${n.image}`, ...slots,
       `Worker ${n.worker}`, `  queue: ${n.queued} queued, ${n.running} running`,
@@ -585,7 +585,6 @@ test('waiting for the job and for idle slots names no private Repository in a re
 
   for (const [repo, state] of [[SECRET, 'running'], [FOREIGN, 'held']] as const) {
     const t = harness();
-    t.n.busy = { scripted: 1 };
     t.n.jobs = [{ id: jobId(5), repo, issue: 7, stage: 'deliver', provider: 'scripted', state, startedAt: iso(1) }];
     const { reason } = await t.run();
     const job = `deliver of ${HIDDEN_REPO}#7 (job ${jobId(5)}, scripted, ${state}`;

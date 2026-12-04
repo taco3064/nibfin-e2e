@@ -203,6 +203,11 @@ for which GitHub answers 410 (deleted). The Issue is read with the credential of
 nibfin-host lists the job, and again at each poll. Each such job is named in the log, in a line that
 starts with `not counted`. The harness does not remove or finish the job.
 
+The Runner slot such a job takes does not count either: nibfin-host counts a held job as a busy slot
+of its provider, and the harness takes that slot off. A `route` or `finish` job takes no slot, so
+leaving one out changes no count. Every other busy slot still counts, also one that no listed job
+explains. Failure messages still show the busy count as nibfin-host reported it.
+
 Everything else counts: a running job, a job of a commit or of another repository, and a held job
 whose Issue answers anything but 410 or could not be read. The failure then says why the deletion was
 not confirmed. A 404 is no confirmation, because GitHub also gives it to a reader without access.
