@@ -138,8 +138,10 @@ export function judgeNoSignIn(c: Check, command: string, r: ExecResult): void {
  * Judges that an `upgrade` worked on the Worker the owner's gist names (Proposal R5.89). Its `workers:`
  * line lists every Worker it looked at, an organization's too, so only the owner's own are compared.
  * The command takes Workers from nibfin-host's settings as well, which would hide that the gist was
- * not used, so its notes that say so fail too. A failed command without the line is left to the
- * judge of its exit code. Returns the Worker that was compared.
+ * not used, so its notes that say so fail too. Output without the line names no Worker, also when the
+ * command ended with an accepted `not_applied` (Proposal R5.40). Only with `failureReported`, when the
+ * command failed and that is already a problem, is a missing line not reported as a second one.
+ * Returns the Worker that was compared.
  */
 export function judgeUpgradeWorker(
   c: Check,
@@ -147,6 +149,7 @@ export function judgeUpgradeWorker(
   r: ExecResult,
   ownerId: number,
   gist: { record: WorkerRecord } | { error: string },
+  failureReported: boolean,
 ): string | undefined {
   const lines = outputOf(r).split(/\r?\n/).map((l) => l.trim());
   const note = lines.find(
@@ -154,7 +157,7 @@ export function judgeUpgradeWorker(
   );
   if (note !== undefined) c.fail('R5.89', `${command} did not use the Worker record in the owner's gist; it printed "${shortGistIds(note)}"`);
   const listed = lines.find((l) => l.startsWith('workers:'));
-  if (listed === undefined && r.code !== 0) return undefined;
+  if (listed === undefined && failureReported) return undefined;
   const urls = [...(listed ?? '').matchAll(/\burl:([^\s\]]+)/g)].map((m) => m[1] as string);
   const own = urls.filter((url) => isOwnWorkerUrl(url, ownerId));
   const named = 'record' in gist ? gist.record.workerUrl : undefined;
@@ -324,9 +327,11 @@ async function checks(
     if (moved) return { ...moved, reason: [moved.reason, ...c.problems].join('; ') };
     const again = `a second ${UPGRADE}, with everything current and no Cloudflare credential,`;
     const r2 = await upgradeWithoutCloudflare(ctx, hide);
+    const problemsBeforeSecond = c.problems.length;
     judgeUpgradeEnd(c, r2);
+    const failureReported = r2.code !== 0 && c.problems.length > problemsBeforeSecond;
     judgeNoSignIn(c, again, r2);
-    used = judgeUpgradeWorker(c, again, r2, before.owner.id, await readGistRecord(kit.github, kit.signal));
+    used = judgeUpgradeWorker(c, again, r2, before.owner.id, await readGistRecord(kit.github, kit.signal), failureReported);
     const now = await readHostInstall(kit, before.host.userId);
     c.that(
       now.container !== undefined && now.container.startedAt === startedAt,
