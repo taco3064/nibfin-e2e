@@ -7,12 +7,13 @@ import type { GhNibfinOptions } from '../../src/types.ts';
 import { Check } from '../../scenarios/lib/check.ts';
 import { readWorkerAccount } from '../../scenarios/lib/cloudflare.ts';
 import type { WorkerAccount } from '../../scenarios/lib/cloudflare.ts';
-import { CLOUDFLARE_ENV_BLANK } from '../../scenarios/lib/worker-gist.ts';
+import { CLOUDFLARE_ENV_BLANK, RECORD_DESCRIPTION, readWorkerGist } from '../../scenarios/lib/worker-gist.ts';
 import {
   accountItems,
   hider,
   judgeAccount,
   judgeCloudflareLogin,
+  judgeGist,
   judgeReadBack,
   parseReadBack,
   rerunBlocker,
@@ -54,9 +55,42 @@ const appStatus = (secret = 'match') => ({
   key: 'usable',
   installed: true,
   hook: { url: `https://${WORKER}.sub.workers.dev/webhook`, url_matches: true, secret },
+  app: { slug: SLUG, id: 7 },
 });
 
-/** A complete Cloudflare account and its Worker's owner endpoint; `over` replaces single answers. */
+/** Gist ids have the form of a Cloudflare account id, which the hider replaces. */
+const GIST = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+const GIST_2 = 'ffeeddccbbaa99887766554433221100';
+const RECORD_FILE = 'nibfin-worker-42.json';
+const RECORD = {
+  version: 1,
+  owner: { login: 'Owner', id: 42, type: 'User' },
+  workerUrl: `https://${WORKER}.sub.workers.dev`,
+  app: { slug: SLUG, id: 7, clientId: VARS.NIBFIN_APP_CLIENT_ID },
+};
+const gistItem = (id = GIST, over: object = {}) => ({
+  id,
+  description: RECORD_DESCRIPTION,
+  public: false,
+  owner: { login: 'Owner', id: 42 },
+  created_at: '2026-11-30T10:00:00Z',
+  updated_at: '2026-12-01T09:00:00Z',
+  ...over,
+});
+/** One gist as `GET /gists/{id}` answers it. */
+const gistDetail = (record: unknown = RECORD, files: Record<string, object> = {}, item: object = gistItem()) => ({
+  ...item,
+  files: { [RECORD_FILE]: { filename: RECORD_FILE, content: JSON.stringify(record), truncated: false }, ...files },
+});
+/** The test owner's GitHub answers with the record gist in place. */
+const gistRoutes = () => ({
+  'GET /user': OWNER,
+  // As data, because a bare list would be read as one answer by the fake.
+  'GET /gists': { data: [gistItem()] },
+  [`GET /gists/${GIST}`]: gistDetail(),
+});
+
+/** A complete Cloudflare account, its Worker's owner endpoint and the owner's gist; `over` replaces single answers. */
 const account = (over: Record<string, Handler | object> = {}) =>
   routes({
     [`GET ${CF}/workers/subdomain`]: cf({ subdomain: 'sub' }),
@@ -72,6 +106,7 @@ const account = (over: Record<string, Handler | object> = {}) =>
     ),
     [`GET ${SCRIPT}/deployments`]: cf({ deployments: [deployment('d2'), deployment('d1')] }),
     [STATUS]: appStatus(),
+    ...gistRoutes(),
     ...over,
   });
 
@@ -138,7 +173,7 @@ test('an account id or Worker name that does not fit a path is refused before an
   deepEqual(a.calls, []);
 });
 
-const APP = { status: 200, id: 7, clientId: 'Iv23made-up', ownerId: 42 } as const;
+const APP = { status: 200, id: 7, slug: SLUG, clientId: 'Iv23made-up', ownerId: 42 } as const;
 
 test('the guard lets only a complete account through and names what differs', () => {
   equal(rerunBlocker(SNAPSHOT, APP, OWNER), undefined);
@@ -363,15 +398,17 @@ test('setup reruns once with the token as its only Cloudflare value and passes o
       options: { env: { ...Object.fromEntries(CLOUDFLARE_ENV_BLANK.map((k) => [k, ''])), CLOUDFLARE_API_TOKEN: TOKEN } },
     },
   ]);
-  // Two reads of four Cloudflare calls each, and one call to the Worker's owner endpoint.
-  equal(r.cloudflare.calls.length, 9);
+  // Two reads of four Cloudflare calls and three gist calls each, and one call to the Worker's owner endpoint.
+  equal(r.cloudflare.calls.length, 15);
+  equal(r.cloudflare.calls.filter((c) => c === `GET /gists/${GIST}`).length, 2);
   equal(r.cloudflare.calls.filter((c) => c === STATUS).length, 1);
   ok([...r.cloudflare.calls, ...r.peer.calls].every((c) => c.startsWith('GET ')));
-  match(r.out.reason, /Worker nibfin-42 and the App nibfin-owner in place: all 7 account items.*no device login\. The Worker's owner endpoint/);
+  match(r.out.reason, /Worker nibfin-42 and the App nibfin-owner in place: all 7 account items.*no device login\. The test owner's one secret gist is the same as before and names this Worker and this App\. The Worker's owner endpoint/);
   match(
     r.out.reason,
-    /usable App private key, the App as installed on the test owner's account and this Worker's webhook URL, and that the webhook secret matches\. Not proven: the reported installation against GitHub/,
+    /usable App private key, the App's slug, the App as installed on the test owner's account and this Worker's webhook URL, and that the webhook secret matches\. Not proven: the reported installation against GitHub/,
   );
+  match(r.out.reason, /nothing was out of date \(R5\.89\).*no organization \(R5\.86\)/);
 });
 
 test('a webhook secret GitHub hides passes and is named as not proven', async () => {
@@ -395,7 +432,7 @@ test('a refused or wrong answer of the owner endpoint fails R5.88 and shows no t
   match(notInstalled.out.reason, /^R5\.88: GET https:\/\/nibfin-42\.sub\.workers\.dev\/app\/status: installed is false, expected true/);
 });
 
-test('only the Worker gets the gh login, and only Cloudflare gets the Cloudflare token', async () => {
+test('each host gets only its own token: GitHub and the Worker a GitHub login, Cloudflare the Cloudflare token', async () => {
   const a = account();
   const sent = new Set<string>();
   const fetchFn: typeof fetch = async (input, init) => {
@@ -403,7 +440,8 @@ test('only the Worker gets the gh login, and only Cloudflare gets the Cloudflare
     return a.fetchFn(input, init);
   };
   equal((await run({ cloudflare: { ...a, fetchFn } })).out.status, 'passed');
-  deepEqual([...sent].sort(), [`api.cloudflare.com Bearer ${TOKEN}`, `${WORKER}.sub.workers.dev Bearer ${GH_TOKEN}`]);
+  // `tok` is the token of the GitHub client the context gets in these tests.
+  deepEqual([...sent].sort(), [`api.cloudflare.com Bearer ${TOKEN}`, 'api.github.com Bearer tok', `${WORKER}.sub.workers.dev Bearer ${GH_TOKEN}`]);
 });
 
 test('an endpoint read that follows a failed second Cloudflare read uses the subdomain read before', async () => {
@@ -464,8 +502,8 @@ test("a failed command keeps the product's code, is reported once and shows no p
     ok(!r.out.reason.includes(hidden), `the reason shows ${hidden}`);
     ok(!r.logs.join('\n').includes(hidden), `the log shows ${hidden}`);
   }
-  // The state after the failure is still read, the owner endpoint included.
-  equal(r.cloudflare.calls.length, 9);
+  // The state after the failure is still read, the gist and the owner endpoint included, and adds no problem.
+  equal(r.cloudflare.calls.length, 15);
 });
 
 test('a device login fails the scenario and its quoted line shows no private value, also across the cut', async () => {
@@ -494,7 +532,7 @@ test('a change Cloudflare or GitHub shows after setup fails although the read-ba
   let apps = 0;
   const replaced = await run({
     peer: peerRoutes({
-      [`GET /apps/${SLUG}`]: () => ({ data: { id: ++apps, client_id: VARS.NIBFIN_APP_CLIENT_ID, owner: { id: 42 } } }),
+      [`GET /apps/${SLUG}`]: () => ({ data: { id: ++apps, slug: SLUG, client_id: VARS.NIBFIN_APP_CLIENT_ID, owner: { id: 42 } } }),
     }),
   });
   match(replaced.out.reason, /^R5\.85: the App nibfin-owner was id 1, .* and is id 2, /);
@@ -512,4 +550,130 @@ test('a read that fails after setup is reported without the account id or an ema
   });
   match(r.out.reason, /^R5\.85: Cloudflare GET .*returned 403: 9109 no access to <email> \(<account>\)$/);
   doesNotMatch(r.out.reason, new RegExp(ACCOUNT));
+});
+
+const readGist = (over: Record<string, Handler | object> = {}) => readWorkerGist(routes({ ...gistRoutes(), ...over }).github);
+/** The problems of a gist that was in place before `setup` and answers with `over` after it. */
+async function gistProblems(over: Record<string, Handler | object> = {}): Promise<string[]> {
+  const c = new Check();
+  const expected = { owner: OWNER, workerUrl: RECORD.workerUrl, app: APP };
+  judgeGist(c, await readGist(), await readGist(over), expected);
+  return c.problems;
+}
+const withRecord = (record: unknown, files: Record<string, object> = {}) =>
+  gistProblems({ [`GET /gists/${GIST}`]: gistDetail(record, files) });
+const GIST_CALL = 'R5.89: GET /gists/a1b2c3d4… after setup: ';
+
+test('an unchanged gist passes, also with the record of another owner in it', async () => {
+  deepEqual(await gistProblems(), []);
+  deepEqual(await withRecord({ ...RECORD, workerUrl: `${RECORD.workerUrl}/` }), []);
+  const organization = { ...RECORD, owner: { login: 'org', id: 99, type: 'Organization' } };
+  deepEqual(await withRecord(RECORD, { 'nibfin-worker-99.json': { content: JSON.stringify(organization) } }), []);
+});
+
+test('a second, a public or another gist fails R5.89 and no reason has a full gist id', async () => {
+  const second = gistItem(GIST_2, { created_at: '2026-12-04T00:00:00Z' });
+  const two = await gistProblems({ 'GET /gists': { data: [second, gistItem()] } });
+  equal(two.length, 1);
+  match(two[0] ?? '', /^R5\.89: GET \/gists lists 2 Nibfin Worker record gists after setup, expected 1: ffeeddcc… \(created 2026-12-04T00:00:00Z, .*\), secret, owned by Owner \(42\); a1b2c3d4… /);
+
+  const open = await gistProblems({ [`GET /gists/${GIST}`]: gistDetail(RECORD, {}, gistItem(GIST, { public: true })) });
+  deepEqual(open, [`${GIST_CALL}the gist is public, expected secret`]);
+
+  const moved = await gistProblems({
+    'GET /gists': { data: [second] },
+    [`GET /gists/${GIST_2}`]: gistDetail(RECORD, {}, second),
+  });
+  equal(moved.length, 1);
+  match(moved[0] ?? '', /was in the gist a1b2c3d4… \(created 2026-11-30.*\) before setup and is in the gist ffeeddcc… \(created 2026-12-04/);
+
+  const c = new Check();
+  const gist = await readGist();
+  judgeGist(c, gist, { ...gist, owner: { login: 'other', id: 9 } }, { owner: OWNER, workerUrl: RECORD.workerUrl, app: APP });
+  deepEqual(c.problems, [`${GIST_CALL}the gist belongs to other (9), expected Owner (42)`]);
+
+  for (const p of [...two, ...open, ...moved]) ok(!p.includes(GIST) && !p.includes(GIST_2), p);
+});
+
+test('a record value that differs from Cloudflare or GitHub fails with the field, the value and the expected one', async () => {
+  const app = (over: object) => withRecord({ ...RECORD, app: { ...RECORD.app, ...over } });
+  deepEqual(await withRecord({ ...RECORD, workerUrl: 'https://nibfin-42.else.workers.dev' }), [
+    `${GIST_CALL}workerUrl is https://nibfin-42.else.workers.dev/, expected ${RECORD.workerUrl}`,
+  ]);
+  deepEqual(await app({ slug: 'nibfin-other' }), [`${GIST_CALL}app.slug is "nibfin-other", expected "nibfin-owner"`]);
+  deepEqual(await app({ clientId: 'Iv23other' }), [`${GIST_CALL}app.clientId is "Iv23other", expected "Iv23made-up"`]);
+  deepEqual(await app({ slug: 'private value', clientId: 'private value' }), [
+    `${GIST_CALL}app.slug is a value of another form (not shown), expected "nibfin-owner"`,
+    `${GIST_CALL}app.clientId is a value of another form (not shown), expected "Iv23made-up"`,
+  ]);
+  const query = await withRecord({ ...RECORD, workerUrl: `${RECORD.workerUrl}/?k=private` });
+  match(query.join('\n'), /workerUrl is https:\/\/nibfin-42\.sub\.workers\.dev\/ \(the rest is not shown\), expected/);
+  doesNotMatch(query.join('\n'), /private/);
+});
+
+test('a missing or empty record field is one problem and is not inferred', async () => {
+  const app = (over: object) => withRecord({ ...RECORD, app: { ...RECORD.app, ...over } });
+  const reader = (problem: string) => [`${GIST_CALL}${RECORD_FILE}: ${problem}`];
+  deepEqual(await app({ slug: undefined }), [`${GIST_CALL}not reachable: the record has no app.slug`]);
+  for (const slug of ['', ' ', 7]) deepEqual(await app({ slug }), reader('app.slug is empty or not a string'));
+  for (const clientId of [undefined, ' ']) deepEqual(await app({ clientId }), reader('app.clientId is missing or empty'));
+  for (const workerUrl of [undefined, ' '])
+    deepEqual(await withRecord({ ...RECORD, workerUrl }), reader('workerUrl is missing or empty'));
+});
+
+test('anything outside the record fails by its place and never shows a value', async () => {
+  const extra = await withRecord({ ...RECORD, note: 'private-value' }, { 'notes.txt': { content: 'private-value' } });
+  deepEqual(extra, [
+    `${GIST_CALL}the record has undocumented fields: [note] (values not shown)`,
+    `${GIST_CALL}the gist has files that are no Worker record: [notes.txt]`,
+  ]);
+  const pem = '-----BEGIN RSA PRIVATE KEY-----\nMIIEmadeup\n-----END RSA PRIVATE KEY-----';
+  const secrets = await withRecord({ ...RECORD, app: { ...RECORD.app, webhookSecret: 'private-value' } }, { 'key.pem': { content: pem } });
+  ok(secrets.includes(`${GIST_CALL}${RECORD_FILE} has a field named like a secret at app.webhookSecret (value not shown)`));
+  ok(secrets.includes(`${GIST_CALL}key.pem has a key block at line 1 (value not shown)`));
+  doesNotMatch([...extra, ...secrets].join('\n'), /private-value|MIIE|BEGIN/);
+  const cut = await withRecord(RECORD, { 'nibfin-worker-99.json': { content: '{}', truncated: true } });
+  deepEqual(cut, [
+    `${GIST_CALL}GitHub returned [nibfin-worker-99.json] truncated, so they could not be searched completely for secrets`,
+  ]);
+});
+
+test('setup is not run when the gist is missing or refused before it', async () => {
+  const cases: [Handler | object, RegExp][] = [
+    [{ data: [] }, /GET \/gists listed 0 gist\(s\) for Owner and none is a secret gist/],
+    [{ status: 403, data: { message: 'Resource not accessible' } }, /GET \/gists returned 403; the sandbox token may lack the gist scope/],
+  ];
+  for (const [answer, why] of cases) {
+    const r = await run({ cloudflare: account({ 'GET /gists': answer }) });
+    equal(r.out.status, 'failed');
+    match(r.out.reason, /^precondition not reached: the test owner's Worker record gist could not be read before setup: /);
+    match(r.out.reason, why);
+    match(r.out.reason, /setup was not run; run gh nibfin setup by hand/);
+    deepEqual(r.calls, []);
+    ok(!r.cloudflare.calls.includes(STATUS));
+  }
+});
+
+test('a gist replaced during setup fails R5.89, and the final reason tells the two apart', async () => {
+  let reads = 0;
+  const second = gistItem(GIST_2, { created_at: '2026-12-04T00:00:00Z' });
+  const r = await run({
+    cloudflare: account({
+      'GET /gists': () => ({ data: [++reads === 1 ? gistItem() : second] }),
+      [`GET /gists/${GIST_2}`]: gistDetail(RECORD, {}, second),
+    }),
+  });
+  equal(r.out.status, 'failed');
+  match(r.out.reason, /^R5\.89: GET \/gists\/ffeeddcc… after setup: the record was in the gist a1b2c3d4… .* and is in the gist ffeeddcc… [^;]*$/);
+  ok(!r.out.reason.includes(GIST) && !r.out.reason.includes(GIST_2));
+});
+
+test('the gist and the endpoint are compared with the App read before setup when the read after it fails', async () => {
+  let reads = 0;
+  const answer = { id: 7, client_id: VARS.NIBFIN_APP_CLIENT_ID, slug: SLUG, owner: { login: 'Owner', id: 42 } };
+  const r = await run({
+    peer: peerRoutes({ [`GET /apps/${SLUG}`]: () => (++reads === 1 ? { data: answer } : { status: 404, data: {} }) }),
+  });
+  match(r.out.reason, /^R5\.82: the App nibfin-owner is not readable by another account after setup/);
+  doesNotMatch(r.out.reason, /R5\.8[89]/);
 });

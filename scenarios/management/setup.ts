@@ -4,13 +4,15 @@ import { GitHubError } from '../../src/host/github.ts';
 import type { GitHub } from '../../src/host/github.ts';
 import type { HostServices } from '../../src/host/services.ts';
 import type { RunContext, Scenario, ScenarioOutcome } from '../../src/types.ts';
-import { judgeAppStatus, readAppStatus } from '../lib/app-status.ts';
+import { judgeAppStatus, readAppStatus, shownUrl, usableSlug } from '../lib/app-status.ts';
 import { Check, message, precondition, redact, tail } from '../lib/check.ts';
 import { redact as redactValues } from '../lib/checks.ts';
 import { WORKER_VARS, readWorkerAccount } from '../lib/cloudflare.ts';
 import type { WorkerAccount } from '../lib/cloudflare.ts';
 import { whoami } from '../lib/github.ts';
-import { detectCloudflareLogin, ghNibfinWithoutCloudflare } from '../lib/worker-gist.ts';
+import { sameUrl } from '../lib/host-status.ts';
+import { detectCloudflareLogin, ghNibfinWithoutCloudflare, readWorkerGist } from '../lib/worker-gist.ts';
+import type { GistSummary, WorkerGist } from '../lib/worker-gist.ts';
 
 const NO_CHANGE = 'No change needed';
 const SECRET_NAMES = ['NIBFIN_APP_PRIVATE_KEY', 'NIBFIN_WEBHOOK_SECRET'];
@@ -39,23 +41,33 @@ export const accountItems = (owner: Owner) => ({
 });
 
 /** The App as an account that does not own it reads it; 403 and 404 mean that account cannot see it. */
-export type AppRead = { status: 200; id: number; clientId: string; ownerId: number } | { status: 403 | 404 };
+export type AppRead =
+  | { status: 200; id: number; slug: string; clientId: string; ownerId: number }
+  | { status: 403 | 404 };
+
+/** The App when it could be read. */
+type ReadableApp = Extract<AppRead, { status: 200 }>;
 
 async function readApp(github: GitHub, slug: string): Promise<AppRead> {
   const path = `/apps/${slug}`;
   try {
-    const { status, data } = await github.rest<{ id?: unknown; client_id?: unknown; owner?: { id?: unknown } | null }>(
-      'GET',
-      path,
-      undefined,
-      [404],
-    );
+    const { status, data } = await github.rest<{
+      id?: unknown;
+      slug?: unknown;
+      client_id?: unknown;
+      owner?: { id?: unknown } | null;
+    }>('GET', path, undefined, [404]);
     if (status === 404) return { status };
-    const { id, client_id: clientId } = data;
+    const { id, slug: reported, client_id: clientId } = data;
     const ownerId = data.owner?.id;
-    if (typeof id !== 'number' || typeof clientId !== 'string' || typeof ownerId !== 'number')
-      throw new Error(`GitHub GET ${path} returned ${status} without the App's id, client id and owner`);
-    return { status: 200, id, clientId, ownerId };
+    if (
+      typeof id !== 'number' ||
+      typeof reported !== 'string' ||
+      typeof clientId !== 'string' ||
+      typeof ownerId !== 'number'
+    )
+      throw new Error(`GitHub GET ${path} returned ${status} without the App's id, slug, client id and owner`);
+    return { status: 200, id, slug: reported, clientId, ownerId };
   } catch (error) {
     // GitHub also answers a used-up rate limit with 403, which says nothing about the App.
     if (error instanceof GitHubError && error.status === 403 && !/rate limit/i.test(error.message))
@@ -85,10 +97,6 @@ const listed = (names: string[]) => `[${names.join(', ')}]`;
 
 const notReached = (what: string) =>
   precondition(`${what}. setup was not run; run gh nibfin setup by hand for the test owner`);
-
-/** Whether the Worker's App slug can go into a GitHub path. */
-const usableSlug = (slug: string | undefined): slug is string =>
-  slug !== undefined && /^[a-z0-9][a-z0-9_-]*$/i.test(slug);
 
 /**
  * Why `setup` must not be rerun, or undefined when the account is in the state a finished `setup`
@@ -266,6 +274,61 @@ export function judgeApp(c: Check, before: AppRead, after: AppRead, slug: string
   );
 }
 
+/** The start of a gist's id. The whole id is the link to a secret gist, and `hider` would hide it. */
+const shortId = (g: GistSummary) => `${g.id.slice(0, 8)}…`;
+const gistText = (g: GistSummary) =>
+  `${shortId(g)} (created ${g.createdAt ?? 'at an unknown time'}, updated ${g.updatedAt ?? 'at an unknown time'})`;
+const gistOwner = (g: GistSummary) => `${g.owner.login ?? 'an unknown account'} (${g.owner.id ?? 'no id'})`;
+
+const OTHER_FORM = 'a value of another form (not shown)';
+const shownSlug = (slug: string) => (usableSlug(slug) ? `"${slug}"` : OTHER_FORM);
+const shownClientId = (id: string) => (/^Iv[\w.-]{1,40}$/.test(id) ? `"${id}"` : OTHER_FORM);
+
+/**
+ * Judges the owner's Worker record gist after `setup` (R5.89): the one secret gist it was before,
+ * with the Worker's URL and the App's slug and client id, and nothing else. `workerUrl` must come from
+ * Cloudflare and `app` from GitHub. Record files of other owners are legitimate, because
+ * `setup --org` keeps an organization's record in the same gist.
+ */
+export function judgeGist(
+  c: Check,
+  before: WorkerGist,
+  after: WorkerGist,
+  expected: { owner: Owner; workerUrl: string; app: Pick<ReadableApp, 'slug' | 'clientId'> },
+): void {
+  const { owner, workerUrl, app } = expected;
+  const { record, matching } = after;
+  c.that(
+    matching.length === 1,
+    'R5.89',
+    `GET /gists lists ${matching.length} Nibfin Worker record gists after setup, expected 1: ` +
+      matching.map((g) => `${gistText(g)}, ${g.visibility}, owned by ${gistOwner(g)}`).join('; '),
+  );
+  const fail = (problem: string) => c.fail('R5.89', `GET /gists/${shortId(after)} after setup: ${problem}`);
+  if (after.visibility !== 'secret') fail(`the gist is ${after.visibility}, expected secret`);
+  if (after.owner.id !== owner.id) fail(`the gist belongs to ${gistOwner(after)}, expected ${owner.login} (${owner.id})`);
+  if (after.id !== before.id)
+    fail(`the record was in the gist ${gistText(before)} before setup and is in the gist ${gistText(after)} after it`);
+
+  // The reader already reports a missing or empty field in `problems`, except a missing slug.
+  for (const p of record.problems) fail(p);
+  if (record.workerUrl?.trim() && !sameUrl(record.workerUrl, workerUrl))
+    fail(`workerUrl is ${shownUrl(record.workerUrl)}, expected ${workerUrl}`);
+  const { slug, clientId } = record.app ?? {};
+  if (slug === undefined) {
+    if (!record.problems.some((p) => p.includes('app.slug'))) fail('not reachable: the record has no app.slug');
+  } else if (slug.trim() && slug !== app.slug) fail(`app.slug is ${shownSlug(slug)}, expected "${app.slug}"`);
+  if (clientId?.trim() && clientId !== app.clientId)
+    fail(`app.clientId is ${shownClientId(clientId)}, expected "${app.clientId}"`);
+
+  if (record.extraKeys.length) fail(`the record has undocumented fields: ${listed(record.extraKeys)} (values not shown)`);
+  if (after.extraFiles.length) fail(`the gist has files that are no Worker record: ${listed(after.extraFiles)}`);
+  for (const { file, where, kind } of after.secrets)
+    fail(`${file} has ${kind === 'pem-block' ? 'a key block' : 'a field named like a secret'} at ${where} (value not shown)`);
+  if (after.truncatedFiles.length)
+    fail(`GitHub returned ${listed(after.truncatedFiles)} truncated, so they could not be searched completely for secrets`);
+}
+
 /**
  * Hides what a reason or a log must not show: the secret values, the Cloudflare account id and any
  * other id of its form, and email addresses, which Cloudflare account names often contain. Apply it
@@ -308,6 +371,17 @@ async function rerun(
   const blocked = rerunBlocker(before, app, owner);
   if (blocked) return blocked;
   const slug = before.vars.NIBFIN_APP_SLUG as string;
+  // The App as GitHub last reported it; the guard lets only a readable App through.
+  let reported = app as ReadableApp;
+
+  // Without the gist before the command, "the same gist" could not be judged after it.
+  let gistBefore: WorkerGist;
+  try {
+    gistBefore = await readWorkerGist(ctx.github);
+  } catch (error) {
+    if (ctx.signal.aborted) throw error;
+    return notReached(`the test owner's Worker record gist could not be read before setup: ${message(error)}`);
+  }
 
   // The runner's own login match is not used: it was cut before anything was hidden.
   const { result: raw } = await ghNibfinWithoutCloudflare(ctx, ['setup', '--yes'], { cloudflareToken: credentials.token });
@@ -318,13 +392,20 @@ async function rerun(
     after = await readAccount();
     judgeAccount(c, before, after, owner);
   });
-  await c.part('R5.85', async () => judgeApp(c, app as AppRead, await readApp(host.peerGithub, slug), slug));
+  await c.part('R5.85', async () => {
+    const appAfter = await readApp(host.peerGithub, slug);
+    if (appAfter.status === 200) reported = appAfter;
+    judgeApp(c, app as AppRead, appAfter, slug);
+  });
+  const workerUrl = workerUrlOf(owner, (after ?? before).subdomain);
+  await c.part('R5.89', async () =>
+    judgeGist(c, gistBefore, await readWorkerGist(ctx.github), { owner, workerUrl, app: reported }),
+  );
   // Also after a failed command, because what the Worker reports can explain the failure.
   let webhookSecret: ReturnType<typeof judgeAppStatus>;
   await c.part('R5.88', async () => {
-    const workerUrl = workerUrlOf(owner, (after ?? before).subdomain);
     const answer = await readAppStatus(host.fetch, { workerUrl, ownerId: owner.id, token: host.sandboxToken() }, ctx.signal);
-    webhookSecret = judgeAppStatus(c, answer, workerUrl);
+    webhookSecret = judgeAppStatus(c, answer, workerUrl, reported.slug);
   });
   if (ctx.signal.aborted) throw ctx.signal.reason;
   c.that(
@@ -341,13 +422,16 @@ async function rerun(
     `gh nibfin setup --yes found the Worker ${workerName(owner)} and the App ${slug} in place: all ${count} account items ` +
       `read "${NO_CHANGE}", and Cloudflare and GitHub show the same state and latest deployment as before. ` +
       'The Cloudflare steps finished with the API token from the environment and no device login. ' +
-      "The Worker's owner endpoint reports a usable App private key, the App as installed on the test owner's " +
-      "account and this Worker's webhook URL, and " +
+      "The test owner's one secret gist is the same as before and names this Worker and this App. " +
+      "The Worker's owner endpoint reports a usable App private key, the App's slug, the App as installed on the " +
+      "test owner's account and this Worker's webhook URL, and " +
       (webhookSecret === 'match'
         ? 'that the webhook secret matches. '
         : 'GitHub hides the webhook secret, so its match is not proven. ') +
       'Not proven: ' +
       "the reported installation against GitHub, because only the App's own key can read it there (R5.88), " +
+      'that a rerun with something to update writes it into the same gist, because nothing was out of date (R5.89), ' +
+      "an organization's gist, because the gate has no organization (R5.86), " +
       'that the App private key and webhook secret are only in the Worker (R5.84), and the first attended run (device ' +
       'login and subdomain creation, R5.83)',
   );
@@ -365,8 +449,13 @@ async function rerun(
  * (R5.92).
  *
  * The Worker's owner endpoint is then read with the test owner's `gh` login: it must report a usable
- * App private key, the App as installed on the test owner's account, this Worker's webhook URL, a
- * webhook secret that matches or that GitHub hides, and no key or secret (R5.88).
+ * App private key, the App's slug as GitHub reports it, the App as installed on the test owner's
+ * account, this Worker's webhook URL, a webhook secret that matches or that GitHub hides, and no key or
+ * secret (R5.88).
+ *
+ * The test owner's gist with the Worker record is read before and after the command. It must be one
+ * secret gist, the same one both times, that names the Worker and the App as Cloudflare and GitHub
+ * report them and holds nothing else (R5.89).
  *
  * Not covered: the repair of a wrong webhook URL or secret (R5.85, R5.88), because the endpoint can
  * only write the correct values and a mismatch would interrupt the Owner's live App; that the webhook
@@ -375,13 +464,15 @@ async function rerun(
  * page that `setup` then reopens (R5.85), which would need the App uninstalled and a manual click to
  * install it again (R5.81); the device login and the creation of the subdomain (R5.83),
  * which happen only in the first, attended run; a rerun with neither a token nor a login, which needs
- * a person for the device login; and that the two secrets are nowhere but in the Worker (R5.84), which
- * cannot be proven.
+ * a person for the device login; that a rerun with something to update writes it into the same gist
+ * (R5.89), because nothing is out of date here and the scenario never damages the gist; the gist of an
+ * organization, which the gate does not have (R5.86); and that the two secrets are nowhere but in the
+ * Worker (R5.84), which cannot be proven.
  */
 export function setup(host: Services): Scenario {
   return {
     id: 'setup',
-    rules: ['R5.80', 'R5.82', 'R5.83', 'R5.84', 'R5.85', 'R5.88', 'R5.92'],
+    rules: ['R5.80', 'R5.82', 'R5.83', 'R5.84', 'R5.85', 'R5.88', 'R5.89', 'R5.92'],
     platforms: ['linux'],
     requires: ['nibfin'],
     async run(ctx) {

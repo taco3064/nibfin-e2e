@@ -76,8 +76,12 @@ export async function readAppStatus(
 const KEY_STATES = ['usable', 'missing', 'invalid', 'rejected'];
 const SECRET_STATES = ['match', 'mismatch', 'absent', 'hidden'];
 
+/** Whether a value has the form of an App slug, so that it can go into a GitHub path and into a reason. */
+export const usableSlug = (slug: unknown): slug is string =>
+  typeof slug === 'string' && /^[a-z0-9][a-z0-9_-]*$/i.test(slug);
+
 /** A URL's origin and path; its user info, query and fragment could hold a secret. */
-function shownUrl(value: unknown): string {
+export function shownUrl(value: unknown): string {
   if (typeof value !== 'string' || !URL.canParse(value)) return 'a value that is not a URL (not shown)';
   const { protocol, host, pathname, href } = new URL(value);
   const shown = `${protocol}//${host}${pathname}`;
@@ -86,13 +90,18 @@ function shownUrl(value: unknown): string {
 
 /**
  * Judges the endpoint's answer: a usable App private key, the App installed on the owner's account,
- * this Worker's webhook URL, a webhook secret that is not reported as wrong, and no key or secret in
- * the answer. `workerUrl` must come from another source than the Worker, so that the Worker does not
- * confirm itself. The installation has no such second source, because GitHub shows it only to the App
+ * this Worker's webhook URL, the App's slug, a webhook secret that is not reported as wrong, and no key
+ * or secret in the answer. `workerUrl` and `slug` (the App's slug as GitHub reports it) must come from
+ * another source than the Worker, so that the Worker does not confirm itself. The installation has no such second source, because GitHub shows it only to the App
  * itself, and a suspended installation also counts as installed. Returns how the webhook secret
  * compares when that is acceptable; `hidden` means GitHub does not show it, so a match is not proven.
  */
-export function judgeAppStatus(c: Check, answer: AppStatusAnswer, workerUrl: string): 'match' | 'hidden' | undefined {
+export function judgeAppStatus(
+  c: Check,
+  answer: AppStatusAnswer,
+  workerUrl: string,
+  slug: string,
+): 'match' | 'hidden' | undefined {
   const call = callTo(workerUrl);
   const { text, data } = answer;
   const fail = (problem: string) => c.fail('R5.88', `${call}: ${problem}`);
@@ -114,7 +123,7 @@ export function judgeAppStatus(c: Check, answer: AppStatusAnswer, workerUrl: str
 
   const key = word('key', data.key, KEY_STATES);
   if (key !== 'usable') {
-    // The endpoint reports `installed` and `hook` only with a usable key, so judging them would repeat this cause.
+    // The endpoint reports `installed`, `hook` and `app` only with a usable key, so judging them would repeat this cause.
     if (key) fail(`key is "${key}", expected "usable"`);
     return undefined;
   }
@@ -129,6 +138,11 @@ export function judgeAppStatus(c: Check, answer: AppStatusAnswer, workerUrl: str
   const expected = new URL('/webhook', workerUrl).href;
   if (hook.url === undefined) fail('not reachable: the answer has no hook.url');
   else if (hook.url !== expected) fail(`hook.url is ${shownUrl(hook.url)}, expected ${expected}`);
+
+  const read = isObject(data.app) ? data.app.slug : undefined;
+  if (read === undefined) fail('not reachable: the answer has no app.slug');
+  else if (!usableSlug(read)) fail('app.slug is an undocumented value (not shown)');
+  else if (read !== slug) fail(`app.slug is "${read}", expected "${slug}"`);
 
   const secret = word('hook.secret', hook.secret, SECRET_STATES);
   if (secret === 'match' || secret === 'hidden') return secret;
