@@ -644,30 +644,42 @@ on them through this kit:
 `setup` (`scenarios/management/setup.ts`, Linux) reruns `gh nibfin setup --yes` for the test owner,
 whose App and Worker the Owner created once and also uses for other repositories. It checks that
 everything is in place, that the rerun changed and created nothing (Proposal R5.80, R5.82–R5.85),
-that it did its Cloudflare steps with the API token and no device login (R5.92), and that the Worker's
-owner endpoint reports a usable App key, the App as installed on the test owner's account and a
-matching webhook (R5.88).
+that it did its Cloudflare steps with the API token and no device login (R5.92), that the test owner's
+secret gist names this Worker and this App and is still the same one (R5.89), and that the Worker's
+owner endpoint reports a usable App key, the App's slug, the App as installed on the test owner's
+account and a matching webhook (R5.88).
 
 - **What it reads.** `setup`'s own read-back; the `workers.dev` subdomain and the Worker's owner and
   App variables, secret names and latest deployment through the Cloudflare API
-  (`scenarios/lib/cloudflare.ts`, `GET` only, never a secret value); and the App as the second
-  account, which can read it only while it is public. Cloudflare and GitHub are read before and after
-  the command and compared.
+  (`scenarios/lib/cloudflare.ts`, `GET` only, never a secret value); the App as the second account,
+  which can read it only while it is public; and the test owner's gist with the Worker record, with the
+  sandbox token (`readWorkerGist` in `scenarios/lib/worker-gist.ts`). Cloudflare, the App and the gist
+  are read before and after the command and compared.
 - **The guard.** `setup` runs only when the Worker, its variables, both secrets and the App are there
-  and belong to the test owner. On a broken account an unattended rerun could deploy to the live
-  Worker and wait for a click, so the scenario fails instead, naming the item and what was read. Run
-  `gh nibfin setup` by hand then.
+  and belong to the test owner, and the test owner's Worker record gist can be read. On a broken
+  account an unattended rerun could deploy to the live Worker and wait for a click, and without the gist
+  "the same gist" could not be judged, so the scenario fails instead, naming the item and what was read.
+  Run `gh nibfin setup` by hand then.
 - **The Cloudflare login.** The command gets `CLOUDFLARE_API_TOKEN` and every other Cloudflare variable
   empty (`ghNibfinWithoutCloudflare` in `scenarios/lib/worker-gist.ts`). gh-nibfin runs wrangler only in
   a fresh setup container, so no stored login exists. Any Cloudflare sign-in line in the output fails
   R5.92 with that line quoted, and the subdomain and Worker items must be confirmed.
   `CLOUDFLARE_ACCOUNT_ID` is only for the harness's own reads, so the token must give access to exactly
   one account; with several, `setup` stops with `cloudflare_account_ambiguous` before it writes anything.
+- **The gist.** After the command, also a failed one, there must be exactly one Nibfin Worker record gist.
+  It must be secret, belong to the test owner and have the same id as before. In the test owner's record,
+  `workerUrl` must be the URL built from the owner id and the subdomain Cloudflare reports, and
+  `app.slug` and `app.clientId` what GitHub reports for the App (`GET /apps/{slug}`). A record without
+  `app.slug` fails as `not reachable`. The gist must have no field or file outside the documented record,
+  no key block, no field named like a secret and no file GitHub returns truncated. The record file of
+  another owner is allowed, because `setup --org` uses the same gist. A failure names a gist only by the
+  start of its id and its times, because the whole id is the link to a secret gist.
 - **The owner endpoint.** After the command, also a failed one, the scenario calls the Worker's
   `GET /app/status` once with the test owner's `gh` login (`scenarios/lib/app-status.ts`). The Worker's
   URL is built from the owner id and the subdomain Cloudflare reports, and redirects are not followed.
-  `key` must be `usable`, `installed` must be `true` (the App is installed on the test owner's account;
-  the endpoint also reports a suspended installation this way), `hook.url` this Worker's `/webhook`
+  `key` must be `usable`, `app.slug` the slug GitHub reports for the App, `installed` `true` (the App is
+  installed on the test owner's account; the endpoint also reports a suspended installation this way),
+  `hook.url` this Worker's `/webhook`
   URL, and `hook.secret` either `match` or `hidden` (GitHub does not show the secret; the result then
   says that the match is not proven). The answer must have no key block and no field named like a
   secret. A field the answer lacks fails as `not reachable`. The call only reads; the endpoint that
@@ -679,8 +691,9 @@ matching webhook (R5.88).
   (R5.85), which would need the App uninstalled and a manual click to install it again (R5.81);
   that the endpoint's answer has no secret value under an innocent name, because the harness does not
   know the values; the device login and the creation of the subdomain, which happen only in
-  the first, attended run (R5.83); a rerun with neither a token nor a login, which needs a person; and
-  that the App private key and webhook secret are stored *only* in the Worker (R5.84).
+  the first, attended run (R5.83); a rerun with neither a token nor a login, which needs a person; that a
+  rerun with something to update writes it into the same gist (R5.89), because nothing is out of date;
+  the gist of an organization, which the gate does not have (R5.86); and that the App private key and webhook secret are stored *only* in the Worker (R5.84).
 - **What it hides.** Secret values, Cloudflare account ids and email addresses, in every reason.
 
 #### Owner maintenance change: Secrets for `setup`

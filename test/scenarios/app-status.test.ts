@@ -10,12 +10,13 @@ const request = { workerUrl: WORKER_URL, ownerId: 42, token: TOKEN };
 /** Made up; only the marker line looks like a key. */
 const PEM = '-----BEGIN RSA PRIVATE KEY-----\nMIIEmadeup\n-----END RSA PRIVATE KEY-----';
 
+const SLUG = 'nibfin-owner';
 const hook = { url: `${WORKER_URL}/webhook`, url_matches: true, secret: 'match' };
 const usable = {
   key: 'usable',
   worker_url: `${WORKER_URL}/webhook`,
   hook,
-  app: { slug: 'nibfin-owner' },
+  app: { slug: SLUG, id: 7 },
   installed: true,
   repository_selection: 'all',
   permissions: { contents: 'write', secrets: 'read' },
@@ -101,7 +102,7 @@ test('no response names the lowest cause, and an aborted run rethrows its reason
 
 function judged(data: Record<string, unknown>) {
   const c = new Check();
-  const secret = judgeAppStatus(c, { text: JSON.stringify(data), data }, WORKER_URL);
+  const secret = judgeAppStatus(c, { text: JSON.stringify(data), data }, WORKER_URL, SLUG);
   return { secret, problems: c.problems };
 }
 
@@ -147,6 +148,16 @@ test('another webhook URL fails whatever the Worker says about it, and only its 
   ]);
   for (const value of ['private', null, 7])
     deepEqual(url(value), [`R5.88: ${CALL}: hook.url is a value that is not a URL (not shown), ${expected}`]);
+});
+
+test("the App's slug must be the one GitHub reports", () => {
+  const slug = (app: unknown) => judged({ ...usable, app });
+  const failed = (problem: string) => ({ secret: 'match', problems: [`R5.88: ${CALL}: ${problem}`] });
+  deepEqual(slug({ slug: SLUG, id: 7 }), { secret: 'match', problems: [] });
+  deepEqual(slug({ slug: 'nibfin-other', id: 7 }), failed('app.slug is "nibfin-other", expected "nibfin-owner"'));
+  for (const app of [{ id: 7 }, undefined, null, SLUG]) deepEqual(slug(app), failed('not reachable: the answer has no app.slug'));
+  for (const value of ['private value', '', '../user', null, 7, { slug: SLUG }])
+    deepEqual(slug({ slug: value, id: 7 }), failed('app.slug is an undocumented value (not shown)'));
 });
 
 test('a field the answer lacks is not reachable and is not inferred', () => {
