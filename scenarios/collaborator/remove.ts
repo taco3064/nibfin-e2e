@@ -12,7 +12,7 @@ import type { HostStatus } from '../lib/host-status.ts';
 import type { Kit, KitFor } from '../lib/kit.ts';
 import { slotsToClaude } from '../lib/runner-env.ts';
 import { waitForIdleRunners } from '../lib/runners.ts';
-import { asPeer, collaboratorOf, outcomeOf } from './support.ts';
+import { asPeer, collaboratorOf, redactedOutcome } from './support.ts';
 
 /** The branches with their commits, so a moved, added or removed one shows. */
 const refsOf = async (gh: GitHub, repo: string): Promise<string[]> =>
@@ -108,7 +108,7 @@ async function run(ctx: RunContext, kit: Kit): Promise<ScenarioOutcome> {
     const changed = [...refs.filter((r) => !now.includes(r)).map((r) => `lost ${r}`), ...now.filter((r) => !refs.includes(r)).map((r) => `gained ${r}`)];
     c.that(!changed.length, 'R5.61', `${command} changed the branches of ${execution}: ${changed.join(', ')}`);
   });
-  return outcomeOf(
+  return redactedOutcome(
     c,
     kit,
     `the collaborator's runner remove left its own nibfin-host without a slot and stopped; the Owner's nibfin-host is unchanged and connected, the Owner's Worker still lists both sandboxes, and the branches of ${execution} are the same`,

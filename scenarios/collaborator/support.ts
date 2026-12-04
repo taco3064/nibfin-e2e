@@ -67,7 +67,7 @@ export async function asPeer<T>(who: Collaborator, fn: () => Promise<T>): Promis
 }
 
 /** The result of the checks, with no secret value in its reason. */
-export function outcomeOf(c: Check, kit: Kit, passed: string): Outcome {
+export function redactedOutcome(c: Check, kit: Kit, passed: string): Outcome {
   const { status, reason } = c.outcome(passed);
   return { status, reason: redact(reason, kit.secrets()) };
 }

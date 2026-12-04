@@ -26,7 +26,7 @@ import { readCommit } from '../lib/single.ts';
 import type { CommitRead } from '../lib/single.ts';
 import { DEADLINE, remoteWait } from '../lib/waits.ts';
 import { isOwnWorkerUrl } from '../lib/worker-gist.ts';
-import { INTERVAL_MS, asPeer, awaitIssue, botOf, collaboratorOf, jobsOn, openForCollaborator, outcomeOf, ownApp, refuseHeld, restore, startQuiet, workEnder } from './support.ts';
+import { INTERVAL_MS, asPeer, awaitIssue, botOf, collaboratorOf, jobsOn, openForCollaborator, redactedOutcome, ownApp, refuseHeld, restore, startQuiet, workEnder } from './support.ts';
 import type { Collaborator } from './support.ts';
 
 /** Where a Job container has the CLI's home (nibfin-core docs, the Job container). */
@@ -315,7 +315,7 @@ async function run(ctx: RunContext, kit: Kit): Promise<ScenarioOutcome> {
     watch?.stop();
     await restore(c, `closing the fixture Issue of ${repo} and ending its containers`, endWork);
   }
-  return outcomeOf(
+  return redactedOutcome(
     c,
     kit,
     `an Issue whose first Assignee is the collaborator was shaped by its own Worker in the Podman of ${PEER_USER}, on main of ${repo} and with its own login volume; only its own App wrote on it; the Owner's Podman ran no agent stage of it, and the Owner's status shows none of the collaborator's jobs; no known secret value is in the collaborator's outputs or the Job's log (that no credential is shared anywhere, and a real AI login, are not shown)`,
