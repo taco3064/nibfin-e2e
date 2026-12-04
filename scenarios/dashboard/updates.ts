@@ -27,13 +27,13 @@ import type { ManualRefresh, LiveMissReads, PauseView, Read, ShownIssue, StatusI
 import {
   agentContainers,
   busyRow,
+  busySlot,
   describeContainer,
   describeContainers,
   describeEJobs,
   endedEarly,
   firstLogLines,
   idleRows,
-  issueRef,
   jobStartMissing,
   logProblem,
   rowsWithin,
@@ -912,22 +912,43 @@ const LOG_MS = 30_000;
  * The local log of a running job (Proposal R9.5, R4.59), opened from the job's own Runner row: the
  * dialog must show the first lines nibfin-host's log command returned for the same job id just before.
  */
-async function localLog(host: RunnerHost, page: Page, n: number, jobId: string): Promise<void> {
-  const expected = await until(async () => firstLogLines(await readHostLog(host, jobId)), Boolean, LOG_MS, 2000);
+export async function localLog(
+  host: Pick<RunnerHost, 'exec' | 'github'>,
+  page: Page,
+  n: number,
+  jobId: string,
+  { logMs, drawMs } = { logMs: LOG_MS, drawMs: DRAW_MS },
+): Promise<void> {
+  const expected = await until(async () => firstLogLines(await readHostLog(host, jobId)), Boolean, logMs, 2000);
   if (!expected)
     throw new Error(
-      `R9.5: the local log of job ${jobId} could not be judged: nibfin-host's log command returned no whole line in ${LOG_MS / 1000} s`,
+      `R9.5: the local log of job ${jobId} could not be judged: nibfin-host's log command returned no whole line in ${logMs / 1000} s`,
     );
-  const row = page.locator(RUNNER_ROW).filter({ hasText: issueRef(n) }).filter({ hasText: /\bbusy\b/i }).last();
-  const open = row.getByRole('button', { name: /\blog\b/i }).or(row.getByRole('link', { name: /\blog\b/i })).first();
-  if (!(await reaches(open, 'visible', DRAW_MS)))
-    fail('R9.5', `a control that opens the local log on the Runner row busy with #${n}`, `none; the row: "${await visibleText(row).catch(() => 'not found')}"`);
+  const find = async () => {
+    const rows = await readRunnerRows(page);
+    const slot = busySlot(rows, n);
+    if (!slot) return { rows };
+    const row = page.locator(RUNNER_ROW).nth(slot.at);
+    const open = row.getByRole('button', { name: /\blog\b/i }).or(row.getByRole('link', { name: /\blog\b/i })).first();
+    return { rows, slot, open: (await open.isVisible()) ? open : undefined };
+  };
+  // The row is the one `busyRow` judges, read anew each time: Playwright's own text filter joins adjacent
+  // elements without a space ("Scripted 1Busyo/r#7"), so a word is not found in it.
+  const { rows, slot, open } = await until(find, (f) => f.open !== undefined, drawMs, 250);
+  if (!open) {
+    const shown = slotRows(rows).map((r) => quote(r.text)).join(' | ') || 'none';
+    return fail(
+      'R9.5',
+      `a control that opens the local log on the Runner row busy with #${n}`,
+      slot ? `none; the row: ${quote(slot.text)}` : `no such row; the Runner rows: ${shown}`,
+    );
+  }
   await open.click();
   const d = await dialog(page);
   const shown = await until(
     () => visibleText(d).catch((e: Error) => `(unreadable: ${e.message})`),
     (t) => logProblem(expected, t) === undefined,
-    LOG_MS,
+    logMs,
     500,
   );
   const problem = logProblem(expected, shown);

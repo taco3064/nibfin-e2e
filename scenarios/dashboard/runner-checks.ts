@@ -41,9 +41,9 @@ export function stateWords(text: string): SlotState[] {
 /**
  * The rows that each stand for one Runner slot: those with exactly one distinct state word and no
  * row with a state word inside them. A wider element around several slots, a legend, the timeline's
- * lanes and the guide's steps are none.
+ * lanes and the guide's steps are none. `at` is the row's index in `rows`.
  */
-export function slotRows(rows: RunnerRow[]): (RunnerRow & { state: SlotState })[] {
+export function slotRows(rows: RunnerRow[]): (RunnerRow & { state: SlotState; at: number })[] {
   const stated = rows.map((r) => stateWords(r.text));
   const around = new Set<number>();
   rows.forEach((r, i) => {
@@ -52,7 +52,7 @@ export function slotRows(rows: RunnerRow[]): (RunnerRow & { state: SlotState })[
   });
   return rows.flatMap((r, i) => {
     const [state, ...more] = stated[i] as SlotState[];
-    return state === undefined || more.length || around.has(i) ? [] : [{ ...r, state }];
+    return state === undefined || more.length || around.has(i) ? [] : [{ ...r, state, at: i }];
   });
 }
 
@@ -62,9 +62,13 @@ export interface RowsVerdict {
   misses: string[];
 }
 
+/** The slot row of the Runner that is busy with `#n`, if one is shown. */
+export const busySlot = (rows: RunnerRow[], n: number) =>
+  slotRows(rows).find((r) => issueRef(n).test(r.text) && r.state === 'busy');
+
 /** Whether one slot row shows a Runner busy with `#n`, its Shape stage and a time (Proposal R9.5, R9.23). */
 export function busyRow(rows: RunnerRow[], n: number): RowsVerdict {
-  const row = slotRows(rows).find((r) => issueRef(n).test(r.text) && r.state === 'busy');
+  const row = busySlot(rows, n);
   if (!row) return { misses: [`no Runner row has both #${n} and busy`] };
   const stage = row.stage || STAGE_WORD.exec(row.text)?.[0];
   const misses: string[] = [];
@@ -243,12 +247,12 @@ const hostAndWorker: ViewCheck = {
       const e = w.queueError;
       const queued = parts.map((t) => countNear(t, /queued/i));
       if (!parts.length) out.push(`the Worker ${url} is not shown`);
-      else if (!w.queue ? e !== undefined && !parts.some((t) => t.includes(e.code)) : !queued.includes(w.queue.queued))
-        out.push(
-          w.queue
-            ? `the Worker ${url} shows ${queued.map((q) => q ?? 'no count').join(', ')} next to queued, status has ${w.queue.queued}`
-            : `the Worker ${url} does not say why its queue is unread (${e ? errorLine(e) : ''})`,
-        );
+      else if (w.queue) {
+        if (!queued.includes(w.queue.queued))
+          out.push(`the Worker ${url} shows ${queued.map((q) => q ?? 'no count').join(', ')} next to queued, status has ${w.queue.queued}`);
+      } else if (!e) out.push(`the queue of the Worker ${url} could not be judged: status reports none and no error`);
+      else if (!parts.some((t) => t.includes(e.code)))
+        out.push(`the Worker ${url} does not say why its queue is unread (${errorLine(e)})`);
     }
     return out.length ? out.join('; ') : undefined;
   },
