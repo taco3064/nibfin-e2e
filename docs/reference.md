@@ -847,15 +847,19 @@ Proposal fixes no wording; neither is a text layout (`status-job-checks.ts`):
   and `repos`, whose items have `repo` and `stage`. The subject is `issue` (or `sha`), the host `host`,
   and the reason a non-empty value of a field whose name contains `wait` or `reason`. gh-nibfin's schema
   did not name this list when the scenario was written; the rules stand in one place.
-- **Text.** After the fixture titles are removed, an Issue block is a line that names the Issue number
-  with the more deeply indented lines below it. A job line is a line with a stage name on it, outside
+- **Text.** After the fixture titles are removed, an Issue block is a line that is about the Issue
+  with the more deeply indented lines below it. A line is about the first number it writes as an
+  Issue's (`#12`, `issue 12`, or after a Repository), or else its first number, so an Issue that its
+  reason names later is not its own; a line under another Issue's line starts no block. The block's
+  Repository is the one written with that number or ahead of it, else the nearest heading's, else one
+  named later on the line or below it; one written with another number never counts. A job line is a line with a stage name on it, outside
   Repository and host names and label lists (`[scope, pause]`, `labels: …`); its stage is the first
   one. A line that starts as a waiting reason (`waiting: …`, `waits …`) is no job line, and neither
   is any line indented below a job line: it belongs to that job whatever it says, and starts no Issue
   block. When the block has one job line, of the expected stage, the whole block is the job's part;
   otherwise it is the line of that stage with the lines below it, up to a later stage name on it. The
-  stage and the reason must stand in the part; the host, Repository and Issue number in the part or
-  the less indented lines above it. A reason is a word left after the known facts, times, the provider,
+  stage and the reason must stand in the part; the host in the part or the less indented lines above
+  it. A reason is a word left after the known facts, times (with the `for` of a duration), the provider,
   label lists, state words and the words that label a fact are removed, or text after a word starting
   with `wait`.
 

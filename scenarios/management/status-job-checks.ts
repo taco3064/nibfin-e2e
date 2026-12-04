@@ -122,7 +122,7 @@ export interface TextPart {
 }
 
 export interface TextJobs {
-  /** The parts of the expected job whose lines or headings name its Repository. */
+  /** The parts of the expected job, in the Issue blocks of its Repository. */
   parts: TextPart[];
   /** The stages of the job lines shown for the fixture Issue. */
   stages: string[];
@@ -131,10 +131,14 @@ export interface TextJobs {
 const URL_TEXT = /https?:\/\/\S+/g;
 const REPO_TOKEN = /(?<![\p{L}\p{N}_./-])[\p{L}\p{N}_.-]+\/[\p{L}\p{N}_.-]+/gu;
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+/** The words that label a length of time, such as the `for` of `for about 5m`; they go with it. */
+const FOR = String.raw`(?:(?<![\p{L}\p{N}_-])for\s+(?:(?:about|around|over|under|almost|nearly|approximately|more\s+than|less\s+than|at\s+least|the\s+(?:last|past))\s+|[~<>≈]\s*)*)?`;
+const CLOCK = String.raw`(?<![\p{L}\p{N}])\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?`;
+const SPAN = String.raw`\d+(?:\.\d+)?\s?(?:ms|seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|[smhd])(?![\p{L}])`;
 const TIMES = [
   /\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?/g,
-  /(?<![\p{L}\p{N}])\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?/gu,
-  /(?<![\p{L}\p{N}])(?:\d+(?:\.\d+)?\s?(?:ms|seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|[smhd])(?![\p{L}]))+(?:\s+ago\b)?/giu,
+  new RegExp(`${FOR}${CLOCK}`, 'giu'),
+  new RegExp(String.raw`${FOR}(?<![\p{L}\p{N}])${SPAN}(?:(?:\s*,)?(?:\s*and(?![\p{L}]))?\s*${SPAN})*(?:\s+ago\b)?`, 'giu'),
 ];
 /**
  * An Issue's labels as a line may list them: in brackets, after `labels:`, or as the bare pair of a
@@ -157,17 +161,83 @@ const stageWords = () => new RegExp(`(?<![\\p{L}\\p{N}_-])(?:${STAGES.join('|')}
 const repoName = (repo: string, flags = 'iu') =>
   new RegExp(`(?<![\\p{L}\\p{N}_.-])${literal(repo)}(?![\\p{L}\\p{N}_-]|\\.[\\p{L}\\p{N}])`, flags);
 
-/** The line with Repository names, host names, links, times and label lists blanked out, every other character in its place. */
-function masked(line: string, names: TextNames): string {
-  const blank = (s: string) => ' '.repeat(s.length);
-  let out = line;
-  for (const p of [URL_TEXT, REPO_TOKEN, UUID, word(names.host, 'giu'), ...TIMES, ...LABELS]) out = out.replace(p, blank);
-  return out;
+/** The line with every match of `patterns` blanked out, every other character in its place. */
+const blanked = (line: string, patterns: RegExp[]) => patterns.reduce((s, p) => s.replace(p, (m) => ' '.repeat(m.length)), line);
+
+/** The line with Repository names, host names, links, times and label lists blanked out. */
+const masked = (line: string, names: TextNames) => blanked(line, [URL_TEXT, REPO_TOKEN, UUID, word(names.host, 'giu'), ...TIMES, ...LABELS]);
+
+/** A Repository as a line names it, also one whose name was hidden from the output. */
+const NAMED_REPO = /(?<![\p{L}\p{N}_./<-])(?:<owner>|[\p{N}_.-]*\p{L}[\p{L}\p{N}_.-]*)\/[\p{N}_.-]*\p{L}[\p{L}\p{N}_.-]*/gu;
+const WHOLE_NUMBER = /(?<![\p{L}\p{N}_.:-])\d+(?![\p{L}\p{N}_]|[.:-]\p{N})/gu;
+/** What stands before a number that is written as an Issue's. */
+const ISSUE_MARK = /(?:#|(?<![\p{L}\p{N}_-])issue\s*[:#]?)\s*$/iu;
+
+interface RepoRef {
+  name: string;
+  start: number;
+  /** Where the number written with this Repository starts, as in `owner/name#12`. */
+  number?: number;
+}
+
+/** The Repositories and whole numbers a line names. */
+function refsOf(line: Line) {
+  const numbers = [...line.masked.matchAll(WHOLE_NUMBER)].map((m) => ({
+    value: Number(m[0]),
+    at: m.index,
+    marked: ISSUE_MARK.test(line.masked.slice(0, m.index)),
+  }));
+  const repos: RepoRef[] = [...line.named.matchAll(NAMED_REPO)].map((m) => {
+    const end = m.index + m[0].length;
+    const number = numbers.find((n) => n.at >= end && /^(?:\s*[#:]\s*|\s+)$/.test(line.named.slice(end, n.at)));
+    return { name: m[0].replace(/\.+$/, ''), start: m.index, ...(number ? { number: number.at } : {}) };
+  });
+  return { numbers, repos };
+}
+
+/**
+ * The Issue a line is about: the first number written as an Issue's, or else the first number. A
+ * later one, as in a waiting reason that names the Issue ahead of it, is not the line's own.
+ */
+function subjectOf(line: Line) {
+  const { numbers, repos } = refsOf(line);
+  return numbers.find((n) => n.marked || repos.some((r) => r.number === n.at)) ?? numbers[0];
+}
+
+/**
+ * Whether the line names an Issue as such, so that the lines below it are about that Issue: a number
+ * written as an Issue's, or one that follows a Repository and ends the line, unlike a count of its jobs.
+ */
+function namesIssue(line: Line): boolean {
+  if (REASON_LINE.test(line.text)) return false;
+  const { numbers, repos } = refsOf(line);
+  return numbers.some((n) => n.marked || (repos.some((r) => r.number === n.at) && !/[\p{L}\p{N}]/u.test(line.masked.slice(n.at + String(n.value).length))));
+}
+
+/**
+ * The Repository of the Issue block that starts with `top`: the one written with the top line's
+ * Issue number or ahead of it, else the one of the nearest heading, else one named later on the top
+ * line or on a line below it that gives no reason. A Repository written with another number never counts.
+ */
+function repoOf(block: Line[], headings: Line[]): string | undefined {
+  const [top, ...rest] = block as [Line, ...Line[]];
+  const at = subjectOf(top)?.at ?? 0;
+  const own = refsOf(top).repos;
+  const free = own.filter((r) => r.number === undefined);
+  return (
+    own.find((r) => r.number === at) ??
+    free.find((r) => r.start < at) ??
+    [...headings].reverse().flatMap((h) => refsOf(h).repos.slice(0, 1))[0] ??
+    free[0] ??
+    rest.filter((l) => !REASON_LINE.test(l.text)).flatMap((l) => refsOf(l).repos.filter((r) => r.number === undefined))[0]
+  )?.name;
 }
 
 interface Line {
   text: string;
   masked: string;
+  /** As `masked`, but with the Repository names left in. */
+  named: string;
   indent: number;
   /** The first stage word of a job line: the stage of the job it shows. */
   stage?: string;
@@ -192,7 +262,8 @@ function linesOf(text: string, names: TextNames): Line[] {
     const below = job !== undefined;
     const stage = below || REASON_LINE.test(line) ? undefined : stageWords().exec(m)?.[0].toLowerCase();
     if (stage) job = indent;
-    return { text: line, masked: m, indent, below, ...(stage ? { stage } : {}) };
+    const kept = blanked(line, [URL_TEXT, UUID, word(names.host, 'giu'), ...TIMES, ...LABELS]);
+    return { text: line, masked: m, named: kept, indent, below, ...(stage ? { stage } : {}) };
   });
 }
 
@@ -205,13 +276,13 @@ function endOf(lines: Line[], at: number): number {
 }
 
 /** The less indented lines that enclose the line at `at`, outermost first. */
-function headingsOf(lines: Line[], at: number): string[] {
-  const out: string[] = [];
+function headingsOf(lines: Line[], at: number): Line[] {
+  const out: Line[] = [];
   let indent = (lines[at] as Line).indent;
   for (let i = at - 1; i >= 0 && indent > 0; i--) {
     const l = lines[i] as Line;
     if (!l.text.trim() || l.indent >= indent) continue;
-    out.unshift(l.text);
+    out.unshift(l);
     indent = l.indent;
   }
   return out;
@@ -224,32 +295,35 @@ function ownText(l: Line): string {
 }
 
 /**
- * Finds the expected job in the text output. An Issue block is a line that names the Issue number
- * with the more deeply indented lines below it. When the block has one job line, of the expected
- * stage, the whole block is the job's part, which allows one fact per line; when it has several,
- * the part is the line of the expected stage with the lines below it.
+ * Finds the expected job in the text output. An Issue block is a line that is about the Issue, with
+ * the more deeply indented lines below it. A line that only names the Issue after its own, or lies
+ * under another Issue's line, starts none. When the block has one job line, of the expected stage,
+ * the whole block is the job's part, which allows one fact per line; when it has several, the part
+ * is the line of the expected stage with the lines below it.
  */
 export function readTextJobs(text: string, want: WantedJob, names: TextNames): TextJobs {
   const lines = linesOf(text, names);
-  const number = new RegExp(`(?<![\\p{L}\\p{N}_.:-])${want.issue}(?![\\p{L}\\p{N}_]|[.:-]\\p{N})`, 'u');
-  const hasRepo = (xs: string[]) => xs.some((x) => repoName(want.repo).test(x));
+  const texts = (xs: Line[]) => xs.map((x) => x.text);
   const parts: TextPart[] = [];
   const stages = new Set<string>();
   for (let top = 0; top < lines.length; top++) {
     const first = lines[top] as Line;
     // A line below a job line, or one that only gives a reason, starts no Issue block.
-    if (first.below || REASON_LINE.test(first.text) || !number.test(first.masked)) continue;
+    if (first.below || REASON_LINE.test(first.text) || subjectOf(first)?.value !== want.issue) continue;
+    const headings = headingsOf(lines, top);
+    if (headings.some(namesIssue)) continue;
     const end = endOf(lines, top);
     const block = lines.slice(top, end);
-    const jobs = block.flatMap((l, i) => (l.stage ? [{ l, at: top + i }] : []));
-    if (hasRepo([...headingsOf(lines, top), ...block.map((l) => l.text)])) for (const j of jobs) stages.add(j.l.stage as string);
-    for (const { l, at } of jobs.filter((j) => j.l.stage === want.stage)) {
-      const [from, to] = jobs.length === 1 ? [top, end] : [at, endOf(lines, at)];
-      const part = {
-        lines: lines.slice(from, to).map((x, i) => (from + i === at ? ownText(l) : x.text)).filter((x) => x.trim()),
-        headings: headingsOf(lines, from),
-      };
-      if (hasRepo([...part.headings, ...part.lines])) parts.push(part);
+    if (lower(repoOf(block, headings) ?? '') === lower(want.repo)) {
+      const jobs = block.flatMap((l, i) => (l.stage ? [{ l, at: top + i }] : []));
+      for (const j of jobs) stages.add(j.l.stage as string);
+      for (const { l, at } of jobs.filter((j) => j.l.stage === want.stage)) {
+        const [from, to] = jobs.length === 1 ? [top, end] : [at, endOf(lines, at)];
+        parts.push({
+          lines: lines.slice(from, to).map((x, i) => (from + i === at ? ownText(l) : x.text)).filter((x) => x.trim()),
+          headings: texts(headingsOf(lines, from)),
+        });
+      }
     }
     top = end - 1;
   }

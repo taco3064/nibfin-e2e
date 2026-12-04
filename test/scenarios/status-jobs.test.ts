@@ -191,6 +191,51 @@ test('a line below another job belongs to that job, whatever its reason says', (
   equal(problems(judgeOffline, seen([left], `${OFFLINE_TEXT.split(',')[0]}\n  behind the route job`)), '');
 });
 
+test('a job line is identified by its own subject, not by an Issue its reason names', () => {
+  const outputs = {
+    'another Repository': [`${EXEC}#12 route queued, waits for an earlier job`, `${PEER}#7 shape queued, waits for ${EXEC}#12 on ${HOST}`],
+    'a bare number of another Repository': [`${PEER}#12 shape queued, waits for ${EXEC}#12 on ${HOST}`],
+    'another Repository as heading': [PEER, `  #12 shape queued, waits for ${EXEC}#12 on ${HOST}`],
+    'another Repository on an Issue heading': [`${PEER}#7`, `  shape queued, waits for ${EXEC}#12 on ${HOST}`],
+    'a hidden Repository': [`<owner>/another-repository#7 shape queued, waits for ${EXEC}#12 on ${HOST}`],
+    'another Issue': [`${EXEC}#13 shape queued, waits for #12 on ${HOST}`],
+    'another Issue under its Repository': [EXEC, `  #13 shape queued, waits for #12 on ${HOST}`],
+    'another Issue as heading': [`${EXEC}#13`, `  shape queued, waits for #12 on ${HOST}`],
+    'another Issue as heading, written without #': [`${EXEC} 13`, `  shape queued, waits for #12 on ${HOST}`],
+    'another Issue, written without #': [`${EXEC} 13 shape queued, waits for ${EXEC} 12 on ${HOST}`],
+  };
+  for (const [what, lines] of Object.entries(outputs))
+    match(problems(judgeOffline, seen([left], lines.join('\n'))), /text output .*it has no lines of that job/, what);
+  const without = [`${EXEC}#12 shape running on ${HOST}`, `${EXEC}#13 shape queued, waits for #12 on ${HOST}`];
+  match(problems(judgeOffline, seen([left], without.join('\n'))), /text output .*lack a waiting reason/);
+  // The expected job may itself name another Issue or Repository in its reason, in any of these layouts.
+  for (const text of [
+    `${EXEC}#12 shape running on ${HOST}, waits for ${PEER}#7`,
+    `${EXEC}\n  #12 shape running on ${HOST}, waits for ${PEER}#7`,
+    `${EXEC}#12\n  shape running on ${HOST}, waits for #13`,
+    `${EXEC}: 2 jobs\n  #12 shape running on ${HOST}, waits for its host`,
+    `Host ${HOST} offline: 2 jobs\n  shape ${EXEC} 12 waits for its host`,
+    `#12 shape ${EXEC} running on ${HOST}, waits for its host`,
+  ])
+    equal(problems(judgeOffline, seen([left], text)), '', text);
+});
+
+test('the for of a duration gives no waiting reason', () => {
+  const queued = (t: string) => problems(judgeQueued, seen([queuedJob], `${EXEC}#12 shape ${t}`));
+  for (const bare of [
+    'queued for 5m',
+    'waiting for 5m',
+    'queued, waiting for 2 minutes',
+    'queued for about 1h 5m',
+    'queued for 1 hour and 5 minutes',
+    'waiting for 00:05:00',
+  ])
+    match(queued(bare), /text output .*lack a waiting reason/, bare);
+  match(problems(judgeOffline, seen([left], `${EXEC}#12 shape running on ${HOST} for 5m`)), /text output .*lack a waiting reason/);
+  for (const why of [`waits for ${HOST}`, 'waiting for the route job', `waiting for ${HOST} for 5m`, 'queued for 5m: no free slot'])
+    equal(queued(why), '', why);
+});
+
 test('the labels of an Issue make its line no job line and give no waiting reason', () => {
   for (const labels of ['[scope]', '[scope, pause]', '(pause, scope)', 'labels: scope, pause', 'scope, pause']) {
     const grouped = (shape: string) => problems(judgeOffline, seen([left], `${EXEC}#12 ${labels}\n  ${shape}`));
