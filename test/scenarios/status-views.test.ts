@@ -445,6 +445,32 @@ test('hideRepos replaces whole names of other repositories and keeps the rest re
   equal(out.stderr, HIDDEN_REPO);
 });
 
+test('hideRepos still hides names in github.com URLs after a repository view, which gives its own name with the host', () => {
+  for (const repo of [EXEC, FOREIGN]) {
+    const names: RepoNames = { owner: 'o', nameable: new Set([EXEC, PUBLIC]), seen: new Set() };
+    const shown = hideOutput({ stdout: JSON.stringify({ repo: `github.com/${repo}` }), stderr: '' }, names);
+    deepEqual(JSON.parse(shown.stdout), { repo: `github.com/${repo === EXEC ? EXEC : HIDDEN_REPO}` });
+    deepEqual([...names.seen], [repo]);
+    for (const secret of [SECRET, ...(repo === FOREIGN ? [FOREIGN] : [])])
+      equal(hideRepos(`https://github.com/${secret}/issues/7 github.com/${secret}`, names), `https://github.com/${HIDDEN_REPO}/issues/7 github.com/${HIDDEN_REPO}`);
+    equal(hideRepos(`https://github.com/${PUBLIC}/issues/7`, names), `https://github.com/${PUBLIC}/issues/7`);
+  }
+});
+
+test('a github.com URL of a private Repository is hidden in what is quoted after the repository view was read', async () => {
+  for (const repo of [SECRET, FOREIGN]) {
+    const url = (name: string) => `GET https://github.com/${name}/issues/7: HTTP 500`;
+    // A failed text output, a failed view of the unregistered Repository, and a product error.
+    const reason = await failure((t) => {
+      t.hooks.status = (args) => (!args.includes('--json') || args.includes(FREE) ? { code: 1, stderr: url(repo) } : undefined);
+      t.hooks.view = (v) => (v.nibfinReposError = { code: 'github_failed', message: url(repo) });
+    });
+    for (const command of ['gh nibfin status', `gh nibfin status -R ${EXEC}`, `gh nibfin status -R ${FREE} --json`])
+      ok(reason.includes(`${command} exited 1: stderr: ${url(HIDDEN_REPO)}`), reason);
+    ok(reason.includes(`nibfinReposError is (github_failed: ${url(HIDDEN_REPO)})`), reason);
+  }
+});
+
 test('a failed product read of a private Repository keeps its field, code and status without the name, and is never requested', async () => {
   for (const repo of [SECRET, FOREIGN]) {
     const t = harness();
