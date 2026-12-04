@@ -203,7 +203,7 @@ test("a job's local log is opened from its own busy row, whose elements have no 
   if (!p) return;
   const h = setup();
   h.nibfin.logs.set(jobId(1), 'image ok\nagent started\n');
-  await localLog(h.kit, p, 7, jobId(1));
+  await localLog(h.kit, p, 7, jobId(1), []);
   equal(await p.locator('dialog').isVisible(), false);
 });
 
@@ -213,9 +213,9 @@ test("a dialog with another job's log, and a busy row without a log control, fai
   h.nibfin.logs.set(jobId(1), 'image ok\nagent started\n');
   const other = await render(t, slotCards('some other log'));
   if (!other) return;
-  await rejects(localLog(h.kit, other, 7, jobId(1), waits), /R9\.5: .*some other log.*not the first lines of the host log: "image ok agent started"/s);
+  await rejects(localLog(h.kit, other, 7, jobId(1), [], waits), /R9\.5: .*some other log.*not the first lines of the host log: "image ok agent started"/s);
   const bare = await render(t, '<ul><li><p>Scripted 1</p><p>Busy</p><a href="#">o/exec#7</a></li></ul>');
   if (!bare) return;
-  await rejects(localLog(h.kit, bare, 7, jobId(1), waits), /R9\.5: .*none; the row: "Scripted 1 Busy o\/exec#7"/s);
-  await rejects(localLog(h.kit, bare, 8, jobId(1), waits), /R9\.5: .*no such row; the Runner rows: "Scripted 1 Busy o\/exec#7"/s);
+  await rejects(localLog(h.kit, bare, 7, jobId(1), [], waits), /R9\.5: .*none; the row: "Scripted 1 Busy o\/exec#7"/s);
+  await rejects(localLog(h.kit, bare, 8, jobId(1), [], waits), /R9\.5: .*no such row; the Runner rows: "Scripted 1 Busy o\/exec#7"/s);
 });

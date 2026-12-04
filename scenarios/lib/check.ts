@@ -9,10 +9,10 @@ export function redact(text: string): string {
     .replace(/sk-ant-[A-Za-z0-9_-]+/g, '<token>');
 }
 
-/** The end of a command's output, for a reason; never the whole output. */
+/** The end of a command's output, for a reason; redacted before it is cut, so no part of a token is left. */
 export function tail(r: Pick<ExecResult, 'stdout' | 'stderr'>, max = 600): string {
-  const text = [r.stdout.trim(), r.stderr.trim()].filter(Boolean).join(' | ');
-  return redact(text.length > max ? '…' + text.slice(-max) : text);
+  const text = redact([r.stdout.trim(), r.stderr.trim()].filter(Boolean).join(' | '));
+  return text.length > max ? '…' + text.slice(-max) : text;
 }
 
 export const message = (e: unknown): string => redact(e instanceof Error ? e.message : String(e));

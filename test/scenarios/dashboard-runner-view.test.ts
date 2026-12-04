@@ -1,7 +1,7 @@
 // The Runner view's pure checks (Proposal R9.5, R9.17, R9.18, R9.23): its rows, host, Worker, logins and
 // timeline against `gh nibfin status --json`, the guide's order, a job's local log and the rows around
 // fixture E's job. Every failure names what the view showed and what the source said (Proposal R1.14).
-import { deepEqual, equal, match, ok, throws } from 'node:assert/strict';
+import { deepEqual, doesNotMatch, equal, match, ok, throws } from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   agentContainers,
@@ -180,14 +180,30 @@ test("the log dialog must show the first lines of the job's host log (R9.5)", ()
   const expected = firstLogLines(log);
   equal(expected, '2026-12-01T10:00:00Z image ok 2026-12-01T10:00:02Z agent started');
   const dialog = (text: string) => `Job log shape of o/exec#7 · job ${jobId(1)} ${text} Close`;
-  equal(logProblem(expected, dialog('2026-12-01T10:00:00Z image ok 2026-12-01T10:00:02Z agent started partial line')), undefined);
-  equal(logProblem(expected, dialog(log)), undefined);
-  match(logProblem(expected, dialog('2026-12-01T09:00:00Z image ok 2026-12-01T09:00:02Z agent started')) ?? '', /not the first lines of the host log: "2026-12-01T10:00:00Z image ok/);
+  equal(logProblem(expected, dialog('2026-12-01T10:00:00Z image ok 2026-12-01T10:00:02Z agent started partial line'), []), undefined);
+  equal(logProblem(expected, dialog(log), []), undefined);
+  match(logProblem(expected, dialog('2026-12-01T09:00:00Z image ok 2026-12-01T09:00:02Z agent started'), []) ?? '', /not the first lines of the host log: "2026-12-01T10:00:00Z image ok/);
   match(
-    logProblem(expected, dialog('The log could not be read: host_log_missing: no log')) ?? '',
+    logProblem(expected, dialog('The log could not be read: host_log_missing: no log'), []) ?? '',
     /^the dialog shows "Job log .*host_log_missing: no log Close"/,
   );
   equal(firstLogLines('partial'), '');
+});
+
+test('a log failure quotes neither a token nor a known secret of either log, whole or cut (R9.5)', () => {
+  const token = `ghp_${'A'.repeat(36)}`;
+  const known = 'cloudflare-value-without-a-pattern';
+  // In the second and third text the secret lies across the cut; in the last one a colour code splits it.
+  for (const log of [
+    `token ${token} sk-ant-oat01-${'B'.repeat(40)} ${known} end`,
+    `${'x'.repeat(180)} ${token}`,
+    `${'x'.repeat(180)} ${known}`,
+    `token ghp_\x1b[32m${'A'.repeat(36)}\x1b[0m end`,
+  ]) {
+    const problem = logProblem(firstLogLines(`host ${log}\n`), `page ${log}`, [known]) ?? '';
+    match(problem, /^the dialog shows "page .*not the first lines of the host log: "host /);
+    doesNotMatch(problem, /ghp_|AAA|sk-ant|BBB|cloud/);
+  }
 });
 
 const RECORD: IssueJob = {
