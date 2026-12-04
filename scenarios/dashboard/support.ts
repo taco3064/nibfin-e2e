@@ -137,10 +137,10 @@ const SESSION = /http:\/\/127\.0\.0\.1:\d+\/\S*#\S*proof=\S+/;
 export async function startDashboard(
   ctx: RunContext,
   secrets: Secrets,
-  opts: { path?: string } = {},
+  opts: { path?: string; env?: Record<string, string> } = {},
 ): Promise<Dashboard> {
   const attemptStart = async (port: string) => {
-    const child = ctx.startGhNibfin(['dashboard', '--no-browser', '--port', port], { path: opts.path });
+    const child = ctx.startGhNibfin(['dashboard', '--no-browser', '--port', port], { path: opts.path, env: opts.env });
     try {
       const m = await child.waitFor(SESSION, 90_000);
       const parsed = parseSessionUrl(m[0]);

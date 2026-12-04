@@ -1,4 +1,4 @@
-import { deepEqual, equal, match, rejects } from 'node:assert/strict';
+import { deepEqual, equal, match, rejects, throws } from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
@@ -29,6 +29,15 @@ test('a started child gets no E2E_* variable, GH_TOKEN only when asked, and the 
   deepEqual(s.seen()?.env, { PATH: '/only', GH_TOKEN: 'tok' });
   start(['podman', 'events']);
   deepEqual(s.seen()?.env, { PATH: '/bin' });
+});
+
+test('a started child gets the variables of env over the host\'s, never GH_TOKEN or E2E_*, and path still wins', () => {
+  const s = stubborn();
+  const start = createStart({ PATH: '/bin', CF_API_TOKEN: 'host', CLOUDFLARE_API_TOKEN: 'host' }, () => {}, s.spawnFn);
+  start(['gh', 'nibfin', 'dashboard'], { ghToken: 'tok', env: { CF_API_TOKEN: '', CLOUDFLARE_API_TOKEN: '', PATH: '/env' }, path: '/only' });
+  deepEqual(s.seen()?.env, { PATH: '/only', GH_TOKEN: 'tok', CF_API_TOKEN: '', CLOUDFLARE_API_TOKEN: '' });
+  for (const name of ['GH_TOKEN', 'E2E_SANDBOX_TOKEN'])
+    throws(() => start(['gh'], { env: { [name]: 'x' } }), new RegExp(`the variable ${name} cannot be set`));
 });
 
 test('waitFor resolves on output, and rejects with the output tail on timeout', async () => {

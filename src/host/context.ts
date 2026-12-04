@@ -32,7 +32,7 @@ export function createHostContext(host: HostServices): HostContext {
     rateLimits: host.rateLimits,
     startGhNibfin: (args, options = {}) =>
       deferredRunning(limitWait(args), () =>
-        host.start(['gh', 'nibfin', ...args], { cwd: executionDir, ghToken: host.sandboxToken(), path: options.path }),
+        host.start(['gh', 'nibfin', ...args], { cwd: executionDir, ghToken: host.sandboxToken(), path: options.path, env: options.env }),
       ),
     start: (argv) => host.start(argv),
     exec: (argv, options = {}) => host.exec(argv, { cwd: options.cwd, input: options.input, env: options.env }),
