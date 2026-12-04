@@ -22,7 +22,7 @@ import type { RunnerHost } from '../lib/runners.ts';
 import { isOwnWorkerUrl } from '../lib/worker-gist.ts';
 import { actionsConfig, actionsConfigChanges } from '../management/init-settings.ts';
 import type { ActionsConfig } from '../management/init-settings.ts';
-import { asPeer, collaboratorOf, installSlugs, outcomeOf, requireOwnApp, restore } from './support.ts';
+import { asPeer, collaboratorOf, installSlugs, redactedOutcome, requireOwnApp, restore } from './support.ts';
 
 /** The label the scenario takes away: an account with write access could create it again, so a wrong `init` would show. */
 const LABEL = 'request';
@@ -246,7 +246,7 @@ async function run(ctx: RunContext, kit: Kit): Promise<ScenarioOutcome> {
   } finally {
     await restore(c, `restoring the label ${LABEL} of ${execution}`, restoreRequest);
   }
-  return outcomeOf(
+  return redactedOutcome(
     c,
     kit,
     `the collaborator's init left every setting of ${execution} as it was, the missing label ${LABEL} included, opened no pull request and printed the install link of its own App; both sandboxes are registered with its own Worker; its nibfin-host and the Owner's are connected at the same time, each to its own account's Worker, and the Owner's is unchanged`,

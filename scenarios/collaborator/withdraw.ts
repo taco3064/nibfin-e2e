@@ -19,7 +19,7 @@ import { NO_INSTALLATION_ID, approveApp, installationId, withdrawApp } from '../
 import { describeJob, readIssueJobs } from '../lib/issue-jobs.ts';
 import type { IssueJob } from '../lib/issue-jobs.ts';
 import type { Kit, KitFor } from '../lib/kit.ts';
-import { asPeer, awaitIssue, botOf, collaboratorOf, openForCollaborator, outcomeOf, ownApp, readIssue, restore, startQuiet, workEnder } from './support.ts';
+import { asPeer, awaitIssue, botOf, collaboratorOf, openForCollaborator, redactedOutcome, ownApp, readIssue, restore, startQuiet, workEnder } from './support.ts';
 import type { Collaborator } from './support.ts';
 
 /** How long nothing may happen on the Issue while the App is not installed. */
@@ -178,7 +178,7 @@ async function run(ctx: RunContext, kit: Kit): Promise<ScenarioOutcome> {
     await restore(c, `installing the collaborator's App on ${repo} again`, approve);
     await restore(c, `closing the fixture Issue of ${repo} and ending its containers`, endWork);
   }
-  return outcomeOf(
+  return redactedOutcome(
     c,
     kit,
     `while the admin had removed ${repo} from the installation of the collaborator's App, an Issue assigned to the collaborator got no comment, label, job or container for ${QUIET_MS / 60_000} minutes; after the App was installed again the same Issue was picked up (other repositories outside the installation are not shown)`,
