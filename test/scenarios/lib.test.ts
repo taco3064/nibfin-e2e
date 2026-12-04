@@ -11,7 +11,7 @@ import { createKit } from '../../scenarios/lib/kit.ts';
 import { loginFacts } from '../../scenarios/lib/volume.ts';
 import type { HostServices } from '../../src/host/services.ts';
 import { EXEC, setup } from './kit.ts';
-import { WORKER, eventLine, jobId } from './nibfin-host.ts';
+import { IMAGE as HOST_IMAGE, WORKER, eventLine, jobId } from './nibfin-host.ts';
 import type { FakeContainer } from './nibfin-host.ts';
 import { ctxFor } from './sim.ts';
 
@@ -69,9 +69,11 @@ test('the events parser keeps start and died with their labels and time', () => 
   const c = { id: 'abc', repo: EXEC, issue: 9, job: jobId(1), stage: 'shape', provider: 'scripted', startedAt: 1000, endedAt: 2000 };
   const labels = { repo: EXEC, issue: 9, job: jobId(1), stage: 'shape', provider: 'scripted' };
   // A start event has no exit code, whatever the line says.
-  deepEqual(parseEvent(eventLine('start', c, { ContainerExitCode: 0 })), { kind: 'start', id: 'abc', labels, at: 1000 });
+  deepEqual(parseEvent(eventLine('start', c, { ContainerExitCode: 0 })), { kind: 'start', id: 'abc', labels, image: HOST_IMAGE, at: 1000 });
   // 4.9.3 leaves the key out when the exit code is 0; 5.x and 6.x print it.
-  deepEqual(parseEvent(eventLine('died', c)), { kind: 'died', id: 'abc', labels, at: 2000, exitCode: 0 });
+  deepEqual(parseEvent(eventLine('died', c)), { kind: 'died', id: 'abc', labels, image: HOST_IMAGE, at: 2000, exitCode: 0 });
+  // A line without an image gives none.
+  deepEqual(parseEvent(eventLine('start', c, { Image: undefined })), { kind: 'start', id: 'abc', labels, at: 1000 });
   equal(eventLine('died', c).includes('ContainerExitCode'), false);
   equal(parseEvent(eventLine('died', c, { ContainerExitCode: 0, Time: undefined, time: 3, timeNano: 3_500_000_000 }))?.exitCode, 0);
   equal(parseEvent(eventLine('died', c, { Time: undefined, time: 3, timeNano: 3_500_000_000 }))?.at, 3500);
@@ -157,8 +159,8 @@ test('the container history is one bounded read that joins each start with its e
   const out = [eventLine('start', done), eventLine('start', running), eventLine('died', done)].join('\n');
   const got = await containerHistory(async (argv) => (argvs.push(argv), { code: 0, stdout: out, stderr: '' }), EXEC, 1_000_000);
   deepEqual(got, [
-    { container: 'c1', repo: EXEC, issue: 9, job: jobId(9), stage: 'shape', startedAt: 1000, endedAt: 2000, exitCode: 3 },
-    { container: 'c2', repo: EXEC, issue: 9, job: jobId(9), stage: 'deliver', startedAt: 1000 },
+    { container: 'c1', image: HOST_IMAGE, repo: EXEC, issue: 9, job: jobId(9), stage: 'shape', startedAt: 1000, endedAt: 2000, exitCode: 3 },
+    { container: 'c2', image: HOST_IMAGE, repo: EXEC, issue: 9, job: jobId(9), stage: 'deliver', startedAt: 1000 },
   ]);
   deepEqual(argvs, [[
     'podman', 'events', '--format', 'json', '--stream=false', '--since', '1970-01-01T00:16:40.000Z',

@@ -44,3 +44,19 @@ export async function vmExec(exec: Exec, machine: string, script: string): Promi
   if (r.code !== 0) throw new Error(`podman machine ssh ${machine} … exited ${r.code}: ${tail(r)}`);
   return r.stdout;
 }
+
+/** Names of the `podman machine list --format json` entries that run; throws when the list cannot be read. */
+export async function runningMachines(exec: Exec): Promise<string[]> {
+  const r = await tryExec(exec, ['podman', 'machine', 'list', '--format', 'json']);
+  if (r.code !== 0) throw new Error(`podman machine list exited ${r.code}: ${tail(r)}`);
+  let v: unknown;
+  try {
+    v = JSON.parse(r.stdout);
+  } catch {
+    v = undefined;
+  }
+  if (!Array.isArray(v)) throw new Error(`podman machine list did not print a JSON array: ${tail(r, 300) || 'no output'}`);
+  return v
+    .filter((m) => (m as { Running?: unknown } | null)?.Running === true)
+    .map((m) => String((m as { Name?: unknown }).Name ?? '?'));
+}

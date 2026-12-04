@@ -59,6 +59,8 @@ export interface FakeContainer {
   startedAt: number;
   endedAt?: number;
   exitCode?: number;
+  /** The image it was created from; `IMAGE` unless given. */
+  image?: string;
 }
 
 /** A UUID that ends in `n`, as Nibfin job ids look. */
@@ -80,7 +82,7 @@ export function eventLine(kind: 'start' | 'died', c: FakeContainer, extra: Recor
   return JSON.stringify({
     ...(kind === 'died' && c.exitCode ? { ContainerExitCode: c.exitCode } : {}),
     ID: c.id,
-    Image: IMAGE,
+    Image: c.image ?? IMAGE,
     Name: `nibfin-job-${c.job}`,
     Status: kind,
     Time: new Date((kind === 'start' ? c.startedAt : c.endedAt) ?? 0).toISOString(),
@@ -143,10 +145,26 @@ export class FakeNibfinHost {
   /** The slots the process had loaded at each `runner remove`. */
   readonly loadedAtRemove: Record<string, number>[] = [];
   private starts = 0;
+  /** How often the service was started; each start makes a new container. */
+  private containersMade = 0;
+  /** The user its service runs as, with the home and config directories of that user. */
+  uid = 1001;
+  home = '/h';
+  config = '/h/.config';
+  readonly data: string;
+  /** Replaced properties of the service; an undefined one is not printed. */
+  unitProps: Record<string, string | undefined> = {};
+  /** Replaced fields of the container's inspect answer. */
+  inspected: Partial<{ id: string; image: string; running: boolean; pid: number; path: string; args: string[]; mounts: unknown[] }> = {};
+  /** The container process's `/proc/<pid>/cgroup` text; below the service's cgroup unless given. */
+  cgroup: string | undefined;
+  /** The state of the podman machine; its VM answers only while it is `running`. */
+  machine = 'running';
 
   constructor(opts: FakeHostOptions) {
     this.file = join(opts.dataHome, 'nibfin', 'host', String(opts.userId ?? 1), 'settings.json');
     this.unit = `nibfin-host-${opts.userId ?? 1}.service`;
+    this.data = opts.dataHome;
     this.owner = opts.owner ?? 'o';
     this.worker = opts.worker ?? WORKER;
   }
@@ -187,7 +205,13 @@ export class FakeNibfinHost {
     return this;
   }
 
+  /** Podman's id of the container the last start made. */
+  get containerId(): string {
+    return `c${this.containersMade}`.padEnd(64, '0');
+  }
+
   private start() {
+    this.containersMade++;
     this.loaded = this.slots();
     this.connect();
   }
@@ -308,15 +332,79 @@ export class FakeNibfinHost {
   /** The execution sandbox `init` without `-R` registers. */
   execution = 'o/exec';
 
-  /** Answers `podman events --stream=false`, `podman ps --quiet`, the host log command and the reads of nibfin-host's own container. */
+  /** The properties systemd gives the service its quadlet generates, those `argv` asks for with `-p`. */
+  private show(argv: string[]): ExecResult {
+    const name = this.unit.replace('.service', '');
+    const active = this.service === 'active';
+    const props: Record<string, string | undefined> = {
+      ActiveState: this.service,
+      SubState: active ? 'running' : 'dead',
+      UnitFileState: 'generated',
+      ControlGroup: active ? this.controlGroup : '',
+      MainPID: active ? '500' : '0',
+      FragmentPath: `/run/user/${this.uid}/systemd/generator/${this.unit}`,
+      SourcePath: `${this.config}/containers/systemd/${name}.container`,
+      ...this.unitProps,
+    };
+    const wanted = argv.filter((_, i) => argv[i - 1] === '-p');
+    const lines = wanted.filter((p) => props[p] !== undefined).map((p) => `${p}=${props[p]}\n`);
+    return { code: 0, stdout: lines.join(''), stderr: '' };
+  }
+
+  get controlGroup(): string {
+    return `/user.slice/user-${this.uid}.slice/user@${this.uid}.service/app.slice/${this.unit}`;
+  }
+
+  /** The inspect answer of its container, in the order `readHostContainer` selects the fields. */
+  private inspect(): ExecResult {
+    const dir = join(this.file, '..');
+    const c = {
+      id: this.containerId,
+      image: this.image,
+      running: true,
+      pid: 600,
+      path: 'nibfin',
+      args: ['host', 'run'],
+      mounts: [{ Type: 'bind', Source: dir, Destination: dir }],
+      ...this.inspected,
+    };
+    return { code: 0, stdout: `${JSON.stringify([c.id, c.image, c.running, c.pid, c.path, c.args, c.mounts])}\n`, stderr: '' };
+  }
+
+  /** Answers the reads of the service and its processes, on the host or inside the VM. */
+  private machineRead(argv: string[]): ExecResult | undefined {
+    if (argv[0] === 'systemctl' && argv[2] === 'show' && argv.at(-1) === this.unit) return this.show(argv);
+    const pid = argv.length === 2 && argv[0] === 'cat' ? /^\/proc\/(\d+)\/cgroup$/.exec(argv[1] as string)?.[1] : undefined;
+    if (pid === '500') return { code: 0, stdout: `0::${this.controlGroup}/supervisor\n`, stderr: '' };
+    if (pid === '600')
+      return { code: 0, stdout: this.cgroup ?? `0::${this.controlGroup}/libpod-payload-${this.containerId}\n`, stderr: '' };
+    return undefined;
+  }
+
+  /** Answers a script run by `podman machine ssh`. */
+  private vm(script: string): ExecResult | undefined {
+    if (this.machine !== 'running') return { code: 125, stdout: '', stderr: 'Error: vm "podman-machine-default" is not running' };
+    if (script.includes('nibfin-e2e uid')) {
+      const lines = [`uid ${this.uid}`, `home ${this.home}`, `config ${this.config}`, `data ${this.data}`];
+      return { code: 0, stdout: ['Connecting to vm.', ...lines.map((l) => `nibfin-e2e ${l}`), ''].join('\r\n'), stderr: '' };
+    }
+    const command = script.split('; ').at(-1) as string;
+    return this.machineRead(command.split(' ').map((w) => w.replace(/^'(.*)'$/, '$1')));
+  }
+
+  /**
+   * Answers `podman events --stream=false`, `podman ps --quiet`, the host log command, the podman
+   * machine commands and the reads of nibfin-host's own container.
+   */
   private podman(argv: string[]): ExecResult | undefined {
     const ok = (lines: string[]) => ({ code: 0, stdout: lines.map((l) => `${l}\n`).join(''), stderr: '' });
     const container = this.unit.replace('.service', '');
     if (argv[1] === 'container' && argv.at(-1) === container) {
       const exists = this.service === 'active';
       if (argv[2] === 'exists') return { code: exists ? 0 : 1, stdout: '', stderr: '' };
-      if (exists && argv[2] === 'inspect') return ok([JSON.stringify([this.network, this.portBindings])]);
-      return { code: 125, stdout: '', stderr: `Error: no such container ${container}` };
+      if (!exists || argv[2] !== 'inspect') return { code: 125, stdout: '', stderr: `Error: no such container ${container}` };
+      // Two reads inspect it: one its ports, the other its id, image, state, command and mounts.
+      return argv[4]?.includes('.HostConfig.') ? ok([JSON.stringify([this.network, this.portBindings])]) : this.inspect();
     }
     if (argv[1] === 'exec' && argv[2] === container && argv[3] === 'cat') {
       const table = this.sockets[argv[4] as string];
@@ -324,6 +412,10 @@ export class FakeNibfinHost {
         ? { code: 1, stdout: '', stderr: `cat: ${argv[4]}: No such file or directory` }
         : { code: 0, stdout: table, stderr: '' };
     }
+    const a = argv.join(' ');
+    if (a === 'podman machine inspect') return ok([JSON.stringify([{ Name: 'podman-machine-default', State: this.machine }])]);
+    if (a.startsWith('podman machine ssh podman-machine-default ')) return this.vm(argv[4] as string);
+    if (a === 'podman machine list --format json') return ok(['[]']);
     const mine = this.containers.filter((c) => argv.includes(`label=io.github.taco3064.nibfin.repo=${c.repo}`));
     if (argv[1] === 'events') {
       const since = Date.parse(argv[argv.indexOf('--since') + 1] as string);
@@ -343,13 +435,16 @@ export class FakeNibfinHost {
       : { code: 0, stdout: text, stderr: '' };
   }
 
-  /** Answers a command of the host: `gh nibfin …`, the Job containers and logs, and the restart of this nibfin-host's service; undefined for others. */
+  /** Answers a command of the host: `gh nibfin …`, the Job containers and logs, the reads of its own service and container, and the restart of the service; undefined for others. */
   respond(argv: string[]): ExecResult | undefined {
     if (argv[0] === 'gh' && argv[1] === 'nibfin') return this.ghNibfin(argv.slice(2));
     if (argv[0] === 'podman') return this.podman(argv);
+    const read = this.machineRead(argv);
+    if (read) return read;
     if (argv.join(' ') !== `systemctl --user restart ${this.unit}`) return undefined;
     this.loaded = this.slots();
     this.restarts.push(this.settings());
+    this.containersMade++;
     this.onRestart();
     return { code: 0, stdout: '', stderr: '' };
   }

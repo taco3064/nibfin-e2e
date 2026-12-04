@@ -24,6 +24,8 @@ export interface ContainerEvent {
   kind: 'start' | 'died';
   id: string;
   labels: JobLabels;
+  /** The image reference the container was created from, when the line names one. */
+  image?: string;
   /** When Podman recorded it, in epoch milliseconds; absent when the line names no readable time. */
   at?: number;
   /** Only on `died`. */
@@ -104,10 +106,12 @@ export function parseEvent(line: string): ContainerEvent | undefined {
   const id = String(e.ID ?? e.id ?? '');
   if (!id || (status !== 'start' && status !== 'died')) return undefined;
   const at = eventTime(e);
+  const image = text(e.Image ?? e.image);
   const out: ContainerEvent = {
     kind: status,
     id,
     labels: jobLabels(e.Attributes ?? e.attributes),
+    ...(image === undefined ? {} : { image }),
     ...(at === undefined ? {} : { at }),
   };
   if (status === 'died') {
@@ -308,6 +312,8 @@ export function watchJobContainers(
 /** One Job container as Podman's event log shows it; a container without a `died` event has no end and no exit code. */
 export interface JobContainer extends JobLabels {
   container: string;
+  /** The image reference the container was created from, when an event named it. */
+  image?: string;
   startedAt?: number;
   endedAt?: number;
   exitCode?: number;
@@ -316,7 +322,7 @@ export interface JobContainer extends JobLabels {
 /**
  * Every Job container of a repository that started or ended since `since` (epoch milliseconds),
  * from one read of Podman's event log. Finished Job containers are removed, so only their events
- * still name their job id, times and exit code.
+ * still name their job id, image, times and exit code.
  */
 export async function containerHistory(exec: Exec, repo: string, since: number): Promise<JobContainer[]> {
   const argv = [
@@ -331,6 +337,7 @@ export async function containerHistory(exec: Exec, repo: string, since: number):
     const e = parseEvent(line);
     if (!e || e.labels.repo !== repo) continue;
     const c: JobContainer = out.get(e.id) ?? { container: e.id, ...e.labels };
+    if (e.image !== undefined) c.image ??= e.image;
     if (e.kind === 'start') c.startedAt ??= e.at;
     else {
       c.endedAt = e.at;
