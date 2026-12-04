@@ -2,8 +2,10 @@
 import type { Locator, Page } from 'playwright-core';
 import type { Outcome, RunContext } from '../../src/types.ts';
 import { resolutionGate } from '../lib/resolution.ts';
+import { errorLine, listsRepo, readHostStatus } from '../lib/host-status.ts';
 import { readStatusSchema, schemaHasField, statusSchemaPath } from '../lib/schema.ts';
 import {
+  changingLightProblem,
   check,
   checkRunStats,
   chooseClosedMarker,
@@ -23,12 +25,13 @@ import {
   expectedLights,
   LIGHT_LOADING,
   LIGHTS,
-  lightProblem,
+  listedJobs,
   localeProblems,
   quote,
   READ_SKEW_SECONDS,
   repoImageProblems,
   repoIssueRead,
+  runRowsMissing,
   sameRepo,
   segmentJoins,
   settledRunStats,
@@ -44,6 +47,7 @@ import type {
   GraphIssue,
   GraphSegment,
   LightKey,
+  ListedJob,
   MarkerItem,
   MarkerRead,
   NodeBox,
@@ -80,7 +84,7 @@ import {
   statusJson,
 } from './support.ts';
 import type { AutoShown, Dashboard, Secrets, View } from './support.ts';
-import { READ_ONLY_REPO, REPO_OPERATION, repoOperation } from './operations.ts';
+import { READ_ONLY_REPO, repoOperation } from './operations.ts';
 import { inPage, visibleText, visibleTexts } from './visible-text.ts';
 import type { ReadElement } from './visible-text.ts';
 
@@ -89,9 +93,11 @@ const hasNumber = (text: string, i: Issue) => new RegExp(`#${i.number}\\b`).test
 
 /**
  * How long a step waits for the element its next read needs to be drawn: a control, light,
- * node or gauge, or a dialog's run links. The read after it judges what the page shows.
+ * node or gauge, or a dialog's run rows. The read after it judges what the page shows.
  */
 const DRAW_WAIT_MS = 10_000;
+/** How long status may take to list the first finished job of a fixture. */
+const FINISHED_JOB_WAIT_MS = 120_000;
 /** How long a step waits for the graph to redraw after a click, zoom or pan. */
 const REDRAW_WAIT_MS = 5_000;
 /** The part of a DOM element the zoom and pan waits read in the page; the project has no DOM typings. */
@@ -99,12 +105,15 @@ interface BoxElement {
   getBoundingClientRect(): { x: number; y: number; width: number };
 }
 
-/** The run links a run-strip dialog lists, once it has opened and drawn at least one (bounded waits). */
+/** The rows of a run list inside its dialog; a table's header row is not one. */
+const RUN_ROWS = 'li, tbody tr, [role="listitem"], [role="row"]:not(:has([role="columnheader"]))';
+
+/** The run rows a run-strip dialog lists, once it has opened and drawn at least one (bounded waits). */
 async function runListShown(page: Page): Promise<Locator> {
   await dialog(page).catch(() => {});
-  const links = page.locator('a[href*="/actions/runs/"]').filter({ visible: true });
-  await reaches(links.first(), 'visible', DRAW_WAIT_MS);
-  return links;
+  const rows = page.getByRole('dialog').last().locator(RUN_ROWS).filter({ visible: true });
+  await reaches(rows.first(), 'visible', DRAW_WAIT_MS);
+  return rows;
 }
 
 /** How long an Issue element's run strip may take to load, and how often it is read. */
@@ -331,7 +340,7 @@ const visibleHrefs = async (page: Page) =>
 
 /**
  * The conclusion one run row shows, read from the row's text parts (`runRowParts`: the row's
- * shown text, the link's label and href). The parts are joined with spaces, so a conclusion
+ * shown text and its label). The parts are joined with spaces, so a conclusion
  * badge directly followed by the start time or repository (`success` then `28 Nov 2026`) still
  * matches as a whole word.
  * A row with no conclusion word is `unknown:` with the end of its text, so the R9.1 failure
@@ -346,20 +355,16 @@ export function runConclusion(parts: string[]): string {
 const controlName = inPage((e, _a: unknown, read) => read.label(e as ReadElement));
 
 /**
- * The text parts of each run link's row, for `runConclusion`: the row's shown text (the closest
- * list item or table row around the link, else the link), the link's aria-label and its href.
- * The reader puts a space at every element boundary, so a conclusion badge directly followed by
- * the start time or repository in another element (`success` then `28 Nov 2026`) stays a word
- * of its own, and hidden text is left out.
+ * The text parts of each run row, for `runConclusion`: the row's shown text and its aria-label. A
+ * row needs no link: a Nibfin job has no page on GitHub (Proposal R4.59). The reader puts a space
+ * at every element boundary, so a conclusion badge directly followed by the start time or
+ * repository in another element (`success` then `28 Nov 2026`) stays a word of its own, and
+ * hidden text is left out.
  */
-export function runRowParts(links: Locator): Promise<string[][]> {
-  return links.evaluateAll(
+export function runRowParts(rows: Locator): Promise<string[][]> {
+  return rows.evaluateAll(
     inPage((els, _a: unknown, read) =>
-      (els as ReadElement[]).map((e) => [
-        read.text(e.closest('li, tr, [role="row"], [role="listitem"]') ?? e),
-        e.getAttribute('aria-label') ?? '',
-        e.getAttribute('href') ?? '',
-      ]),
+      (els as ReadElement[]).map((e) => [read.text(e), e.getAttribute('aria-label') ?? '']),
     ),
   );
 }
@@ -406,9 +411,9 @@ async function stripConclusions(page: Page, el: Locator): Promise<StripView> {
   if (stripNotRead(strip) !== undefined || !control) return { strip };
   const name = await control.evaluate(controlName).catch(() => '');
   await control.click();
-  const links = await runListShown(page);
+  const shown = await runListShown(page);
   const notes = await dialogNotes(page);
-  const rows = await runRowParts(links);
+  const rows = await runRowParts(shown);
   await closeDialog(page);
   await page.keyboard.press('Escape');
   return { strip, conclusions: rows.map(runConclusion), name, notes };
@@ -425,10 +430,9 @@ async function dialogNotes(page: Page): Promise<string[]> {
   if (!(await dlg.count())) return [];
   return dlg
     .evaluate(
-      inPage((root, _a: unknown, read) => {
+      inPage((root, ROWS: string, read) => {
         const r = root as ReadElement;
         const described = (r.getAttribute('aria-describedby') ?? '').split(/\s+/).filter(Boolean);
-        const ROWS = 'li, tr, [role="row"], [role="listitem"], a[href*="/actions/runs/"]';
         const skip = (e: ReadElement) =>
           e.closest('h1, h2, h3, h4, h5, h6, [role="heading"]') !== null ||
           e.closest(ROWS) !== null ||
@@ -438,6 +442,7 @@ async function dialogNotes(page: Page): Promise<string[]> {
           .map((e) => read.text(e))
           .filter(Boolean);
       }),
+      RUN_ROWS,
     )
     .catch(() => []);
 }
@@ -514,7 +519,57 @@ const describeAuto = (auto: AutoShown<Issue>[]) =>
     : 'none';
 
 /** `gate` is the resolution Dashboard's delivery gate: while it is set, R9.1 is checked as before R9.52. */
-async function personView(page: Page, ctx: RunContext, f: Fixtures, notes: string[], gate: Outcome | undefined) {
+/** The fixtures an Issue element is judged for in the person view. */
+const PERSON_FIXTURES = ['A', 'B', 'D', 'F', 'P'] as const;
+
+/** The finished jobs status lists for one fixture. */
+interface FixtureJobs {
+  key: (typeof PERSON_FIXTURES)[number];
+  jobs: ListedJob[];
+}
+
+const listedJobText = (j: ListedJob) => `${j.stage} · ${j.result}`;
+
+/**
+ * The finished jobs `gh nibfin status -R <repo> --json` lists for the fixtures, waiting a bounded
+ * time for the first one (a fixture's label events start route jobs). With none for any fixture
+ * the run lists cannot be exercised, and the failure names the read and why it gave none.
+ */
+async function fixtureJobs(ctx: RunContext, f: Fixtures): Promise<FixtureJobs[]> {
+  const repos = [ctx.sandbox.execution, ctx.sandbox.peer];
+  let unread: string[] = [];
+  const found = await until(
+    async () => {
+      const docs: [string, unknown][] = [];
+      for (const repo of repos) docs.push([repo, await statusJson(ctx, repo)]);
+      unread = [];
+      return PERSON_FIXTURES.flatMap((key): FixtureJobs[] => {
+        const { jobs, problem } = listedJobs(docs.find(([repo]) => sameRepo(repo, f[key].repo))?.[1], f[key].number);
+        if (problem !== undefined) unread.push(`fixture ${key} ${f[key].repo}${num(f[key])}: ${problem}`);
+        return jobs.length ? [{ key, jobs }] : [];
+      });
+    },
+    (jobs) => jobs.length > 0,
+    FINISHED_JOB_WAIT_MS,
+    5_000,
+  );
+  if (!found.length)
+    fail(
+      'R9.2',
+      `gh nibfin status -R <repo> --json to list a finished job of at least one fixture (read for ${repos.join(' and ')})`,
+      `none after ${FINISHED_JOB_WAIT_MS / 1000} s, so the run lists were not exercised${unread.length ? `; ${unread.join('; ')}` : ''}`,
+    );
+  return found;
+}
+
+async function personView(
+  page: Page,
+  ctx: RunContext,
+  f: Fixtures,
+  finished: FixtureJobs[],
+  notes: string[],
+  gate: Outcome | undefined,
+) {
   await gotoView(page, 'person');
   for (const k of ['A', 'B', 'D', 'F', 'P'] as const)
     await issueElement(page, f[k].title)
@@ -690,30 +745,28 @@ async function personView(page: Page, ctx: RunContext, f: Fixtures, notes: strin
     waitingF.slice(0, 200),
   );
 
-  // The run strip opens the run list with GitHub run links.
-  let runLinks = 0;
-  for (const k of ['A', 'B', 'D', 'F', 'P'] as const) {
-    const { strip } = await runStrip(issueElement(page, f[k].title));
-    if (!strip) continue;
+  // The run strip opens the run list, which holds every job status listed as finished before the
+  // page opened, by its stage and result. Newer jobs may be listed too.
+  let finishedCount = 0;
+  for (const { key, jobs } of finished) {
+    const { strip, state, waitedMs } = await runStrip(issueElement(page, f[key].title));
+    const not = stripNotRead({ strip, state, waitedMs });
+    if (!strip || not !== undefined)
+      fail('R9.2', `the run list of fixture ${key} to open; status lists ${jobs.map(listedJobText).join(', ')}`, String(not));
     await strip.click();
-    const links = await (await runListShown(page)).evaluateAll((els) => els.map((e) => e.getAttribute('href') ?? ''));
-    for (const l of links)
-      check(
-        /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/actions\/runs\/\d+/.test(l),
-        'R9.2',
-        'run links to GitHub run pages',
-        l,
-      );
-    runLinks += links.length;
+    const rows = (await runRowParts(await runListShown(page))).map((parts) => parts.join(' ').trim());
+    const missing = runRowsMissing(jobs, rows);
+    check(
+      !missing.length,
+      'R9.2',
+      `each finished job status lists in the run list of fixture ${key}`,
+      () => `missing ${missing.map(listedJobText).join(', ')}; the rows shown: ${rows.map((r) => quote(r)).join(', ') || 'none'}`,
+    );
+    finishedCount += jobs.length;
     await closeDialog(page);
     await page.keyboard.press('Escape');
   }
-  check(
-    runLinks > 0,
-    'R9.2',
-    'at least one Nibfin run listed for the fixtures (their label events start route runs)',
-    'no run links',
-  );
+  notes.push(`run lists: ${finishedCount} finished job(s) of ${finished.length} fixture(s) as status lists them`);
   notes.push('Issue elements show track, markers, Waiting on, runs, pause/resume and link');
   return features;
 }
@@ -1704,24 +1757,27 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
       `${r} in the repository list`,
       () => describeRepoList(list),
     );
-  for (const r of list.names) {
-    const { status } = await ctx.github.rest(
-      'GET',
-      `/repos/${r}/contents/.github/workflows/nibfin-issue.yml`,
-      undefined,
-      [404],
+  const registered = await readHostStatus((args) => ctx.ghNibfin(args));
+  for (const r of list.names)
+    check(
+      registered.workers.some((w) => listsRepo(w, r)),
+      'R9.16',
+      `${r} listed only if it is registered with a Nibfin Worker status lists`,
+      () =>
+        registered.workers
+          .map((w) => `${w.url} lists ${w.repos.join(', ') || 'none'}${w.reposError ? ` (${errorLine(w.reposError)})` : ''}`)
+          .join('; ') || `status lists no Worker${registered.error ? ` (${errorLine(registered.error)})` : ''}`,
     );
-    check(status === 200, 'R9.16', `${r} listed only if nibfin-issue.yml is on its default branch`, `HTTP ${status}`);
-  }
 
+  // Read before the view loads its own data and again after the lights, because jobs may end meanwhile.
+  const statusBefore = await statusJson(ctx, exec);
   await selectRepo(page, exec);
-  // R9.15: the repo view shows the image the execution sandbox reports now (its `image.ref` in
+  // R9.15: the repo view shows the image this host's nibfin-host runs (`host.nibfinHost.image` in
   // status --json), which should be the one provisioning recorded. The view draws the image
   // after a load, so the check waits for it within the draw budget before reading the page;
   // a failure names what the view showed, what status reported and what provisioning recorded.
   const digest = String(ctx.facts('nibfin')?.imageDigest ?? '');
-  const statusDoc = await statusJson(ctx, exec);
-  const image = statusImage(statusDoc);
+  const image = statusImage(statusBefore);
   const expectedHex = (image.ref && digestHex12(image.ref)) || digestHex12(digest);
   const shown = await repoImageRead(page, expectedHex, DRAW_WAIT_MS);
   const imageProblems = repoImageProblems({ shown, status: image, provisioned: digest });
@@ -1734,7 +1790,7 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
 
   // R9.4: three lights with icon or text, each saying the state status --json reports, derived
   // from the fields gh-nibfin's status schema defines (R5.47); R9.15 for the Nibfin-run state.
-  // Each light is judged once it no longer shows loading text; all lights share one draw budget.
+  // Each light is read once it no longer shows loading text; all lights share one draw budget.
   const schemaPath = statusSchemaPath(ctx.workPath('gh-nibfin'));
   let schema: unknown;
   try {
@@ -1742,13 +1798,12 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
   } catch (e) {
     fail('R9.4', `the status --json schema readable at ${schemaPath}`, (e as Error).message);
   }
-  const expected = expectedLights((path) => schemaHasField(schema, path), statusDoc);
   const lights: [LightKey, RegExp, RegExp][] = [
     ['nibfinRun', /nibfin (run|flow)/i, /^nibfin runs?$/i],
     ['image', /image/i, /^image$/i],
-    ['workflows', /workflows?/i, /^workflows?$/i],
+    ['worker', /worker connection/i, /^worker connection$/i],
   ];
-  const lightProblems: string[] = [];
+  const shownLights: { key: LightKey; text: string; waitedMs: number }[] = [];
   const started = Date.now();
   const left = () => Math.max(1, started + DRAW_WAIT_MS - Date.now());
   for (const [key, name, title] of lights) {
@@ -1771,9 +1826,14 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
     await lightLoaded(light, started + DRAW_WAIT_MS);
     const t = await lightText(light);
     check(t.length > 0, 'R9.4', `the ${label} light to say its state in text or an icon label`, 'colour only');
-    const p = lightProblem(key, t, expected[key], { schemaPath, waitedMs: Date.now() - started });
-    if (p) lightProblems.push(p);
+    shownLights.push({ key, text: t, waitedMs: Date.now() - started });
   }
+  const expect = (doc: unknown) => expectedLights((path) => schemaHasField(schema, path), doc);
+  const [expectedBefore, expectedAfter] = [expect(statusBefore), expect(await statusJson(ctx, exec))];
+  const lightProblems = shownLights.flatMap(({ key, text, waitedMs }) => {
+    const p = changingLightProblem(key, text, { before: expectedBefore[key], after: expectedAfter[key] }, { schemaPath, waitedMs });
+    return p === undefined ? [] : [p];
+  });
   check(
     !lightProblems.length,
     'R9.4',
@@ -1883,32 +1943,24 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
     JSON.stringify({ zoomed, panned }),
   );
 
-  // R9.15: Init and Upgrade open with the repository filled in. Each is looked up where the
-  // Dashboard offers it: Upgrade on the execution sandbox, which uses Nibfin (opened first,
-  // while it is still selected), and Init on a repository not using Nibfin yet (R9.16).
-  const operations: [keyof typeof REPO_OPERATION, string][] = [
-    ['upgrade', exec],
-    ['init', READ_ONLY_REPO],
-  ];
-  for (const [op, repo] of operations) {
-    await (await repoOperation(page, repo, op, 'R9.15')).click();
-    const d = await dialog(page);
-    const values = await d
-      .getByRole('textbox')
-      .or(d.getByRole('combobox'))
-      .evaluateAll(
-        inPage((els, _a: unknown, read) =>
-          (els as ReadElement[]).map((e) => (e as unknown as { value?: string }).value ?? read.text(e)),
-        ),
-      );
-    check(
-      values.some((v) => v.includes(repo)),
-      'R9.15',
-      `${op} to open with ${repo} filled in`,
-      values.join(', ') || 'no field',
+  // R9.15: Init opens with the repository filled in, on a repository not using Nibfin yet (R9.16).
+  await (await repoOperation(page, READ_ONLY_REPO, 'init', 'R9.15')).click();
+  const d = await dialog(page);
+  const values = await d
+    .getByRole('textbox')
+    .or(d.getByRole('combobox'))
+    .evaluateAll(
+      inPage((els, _a: unknown, read) =>
+        (els as ReadElement[]).map((e) => (e as unknown as { value?: string }).value ?? read.text(e)),
+      ),
     );
-    await closeDialog(page);
-  }
+  check(
+    values.some((v) => v.includes(READ_ONLY_REPO)),
+    'R9.15',
+    `init to open with ${READ_ONLY_REPO} filled in`,
+    values.join(', ') || 'no field',
+  );
+  await closeDialog(page);
 
   // R9.16: a not-imported repository typed as OWNER/REPO opens.
   await selectRepo(page, READ_ONLY_REPO);
@@ -2066,13 +2118,14 @@ export const dashboardViews = defineScenario({
     }
     // The person view lists through native search (R5.48), whose index lags behind new Issues.
     await personSet(ctx, f);
+    const finished = await fixtureJobs(ctx, f);
     // Every page needs its own server: a session proof is exchanged once (R9.26).
     const dash = await startDashboard(ctx, secrets);
     try {
       const { page } = await openPage(ctx);
       await openDashboard(page, dash);
       const markers: Record<string, string> = {};
-      const personFeatures = await personView(page, ctx, f, notes, gate);
+      const personFeatures = await personView(page, ctx, f, finished, notes, gate);
       markers.person = await readUpdateMarker(page);
       await repoView(page, ctx, f, notes);
       markers.repo = await readUpdateMarker(page);

@@ -25,9 +25,12 @@ import {
   localeProblems,
   parseJobStarts,
   parseSessionUrl,
+  changingLightProblem,
   expectedLights,
   LIGHT_LOADING,
   lightProblem,
+  listedJobs,
+  runRowsMissing,
   afterManualRefresh,
   issueNotListed,
   liveMissDiagnosis,
@@ -504,167 +507,191 @@ test('the R9.20 target F needs scope+pause without shaped and the open, undelive
   ]);
 });
 
-// A minimal status schema with gh-nibfin's structure: a oneOf of views, the repo view's
-// `image` and `nibfinRun` reached through local $defs references.
+/** The parts of gh-nibfin's status schema the lights need: the repository view of `status -R --json`. */
 const STATUS_SCHEMA = {
-  $schema: 'https://json-schema.org/draft/2020-12/schema',
   oneOf: [{ $ref: '#/$defs/status.PersonView' }, { $ref: '#/$defs/status.RepoView' }],
   $defs: {
-    'op.Error': { type: 'object', properties: { code: { type: 'string' }, message: { type: 'string' } } },
-    'status.PersonView': { type: 'object', properties: { repos: { type: 'array' } } },
+    'status.PersonView': { type: 'object', properties: { host: { $ref: '#/$defs/op.HostReport' } } },
     'status.RepoView': {
       type: 'object',
       properties: {
-        image: { $ref: '#/$defs/status.RepoImage' },
-        latestImage: { type: 'object', properties: { ref: { type: ['string', 'null'] } } },
-        nibfinRun: { $ref: '#/$defs/status.NibfinRun' },
+        host: { $ref: '#/$defs/op.HostReport' },
+        latestImage: { $ref: '#/$defs/status.LatestImage' },
+        lastJob: { $ref: '#/$defs/status.WorkerRecord' },
+        lastJobError: { $ref: '#/$defs/op.Error' },
       },
     },
-    'status.RepoImage': {
+    'status.LatestImage': { type: 'object', properties: { ref: { type: 'string' } } },
+    'status.WorkerRecord': { type: 'object', properties: { stage: { type: 'string' }, result: { type: 'string' } } },
+    'op.Error': { type: 'object', properties: { code: { type: 'string' }, message: { type: 'string' } } },
+    'op.HostReport': { type: 'object', properties: { nibfinHost: { $ref: '#/$defs/op.NibfinHostReport' } } },
+    'op.NibfinHostReport': {
       type: 'object',
-      properties: {
-        set: { type: 'string' },
-        ref: { type: ['string', 'null'] },
-        latest: { type: ['boolean', 'null'] },
-        error: { $ref: '#/$defs/op.Error' },
-      },
+      properties: { image: { type: 'string' }, link: { $ref: '#/$defs/op.HostLink' } },
     },
-    'status.NibfinRun': {
-      type: 'object',
-      properties: {
-        usesNibfin: { type: 'boolean' },
-        succeeded: { type: 'boolean' },
-        error: { $ref: '#/$defs/op.Error' },
-      },
-    },
+    'op.HostLink': { type: 'object', properties: { state: { type: 'string' }, since: { type: 'string' } } },
   },
 };
 const REF = 'ghcr.io/taco3064/nibfin@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
-const RUN_OK = { usesNibfin: true, succeeded: true };
+const OLD_REF = REF.replace('0123', 'ffff');
 const lightsOf = (doc: unknown, schema: unknown = STATUS_SCHEMA) =>
   expectedLights((path) => schemaHasField(schema, path), doc);
 const stateOfLight = (e: { state?: string } | object) => ('state' in e ? e.state : undefined);
 const OPTS = { schemaPath: '/w/gh-nibfin/schema/status.schema.json', waitedMs: 10_000 };
+const imageLight = (image?: string, latest?: string) =>
+  lightsOf({ host: { nibfinHost: { image } }, latestImage: { ref: latest } }).image;
+const workerLight = (link?: unknown) => lightsOf({ host: { nibfinHost: { link } } }).worker;
+const runLight = (result: string) => lightsOf({ lastJob: { stage: 'shape', result } }).nibfinRun;
 
-test('the image light is derived from /image: a latest pin is good, an old, missing or unreadable pin is bad', () => {
-  const latest = lightsOf({ image: { set: 'execution', ref: REF, latest: true }, nibfinRun: RUN_OK });
-  equal(stateOfLight(latest.image), 'good');
-  deepEqual(latest.image, {
-    fields: ['/image/set="execution"', `/image/ref="${REF}"`, '/image/latest=true', '/image/error=absent'],
+test('the image light compares the image nibfin-host runs with the latest one (R9.4)', () => {
+  deepEqual(imageLight(REF, REF), {
+    fields: [`/host/nibfinHost/image="${REF}"`, `/latestImage/ref="${REF}"`],
     state: 'good',
   });
-  equal(stateOfLight(lightsOf({ image: { set: 'execution', ref: REF, latest: false } }).image), 'bad');
-  equal(stateOfLight(lightsOf({ image: { set: 'execution', ref: null, latest: null } }).image), 'bad');
-  equal(stateOfLight(lightsOf({ image: { set: 'execution', ref: REF, latest: null } }).image), 'neutral');
-  equal(stateOfLight(lightsOf({ image: { set: 'peer', ref: null, latest: null } }).image), 'neutral');
-  // latestImage.ref never stands in for the repository's pin.
-  equal(stateOfLight(lightsOf({ latestImage: { ref: REF }, image: { set: 'execution', ref: null } }).image), 'bad');
-  const err = lightsOf({
-    image: { ref: null, latest: null, error: { code: 'workflow_unreadable', message: 'HTTP 404' } },
-  }).image;
-  equal(stateOfLight(err), 'bad');
-  ok(JSON.stringify(err).includes('workflow_unreadable'));
-  const p = lightProblem('image', 'Image Latest image', err, OPTS);
-  ok(p?.includes('/image/error={"code":"workflow_unreadable","message":"HTTP 404"}'), p);
-  ok(p?.includes('→ bad') && p.includes('"Image Latest image"'), p);
-});
+  equal(stateOfLight(imageLight(OLD_REF, REF)), 'bad');
+  equal(stateOfLight(imageLight(undefined, REF)), 'bad', 'the latest image never stands in for the one that runs');
+  equal(stateOfLight(imageLight(undefined, undefined)), 'bad');
+  equal(stateOfLight(imageLight(REF, undefined)), 'neutral');
 
-test('the Workflows light is derived from /image/set and /image/error', () => {
-  equal(stateOfLight(lightsOf({ image: { set: 'execution', ref: REF, latest: true } }).workflows), 'good');
-  equal(stateOfLight(lightsOf({ image: { set: 'peer', ref: null, latest: null } }).workflows), 'good');
-  equal(stateOfLight(lightsOf({ image: { set: 'none', ref: null, latest: null } }).workflows), 'neutral');
-  const bad = lightsOf({ image: { set: 'execution', ref: null, error: { code: 'workflow_unreadable', message: 'x' } } });
-  equal(stateOfLight(bad.workflows), 'bad');
-  equal(lightProblem('workflows', 'Workflows Could not be read', bad.workflows, OPTS), undefined);
-  const good = lightsOf({ image: { set: 'execution', ref: REF, latest: true } }).workflows;
-  equal(lightProblem('workflows', 'Workflows Execution set nibfin-job.yml found', good, OPTS), undefined);
-  equal(lightProblem('workflows', 'Workflows Peer set nibfin-issue.yml found', good, OPTS), undefined);
-  equal(
-    lightProblem('workflows', 'Workflows Unknown workflow set', good, OPTS),
-    'Workflows: read /image/set="execution", /image/error=absent → good; the light says "Workflows Unknown workflow set"',
-  );
-  const none = lightsOf({ image: { set: 'none', ref: null, latest: null } }).workflows;
-  equal(lightProblem('workflows', 'Workflows No Nibfin workflows', none, OPTS), undefined);
-});
-
-test('the Nibfin-run light is derived from /nibfinRun', () => {
-  const ok1 = lightsOf({ nibfinRun: RUN_OK }).nibfinRun;
-  const no = lightsOf({ nibfinRun: { usesNibfin: true, succeeded: false } }).nibfinRun;
-  const unused = lightsOf({ nibfinRun: { usesNibfin: false, succeeded: false } }).nibfinRun;
-  equal(stateOfLight(ok1), 'good');
-  equal(stateOfLight(no), 'bad');
-  equal(stateOfLight(unused), 'neutral');
-  equal(stateOfLight(lightsOf({ nibfinRun: { ...RUN_OK, error: { code: 'x', message: 'y' } } }).nibfinRun), 'bad');
-  equal(lightProblem('nibfinRun', 'Nibfin runs A Nibfin run succeeded after the last change', ok1, OPTS), undefined);
-  equal(lightProblem('nibfinRun', 'Nibfin runs No successful Nibfin run since the last change', no, OPTS), undefined);
-  ok(lightProblem('nibfinRun', 'Nibfin runs No successful Nibfin run since the last change', ok1, OPTS));
-  equal(lightProblem('nibfinRun', 'Nibfin runs Does not use Nibfin', unused, OPTS), undefined);
-  ok(lightProblem('nibfinRun', 'Nibfin runs A Nibfin run succeeded after the last change', unused, OPTS));
-  const unreadable = lightsOf({}).nibfinRun;
-  ok('unreadable' in unreadable);
-  ok(lightProblem('nibfinRun', 'Nibfin runs Could not be read', unreadable, OPTS)?.includes('not judged'));
-});
-
-test('the image light reads the Dashboard labels', () => {
-  const at = (image: unknown) => lightsOf({ image }).image;
-  const good = at({ set: 'execution', ref: REF, latest: true });
-  const old = at({ set: 'execution', ref: REF, latest: false });
-  const unknown = at({ set: 'execution', ref: REF, latest: null });
-  equal(lightProblem('image', 'Image Latest image sha256:0123456789ab', good, OPTS), undefined);
-  equal(lightProblem('image', 'Image Not the latest image sha256:0123456789ab', old, OPTS), undefined);
+  const good = imageLight(REF, REF);
+  equal(lightProblem('image', `Image Latest image ${REF}`, good, OPTS), undefined);
   ok(lightProblem('image', 'Image Not the latest image', good, OPTS));
-  equal(lightProblem('image', 'Image Latest image unknown', unknown, OPTS), undefined);
-  ok(lightProblem('image', 'Image Latest image', old, OPTS));
-  equal(lightProblem('image', 'Image No valid image pin', at({ set: 'execution', ref: null }), OPTS), undefined);
-  equal(lightProblem('image', 'Image Peer set: no image pin', at({ set: 'peer', ref: null }), OPTS), undefined);
+  const old = imageLight(OLD_REF, REF);
+  equal(lightProblem('image', 'Image Not the latest image gh nibfin upgrade moves nibfin-host to it', old, OPTS), undefined);
+  const p = lightProblem('image', 'Image Latest image', old, OPTS);
+  ok(p?.includes('→ bad') && p.includes('"Image Latest image"') && p.includes(OLD_REF), p);
+  for (const label of ['Image Unknown nibfin-host names no image', 'Image No local host'])
+    equal(lightProblem('image', label, imageLight(undefined, REF), OPTS), undefined, label);
+  equal(lightProblem('image', `Image Latest not read ${REF}`, imageLight(REF), OPTS), undefined);
+  ok(lightProblem('image', `Image Latest image ${REF}`, imageLight(REF), OPTS), 'an unread latest image never reads as good');
+});
+
+test('the Worker connection light is good only for a connected link (R9.4)', () => {
+  const good = workerLight({ state: 'connected', since: '2026-12-01T10:00:00Z' });
+  equal(stateOfLight(good), 'good');
+  for (const link of [{ state: 'connecting' }, { state: 'key-refused' }, undefined])
+    equal(stateOfLight(workerLight(link)), 'bad', JSON.stringify(link));
+  equal(lightProblem('worker', 'Worker connection Connected since 10:00', good, OPTS), undefined);
+  for (const label of ['Not connected', 'Connecting', 'Host key refused', 'The Worker did not answer', 'No Worker found']) {
+    equal(lightProblem('worker', `Worker connection ${label}`, workerLight(), OPTS), undefined, label);
+    ok(lightProblem('worker', `Worker connection ${label}`, good, OPTS), label);
+  }
+  equal(
+    lightProblem('worker', 'Worker connection Connected', workerLight({ state: 'connecting' }), OPTS),
+    'Worker connection: read /host/nibfinHost/link/state="connecting" → bad; the light says "Worker connection Connected"',
+  );
+});
+
+test('the Nibfin-run light is the result of the latest job (R9.15)', () => {
+  equal(stateOfLight(runLight('success')), 'good');
+  equal(stateOfLight(runLight('AGENT_RUN_FAILED')), 'bad');
+  const error = lightsOf({ lastJobError: { code: 'worker_unreachable', message: 'HTTP 502' } }).nibfinRun;
+  equal(stateOfLight(error), 'bad');
+  ok(JSON.stringify(error).includes('worker_unreachable'));
+  const none = lightsOf({}).nibfinRun;
+  equal(stateOfLight(none), 'neutral');
+
+  const failed = 'Nibfin runs The latest job failed shape of #7: AGENT_RUN_FAILED';
+  const succeeded = 'Nibfin runs The latest job succeeded shape of #7';
+  equal(lightProblem('nibfinRun', succeeded, runLight('success'), OPTS), undefined);
+  equal(lightProblem('nibfinRun', failed, runLight('AGENT_RUN_FAILED'), OPTS), undefined);
+  ok(lightProblem('nibfinRun', failed, runLight('success'), OPTS));
+  equal(lightProblem('nibfinRun', 'Nibfin runs Unknown worker_unreachable: HTTP 502', error, OPTS), undefined);
+  equal(lightProblem('nibfinRun', 'Nibfin runs No job in the last 24 hours', none, OPTS), undefined);
+  ok(lightProblem('nibfinRun', succeeded, none, OPTS));
+  const noResult = lightsOf({ lastJob: { stage: 'shape' } }).nibfinRun;
+  ok(lightProblem('nibfinRun', succeeded, noResult, OPTS)?.includes('not judged'));
+});
+
+test('a light whose data changed while the view was read passes when it agrees with either status', () => {
+  const [success, fail1] = [runLight('success'), runLight('AGENT_RUN_FAILED')];
+  const text = 'Nibfin runs The latest job failed shape of #7: AGENT_RUN_FAILED';
+  equal(changingLightProblem('nibfinRun', text, { before: success, after: fail1 }, OPTS), undefined);
+  equal(changingLightProblem('nibfinRun', text, { before: fail1, after: success }, OPTS), undefined);
+  const both = changingLightProblem('nibfinRun', text, { before: success, after: lightsOf({}).nibfinRun }, OPTS);
+  equal(both, undefined, 'a neutral state only must not read as good');
+  const p = changingLightProblem('nibfinRun', 'Nibfin runs No job in the last 24 hours', { before: success, after: fail1 }, OPTS);
+  ok(p?.startsWith('status before the view: Nibfin run: read /lastJob/result="success"'), p);
+  ok(p?.includes('; status after it: Nibfin run: read /lastJob/result="AGENT_RUN_FAILED"'), p);
+  const same = changingLightProblem('nibfinRun', text, { before: success, after: success }, OPTS);
+  equal(same, lightProblem('nibfinRun', text, success, OPTS));
 });
 
 test('a light still loading is never judged good or bad, and the failure quotes its text', () => {
-  const images = [
-    { set: 'execution', ref: REF, latest: true },
-    { set: 'execution', ref: REF, latest: false },
-    { set: 'execution', ref: REF, latest: null },
-  ];
-  for (const image of images) {
-    const e = lightsOf({ image }).image;
-    const p = lightProblem('image', 'Image Comparing with the latest image… sha256:0123456789ab', e, OPTS);
-    ok(p?.startsWith('Image: still loading after 10 s, not judged; read /image/set="execution"'), p);
-    ok(p?.includes('"Image Comparing with the latest image… sha256:0123456789ab"'), p);
+  for (const e of [imageLight(REF, REF), imageLight(OLD_REF, REF), imageLight(REF)]) {
+    const p = lightProblem('image', 'Image Reading the host…', e, OPTS);
+    ok(p?.startsWith('Image: still loading after 10 s, not judged; read /host/nibfinHost/image='), p);
+    ok(p?.includes('"Image Reading the host…"'), p);
   }
-  const w = lightsOf({ image: images[0] }).workflows;
-  ok(lightProblem('workflows', 'Workflows Reading the workflows…', w, OPTS)?.includes('still loading'));
-  const r = lightsOf({ nibfinRun: RUN_OK }).nibfinRun;
-  ok(lightProblem('nibfinRun', 'Nibfin runs Reading the Nibfin run…', r, OPTS)?.includes('still loading'));
-  ok(lightProblem('image', 'Image Reading the image pin…', lightsOf({ image: images[0] }).image, OPTS));
+  ok(lightProblem('worker', 'Worker connection Reading the Worker…', workerLight(), OPTS)?.includes('still loading'));
+  ok(lightProblem('nibfinRun', 'Nibfin runs Reading the last job…', runLight('success'), OPTS)?.includes('still loading'));
   for (const label of [
-    'A Nibfin run succeeded after the last change',
-    'No successful Nibfin run since the last change',
-    'Does not use Nibfin',
-    'Could not be read',
+    'The latest job succeeded',
+    'The latest job failed',
+    'No job in the last 24 hours',
+    'Unknown',
     'Latest image',
     'Not the latest image',
-    'Latest image unknown',
-    'No valid image pin',
-    'Peer set: no image pin',
-    'Image could not be read',
-    'Execution set nibfin-job.yml found',
-    'Peer set nibfin-issue.yml found',
-    'No Nibfin workflows',
-    'Unknown workflow set',
+    'Latest not read',
+    'No local host',
+    'Connected',
+    'Not connected',
+    'Connecting',
+    'Host key refused',
+    'The Worker answered',
+    'The Worker did not answer',
+    'No Worker found',
   ])
     equal(LIGHT_LOADING.test(label), false, label);
 });
 
 test('a light whose fields the schema lacks names the missing schema path and is not judged', () => {
   const schema = structuredClone(STATUS_SCHEMA) as typeof STATUS_SCHEMA;
-  delete (schema.$defs['status.RepoImage'].properties as Record<string, unknown>).latest;
-  const e = lightsOf({ image: { set: 'execution', ref: REF, latest: true } }, schema);
-  deepEqual(e.image, { missing: ['/image/latest'] });
-  equal(stateOfLight(e.workflows), 'good');
+  delete (schema.$defs['op.HostLink'].properties as Record<string, unknown>).state;
+  const e = lightsOf({ host: { nibfinHost: { image: REF, link: { state: 'connected' } } }, latestImage: { ref: REF } }, schema);
+  deepEqual(e.worker, { missing: ['/host/nibfinHost/link/state'] });
+  equal(stateOfLight(e.image), 'good');
   equal(
-    lightProblem('image', 'Image Latest image', e.image, OPTS),
-    'Image: /w/gh-nibfin/schema/status.schema.json defines no /image/latest; R9.4 cannot be judged for this light',
+    lightProblem('worker', 'Worker connection Connected', e.worker, OPTS),
+    'Worker connection: /w/gh-nibfin/schema/status.schema.json defines no /host/nibfinHost/link/state; R9.4 cannot be judged for this light',
   );
+});
+
+test('the finished jobs of an Issue come from its status entry, and an unread or missing entry is named (R9.2)', () => {
+  const job = (stage: string, result?: string) => ({ stage, state: result ? 'done' : 'running', result, startedAt: 'x' });
+  const doc = {
+    issues: [
+      { number: 1, jobs: [job('route', 'success'), job('shape', 'AGENT_RUN_FAILED'), job('deliver')] },
+      { number: 2, jobsError: { code: 'worker_unreachable', message: 'HTTP 502' } },
+      { number: 3 },
+    ],
+  };
+  deepEqual(listedJobs(doc, 1), {
+    jobs: [
+      { stage: 'route', result: 'success' },
+      { stage: 'shape', result: 'AGENT_RUN_FAILED' },
+    ],
+  });
+  deepEqual(listedJobs(doc, 2), { jobs: [], problem: 'its jobs could not be read in full: worker_unreachable: HTTP 502' });
+  deepEqual(listedJobs(doc, 3), { jobs: [] });
+  deepEqual(listedJobs(doc, 4), { jobs: [], problem: 'the Issue is not listed' });
+  equal(
+    listedJobs({ issues: null, issuesError: { code: 'x', message: 'y' } }, 1).problem,
+    'the Issue is not listed (x: y)',
+  );
+});
+
+test('each finished job needs a run row of its own, without any link (R9.2, R4.59)', () => {
+  const route = { stage: 'route', result: 'success' };
+  const shape = { stage: 'shape', result: 'AGENT_RUN_FAILED' };
+  const rows = [
+    'shape · AGENT_RUN_FAILED · on host Conclusion: failure 1 Dec 2026, 10:05 o/r',
+    'route · success · on host Conclusion: success 1 Dec 2026, 10:00 o/r',
+  ];
+  deepEqual(runRowsMissing([route, shape], rows), []);
+  deepEqual(runRowsMissing([route, route], rows), [route]);
+  deepEqual(runRowsMissing([{ stage: 'shape', result: 'success' }], rows), [{ stage: 'shape', result: 'success' }]);
+  deepEqual(runRowsMissing([route], []), [route]);
 });
 
 test('the session comes from the exchange response body or header', () => {

@@ -2192,9 +2192,9 @@ function numberedNames(issues: ShownIssue[]): string {
 }
 
 /** The repo view's three health lights (Proposal R9.4). */
-export type LightKey = 'nibfinRun' | 'image' | 'workflows';
+export type LightKey = 'nibfinRun' | 'image' | 'worker';
 
-/** The state a light should show: `neutral` is neither healthy nor a problem (for example a peer set). */
+/** The state a light should show: `neutral` is neither healthy nor a problem (for example no job yet). */
 export type LightState = 'good' | 'bad' | 'neutral';
 
 /**
@@ -2209,50 +2209,41 @@ export type LightExpectation =
 
 /**
  * Each light's name in failures, the `status --json` schema fields it is derived from, and the
- * wording that reads as good or bad in its text. The wording follows the Dashboard's current
- * labels: Nibfin runs "A Nibfin run succeeded after the last change", "No successful Nibfin run
- * since the last change", "Does not use Nibfin"; Image "Latest image", "Not the latest image",
- * "Latest image unknown", "No valid image pin", "Peer set: no image pin"; Workflows "Execution
- * set nibfin-job.yml found", "Peer set nibfin-issue.yml found", "No Nibfin workflows"; and
- * "Could not be read" on any of them.
+ * wording that reads as good or bad in its text. The wording follows the Dashboard's labels:
+ * Nibfin runs "The latest job succeeded", "The latest job failed", "No job in the last 24 hours",
+ * "Unknown"; Image "Latest image", "Not the latest image", "Latest not read", "No local host",
+ * "Unknown"; Worker connection "Connected", "Not connected", "Connecting", "Host key refused", and
+ * without this host's nibfin-host "The Worker answered", "The Worker did not answer", "No Worker
+ * found". Text that matches both is bad, so "Not connected" never reads as connected.
  */
-export const LIGHTS: Record<LightKey, { label: string; fields: [string, string][]; good: RegExp; bad: RegExp }> = {
+export const LIGHTS: Record<LightKey, { label: string; fields: string[][]; good: RegExp; bad: RegExp }> = {
   nibfinRun: {
     label: 'Nibfin run',
-    fields: [
-      ['nibfinRun', 'usesNibfin'],
-      ['nibfinRun', 'succeeded'],
-      ['nibfinRun', 'error'],
-    ],
+    fields: [['lastJob', 'result'], ['lastJobError']],
     good: /\bsucceeded\b/i,
-    bad: /\b(no successful|could not|fail(ed|ing|ure)?|error)\b/i,
+    bad: /\b(unknown|could not|fail(ed|ing|ure)?|error)\b/i,
   },
   image: {
     label: 'Image',
     fields: [
-      ['image', 'set'],
-      ['image', 'ref'],
-      ['image', 'latest'],
-      ['image', 'error'],
+      ['host', 'nibfinHost', 'image'],
+      ['latestImage', 'ref'],
     ],
-    good: /\blatest image\b(?!\s+unknown)/i,
-    bad: /\b(not the latest|no valid|could not|fail(ed|ing|ure)?|error)\b/i,
+    good: /\blatest image\b/i,
+    bad: /\b(not the latest|no local host|unknown|could not|fail(ed|ing|ure)?|error)\b/i,
   },
-  workflows: {
-    label: 'Workflows',
-    fields: [
-      ['image', 'set'],
-      ['image', 'error'],
-    ],
-    good: /\b(execution|peer) set\b|\bfound\b/i,
-    bad: /\b(could not|not found|fail(ed|ing|ure)?|error)\b/i,
+  worker: {
+    label: 'Worker connection',
+    fields: [['host', 'nibfinHost', 'link', 'state']],
+    good: /\bconnected\b/i,
+    bad: /\b(not connected|disconnected|connecting|refused|did not answer|no worker|unknown|could not|fail(ed|ing|ure)?|error)\b/i,
   },
 };
 
 /**
- * Text a light shows while its data is still loading: the Dashboard's "Reading the Nibfin run…",
- * "Reading the image pin…", "Reading the workflows…" and "Comparing with the latest image…".
- * No final label matches it ("Could not be read" does not).
+ * Text a light shows while its data is still loading: the Dashboard's "Reading the last job…",
+ * "Reading the host…" and "Reading the Worker…". No final label matches it; "Connecting" and
+ * "Latest not read" are states of their own.
  */
 export const LIGHT_LOADING = /\b(reading|comparing|loading)\b/i;
 
@@ -2268,64 +2259,56 @@ function fieldRead(path: string[], value: unknown): string {
   return `/${path.join('/')}=${value === undefined ? 'absent' : JSON.stringify(value)}`;
 }
 
-/** The top-level object `key` of a status document, or `{}`; the rest of the document is never walked. */
-function topObject(doc: unknown, key: string): Record<string, unknown> {
-  const v = (doc as Record<string, unknown> | null)?.[key];
-  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+/** The value at `path` in a status document, following objects only; undefined when any step is missing. */
+function fieldAt(doc: unknown, path: string[]): unknown {
+  return path.reduce<unknown>(
+    (v, key) => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>)[key] : undefined),
+    doc,
+  );
 }
+
+const given = (v: unknown) => v !== undefined && v !== null;
 
 /**
  * Each R9.4 light's expected state, derived from the `status -R --json` fields that gh-nibfin's
- * `schema/status.schema.json` defines (Proposal R5.47), never from guessed key names. Only the
- * top-level `nibfinRun` and `image` objects are read, so `latestImage.ref` cannot stand in for
- * the repository's pin. `hasField` says whether the schema defines a path; a light whose fields
- * the schema lacks gives `missing` with those paths and nothing is guessed.
+ * `schema/status.schema.json` defines (Proposal R5.47), never from guessed key names. `hasField`
+ * says whether the schema defines a path; a light whose fields the schema lacks gives `missing`
+ * with those paths and nothing is guessed.
  *
- * - Nibfin run (whether a run succeeded after `nibfin-issue.yml` last changed): an error, or
- *   Nibfin used without a success, is bad; used and succeeded is good; not used is neutral.
- * - Image: an error is bad; a `none` or `peer` set is neutral; an execution set with no valid
- *   pin, or a pin that is not the latest, is bad; an execution pin that is the latest is good;
- *   anything else (the latest unknown) is neutral.
- * - Workflows: an error is bad; an `execution` or `peer` set is good; any other set is neutral.
+ * - Nibfin run (the repository's latest finished job): result `success` is good; another result, or
+ *   an error reading it, is bad; no job is neutral.
+ * - Image (what this host's nibfin-host runs): no image is bad; without a latest image to compare
+ *   with it is neutral; the same reference is good and another one bad.
+ * - Worker connection (nibfin-host's link): `connected` is good; any other state, or none, is bad.
  */
 export function expectedLights(
   hasField: (path: string[]) => boolean,
   doc: unknown,
 ): Record<LightKey, LightExpectation> {
-  const run = topObject(doc, 'nibfinRun');
-  const img = topObject(doc, 'image');
-  const pin = statusImage(doc);
-  const reads = (key: LightKey) => LIGHTS[key].fields.map((p) => fieldRead(p, (p[0] === 'image' ? img : run)[p[1]]));
-  const missingOf = (key: LightKey) =>
-    LIGHTS[key].fields.filter((p) => !hasField(p)).map((p) => `/${p.join('/')}`);
+  const at = (...path: string[]) => fieldAt(doc, path);
   const derive = (key: LightKey, state: () => LightState | string): LightExpectation => {
-    const missing = missingOf(key);
+    const paths = LIGHTS[key].fields;
+    const missing = paths.filter((p) => !hasField(p)).map((p) => `/${p.join('/')}`);
     if (missing.length) return { missing };
-    const fields = reads(key);
+    const fields = paths.map((p) => fieldRead(p, fieldAt(doc, p)));
     const s = state();
     return s === 'good' || s === 'bad' || s === 'neutral' ? { fields, state: s } : { fields, unreadable: s };
   };
-  const runError = run.error !== undefined && run.error !== null;
   return {
     nibfinRun: derive('nibfinRun', () => {
-      if (runError) return 'bad';
-      if (run.usesNibfin === false) return 'neutral';
-      if (run.usesNibfin !== true) return 'status --json gives no boolean /nibfinRun/usesNibfin';
-      if (typeof run.succeeded !== 'boolean') return 'status --json gives no boolean /nibfinRun/succeeded';
-      return run.succeeded ? 'good' : 'bad';
+      if (!given(at('lastJob'))) return given(at('lastJobError')) ? 'bad' : 'neutral';
+      const result = at('lastJob', 'result');
+      if (typeof result !== 'string' || !result) return 'status --json gives a /lastJob without a result';
+      return result === 'success' ? 'good' : 'bad';
     }),
     image: derive('image', () => {
-      if (pin.error) return 'bad';
-      if (pin.set === 'none' || pin.set === 'peer') return 'neutral';
-      if (pin.set === 'execution' && !pin.ref) return 'bad';
-      if (img.latest === false) return 'bad';
-      if (pin.set === 'execution' && img.latest === true) return 'good';
-      return 'neutral';
+      const { ref } = statusImage(doc);
+      const latest = at('latestImage', 'ref');
+      if (!ref) return 'bad';
+      if (typeof latest !== 'string' || !latest) return 'neutral';
+      return ref === latest ? 'good' : 'bad';
     }),
-    workflows: derive('workflows', () => {
-      if (pin.error) return 'bad';
-      return pin.set === 'execution' || pin.set === 'peer' ? 'good' : 'neutral';
-    }),
+    worker: derive('worker', () => (at('host', 'nibfinHost', 'link', 'state') === 'connected' ? 'good' : 'bad')),
   };
 }
 
@@ -2357,6 +2340,65 @@ export function lightProblem(
   const good = goodWording.test(text) && !bad;
   const agrees = expected.state === 'good' ? good : expected.state === 'bad' ? bad : !good;
   return agrees ? undefined : `${label}: ${derived}; ${says}`;
+}
+
+/**
+ * `lightProblem` for a light whose data may change while the view is read: `before` and `after`
+ * come from status reads on both sides of it. The light passes when it agrees with either; otherwise
+ * the problem quotes both reads, or only one when they say the same.
+ */
+export function changingLightProblem(
+  key: LightKey,
+  text: string,
+  { before, after }: { before: LightExpectation; after: LightExpectation },
+  o: { schemaPath: string; waitedMs: number },
+): string | undefined {
+  const first = lightProblem(key, text, before, o);
+  const second = lightProblem(key, text, after, o);
+  if (first === undefined || second === undefined) return undefined;
+  return first === second ? first : `status before the view: ${first}; status after it: ${second}`;
+}
+
+/** A finished job as `gh nibfin status -R <repo> --json` lists it for an Issue. */
+export interface ListedJob {
+  stage: string;
+  result: string;
+}
+
+/**
+ * The finished jobs a `status -R --json` document lists for Issue `number`. `problem` says why the
+ * list may lack some: the document does not list the Issue, or the Issue's jobs could not be read.
+ */
+export function listedJobs(doc: unknown, number: number): { jobs: ListedJob[]; problem?: string } {
+  const issues = fieldAt(doc, ['issues']);
+  const issue = Array.isArray(issues) ? issues.find((i) => fieldAt(i, ['number']) === number) : undefined;
+  if (!issue) {
+    const error = fieldAt(doc, ['issuesError']);
+    return { jobs: [], problem: `the Issue is not listed${given(error) ? ` (${errorText(error)})` : ''}` };
+  }
+  const jobs = fieldAt(issue, ['jobs']);
+  const error = fieldAt(issue, ['jobsError']);
+  return {
+    jobs: (Array.isArray(jobs) ? jobs : []).flatMap((j) => {
+      const [stage, result] = [fieldAt(j, ['stage']), fieldAt(j, ['result'])];
+      return fieldAt(j, ['state']) === 'done' && typeof stage === 'string' && typeof result === 'string'
+        ? [{ stage, result }]
+        : [];
+    }),
+    ...(given(error) ? { problem: `its jobs could not be read in full: ${errorText(error)}` } : {}),
+  };
+}
+
+/** The jobs of `jobs` without a run row of their own in `rows`: each row stands for one job and names its stage and result. */
+export function runRowsMissing(jobs: ListedJob[], rows: string[]): ListedJob[] {
+  const left = [...rows];
+  const names = (text: string, word: string) =>
+    new RegExp(`(?<![\\w-])${escapeRe(word)}(?![\\w-])`, 'i').test(text);
+  return jobs.filter((j) => {
+    const at = left.findIndex((row) => names(row, j.stage) && names(row, j.result));
+    if (at >= 0) left.splice(at, 1);
+    return at < 0;
+  });
 }
 
 /** How a view header marks its updates (Proposal R9.8). */
@@ -3063,30 +3105,31 @@ export function elementMissing(f: { name: string; n: number; title: string }, wh
   return `the ${f.name} fixture #${f.n}'s element "${briefRecord(f.title, 120)}" was not found in the ${where}`;
 }
 
-/** The image pin `gh nibfin status -R <repo> --json` reports for that repository. */
+/** The image this host's nibfin-host runs, as `gh nibfin status -R <repo> --json` reports it. */
 export interface StatusImage {
-  /** The image reference read from the repository's execution workflow, when a valid pin was found. */
+  /** The image reference; absent when nibfin-host names none. */
   ref?: string;
-  /** Where the pin was looked for: `execution`, `peer` or `none`. */
-  set?: string;
-  /** The text of the error that kept the pin from being read. */
+  /** The text of the error that kept nibfin-host from being read. */
   error?: string;
 }
 
 /**
- * Reads the top-level `image` object of a `status -R --json` document. It never walks the
- * rest of the document, so `latestImage.ref` (the newest released image) cannot stand in for
- * the repository's own pin. A missing or malformed `image` gives `{}`.
+ * Reads `host.nibfinHost.image` of a `status -R --json` document, with the host's error. It never
+ * walks the rest of the document, so `latestImage.ref` (the newest released image) cannot stand in
+ * for the image that runs.
  */
 export function statusImage(status: unknown): StatusImage {
-  const image = (status as { image?: unknown } | null)?.image;
-  if (!image || typeof image !== 'object') return {};
-  const { ref, set, error } = image as { ref?: unknown; set?: unknown; error?: unknown };
-  const out: StatusImage = {};
-  if (typeof ref === 'string' && ref) out.ref = ref;
-  if (typeof set === 'string' && set) out.set = set;
-  if (error !== undefined && error !== null) out.error = errorText(error);
-  return out;
+  const ref = fieldAt(status, ['host', 'nibfinHost', 'image']);
+  const error = [
+    ['host', 'nibfinHost', 'error'],
+    ['nibfin', 'hostError'],
+  ]
+    .map((path) => fieldAt(status, path))
+    .find(given);
+  return {
+    ...(typeof ref === 'string' && ref ? { ref } : {}),
+    ...(given(error) ? { error: errorText(error) } : {}),
+  };
 }
 
 /** The first 12 hex characters after `sha256:` in an image reference or digest, as the views show them. */
@@ -3099,8 +3142,8 @@ const IMAGE_TEXT = /[\w.\-/:]*@?sha256:[0-9a-f]{7,64}/gi;
 
 /**
  * Names the image text a view shows: every image reference or digest found, or, when there is
- * none, the text that starts at the first "image" word (such as "Reading the image pin…" or
- * "No valid image pin"), so a failure says what the view showed instead.
+ * none, the text that starts at the first "image" word (such as "Image Reading the host…" or
+ * "Image Unknown"), so a failure says what the view showed instead.
  */
 export function shownImageText(pageText: string): string {
   const found = [...new Set(pageText.match(IMAGE_TEXT) ?? [])];
@@ -3109,11 +3152,10 @@ export function shownImageText(pageText: string): string {
   return at < 0 ? 'no image or digest text found' : `no image or digest text found, near ${quote(pageText.slice(at), 120)}`;
 }
 
-/** How a status image reads in a failure: its reference, or that there is none with its set and error. */
+/** How a status image reads in a failure: its reference, or that there is none with the host's error. */
 export function describeStatusImage(s: StatusImage): string {
   if (s.ref) return s.ref;
-  const extra = [s.set && `set ${s.set}`, s.error && `error ${quote(s.error, 200)}`].filter(Boolean).join(', ');
-  return `no image${extra ? ` (${extra})` : ''}`;
+  return `no image${s.error ? ` (error ${quote(s.error, 200)})` : ''}`;
 }
 
 /**
@@ -3138,7 +3180,7 @@ export function repoImageProblems(o: { shown: string; status: StatusImage; provi
       `the repo view shows ${shownImageText(o.shown)}; status --json reports ${status}; provisioning recorded ${provisioned}`,
     );
   if (!statusHex || statusHex !== provisionedHex)
-    problems.push(`status --json reports ${status} for the execution sandbox, provisioning recorded ${provisioned}`);
+    problems.push(`status --json reports ${status} for this host's nibfin-host, provisioning recorded ${provisioned}`);
   return problems;
 }
 

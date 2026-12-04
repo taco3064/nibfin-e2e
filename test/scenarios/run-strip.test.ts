@@ -167,18 +167,17 @@ test('a strip that swaps from loading to its controls between the reads of one p
   ok(s.waitedMs < WAIT.timeoutMs, `waited ${s.waitedMs} ms`);
 });
 
-/** A run row whose conclusion badge sits right before the start time and repository, as the Dashboard draws it. */
-const runRow = (badge: string, n: number) =>
+/** A run row whose conclusion badge sits right before the start time and repository, as the Dashboard draws it; a Nibfin job has no link. */
+const runRow = (badge: string) =>
   `<li><span style="position:absolute;clip:rect(0 0 0 0)">Conclusion:</span><span>${badge}</span>` +
-  `<time>28 Nov 2026, 10:00</time><span>o/r</span><a href="https://github.com/o/r/actions/runs/${n}">Open run</a></li>`;
+  `<time>28 Nov 2026, 10:00</time><span>o/r</span></li>`;
 
-test('each run row reads its conclusion as a word of its own, next to the start time (R9.1)', async (t) => {
+test('each run row without a link reads its conclusion as a word of its own, next to the start time (R9.1)', async (t) => {
   const badges = ['success', 'failure', 'cancelled', 'skipped', 'in progress', 'Queued'];
-  const p = await render(t, `<ul>${badges.map(runRow).join('')}<li><span>Done</span><time>28 Nov 2026, 10:00</time>` +
-    `<a href="https://github.com/o/r/actions/runs/9">Open run</a></li></ul>`);
+  const p = await render(t, `<ul>${badges.map(runRow).join('')}<li><span>Done</span><time>28 Nov 2026, 10:00</time></li></ul>`);
   if (!p) return;
-  const rows = await runRowParts(p.locator('a[href*="/actions/runs/"]'));
-  equal(rows[0]?.[0], 'Conclusion: success 28 Nov 2026, 10:00 o/r Open run');
+  const rows = await runRowParts(p.locator('li'));
+  equal(rows[0]?.[0], 'Conclusion: success 28 Nov 2026, 10:00 o/r');
   deepEqual(rows.map(runConclusion), [
     'success',
     'failure',
@@ -186,15 +185,14 @@ test('each run row reads its conclusion as a word of its own, next to the start 
     'skipped',
     'in progress',
     'in progress',
-    'unknown:Done 28 Nov 2026, 10:00 Open run https://github.com/o/r/actions/runs/9',
+    'unknown:Done 28 Nov 2026, 10:00',
   ]);
 });
 
 test('a run row leaves out hidden text (R9.1)', async (t) => {
-  const p = await render(t, `<ul><li><span hidden>failure</span><span>success</span>` +
-    `<a href="https://github.com/o/r/actions/runs/1">Open run</a></li></ul>`);
+  const p = await render(t, `<ul><li><span hidden>failure</span><span>success</span><button>Open log</button></li></ul>`);
   if (!p) return;
-  deepEqual((await runRowParts(p.locator('a'))).map(runConclusion), ['success']);
+  deepEqual((await runRowParts(p.locator('li'))).map(runConclusion), ['success']);
 });
 
 test('text pieces split a heading from its list and keep one paragraph whole (R9.2, R9.7)', async (t) => {
