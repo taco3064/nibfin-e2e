@@ -223,7 +223,6 @@ async function observe(kit: Kit, provider: SandboxProvider, afterPrepare: () => 
         ...RULESYNC_FILES,
         ...DECOY_FILES,
       ],
-      variables: { NIBFIN_MODEL: 'haiku' },
       ruleset: approvalRuleset(),
     });
     await afterPrepare();

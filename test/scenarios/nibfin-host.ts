@@ -117,6 +117,8 @@ export class FakeNibfinHost {
   onRestart: () => void = () => this.connect();
   /** The slots the running process loaded at its last start. */
   loaded: Record<string, number> = {};
+  /** The whole settings file as each `systemctl` restart loaded it, in order. */
+  readonly restarts: ReturnType<FakeNibfinHost['settings']>[] = [];
   /** The slots the process had loaded at each `runner remove`. */
   readonly loadedAtRemove: Record<string, number>[] = [];
   private starts = 0;
@@ -278,6 +280,7 @@ export class FakeNibfinHost {
     if (argv[0] === 'podman') return this.podman(argv);
     if (argv.join(' ') !== `systemctl --user restart ${this.unit}`) return undefined;
     this.loaded = this.slots();
+    this.restarts.push(this.settings());
     this.onRestart();
     return { code: 0, stdout: '', stderr: '' };
   }

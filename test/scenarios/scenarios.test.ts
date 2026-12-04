@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { deepEqual, equal, match, ok, rejects } from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { CASES, configRejections, names } from '../../scenarios/config-rejections.ts';
 import { hostMemoryCheck } from '../../scenarios/host-memory-check.ts';
@@ -10,7 +10,7 @@ import { imageProvenance } from '../../scenarios/image-provenance.ts';
 import { OVERRIDE_MARKER } from '../../scenarios/lib/files.ts';
 import { runFirstJob } from '../../scenarios/lib/single.ts';
 import type { JobPin } from '../../scenarios/lib/single.ts';
-import { modelChoice, shapeProbeLine } from '../../scenarios/model-choice.ts';
+import { firstSession, modelChoice, shapeProbeLine } from '../../scenarios/model-choice.ts';
 import { createGitHub } from '../../src/host/github.ts';
 import { EXEC, PEER } from './kit.ts';
 import { ctxFor, simulate } from './sim.ts';
@@ -201,13 +201,6 @@ const MEMORY_SHORT = () => ({
   log: 'checking memory\n',
 });
 
-/** Variables `init` owns, which host-memory-check must keep. */
-function withInitVariable(sim: ReturnType<typeof simulate>) {
-  const r = sim.repo(EXEC);
-  r.variables.push('NIBFIN_INIT_OWNED');
-  r.variableValues.set('NIBFIN_INIT_OWNED', 'kept');
-}
-
 /** Replaces the kit's GitHub client with one whose requests `answer` may intercept. */
 function intercept(sim: ReturnType<typeof simulate>, answer: (path: string, method: string) => Response | undefined) {
   const inner = sim.kit.fetch;
@@ -217,148 +210,134 @@ function intercept(sim: ReturnType<typeof simulate>, answer: (path: string, meth
   );
 }
 
-const DELETE_IGNORED = (path: string, method: string) =>
-  method === 'DELETE' && path.startsWith(`/repos/${EXEC}/actions/variables/`) ? new Response(null, { status: 204 }) : undefined;
+const COMMENTS_FAIL = (path: string) =>
+  /^\/repos\/o\/exec\/issues\/\d+\/comments$/.test(path)
+    ? new Response(JSON.stringify({ message: 'Server Error' }), { status: 500 })
+    : undefined;
 
-test('host-memory-check: limits off, pending and a memory comment pass; an agent run fails', async () => {
-  const good = simulate(MEMORY_SHORT);
-  withInitVariable(good);
+const MEMORY_LIMITS = { enabled: false, memory: '1024g' };
+
+test('host-memory-check: limits off, pending and a memory comment pass; an agent run fails; the limits are restored', async () => {
+  let atJob: unknown;
+  const good = simulate(() => ({ ...MEMORY_SHORT(), during: () => (atJob = good.nibfin.restarts.at(-1)?.limits) }));
+  const before = good.nibfin.settings();
   const out = await hostMemoryCheck(() => good.kit).run(ctxFor());
   equal(out.status, 'passed', out.reason);
-  deepEqual(good.repo(EXEC).variables.sort(), ['NIBFIN_INIT_OWNED']);
-  equal(good.repo(EXEC).variableValues.get('NIBFIN_INIT_OWNED'), 'kept');
-  ok(good.fake.writes.includes(`DELETE /repos/${EXEC}/actions/variables/NIBFIN_MEMORY`));
+  deepEqual(atJob, MEMORY_LIMITS, 'the limits nibfin-host had loaded when the Job ran');
+  deepEqual(good.nibfin.restarts.map((s) => s.limits), [MEMORY_LIMITS, undefined]);
+  deepEqual(good.nibfin.settings(), before);
+  equal(good.fake.writes.some((w) => w.includes('/actions/variables')), false);
 
-  const bad = simulate(() => ({ memory: 3e9, labels: ['shaped'], comments: [], log: init('claude-opus-4-5') }));
+  const bad = simulate(() => ({ memory: 3e9, labels: ['shaped'], comments: [] }));
+  bad.nibfin.install({ scripted: 2 }, { limits: { enabled: true, pids: 100 } });
   const failed = await hostMemoryCheck(() => bad.kit).run(ctxFor());
   equal(failed.status, 'failed');
   match(failed.reason, /R6\.3: with limits off the container has no memory or CPU limit/);
   match(failed.reason, /R6\.3: the Issue gets pending/);
   match(failed.reason, /R6\.3: no agent ran/);
-  deepEqual(bad.repo(EXEC).variables, []);
+  deepEqual(bad.nibfin.restarts.map((s) => s.limits), [{ ...MEMORY_LIMITS, pids: 100 }, { enabled: true, pids: 100 }]);
 });
 
-test('host-memory-check: a throw in the body still removes the library variables and reports the original error', async () => {
+test('host-memory-check: on Windows the limits are set and restored inside the podman machine VM', async () => {
+  const sim = simulate(MEMORY_SHORT, {
+    respond: (argv) => {
+      if (argv.join(' ') === 'podman machine inspect')
+        return { stdout: JSON.stringify([{ Name: 'podman-machine-default', State: 'running' }]) };
+      if (argv[2] !== 'ssh') return undefined;
+      const script = argv[4] as string;
+      const written = /printf %s '([A-Za-z0-9+/=]+)' \| base64 -d/.exec(script)?.[1];
+      if (written) writeFileSync(sim.nibfin.file, Buffer.from(written, 'base64'));
+      else if (script.includes('systemctl')) sim.nibfin.respond(['systemctl', '--user', 'restart', 'nibfin-host-1.service']);
+      else return { stdout: `nibfin-e2e-settings ${readFileSync(sim.nibfin.file).toString('base64')}\n` };
+      return {};
+    },
+  });
+  sim.kit.platform = 'windows';
+  sim.nibfin.install({ scripted: 2 }, { limits: { enabled: false } });
+  const out = await hostMemoryCheck(() => sim.kit).run(ctxFor());
+  equal(out.status, 'passed', out.reason);
+  deepEqual(sim.nibfin.restarts.map((s) => s.limits), [MEMORY_LIMITS, { enabled: false }]);
+  equal(sim.calls.some((c) => c.argv[0] === 'systemctl'), false);
+});
+
+test('host-memory-check: a throw in the body still closes the Issue, then restores the limits, and reports the original error', async () => {
   const sim = simulate(MEMORY_SHORT);
-  withInitVariable(sim);
-  intercept(sim, (path) =>
-    /^\/repos\/o\/exec\/issues\/\d+\/comments$/.test(path)
-      ? new Response(JSON.stringify({ message: 'Server Error' }), { status: 500 })
-      : undefined,
-  );
+  intercept(sim, COMMENTS_FAIL);
+  const openAtRestart: number[] = [];
+  const { onRestart } = sim.nibfin;
+  sim.nibfin.onRestart = () => {
+    openAtRestart.push(sim.repo(EXEC).issues.filter((i) => i.state === 'open').length);
+    onRestart();
+  };
   await rejects(hostMemoryCheck(() => sim.kit).run(ctxFor()), (e: Error) => {
     match(e.message, /500/);
-    equal(e.message.includes('library variables'), false);
+    equal(e.message.includes('restoring'), false);
     return true;
   });
-  deepEqual(sim.repo(EXEC).variables, ['NIBFIN_INIT_OWNED']);
-  equal(
-    sim.repo(EXEC).issues.every((i) => i.state === 'closed'),
-    true,
-  );
+  deepEqual(sim.repo(EXEC).issues.map((i) => i.state), ['closed']);
+  deepEqual(openAtRestart, [0, 0]);
+  deepEqual(sim.nibfin.restarts.map((s) => s.limits), [MEMORY_LIMITS, undefined]);
 });
 
-test('host-memory-check: a removal that does not read back fails the pass, naming the repository and each variable', async () => {
-  const sim = simulate(MEMORY_SHORT);
-  intercept(sim, DELETE_IGNORED);
+test('host-memory-check: a failed restore fails the pass as run state', async () => {
+  let restarts = 0;
+  const sim = simulate(MEMORY_SHORT, {
+    respond: (argv) => (argv[0] === 'systemctl' && ++restarts === 2 ? { code: 5, stderr: 'Unit not found' } : undefined),
+  });
   const out = await hostMemoryCheck(() => sim.kit).run(ctxFor());
-  equal(out.status, 'failed');
-  match(out.reason, /^removing the execution sandbox's library variables failed: o\/exec: variables read back wrong:/);
-  match(out.reason, /NIBFIN_CONTAINER_LIMITS is "off", expected null/);
-  match(out.reason, /NIBFIN_MEMORY is "1024g", expected null/);
-});
-
-test('host-memory-check: a failed removal is added after the body failure, and after a body throw', async () => {
-  const bad = simulate(() => ({ memory: 3e9, labels: ['shaped'], comments: [], log: init('claude-opus-4-5') }));
-  intercept(bad, DELETE_IGNORED);
-  const failed = await hostMemoryCheck(() => bad.kit).run(ctxFor());
-  equal(failed.status, 'failed');
-  match(failed.reason, /^.*R6\.3: the Issue gets pending.*; removing the execution sandbox's library variables failed: o\/exec: .*NIBFIN_MEMORY is "1024g"/);
-
-  const thrown = simulate(MEMORY_SHORT);
-  intercept(thrown, (path, method) =>
-    /^\/repos\/o\/exec\/issues\/\d+\/comments$/.test(path)
-      ? new Response(JSON.stringify({ message: 'Server Error' }), { status: 500 })
-      : DELETE_IGNORED(path, method),
-  );
-  await rejects(hostMemoryCheck(() => thrown.kit).run(ctxFor()), (e: Error) => {
-    match(e.message, /500.*; removing the execution sandbox's library variables failed: o\/exec: .*NIBFIN_CONTAINER_LIMITS is "off"/s);
-    ok(e.cause instanceof Error);
-    equal((e.cause as Error).message.includes('library variables'), false);
-    return true;
-  });
+  deepEqual([out.status, out.reason], [
+    'failed',
+    "run state: restoring nibfin-host's settings failed: systemctl --user restart nibfin-host-1.service exited 5: Unit not found",
+  ]);
 });
 
 const probe = (...lines: string[]) => '```e2e-probe\n' + lines.join('\n') + '\n```';
 const DEFAULT_PROBE = probe('marker=e2e-override-299', 'first_instruction_line=' + OVERRIDE_MARKER);
 
+const session = (model: string) => `cloning\n[agent] session started: 5d1c (${model})\n[agent] working\n`;
+
 /**
  * `execComments`: the execution fixture's comments at publish time. `later`: runs on the first
  * job-log fetch of each repo, which comes after runFirstJob captured what it saw at shaped.
+ * `failRestart`: the number of the nibfin-host restart that fails.
  */
-/** A compared Runner's .env as provisioning leaves it: on the scripted provider (R8.27). */
-/** The outcome of a run whose only problems are the two checks that need a Job's slot, which nibfin-host does not name. */
-const NO_SLOT = [
-  'R6.26: the Runner whose .env sets NIBFIN_MODEL=sonnet ran a Sonnet model (observed: not reachable: nibfin-host only counts its slots (#1124))',
-  'R6.27: the Runner without NIBFIN_MODEL ran the Claude default, Opus (observed: not reachable: nibfin-host only counts its slots (#1124))',
-].join('; ');
-
-const SCRIPTED_ENV = 'LANG=C.UTF-8\nNIBFIN_PROVIDER=scripted\n';
-
 function modelSim(
   opts: {
-    failRestore?: boolean;
-    /** Runners on the host (two unless given); `failStart` makes starting a stopped slot fail. */
+    failRestart?: number;
     runners?: number;
-    failStart?: boolean;
+    execLog?: string;
+    peerLog?: string;
     peerLabels?: string[];
     execComments?: string[];
     later?: (repo: string) => void;
   } = {},
 ) {
-  const envOf = (slot: string) => join(sim.kit.env.XDG_DATA_HOME ?? '', 'nibfin', 'runners', slot, '.env');
   let restarts = 0;
-  const units = new Map<string, string>();
-  /** claude-1's .env and nibfin-host's slots at each restart. */
-  const atRestart: { env: string; slots: Record<string, number> }[] = [];
   /** Each fixture's labels while its Shape Job runs, before it publishes. */
   const labelsDuringShape = new Map<string, string[]>();
-  const during = (repo: string) => () => labelsDuringShape.set(repo, [...(sim.repo(repo).issues[0]?.labels ?? [])]);
+  /** The claude setting nibfin-host had loaded, and the Repository variable, while each Job ran. */
+  const atJob = new Map<string, unknown>();
+  const during = (repo: string) => () => {
+    labelsDuringShape.set(repo, [...(sim.repo(repo).issues[0]?.labels ?? [])]);
+    atJob.set(repo, [sim.nibfin.restarts.at(-1)?.providers.claude, sim.repo(repo).variableValues.get('NIBFIN_MODEL')]);
+  };
   const sim = simulate(
     (repo) =>
       repo === EXEC
         ? {
-            log: init('claude-sonnet-4-5'),
+            log: opts.execLog ?? session('claude-sonnet-4-5'),
             comments: opts.execComments ?? [DEFAULT_PROBE],
             labels: ['shaped'],
             during: during(repo),
           }
-        : {
-            log: init('claude-opus-4-5'),
-            labels: opts.peerLabels ?? ['shaped'],
-            during: during(repo),
-          },
+        : { log: opts.peerLog ?? session('claude-opus-4-5'), labels: opts.peerLabels ?? ['shaped'], during: during(repo) },
     {
       runners: opts.runners,
-      respond: (argv) => {
-        if (argv[0] !== 'systemctl') return undefined;
-        const unit = argv.at(-1) ?? '';
-        if (argv[2] === 'stop' || argv[2] === 'start') {
-          if (argv[2] === 'start' && opts.failStart) return { code: 1, stderr: 'Unit failed to start' };
-          units.set(unit, argv[2] === 'stop' ? 'inactive' : 'active');
-          return {};
-        }
-        if (argv[2] === 'is-active') return { stdout: `${units.get(unit) ?? 'active'}\n` };
-        atRestart.push({ env: readFileSync(envOf('claude-1'), 'utf8'), slots: sim.nibfin.slots() });
-        // The first restart puts the slots on Claude; the second is the restore's.
-        return ++restarts === 2 && opts.failRestore ? { code: 1, stderr: 'Unit not found' } : undefined;
-      },
+      respond: (argv) =>
+        argv[0] === 'systemctl' && ++restarts === opts.failRestart ? { code: 1, stderr: 'Unit not found' } : undefined,
     },
   );
-  for (let i = 1; i <= (opts.runners ?? 2); i++) {
-    mkdirSync(dirname(envOf(`claude-${i}`)), { recursive: true });
-    writeFileSync(envOf(`claude-${i}`), SCRIPTED_ENV);
-  }
+  const before = sim.nibfin.settings();
   if (opts.later) {
     const later = opts.later;
     const inner = sim.kit.exec;
@@ -372,27 +351,80 @@ function modelSim(
       return inner(argv, o);
     };
   }
-  return { sim, envFile: envOf('claude-1'), atRestart, labelsDuringShape };
+  /** Nothing of the scenario is left: the settings, the Issues and the library variable. */
+  const restored = () => {
+    deepEqual(sim.nibfin.settings(), before);
+    for (const r of [EXEC, PEER]) {
+      deepEqual(sim.repo(r).variables, []);
+      equal(sim.repo(r).issues.every((i) => i.state === 'closed'), true);
+    }
+  };
+  return { sim, before, restored, atJob, labelsDuringShape };
 }
 
-test('model-choice: the checks by slot fail as not reachable, the others hold, and the Runner is restored', async () => {
-  const { sim, envFile, atRestart, labelsDuringShape } = modelSim();
+for (const runners of [2, 4])
+  test(`model-choice: passes with two Jobs under two settings one after the other, on a host with ${runners} slots`, async () => {
+    const { sim, before, restored, atJob, labelsDuringShape } = modelSim({ runners });
+    const out = await modelChoice(() => sim.kit).run(ctxFor());
+    equal(out.status, 'passed', out.reason);
+    match(out.reason, /R6\.26: [^;]*\(claude-sonnet-4-5\); R6\.27: [^;]*\(claude-opus-4-5\); R6\.28: [^;]*\(claude-sonnet-4-5, claude-opus-4-5\)/);
+    // No pause while the Shape can still read it; pause only after the Shape was published.
+    deepEqual([labelsDuringShape.get(EXEC), labelsDuringShape.get(PEER)], [['scope'], ['scope']]);
+    for (const r of [EXEC, PEER]) equal(sim.repo(r).issues[0]?.labels?.includes('pause'), true);
+    // Every slot runs on Claude (R8.27), first with the model, then without one, and then as before.
+    deepEqual(sim.nibfin.restarts.map((s) => s.providers), [
+      { scripted: { slots: 0 }, claude: { slots: runners, model: 'sonnet' } },
+      { scripted: { slots: 0 }, claude: { slots: runners } },
+      before.providers,
+    ]);
+    deepEqual(atJob.get(EXEC), [{ slots: runners, model: 'sonnet' }, 'haiku']);
+    deepEqual(atJob.get(PEER), [{ slots: runners }, 'haiku']);
+    deepEqual(
+      sim.calls.filter((c) => c.argv[0] === 'systemctl').map((c) => c.argv.slice(2).join(' ')),
+      Array(3).fill('restart nibfin-host-1.service'),
+    );
+    restored();
+  });
+
+test('model-choice: a Haiku model fails R6.28 and the rule of its Job', async () => {
+  const { sim, restored } = modelSim({ peerLog: session('claude-haiku-4-5') });
   const out = await modelChoice(() => sim.kit).run(ctxFor());
-  deepEqual([out.status, out.reason], ['failed', NO_SLOT]);
-  // No pause while the Shape can still read it; pause only after the Shape was published.
-  deepEqual([labelsDuringShape.get(EXEC), labelsDuringShape.get(PEER)], [['scope'], ['scope']]);
-  // The slots run the Jobs on Claude (R8.27), claude-1 with its model, and go back to scripted.
-  deepEqual(atRestart, [
-    { env: `${SCRIPTED_ENV}NIBFIN_MODEL=sonnet\n`, slots: { scripted: 0, claude: 2 } },
-    { env: SCRIPTED_ENV, slots: { scripted: 2, claude: 0 } },
-  ]);
-  equal(readFileSync(envFile, 'utf8'), SCRIPTED_ENV);
-  equal(sim.repo(EXEC).variableValues.get('NIBFIN_MODEL'), 'haiku');
-  equal(sim.repo(PEER).variableValues.get('NIBFIN_MODEL'), 'haiku');
-  for (const r of [EXEC, PEER]) {
-    const issue = sim.repo(r).issues[0];
-    deepEqual([issue?.state, issue?.labels?.includes('pause')], ['closed', true]);
-  }
+  equal(out.status, 'failed');
+  match(out.reason, /^R6\.27: [^;]*\(observed: claude-haiku-4-5\); R6\.28: [^;]*\(observed: claude-sonnet-4-5, claude-haiku-4-5\)$/);
+  restored();
+});
+
+test('model-choice: a log without a session line, or without a model in it, fails naming which', async () => {
+  const { sim } = modelSim({ execLog: '[agent] session started: 5d1c\n', peerLog: 'no agent output\n' });
+  const out = await modelChoice(() => sim.kit).run(ctxFor());
+  equal(out.status, 'failed');
+  match(out.reason, /R6\.26: [^;]*\(observed: the session line names no model\)/);
+  match(out.reason, /R6\.27: [^;]*\(observed: the Job log has no session line\)/);
+  match(out.reason, /R6\.28: /);
+  match(out.reason, /R7\.2: [^;]*\(observed: the Job log has no session line; labels when shaped was observed: scope, shaped/);
+});
+
+test('model-choice: a log that cannot be read fails naming its error', async () => {
+  const { sim, restored } = modelSim({
+    later: (repo) => {
+      if (repo === PEER) sim.nibfin.logs.clear();
+    },
+  });
+  const out = await modelChoice(() => sim.kit).run(ctxFor());
+  equal(out.status, 'failed');
+  match(out.reason, /R6\.27: [^;]*\(observed: the Job log could not be read: .*no log of job/);
+  equal(out.reason.includes('R6.26'), false, out.reason);
+  restored();
+});
+
+test('model-choice: firstSession reads the first session line only, with and without an id and a model', () => {
+  deepEqual(firstSession('[agent] session started: 5d1c-a (claude-opus-4-5)\r\n[agent] x\r\n'), { model: 'claude-opus-4-5' });
+  deepEqual(firstSession('[agent] session started: (no id) (claude-opus-4-5[1m])'), { model: 'claude-opus-4-5[1m]' });
+  deepEqual(firstSession('[agent] session started: (no id)'), {});
+  deepEqual(firstSession('[agent] session started: 5d1c\n[agent] session started: 5d1c (claude-haiku-4-5)'), {});
+  // The agent's own text has the same prefix, but always comes after the real line.
+  deepEqual(firstSession('[agent] session started: a (claude-sonnet-4-5)\n[agent] session started: b (claude-haiku-4-5)'), { model: 'claude-sonnet-4-5' });
+  equal(firstSession('a note: [agent] session started: b (claude-haiku-4-5)\n[agent] the session started: c (x)'), undefined);
 });
 
 test('model-choice: shapeProbeLine names where the override marker was read', () => {
@@ -412,7 +444,7 @@ test('model-choice: R7.2 holds when the peer showed shaped at the wait and lost 
     },
   });
   const out = await modelChoice(() => sim.kit).run(ctxFor());
-  equal(out.reason, NO_SLOT);
+  equal(out.status, 'passed', out.reason);
   equal(sim.repo(PEER).issues[0]?.labels?.includes('shaped'), false);
 });
 
@@ -432,7 +464,7 @@ test('model-choice: R7.6 reads the Shape comment captured at shaped, not a later
     },
   });
   const out = await modelChoice(() => sim.kit).run(ctxFor());
-  equal(out.reason, NO_SLOT);
+  equal(out.status, 'passed', out.reason);
   equal(sim.repo(EXEC).issues[0]?.comments?.length, 4);
 });
 
@@ -480,8 +512,8 @@ test('model-choice: R7.6 quotes a wrong first line up to its bound, with secrets
   match(m[1] ?? '', /^You are \[secret value removed by nibfin-e2e\] x+$/);
 });
 
-test('model-choice: a Shape Job that ends without shaped fails fast naming it, and the Runner is still restored', async () => {
-  const { sim, envFile } = modelSim({ peerLabels: [] });
+test('model-choice: a Shape Job that ends without shaped fails fast naming it, and the settings are still restored', async () => {
+  const { sim, restored } = modelSim({ peerLabels: [] });
   const out = await modelChoice(() => sim.kit).run(ctxFor());
   equal(out.status, 'failed');
   match(
@@ -489,68 +521,42 @@ test('model-choice: a Shape Job that ends without shaped fails fast naming it, a
     /the Shape Job of o\/peer#\d+ ended and no shaped followed within 300 s; o\/peer#\d+ labels \[scope\]; latest comment: none/,
   );
   equal(/timed out/.test(out.reason), false);
-  equal(readFileSync(envFile, 'utf8'), SCRIPTED_ENV);
+  restored();
   equal(sim.repo(PEER).issues[0]?.labels?.includes('pause'), false);
   for (const r of [EXEC, PEER]) equal(sim.repo(r).issues[0]?.state, 'closed');
 });
 
 test('model-choice: a Shape that ends with pending fails at once naming it', async () => {
-  const { sim, envFile } = modelSim({ peerLabels: ['pending'] });
+  const { sim, restored } = modelSim({ peerLabels: ['pending'] });
   const out = await modelChoice(() => sim.kit).run(ctxFor());
   equal(out.status, 'failed');
   match(out.reason, /the Shape of o\/peer#\d+ ended with pending; o\/peer#\d+ labels \[scope, pending\]/);
-  equal(readFileSync(envFile, 'utf8'), SCRIPTED_ENV);
+  restored();
   for (const r of [EXEC, PEER]) equal(sim.repo(r).issues[0]?.state, 'closed');
 });
 
-test('model-choice: on a host with four Runners, slots 3 and 4 are stopped while it runs and started again', async () => {
-  const { sim } = modelSim({ runners: 4 });
+test('model-choice: a failed restore fails the scenario as run state, and the variable is still removed', async () => {
+  const { sim } = modelSim({ failRestart: 3 });
   const out = await modelChoice(() => sim.kit).run(ctxFor());
-  equal(out.reason, NO_SLOT);
-  const systemctl = sim.calls
-    .filter((c) => c.argv[0] === 'systemctl' && c.argv[2] !== 'show')
-    .map((c) => c.argv.slice(2).join(' '));
-  deepEqual(systemctl, [
-    'stop nibfin-runner-claude-3.service',
-    'stop nibfin-runner-claude-4.service',
-    'is-active nibfin-runner-claude-3.service',
-    'is-active nibfin-runner-claude-4.service',
-    'restart nibfin-host-1.service',
-    'restart nibfin-host-1.service',
-    'start nibfin-runner-claude-3.service',
-    'start nibfin-runner-claude-4.service',
-    'is-active nibfin-runner-claude-3.service',
-    'is-active nibfin-runner-claude-4.service',
+  deepEqual([out.status, out.reason], [
+    'failed',
+    "run state: restoring nibfin-host's settings failed: systemctl --user restart nibfin-host-1.service exited 1: Unit not found",
   ]);
+  for (const r of [EXEC, PEER]) deepEqual(sim.repo(r).variables, []);
 });
 
-test('model-choice: a stopped slot that does not start again fails the scenario naming the unit', async () => {
-  const { sim } = modelSim({ runners: 4, failStart: true });
-  const out = await modelChoice(() => sim.kit).run(ctxFor());
-  equal(out.status, 'failed');
-  match(
-    out.reason,
-    /starting Runners claude-3, claude-4 again failed: systemctl --user start nibfin-runner-claude-3\.service exited 1: Unit failed to start/,
-  );
-});
-
-test('model-choice: on a host with two Runners, no slot is stopped', async () => {
-  const { sim } = modelSim();
-  equal((await modelChoice(() => sim.kit).run(ctxFor())).reason, NO_SLOT);
-  equal(
-    sim.calls.some((c) => c.argv[0] === 'systemctl' && c.argv[2] !== 'restart' && c.argv[2] !== 'show'),
-    false,
-  );
-});
-
-test('model-choice: a failed restore fails the scenario', async () => {
-  const { sim } = modelSim({ failRestore: true });
-  const out = await modelChoice(() => sim.kit).run(ctxFor());
-  equal(out.status, 'failed');
-  match(
-    out.reason,
-    /restoring Runners claude-1, claude-2 \(no NIBFIN_MODEL, NIBFIN_PROVIDER=scripted\) failed: systemctl --user restart nibfin-host-1\.service exited 1: Unit not found/,
-  );
+test('model-choice: a variable that cannot be removed fails the scenario beside its own failure', async () => {
+  for (const peerLabels of [['shaped'], ['pending']]) {
+    const { sim } = modelSim({ peerLabels });
+    intercept(sim, (path, method) =>
+      method === 'DELETE' && path === `/repos/${EXEC}/actions/variables/NIBFIN_MODEL` ? new Response(null, { status: 204 }) : undefined,
+    );
+    const out = await modelChoice(() => sim.kit).run(ctxFor());
+    equal(out.status, 'failed');
+    match(out.reason, /removing the library variables failed: o\/exec: variables read back wrong: NIBFIN_MODEL is "haiku", expected null$/);
+    equal(out.reason.startsWith('the Shape of o/peer'), peerLabels[0] === 'pending', out.reason);
+    deepEqual(sim.repo(PEER).variables, []);
+  }
 });
 
 function registry(index: unknown, attestations: unknown[], verify = 0) {
