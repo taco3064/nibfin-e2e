@@ -1,12 +1,13 @@
 // Pure checks of the Runner view (Proposal R9.4, R9.5, R9.17, R9.18, R9.23): what it shows against
 // what `gh nibfin status --json`, nibfin-host's logs and Podman's events say. No network, no browser.
+import { redact as redactTokens } from '../lib/check.ts';
 import { LIGHT_STAGES } from '../lib/containers.ts';
 import type { JobContainer } from '../lib/containers.ts';
 import { downProblem, errorLine, hostText, parseHostStatus, slotTotal, workerRecords } from '../lib/host-status.ts';
 import type { HostStatus, StatusError } from '../lib/host-status.ts';
 import { describeJob } from '../lib/issue-jobs.ts';
 import type { IssueJob } from '../lib/issue-jobs.ts';
-import { clockValues, countNear, intervalMatches, LIGHTS, quote, seconds } from './checks.ts';
+import { clockValues, countNear, intervalMatches, LIGHTS, quote, redact, seconds } from './checks.ts';
 
 // ---- Runner rows ---------------------------------------------------------------
 
@@ -363,10 +364,16 @@ export function firstLogLines(hostLog: string): string {
     .join(' ');
 }
 
-/** Why the open log dialog does not show the job's host log, whose first lines are `expected`, or undefined when it does. */
-export function logProblem(expected: string, dialog: string): string | undefined {
-  if (plainLog(dialog).includes(expected)) return undefined;
-  return `the dialog shows ${quote(plainLog(dialog))}, not the first lines of the host log: ${quote(expected)}`;
+/**
+ * Why the open log dialog does not show the job's host log, whose first lines are `expected`, or
+ * undefined when it does. Both texts hold agent output, so `secrets` (the run's secret values) and
+ * token patterns are removed from them before they are cut, which leaves no part of a token.
+ */
+export function logProblem(expected: string, dialog: string, secrets: string[]): string | undefined {
+  const shown = plainLog(dialog);
+  if (shown.includes(expected)) return undefined;
+  const safe = (text: string) => quote(redactTokens(redact(text, secrets)));
+  return `the dialog shows ${safe(shown)}, not the first lines of the host log: ${safe(expected)}`;
 }
 
 // ---- The 24-hour timeline (R9.5) --------------------------------------------------

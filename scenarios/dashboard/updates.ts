@@ -716,7 +716,7 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
         `status to list the job the Runner row shows as running (job ${start.job ?? 'unknown'} of #${n})`,
         () => hostText(status),
       );
-      await localLog(host, runner, n, start.job as string);
+      await localLog(host, runner, n, start.job as string, ctx.secretValues());
       check(await sameDocument(runner), 'R9.23', 'no reload of the Runner view', 'the document was reloaded');
     });
 
@@ -911,12 +911,14 @@ const LOG_MS = 30_000;
 /**
  * The local log of a running job (Proposal R9.5, R4.59), opened from the job's own Runner row: the
  * dialog must show the first lines nibfin-host's log command returned for the same job id just before.
+ * `secrets` are removed from what a failure quotes of either log.
  */
 export async function localLog(
   host: Pick<RunnerHost, 'exec' | 'github'>,
   page: Page,
   n: number,
   jobId: string,
+  secrets: string[],
   { logMs, drawMs } = { logMs: LOG_MS, drawMs: DRAW_MS },
 ): Promise<void> {
   const expected = await until(async () => firstLogLines(await readHostLog(host, jobId)), Boolean, logMs, 2000);
@@ -947,11 +949,11 @@ export async function localLog(
   const d = await dialog(page);
   const shown = await until(
     () => visibleText(d).catch((e: Error) => `(unreadable: ${e.message})`),
-    (t) => logProblem(expected, t) === undefined,
+    (t) => logProblem(expected, t, secrets) === undefined,
     logMs,
     500,
   );
-  const problem = logProblem(expected, shown);
+  const problem = logProblem(expected, shown, secrets);
   if (problem !== undefined) fail('R9.5', `the local log of job ${jobId} (#${n}) in its dialog`, problem);
   await closeDialog(page);
 }

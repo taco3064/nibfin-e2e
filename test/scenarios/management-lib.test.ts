@@ -159,6 +159,8 @@ test('Check collects every problem with its rule and hides secrets', async () =>
   deepEqual(new Check().outcome('all good'), { status: 'passed', reason: 'all good' });
   equal(redact('github_pat_' + 'b'.repeat(30)), '<token>');
   equal(tail({ stdout: 'x'.repeat(1000), stderr: '' }, 10), '…' + 'x'.repeat(10));
+  // A token across the cut leaves no part behind.
+  equal(tail({ stdout: `ghp_${'A'.repeat(36)} end`, stderr: '' }, 20), '<token> end');
   match(precondition('a moved').reason, /^precondition not reached: a moved$/);
 });
 
