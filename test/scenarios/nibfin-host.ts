@@ -109,6 +109,10 @@ export class FakeNibfinHost {
   busy: Record<string, number> = {};
   jobs: FakeJob[] = [];
   error: { code: string; message: string } | undefined;
+  /** What status says of the machine that runs Podman. */
+  machine = { describe: 'Podman on Linux', running: true };
+  /** Why the Worker's queue could not be read; status then prints no queue. */
+  queueError: { code: string; message: string } | undefined;
   /** The Worker's job records; status leaves the list out when it is empty, as the product does. */
   records: FakeRecord[] = [];
   /** Why the Worker could not be read through nibfin-host; status then prints neither hosts nor records. */
@@ -134,6 +138,8 @@ export class FakeNibfinHost {
   lastRemoval: 'wait' | 'stop' | 'ignore' = 'wait';
   /** Which providers are logged in on this machine. */
   logins: Record<string, boolean> = { claude: true, codex: false };
+  /** Why a provider's login could not be read; status prints it beside the login. */
+  loginErrors: Record<string, { code: string; message: string }> = {};
   /** Whether the Worker revoked this host's key; it then no longer has the host. */
   revoked = false;
   /** Whether removing the last slot revokes the key at the Worker. */
@@ -236,7 +242,9 @@ export class FakeNibfinHost {
       url: this.worker,
       owner: this.owner,
       ownerType: 'User',
-      queue: { queued: this.queued, running: this.running, hostsOnline: hosts.filter((h) => h.online).length, hostsTotal: hosts.length },
+      ...(this.queueError
+        ? { queueError: this.queueError }
+        : { queue: { queued: this.queued, running: this.running, hostsOnline: hosts.filter((h) => h.online).length, hostsTotal: hosts.length } }),
       ...(keyed
         ? this.statusError
           ? { statusError: this.statusError }
@@ -247,8 +255,11 @@ export class FakeNibfinHost {
     return {
       schemaVersion: 2,
       host: {
-        host: { running: true },
-        providers: Object.entries(this.logins).map(([provider, loggedIn]) => ({ provider, loggedIn })),
+        host: this.machine,
+        providers: Object.entries(this.logins).map(([provider, loggedIn]) => {
+          const error = this.loginErrors[provider];
+          return { provider, loggedIn, ...(error ? { error } : {}) };
+        }),
         nibfinHost,
       },
       nibfin: {

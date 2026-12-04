@@ -1,5 +1,5 @@
 // The Dashboard scenarios' repo-view operation lookup (Proposal R9.12, R9.15, R9.16): Init on a
-// repository not using Nibfin yet, typed by hand as OWNER/REPO, and Upgrade on one that uses it.
+// repository not using Nibfin yet, typed by hand as OWNER/REPO, and the buttons of the open repository.
 import { deepEqual, equal, match, ok, rejects } from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
@@ -7,7 +7,7 @@ import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import type { BrowserContext, Page } from 'playwright-core';
-import { REPO_OPERATION, repoOperation, setField } from '../../scenarios/dashboard/operations.ts';
+import { repoOperation, setField } from '../../scenarios/dashboard/operations.ts';
 import {
   browserLaunchOptions,
   describeRepoList,
@@ -221,10 +221,17 @@ async function render(t: { skip(m: string): void }, body: string): Promise<Page 
   return page;
 }
 
-test('Upgrade is found on the adopted repository and Init on one typed as not using Nibfin', async (t) => {
+/** The button the fake view shows only on an adopted repository, whose own lookup shows which repository is open. */
+const UPGRADE = /^upgrade\b/i;
+async function adoptedButton(p: Page, repo: string) {
+  await selectRepo(p, repo);
+  return mustRepoButton(p, UPGRADE, 'R9.12', repo);
+}
+
+test('a button of the adopted repository is found, and Init on one typed as not using Nibfin', async (t) => {
   const p = await render(t, repoView('o/sandbox'));
   if (!p) return;
-  equal(await (await repoOperation(p, 'o/sandbox', 'upgrade', 'R9.12')).innerText(), 'Upgrade');
+  equal(await (await adoptedButton(p, 'o/sandbox')).innerText(), 'Upgrade');
   equal(await (await repoOperation(p, 'o/new', 'init', 'R9.12')).innerText(), 'Init');
   ok((await p.locator('#picker').innerText()).includes('o/new'), 'the typed repository is open');
   equal(await p.getByRole('button', { name: 'Upgrade' }).count(), 0);
@@ -278,7 +285,7 @@ test('selectRepo expands the collapsed picker and leaves an Issue filter outside
   equal(await (await repoOperation(p, 'o/new', 'init', 'R9.12')).innerText(), 'Init');
   ok((await p.locator('#picker').innerText()).includes('o/new'), 'the typed repository is open');
   equal(await filter.inputValue(), '');
-  equal(await (await repoOperation(p, 'o/sandbox', 'upgrade', 'R9.12')).innerText(), 'Upgrade');
+  equal(await (await adoptedButton(p, 'o/sandbox')).innerText(), 'Upgrade');
   equal(await filter.inputValue(), '');
 });
 
@@ -342,7 +349,7 @@ test('switching from a repository not using Nibfin finds Upgrade only once the v
   ok(Date.now() - started >= 1000, 'selectRepo waited for the delayed view');
   equal(await p.locator('#name').innerText(), 'o/sandbox');
   equal(await p.getByRole('button', { name: 'Upgrade' }).count(), 1);
-  equal(await (await repoOperation(p, 'o/sandbox', 'upgrade', 'R9.12')).innerText(), 'Upgrade');
+  equal(await (await adoptedButton(p, 'o/sandbox')).innerText(), 'Upgrade');
 });
 
 test('selectRepo returns at once for the repository already open', async (t) => {
@@ -370,7 +377,7 @@ test('a view that stays on the previous repository fails naming both repositorie
     );
     return true;
   });
-  await rejects(repoOperation(p, 'o/sandbox', 'upgrade', 'R9.12'), (error: Error) => {
+  await rejects(repoOperation(p, 'o/sandbox', 'init', 'R9.12'), (error: Error) => {
     ok(error.message.startsWith('the repo view did not open o/sandbox'), error.message);
     ok(!error.message.includes('expected a'), error.message);
     return true;
@@ -394,7 +401,7 @@ test('selectRepo fails saying no open repository could be read when the view nam
 test('a missing repo-view button names the open repository and its not-in-Nibfin marker', async (t) => {
   const p = await render(t, repoView('o/new'));
   if (!p) return;
-  await rejects(mustRepoButton(p, REPO_OPERATION.upgrade, 'R9.12', 'o/sandbox'), (error: Error) => {
+  await rejects(mustRepoButton(p, UPGRADE, 'R9.12', 'o/sandbox'), (error: Error) => {
     match(
       error.message,
       /^R9\.12: expected a \/\^upgrade\\b\/i button in the repo view of o\/sandbox; observed none; the view shows o\/new as the open repository, marked as not using Nibfin \("Not in Nibfin"\); buttons shown: /,

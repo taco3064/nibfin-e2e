@@ -23,7 +23,6 @@ import {
   intervalMatches,
   liveLeaks,
   localeProblems,
-  parseJobStarts,
   parseSessionUrl,
   changingLightProblem,
   expectedLights,
@@ -49,7 +48,6 @@ import {
   shiftedBy,
   snapshotOpenIssues,
   snapshotRepos,
-  startsInWindow,
   workflowTriggers,
   TOKEN_PATTERN,
   updateMarkerState,
@@ -72,63 +70,22 @@ test('the session URL needs the proof only in the fragment, and reasons never ca
   );
 });
 
-test('local Job starts come from podman events of the Nibfin image; the window check counts only starts inside it', () => {
-  const out = [
-    JSON.stringify({
-      Status: 'start',
-      Type: 'container',
-      Image: 'ghcr.io/taco3064/nibfin@sha256:aa',
-      Name: 'job1',
-      timeNano: 2_000_000_000,
-    }),
-    JSON.stringify({
-      Status: 'start',
-      Type: 'container',
-      Image: 'docker.io/library/busybox',
-      Name: 'helper',
-      timeNano: 2_500_000_000,
-    }),
-    JSON.stringify({
-      Status: 'died',
-      Type: 'container',
-      Image: 'ghcr.io/taco3064/nibfin@sha256:aa',
-      Name: 'job1',
-      timeNano: 3_000_000_000,
-    }),
-    'not json',
-    JSON.stringify({
-      Status: 'start',
-      Type: 'container',
-      Image: 'ghcr.io/taco3064/nibfin@sha256:aa',
-      Name: 'job2',
-      time: 9,
-    }),
-  ].join('\n');
-  const starts = parseJobStarts(out);
-  deepEqual(
-    starts.map((s) => [s.name, s.at]),
-    [
-      ['job1', 2000],
-      ['job2', 9000],
-    ],
-  );
-  deepEqual(
-    startsInWindow(starts, 1000, 5000).map((s) => s.name),
-    ['job1'],
-  );
-  deepEqual(startsInWindow(starts, 3000, 5000), []);
-});
-
-test('quiet sandboxes: unpaused non-fixture stage Issues, open PRs, active runs and Nibfin containers are named', () => {
-  const base = { containers: [], issues: [], pulls: [], runs: [], fixtures: ['[e2e #298] Dashboard fixture E'] };
+test('quiet sandboxes: unpaused non-fixture stage Issues, open PRs, Job containers and nibfin-host or queued jobs are named', () => {
+  const base: Parameters<typeof quietProblems>[0] = {
+    containers: [{ repo: 'o/x', ids: [] }],
+    jobs: { list: [] },
+    queued: 0,
+    issues: [],
+    pulls: [],
+    fixtures: ['[e2e #298] Dashboard fixture E'],
+  };
   deepEqual(quietProblems(base), []);
   deepEqual(
     quietProblems({
       ...base,
-      containers: [
-        { image: 'ghcr.io/taco3064/nibfin@sha256:aa', name: 'j' },
-        { image: 'busybox', name: 'b' },
-      ],
+      containers: [{ repo: 'o/x', ids: ['0123456789abcdef'] }],
+      jobs: { list: ['shape of o/x#1 (held with AGENT_RUN_FAILED)'] },
+      queued: 2,
       issues: [
         {
           repo: 'o/x',
@@ -143,16 +100,20 @@ test('quiet sandboxes: unpaused non-fixture stage Issues, open PRs, active runs 
         },
       ],
       pulls: [7],
-      runs: [{ id: 8, name: 'Nibfin · route', status: 'in_progress' }],
     }),
     [
-      'Nibfin container j is running',
+      'Job container 0123456789ab of o/x is running',
+      'nibfin-host has the shape of o/x#1 (held with AGENT_RUN_FAILED)',
+      "2 job(s) wait in the Worker's queue",
       'o/x#1 is open with scope and neither pause nor pending',
       'o/x#6 is open with request and neither pause nor pending',
       'pull request #7 is open',
-      'workflow run 8 (Nibfin · route) is in_progress',
     ],
   );
+  deepEqual(quietProblems({ ...base, jobs: { unread: 'its service is inactive' }, queued: { unread: 'HTTP 502' } }), [
+    "nibfin-host's jobs could not be read: its service is inactive",
+    "the Worker's queue could not be read: HTTP 502",
+  ]);
 });
 
 test('command inputs keep only those with a param; dialog fields are compared by name, required flag and values', () => {

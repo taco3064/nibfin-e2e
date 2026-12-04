@@ -1,5 +1,5 @@
 // dashboard-operations' entry-view checks (Proposal R9.18) judge the view the Dashboard settles
-// on, and a failure names the views seen, the view at the deadline, the Runner state and the
+// on, and a failure names the views seen, the view at the deadline, the guide steps, nibfin-host's status and the
 // page text (Proposal R1.14).
 import { equal, match, doesNotMatch } from 'node:assert/strict';
 import { test } from 'node:test';
@@ -20,14 +20,16 @@ test('the entry view is settled once two consecutive reads mark the expected vie
   equal(entryViewSettled(seq('runner', undefined, 'runner'), 'runner'), false);
 });
 
-const state = { text: 'Runners No Runner yet: run runner add, then init', runnerNames: ['nibfin-host-claude-1'] };
+const STEPS = ['Run gh nibfin setup once', 'Run gh nibfin runner add <claude|codex>', 'Run gh nibfin init in each repository'];
+const STATUS = 'nibfin-host desk-1a2b3c4d: service inactive, link none, slots claude 0 (0 busy), jobs none';
+const state = { text: 'This host has no Runner yet', lists: [['Person', 'Repositories'], STEPS], status: STATUS };
 
 test('a Dashboard that never marks the expected view is named so, with every view seen', () => {
   const m = describeEntryView('runner', seq('person', 'person', 'person'), 20_000, state);
   match(m, /^never marked the runner view; /);
   match(m, /views seen: person at 0\.3 s; /);
   match(m, /at the 20 s deadline: person; /);
-  match(m, /runner add → init guide shown/);
+  match(m, /guide steps shown: setup → runner add → init; status before the page opened: nibfin-host desk-1a2b3c4d: service inactive/);
 });
 
 test('a late or unsteady switch names when the view first appeared and each change', () => {
@@ -48,27 +50,19 @@ test('reads with no view marked or that failed are named', () => {
   match(m, /views seen: none marked at 0\.3 s, unreadable at 0\.8 s; at the 20 s deadline: unreadable/);
 });
 
-test('the Runner state names the guide and the Runner names found by full name or slot', () => {
-  const names = ['nibfin-host-claude-1', 'nibfin-host-claude-2'];
-  const full = describeEntryView('person', seq('runner', 'runner'), 20_000, { text: 'Runner nibfin-host-claude-1 online', runnerNames: names });
-  match(full, /runner add → init guide not shown, Runner names listed: nibfin-host-claude-1;/);
-  const slots = describeEntryView('person', seq('runner'), 20_000, { text: 'claude-1 online claude-2 idle', runnerNames: names });
-  match(slots, /Runner names listed: nibfin-host-claude-1, nibfin-host-claude-2;/);
-  const none = describeEntryView('person', seq('runner'), 20_000, { text: 'Issues waiting for you', runnerNames: names });
-  match(none, /Runner names listed: none;/);
-});
-
-test('a page whose text cannot be read still yields a failure, with the text unread', () => {
+test('a page without the guide says so, and one whose text and lists cannot be read still yields a failure', () => {
+  const none = describeEntryView('person', seq('runner'), 20_000, { ...state, text: 'Runners. See runner add and init', lists: [['Claude 1 Idle']] });
+  match(none, /guide steps shown: no list of guide steps; /);
   for (const text of [undefined, '']) {
-    const m = describeEntryView('runner', seq('person'), 20_000, { text, runnerNames: ['claude-1'] });
-    match(m, /Runner state: unread/);
+    const m = describeEntryView('runner', seq('person'), 20_000, { text, lists: undefined, status: STATUS });
+    match(m, /guide steps shown: unread; status before the page opened: nibfin-host/);
     match(m, /page text: unread$/);
   }
 });
 
 test('the page excerpt is cut to 300 characters', () => {
   const text = 'a'.repeat(299) + 'bZZZZ';
-  const m = describeEntryView('runner', seq('person'), 20_000, { text, runnerNames: [] });
+  const m = describeEntryView('runner', seq('person'), 20_000, { ...state, text });
   match(m, /page text: "a{299}b"$/);
   doesNotMatch(m, /Z/);
 });

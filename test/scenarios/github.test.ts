@@ -3,6 +3,8 @@ import { test } from 'node:test';
 import type { GitHub } from '../../src/host/github.ts';
 import { FIXTURES, fixtureTitle } from '../../scenarios/dashboard/checks.ts';
 import { assertQuietSandboxes, ensureFixtures } from '../../scenarios/dashboard/github.ts';
+import { testDataHome } from './kit.ts';
+import { FakeNibfinHost, jobId } from './nibfin-host.ts';
 
 interface FakeIssue {
   id: number;
@@ -20,7 +22,7 @@ function fakeGitHub(seed: Record<string, FakeIssue[]> = {}) {
   const repos = new Map<string, FakeIssue[]>(Object.entries(seed));
   const calls: string[] = [];
   let n = 100;
-  const extra = { pulls: [] as { number: number }[], runs: [] as { id: number; name: string; status: string }[] };
+  const extra = { pulls: [] as { number: number }[] };
   const all = () => [...repos.values()].flat();
   const route = (method: string, path: string, body?: Record<string, unknown>): unknown => {
     if (path === '/user') return { login: 'owner' };
@@ -59,7 +61,6 @@ function fakeGitHub(seed: Record<string, FakeIssue[]> = {}) {
       return i.blockedBy.map((id) => all().find((y) => y.id === id));
     }
     if (rest === 'pulls') return extra.pulls;
-    if (rest === 'actions/runs') return { workflow_runs: extra.runs.filter((r) => r.status === q.get('status')) };
     throw new Error(`no route ${method} ${path}`);
   };
   const gh: GitHub = {
@@ -86,6 +87,18 @@ function fakeGitHub(seed: Record<string, FakeIssue[]> = {}) {
     },
   };
   return { gh, calls, repos, extra };
+}
+
+/** An idle nibfin-host with its Worker, as the quiet check reads them. */
+function quietHost() {
+  const nibfin = new FakeNibfinHost({ dataHome: testDataHome() }).install({ scripted: 2 });
+  return {
+    nibfin,
+    host: {
+      exec: async (argv: string[]) => nibfin.respond(argv) ?? { code: 0, stdout: '', stderr: '' },
+      ghNibfin: async (args: string[]) => nibfin.ghNibfin(args),
+    },
+  };
 }
 
 const sandboxes = { execution: 'o/exec', peer: 'o/peer' };
@@ -167,18 +180,13 @@ test('the quiet check reads only and names what is still active', async () => {
     ],
   });
   f.extra.pulls.push({ number: 9 });
-  const ps = async () => ({
-    code: 0,
-    stdout: JSON.stringify([{ Image: 'ghcr.io/taco3064/nibfin@sha256:aa', Names: ['job'] }]),
-    stderr: '',
-  });
-  const err = await assertQuietSandboxes({ github: f.gh, sandboxes, podmanPs: ps, runsTimeoutMs: 0 }).catch(
-    (e: Error) => e.message,
-  );
+  const { nibfin, host } = quietHost();
+  nibfin.containers = [{ id: 'c'.repeat(64), repo: 'o/peer', issue: 3, job: jobId(3), stage: 'route', startedAt: 0 }];
+  const err = await assertQuietSandboxes({ github: f.gh, sandboxes, host, jobsTimeoutMs: 0 }).catch((e: Error) => e.message);
   match(String(err), /^precondition: earlier work in the sandboxes is still active/);
   match(
     String(err),
-    /Nibfin container job is running; o\/exec#1 is open with scope and neither pause nor pending; pull request #9 is open/,
+    /Job container c{12} of o\/peer is running; o\/exec#1 is open with scope and neither pause nor pending; pull request #9 is open/,
   );
   equal(String(err).includes('o/peer#2'), false);
   equal(
@@ -186,25 +194,30 @@ test('the quiet check reads only and names what is still active', async () => {
     true,
   );
 
-  const quiet = fakeGitHub();
-  await assertQuietSandboxes({
-    github: quiet.gh,
-    sandboxes,
-    podmanPs: async () => ({ code: 0, stdout: '[]', stderr: '' }),
-    runsTimeoutMs: 0,
-  });
+  // nibfin-host's own container runs all the time and is no Job container.
+  await assertQuietSandboxes({ github: fakeGitHub().gh, sandboxes, host: quietHost().host, jobsTimeoutMs: 0 });
 });
 
-test('the quiet check reports a run that stays active', async () => {
-  const f = fakeGitHub();
-  f.extra.runs.push({ id: 5, name: 'Nibfin · route', status: 'in_progress' });
-  await rejects(
-    assertQuietSandboxes({
-      github: f.gh,
-      sandboxes,
-      podmanPs: async () => ({ code: 0, stdout: '[]', stderr: '' }),
-      runsTimeoutMs: 0,
+test('the quiet check names a job nibfin-host holds, a queued job and each source it could not read', async () => {
+  const problems = async (change: (h: FakeNibfinHost) => void) => {
+    const { nibfin, host } = quietHost();
+    change(nibfin);
+    const f = fakeGitHub();
+    return assertQuietSandboxes({ github: f.gh, sandboxes, host, jobsTimeoutMs: 0 }).then(
+      () => 'quiet',
+      (e: Error) => e.message,
+    );
+  };
+  match(
+    await problems((h) => {
+      h.jobs = [{ id: jobId(1), repo: 'o/exec', issue: 5, stage: 'shape', provider: 'scripted', state: 'held', code: 'AGENT_USAGE_LIMIT', startedAt: '2026-12-01T10:00:00Z' }];
     }),
-    /workflow run 5 \(Nibfin · route\) is in_progress/,
+    /nibfin-host has the shape of o\/exec#5 \(job [0-9a-f-]+, scripted, held with AGENT_USAGE_LIMIT,/,
   );
+  match(await problems((h) => (h.queued = 1)), /1 job\(s\) wait in the Worker's queue/);
+  match(
+    await problems((h) => (h.error = { code: 'host_unreachable', message: 'no answer' })),
+    /nibfin-host's jobs could not be read: it reports host_unreachable: no answer/,
+  );
+  match(await problems((h) => (h.owner = 'someone')), /the Worker's queue could not be read: status lists no Nibfin Worker of o/);
 });

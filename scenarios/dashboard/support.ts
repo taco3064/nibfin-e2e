@@ -18,16 +18,13 @@ import {
   missingButtonMessage,
   notInNibfinMarker,
   openRepoFromText,
-  parseJobStarts,
   parseSessionUrl,
   redact,
-  RUNNER_ROW,
   sameRepo,
   shownState,
   updateMarkerState,
 } from './checks.ts';
 import type {
-  ContainerStart,
   ElementRead,
   FormField,
   IssueRead,
@@ -36,10 +33,11 @@ import type {
   RowOpening,
   Reply,
   ResolutionState,
-  RunnerRow,
   SessionUrl,
 } from './checks.ts';
-import { sleep, until } from './github.ts';
+import { until } from './github.ts';
+import { guideSteps, guideText, RUNNER_ROW } from './runner-checks.ts';
+import type { RunnerRow, RunnerViewRead } from './runner-checks.ts';
 import { inPage, visibleText, visibleTexts } from './visible-text.ts';
 import type { ReadElement } from './visible-text.ts';
 
@@ -354,29 +352,65 @@ export async function bodyText(page: Page): Promise<string> {
 }
 
 /**
- * Every element the Runner-busy check may take as a Runner row (`RUNNER_ROW`), in document
- * order: its visible text and the text of its first `aria-current` step ('' when it has none).
- * Given `issueUrl`, each row also says whether it holds an `a[href]` whose absolute URL is
- * `issueUrl`, optionally followed by a query or fragment, the URL rule of the Issue selector
- * engine. One `evaluateAll`, so it never waits for a row or a step element to appear; it throws
- * only when the page cannot be evaluated.
+ * Every element that may be a Runner row (`RUNNER_ROW`), in document order: its visible text, the
+ * text of its first `aria-current` step ('' when it has none) and, when another row is around it,
+ * the index of the nearest one. Given `issueUrl`, each row also says whether it holds an `a[href]`
+ * whose absolute URL is `issueUrl`, optionally followed by a query or fragment, the URL rule of the
+ * Issue selector engine. One `evaluateAll`, so it never waits for a row or a step element to appear;
+ * it throws only when the page cannot be evaluated.
  */
 export function readRunnerRows(p: Page, issueUrl?: string): Promise<RunnerRow[]> {
   return p.locator(RUNNER_ROW).evaluateAll(
-    inPage((els, url: string | null, read) =>
-      (els as unknown as ReadElement[]).map((el) => {
+    inPage((els, arg: { url: string | null; rows: string }, read) => {
+      const all = els as unknown as ReadElement[];
+      return all.map((el) => {
         const step = el.querySelectorAll('[aria-current="step"], [aria-current="true"]')[0];
         const row = { text: read.text(el), stage: step ? read.text(step) : '' };
-        if (url === null) return row;
+        const around = el.parentElement?.closest(arg.rows);
+        const nested = around ? { ...row, within: all.indexOf(around) } : row;
+        if (arg.url === null) return nested;
+        const url = arg.url;
         const link = Array.from(el.querySelectorAll('a[href]')).some((a) => {
           const href = (a as unknown as { href?: string }).href ?? '';
           return href === url || href.startsWith(`${url}?`) || href.startsWith(`${url}#`);
         });
-        return { ...row, link };
-      }),
-    ),
-    issueUrl ?? null,
+        return { ...nested, link };
+      });
+    }),
+    { url: issueUrl ?? null, rows: RUNNER_ROW },
   );
+}
+
+/** Reads the Runner view once: its text, its rows and the section of each of `providers`, undefined when it has none. */
+export async function readRunnerView(p: Page, providers: string[]): Promise<RunnerViewRead> {
+  const sections: RunnerViewRead['sections'] = {};
+  for (const name of providers) {
+    const section = p.getByRole('region', { name: new RegExp(`^\\s*${escapeRe(name)}\\b`, 'i') });
+    sections[name] = (await section.count()) ? await visibleText(section) : undefined;
+  }
+  return { text: await bodyText(p), rows: await readRunnerRows(p), sections };
+}
+
+/** The shown lists of a page, each as the texts of its own items. */
+export function readLists(p: Page): Promise<string[][]> {
+  return p.locator('ol, ul, [role="list"]').evaluateAll(
+    inPage((els, _a: unknown, read) =>
+      (els as unknown as ReadElement[]).map((list) =>
+        Array.from(list.querySelectorAll('li, [role="listitem"]'))
+          .filter((i) => i.parentElement?.closest('ol, ul, [role="list"]') === list)
+          .map((i) => read.text(i))
+          .filter(Boolean),
+      ),
+    ),
+  );
+}
+
+/** The `title` and `aria-label` texts inside `scope`, each on its own, so two labels are never read as one. */
+export async function labelTexts(scope: Locator): Promise<string[]> {
+  const labels = await scope
+    .locator('[title], [aria-label]')
+    .evaluateAll((els) => els.flatMap((e) => [e.getAttribute('title') ?? '', e.getAttribute('aria-label') ?? '']));
+  return [...new Set(labels.map((l) => l.trim()).filter(Boolean))];
 }
 
 /** The minimal DOM the Issue selector engine reads; the project has no DOM typings. */
@@ -1300,20 +1334,17 @@ function viewsSeen(samples: EntryViewSample[]): string {
   return changes.length ? changes.map((s) => `${viewName(s.view)} at ${secs(s.at)}`).join(', ') : 'no read';
 }
 
-/** The slot a registration name ends with (e.g. `claude-1`), so a list showing only slots still counts. */
-const slotOf = (name: string) => /([A-Za-z][\w]*-\d+)$/.exec(name)?.[1];
-
 /**
  * The failure text for an entry-view wait that did not settle on `expected`: whether the view
  * was never marked or did not stay, the views seen in order with times since page open, the
- * view at the deadline, the Runner state the page text shows (the runner add → init guide and
- * which of `runnerNames` appear, full name or slot), and an excerpt of the page text.
+ * view at the deadline, the guide steps the page shows (undefined lists: unread), nibfin-host as
+ * `status` reported it before the page was opened, and an excerpt of the page text.
  */
 export function describeEntryView(
   expected: View,
   samples: EntryViewSample[],
   deadlineMs: number,
-  state: { text: string | undefined; runnerNames: string[] },
+  state: { text: string | undefined; lists: string[][] | undefined; status: string },
 ): string {
   const first = samples.find((s) => s.view === expected);
   const verdict = first
@@ -1321,22 +1352,10 @@ export function describeEntryView(
     : `never marked the ${expected} view`;
   const last = samples.at(-1);
   const atDeadline = `at the ${Math.round(deadlineMs / 1000)} s deadline: ${last ? viewName(last.view) : 'no read'}`;
-  const { text } = state;
-  let runner: string;
-  let excerpt: string;
-  if (text === undefined || text === '') {
-    runner = 'Runner state: unread (page text could not be read)';
-    excerpt = 'page text: unread';
-  } else {
-    const guide = /runner add/i.test(text) && /\binit\b/i.test(text);
-    const listed = state.runnerNames.filter((n) => {
-      const slot = slotOf(n);
-      return text.includes(n) || (slot !== undefined && text.includes(slot));
-    });
-    runner = `Runner state: runner add → init guide ${guide ? 'shown' : 'not shown'}, Runner names listed: ${listed.length ? listed.join(', ') : 'none'}`;
-    excerpt = `page text: ${JSON.stringify(text.slice(0, 300))}`;
-  }
-  return `${verdict}; views seen: ${viewsSeen(samples)}; ${atDeadline}; ${runner}; ${excerpt}`;
+  const { text, lists, status } = state;
+  const guide = `guide steps shown: ${lists ? guideText(guideSteps(lists)) : 'unread'}`;
+  const excerpt = text ? `page text: ${JSON.stringify(text.slice(0, 300))}` : 'page text: unread';
+  return `${verdict}; views seen: ${viewsSeen(samples)}; ${atDeadline}; ${guide}; status before the page opened: ${status}; ${excerpt}`;
 }
 
 /**
@@ -1344,14 +1363,14 @@ export function describeEntryView(
  * consecutive reads, without clicking or navigating, since R9.18 is about the view the
  * Dashboard settles on by itself. Each read is bounded, so a hung page ends the wait at most
  * one bounded read past the deadline. `openedAt` is the `Date.now()` taken just before the
- * page was opened; `runnerNames` are the registrations the failure text looks for on the page.
+ * page was opened; `status` is the nibfin-host text (`hostText`) the failure quotes.
  */
 export async function waitForEntryView(
   page: Page,
   expected: View,
-  opts: { openedAt: number; runnerNames: string[]; timeoutMs?: number; everyMs?: number },
+  opts: { openedAt: number; status: string; timeoutMs?: number; everyMs?: number },
 ): Promise<{ settled: boolean; observed: string }> {
-  const { openedAt, runnerNames, timeoutMs = 20_000, everyMs = 500 } = opts;
+  const { openedAt, status, timeoutMs = 20_000, everyMs = 500 } = opts;
   const samples: EntryViewSample[] = [];
   await until(
     async () => {
@@ -1364,7 +1383,8 @@ export async function waitForEntryView(
   );
   if (entryViewSettled(samples, expected)) return { settled: true, observed: `${expected}; views seen: ${viewsSeen(samples)}` };
   const text = await bounded(bodyText(page), VIEW_READ_MS);
-  return { settled: false, observed: describeEntryView(expected, samples, timeoutMs, { text, runnerNames }) };
+  const lists = await bounded(readLists(page), VIEW_READ_MS);
+  return { settled: false, observed: describeEntryView(expected, samples, timeoutMs, { text, lists, status }) };
 }
 
 /**
@@ -1735,33 +1755,7 @@ export function describeRepoList(list: RepoList): string {
 
 export const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-// ---- Local Job starts ----------------------------------------------------------
-
-export interface JobWatcher {
-  starts(): ContainerStart[];
-  stop(): Promise<void>;
-}
-
-/** This scenario's own `podman events` child; it records starts of Nibfin image containers. */
-export async function watchLocalJobStarts(ctx: RunContext): Promise<JobWatcher> {
-  const child = ctx.start([
-    'podman',
-    'events',
-    '--format',
-    'json',
-    '--filter',
-    'type=container',
-    '--filter',
-    'event=start',
-  ]);
-  // Gives the child time to subscribe to podman's event stream. It prints nothing until a
-  // container starts, so there is no output or page element to wait on instead.
-  await sleep(2000);
-  return { starts: () => parseJobStarts(child.output()), stop: async () => void (await child.stop()) };
-}
-
-/** `podman ps --format json` with no secret in its environment. */
-export const podmanPs = (ctx: RunContext) => ctx.exec(['podman', 'ps', '--format', 'json']);
+// ---- gh nibfin status ------------------------------------------------------------
 
 /** `gh nibfin status [-R repo] --json`, parsed. */
 export async function statusJson(ctx: RunContext, repo?: string): Promise<unknown> {

@@ -9,9 +9,9 @@ import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import type { BrowserContext, Page } from 'playwright-core';
-import { busyWithin, judgeRunnerRows } from '../../scenarios/dashboard/checks.ts';
-import type { JudgeRead } from '../../scenarios/dashboard/checks.ts';
-import { browserLaunchOptions, readRunnerRows } from '../../scenarios/dashboard/support.ts';
+import { busyRow, guideInOrder, guideSteps, judgeRows, rowsWithin, slotRows } from '../../scenarios/dashboard/runner-checks.ts';
+import type { JudgeRead } from '../../scenarios/dashboard/runner-checks.ts';
+import { browserLaunchOptions, labelTexts, readLists, readRunnerRows, readRunnerView } from '../../scenarios/dashboard/support.ts';
 import { childEnv } from '../../src/host/exec.ts';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
@@ -71,26 +71,30 @@ test('a Runner row without an aria-current element is read and judged at once, i
   if (!p) return;
   const from = Date.now();
   const rows = await readRunnerRows(p);
-  const judged = await judgeRunnerRows(() => readRunnerRows(p), 967, Date.now);
+  const judged = await judgeRows(() => readRunnerRows(p), (r) => busyRow(r, 967), Date.now);
   const took = Date.now() - from;
   ok(took < 5000, `the read and judge took ${took} ms, near the ${PAGE_TIMEOUT_MS} ms page timeout`);
   deepEqual(rows, [
     { text: 'claude-1 Busy o/sandbox#967 shape for <1m', stage: '' },
     { text: 'claude-2 idle', stage: '' },
   ]);
-  equal(judged.matched, true);
+  deepEqual(judged.misses, []);
   equal(judged.row, 'claude-1 Busy o/sandbox#967 shape for <1m');
 });
 
 test("a row's aria-current step is read as its stage", async (t) => {
   const p = await render(
     t,
-    '<div role="row">claude-1 busy #967 <ol><li>Scope</li><li aria-current="step">Deliver</li></ol> 0:12</div>',
+    '<div role="row">claude-1 busy #967 <ol><li>Scope</li><li aria-current="step">Deliver</li></ol> 0:12</div><p>x</p>',
   );
   if (!p) return;
   const rows = await readRunnerRows(p);
-  deepEqual(rows[0], { text: 'claude-1 busy #967 Scope Deliver 0:12', stage: 'Deliver' });
-  const judged = await judgeRunnerRows(() => readRunnerRows(p), 967, Date.now);
+  deepEqual(rows, [
+    { text: 'claude-1 busy #967 Scope Deliver 0:12', stage: 'Deliver' },
+    { text: 'Scope', stage: '', within: 0 },
+    { text: 'Deliver', stage: '', within: 0 },
+  ]);
+  const judged = await judgeRows(() => readRunnerRows(p), (r) => busyRow(r, 967), Date.now);
   deepEqual(judged.misses, ['stage not Shape (read: "Deliver")']);
 });
 
@@ -111,19 +115,17 @@ test('a row the page completes partway through the window is judged on a fresh r
   if (!p) return;
   const reads: JudgeRead[] = [];
   const from = Date.now();
-  const ms = await busyWithin({
+  const at = await rowsWithin({
     read: () => readRunnerRows(p),
-    n: 967,
-    ms: 8000,
+    judge: (rows) => busyRow(rows, 967),
+    deadline: from + 8000,
     everyMs: 500,
     reads,
     now: Date.now,
     sleep: (n) => new Promise((r) => setTimeout(r, n)),
   });
-  ok(ms !== undefined && ms < 8000, `seen after ${ms} ms`);
-  ok(Date.now() - from < 8000);
-  equal(reads.at(-1)?.matched, true);
-  equal(reads[0]?.matched, false);
+  ok(at !== undefined && at - from < 8000, `seen at ${at}`);
+  deepEqual(reads.at(-1)?.misses, []);
   deepEqual(reads[0]?.misses, ['stage not Shape (read: none)', 'no time']);
 });
 
@@ -141,4 +143,42 @@ test("given E's Issue URL, each row says whether it links to it, with a query or
     [true, true, true, false, false],
   );
   deepEqual((await readRunnerRows(p))[0], { text: 'a #967', stage: '' });
+});
+
+test('the Runner view is read with its slot rows, one section per provider and each label on its own', async (t) => {
+  const p = await render(
+    t,
+    '<article><ul aria-label="Claude Runners"><li>Claude 1 Idle</li><li>Claude 2 Offline</li></ul></article>' +
+      '<section role="region" aria-labelledby="c"><h2 id="c">Claude</h2><span>Logged in</span></section>' +
+      '<section role="region" aria-labelledby="x"><h2 id="x">Codex</h2><span>Not logged in</span></section>' +
+      '<ul aria-label="Legend"><li>Succeeded</li></ul>' +
+      '<span role="img" title="o/r#7 · shape · success · 10:00–10:08" aria-label="o/r#7 · shape · success · 10:00–10:08"></span>' +
+      '<span role="img" title="o/r#8 · shape · success · 11:00–11:08"></span>',
+  );
+  if (!p) return;
+  const v = await readRunnerView(p, ['claude', 'codex', 'other']);
+  deepEqual(v.sections, { claude: 'Claude Logged in', codex: 'Codex Not logged in', other: undefined });
+  deepEqual(
+    slotRows(v.rows).map((r) => r.state),
+    ['idle', 'offline'],
+  );
+  ok(v.text.includes('Claude 1 Idle'));
+  deepEqual(await labelTexts(p.locator('body')), [
+    'Claude Runners',
+    'Legend',
+    'o/r#7 · shape · success · 10:00–10:08',
+    'o/r#8 · shape · success · 11:00–11:08',
+  ]);
+});
+
+test('the guide is read from its own list, not from the commands named elsewhere on the page', async (t) => {
+  const p = await render(
+    t,
+    '<nav><ul><li>Runners</li></ul></nav><p>gh nibfin init, then runner add, then setup</p><ol>' +
+      '<li><p>Run <code>gh nibfin setup</code> once</p><button>Set up…</button></li>' +
+      '<li><p>Run <code>gh nibfin runner add &lt;claude|codex&gt;</code></p><ul><li>Add Claude Runners…</li></ul></li>' +
+      '<li><p>Run <code>gh nibfin init</code> in each repository</p></li></ol>',
+  );
+  if (!p) return;
+  equal(guideInOrder(guideSteps(await readLists(p))), true);
 });

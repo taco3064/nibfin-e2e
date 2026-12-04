@@ -2,7 +2,7 @@
 import type { Locator, Page } from 'playwright-core';
 import type { Outcome, RunContext } from '../../src/types.ts';
 import { resolutionGate } from '../lib/resolution.ts';
-import { errorLine, listsRepo, readHostStatus } from '../lib/host-status.ts';
+import { errorLine, hostText, listsRepo, readHostStatus } from '../lib/host-status.ts';
 import { readStatusSchema, schemaHasField, statusSchemaPath } from '../lib/schema.ts';
 import {
   changingLightProblem,
@@ -76,6 +76,7 @@ import {
   reaches,
   readAutoShown,
   readRepoShown,
+  readRunnerView,
   readUpdateMarker,
   repoImageRead,
   repoOptions,
@@ -84,7 +85,8 @@ import {
   statusJson,
 } from './support.ts';
 import type { AutoShown, Dashboard, Secrets, View } from './support.ts';
-import { READ_ONLY_REPO, repoOperation } from './operations.ts';
+import { READ_ONLY_REPO, repoOperation, RUNNER_ADD, RUNNER_LOGIN, RUNNER_REMOVE, RUNNER_SETUP, RUNNER_UPGRADE } from './operations.ts';
+import { runnerStatusOf, runnerViewProblems, slotRows } from './runner-checks.ts';
 import { inPage, visibleText, visibleTexts } from './visible-text.ts';
 import type { ReadElement } from './visible-text.ts';
 
@@ -2010,29 +2012,31 @@ async function phoneGraph(ctx: RunContext, dash2: Dashboard, f: Fixtures, notes:
   notes.push('390 px: top-down, no horizontal scroll');
 }
 
+const runnerStatus = async (ctx: RunContext) => runnerStatusOf(await statusJson(ctx));
+
+/**
+ * The Runner view against status (Proposal R9.5, R9.17), read before the view and again after it. The
+ * view loads its data after it is opened, so it is read again until it agrees or the draw budget ends.
+ */
 async function runnerView(page: Page, ctx: RunContext, notes: string[]) {
+  const before = await runnerStatus(ctx);
   await gotoView(page, 'runner');
-  const text = await bodyText(page);
-  check(/podman/i.test(text), 'R9.17', 'the podman machine or host state', 'not shown');
-  const regs = await ctx.github.list<{ name: string; status: string }>(
-    `/repos/${ctx.sandbox.execution}/actions/runners`,
-    'runners',
+  const providers = before.providers.map((p) => p.provider);
+  const view = await until(
+    () => readRunnerView(page, providers),
+    (v) => !runnerViewProblems(v, [before]).length,
+    DRAW_WAIT_MS,
+    500,
   );
-  const states = text.match(/\b(idle|busy|offline)\b/gi) ?? [];
-  check(
-    regs.length > 0 && states.length >= regs.length,
-    'R9.5',
-    `a state (idle, busy or offline) for each of the ${regs.length} Runners`,
-    `${states.length} states shown`,
-  );
-  check(/\bservice\b/i.test(text), 'R9.17', 'each local Runner service', 'not shown');
-  check(
-    /claude[^.]{0,40}(logged in|signed in)|(logged in|signed in)[^.]{0,40}claude/i.test(text),
-    'R9.17',
-    'claude logged in',
-    'not shown',
-  );
-  for (const op of [/(runner )?add/i, /(runner )?remove/i, /log ?in/i])
+  const reads = [before, await runnerStatus(ctx)];
+  const problems = runnerViewProblems(view, reads);
+  if (problems.length) {
+    const said = [...new Set(reads.map((r) => hostText(r.status)))].join(' | later: ');
+    throw new Error(
+      `${problems.join('; ')}; expected the Runner view to show what status --json reports: ${said}; view text: ${quote(view.text, 1500)}`,
+    );
+  }
+  for (const op of [RUNNER_SETUP, RUNNER_ADD, RUNNER_REMOVE, RUNNER_LOGIN, RUNNER_UPGRADE])
     await mustButton(page, op, 'R9.17', 'the Runner view');
   const gauge = page
     .getByRole('meter')
@@ -2041,9 +2045,10 @@ async function runnerView(page: Page, ctx: RunContext, notes: string[]) {
   await reaches(gauge.first(), 'attached', DRAW_WAIT_MS);
   check(await gauge.count(), 'R9.5', 'a memory gauge', 'none');
   const gaugeText = `${(await gauge.first().getAttribute('aria-valuenow')) ?? ''} ${(await gauge.first().getAttribute('aria-label')) ?? ''} ${await visibleText(gauge.first()).catch(() => '')}`;
-  check(/\d/.test(gaugeText) || /memory[^.]{0,30}\d/i.test(text), 'R9.5', 'a memory value on the gauge', gaugeText);
-  check(/24\s*h|24 hours|last day/i.test(text), 'R9.5', 'a 24-hour busy timeline per Runner', 'none');
-  notes.push(`Runner view: ${regs.length} Runners, gauge, timeline area, add/remove/login`);
+  check(/\d/.test(gaugeText) || /memory[^.]{0,30}\d/i.test(view.text), 'R9.5', 'a memory value on the gauge', gaugeText);
+  notes.push(
+    `Runner view: ${slotRows(view.rows).length} Runner(s), the host and Worker, ${providers.length} login(s), gauge and timeline area as status reports them; setup, runner add, runner remove, login and upgrade are offered`,
+  );
 }
 
 /**

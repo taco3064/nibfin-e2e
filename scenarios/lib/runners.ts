@@ -43,16 +43,6 @@ export function slotsOf(count: number): string[] {
   return Array.from({ length: count }, (_, i) => `claude-${i + 1}`);
 }
 
-/** A GitHub runner registration, with only the fields `describeRegistrations` reads. */
-export interface SlotRegistration {
-  id?: number;
-  name: string;
-  status: string;
-  busy?: boolean;
-  /** The registration's labels, as GitHub's runners list returns them. */
-  labels?: { name: string }[];
-}
-
 /**
  * How this host's nibfin-host differs from `count` served Runner slots. The slots are named by
  * their ordinals (see `slotsOf`).
@@ -96,42 +86,6 @@ export function gapText(gaps: SlotGaps): string {
   const extra = gaps.extra.length ? `; extra: ${gaps.extra.join(', ')}` : '';
   const recorded = gaps.recorded.length ? `; recorded changes: ${gaps.recorded.join(', ')}` : '';
   return `missing: ${gaps.missing.join(', ') || 'none'}; offline: ${offline}${extra}${recorded}; read: ${gaps.seen}`;
-}
-
-/**
- * Registrations as a Runner precondition names them, so its failure tells the cases apart:
- * `name (id N, status[, busy], labels a,b,…)`, or none. Only dashboard-updates still reads
- * registrations; its own rewrite for nibfin-host removes this.
- */
-export const describeRegistrations = (rs: SlotRegistration[]) =>
-  rs
-    .map(
-      (r) =>
-        `${r.name} (id ${r.id ?? 'unknown'}, ${r.status}${r.busy ? ', busy' : ''}, labels ${(r.labels ?? []).map((l) => l.name).join(',') || 'none'})`,
-    )
-    .join(', ') || 'none';
-
-/**
- * Each slot's systemd user service state on this host (`systemctl --user is-active
- * nibfin-runner-<slot>.service`), keyed by slot: `active`, `inactive`, `failed` and so on, or
- * `unknown (exit N)` when the command printed nothing. `systemctl --user` needs the user
- * manager's runtime directory, which a hosted job's shell may not set, so it is passed explicitly.
- * nibfin-host has one service and no unit per slot, so these units do not exist on an account that
- * has run `setup`. Only dashboard-updates still reads them; its own rewrite for nibfin-host removes this.
- */
-export async function slotServiceStates(
-  exec: (argv: string[], options?: { env?: Record<string, string> }) => Promise<ExecResult>,
-  env: Env,
-  slots: string[],
-): Promise<Map<string, string>> {
-  const runtime = userRuntimeDir(env);
-  const options = runtime === undefined ? {} : { env: { XDG_RUNTIME_DIR: runtime } };
-  const out = new Map<string, string>();
-  for (const slot of slots) {
-    const r = await exec(['systemctl', '--user', 'is-active', `nibfin-runner-${slot}.service`], options);
-    out.set(slot, r.stdout.trim() || `unknown (exit ${r.code})`);
-  }
-  return out;
 }
 
 /**

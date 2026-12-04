@@ -273,7 +273,8 @@ export const sameUrl = (a: string, b: string | undefined): boolean => a.replace(
 /** An error as text: `<code>: <message>`. */
 export const errorLine = (e: StatusError) => redact(`${e.code}: ${e.message}`);
 
-const jobText = (j: HostJob) =>
+/** A job nibfin-host runs or holds, as messages name it. */
+export const jobText = (j: HostJob) =>
   `${j.stage} of ${j.repo}${j.issue ? `#${j.issue}` : ''} (job ${j.id}, ${j.provider ?? 'no provider'}, ${j.state}${j.code ? ` with ${j.code}` : ''}, started ${j.startedAt})`;
 
 /** The nibfin-host part of a status in one line, as every Runner failure quotes it. */
