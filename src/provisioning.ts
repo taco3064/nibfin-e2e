@@ -154,7 +154,7 @@ const STATUS_POLL_MS = 15_000;
 async function guardProblem(host: HostServices, wait: Pick<Kit, 'now' | 'sleep' | 'signal'>): Promise<string | undefined> {
   const status = async () => {
     await waitForCoreLimit(host.github, { log: host.log, what: 'gh nibfin status' });
-    return readHostStatus((args) => host.exec(['gh', 'nibfin', ...args], { ghToken: host.sandboxToken() }));
+    return readHostStatus((args) => host.exec(['gh', 'nibfin', ...args], { ghToken: host.ownerToken() }));
   };
   const first = await status();
   const worker = workerOfOwner(first, OWNER);
@@ -162,7 +162,8 @@ async function guardProblem(host: HostServices, wait: Pick<Kit, 'now' | 'sleep' 
     const seen = first.workers.map((w) => `${w.url} of ${w.owner ?? 'an unknown owner'}`).join(', ') || 'none';
     return (
       `gh nibfin status --json finds no Nibfin Worker of ${OWNER}: ${first.error ? errorLine(first.error) : 'it reports no error'} (path ${first.path}, Workers listed: ${seen}); nothing was reset. ` +
-      `Check that ${OWNER} has run gh nibfin setup, and that E2E_SANDBOX_TOKEN has the account permission Gists, with which gh nibfin reads the Worker record setup left in a secret gist`
+      `Check that ${OWNER} has run gh nibfin setup, and that E2E_OWNER_TOKEN is ${OWNER}'s classic token with the scopes repo, gist and workflow; ` +
+      'gh nibfin reads the Worker record setup left in a secret gist with the scope gist'
     );
   }
   const start = wait.now();

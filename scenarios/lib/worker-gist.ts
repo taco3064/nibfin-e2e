@@ -239,7 +239,7 @@ const summary = (g: GistItem): GistSummary => ({
 const describe = (g: GistSummary) => `${g.id} (${g.visibility}, owner ${g.owner.login ?? '?'})`;
 
 const SCOPE_HINT =
-  'the sandbox token may lack the gist scope; giving the token that scope is an Owner maintenance step';
+  'E2E_OWNER_TOKEN may lack the scope gist; giving the token that scope is an Owner maintenance step';
 
 /** Rethrows a refused or failed read naming the call, its status and the next step. */
 function refused(call: string, err: unknown): Error {

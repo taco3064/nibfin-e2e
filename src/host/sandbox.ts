@@ -482,7 +482,7 @@ export async function resetSandbox(deps: SandboxDeps, repo: string, visibility: 
           throw new Error(
             `${repo}: the reset changed ${change} in pass ${changed.pass}, and ${err.message} in ${which} since then (${pass} of ${RESET_PASSES} passes made); ` +
               'the visibility read back as changed before these calls, so a 403 that keeps coming points to the token\'s permissions or an account policy rather than the change still settling; ' +
-              'check the sandbox token\'s permissions on this repository, then rerun the sandboxes step',
+              'check that E2E_OWNER_TOKEN has the scope repo (and workflow for files under .github/workflows) and admin access to this repository, then rerun the sandboxes step',
             { cause: err },
           );
         }

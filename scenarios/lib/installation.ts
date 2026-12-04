@@ -27,8 +27,8 @@ export const NO_INSTALLATION_ID = `the variable ${INSTALLATION_VARIABLE} is not 
 
 /** What a refusal can mean, by GitHub's status; a missing permission is answered with 403 or 404. */
 const NEXT_STEP: Record<number, string> = {
-  403: "give E2E_SANDBOX_TOKEN the repository permission 'GitHub App installation repository access: write'",
-  404: `check that ${INSTALLATION_VARIABLE} is the installation of the collaborator's App, and that E2E_SANDBOX_TOKEN has the repository permission 'GitHub App installation repository access: write'`,
+  403: 'give E2E_OWNER_TOKEN the scope repo',
+  404: `check that ${INSTALLATION_VARIABLE} is the installation of the collaborator's App, and that E2E_OWNER_TOKEN has the scope repo`,
   422: "set the installation of the collaborator's App to 'Only select repositories' with both sandboxes",
 };
 

@@ -645,18 +645,18 @@ test('a repository box with no picker around it is named and not called a Dashbo
 const RUN_ENTRIES: Badged[] = [
   { name: 'taco3064/gh-nibfin', badges: ['public', 'admin'] },
   { name: 'taco3064/nibfin-core', badges: ['public', 'admin'] },
-  { name: 'taco3064/nibfin-e2e-sandbox-peer', badges: ['private', 'admin'] },
-  { name: 'taco3064/nibfin-e2e-sandbox', badges: ['public', 'admin', 'Runs here'] },
+  { name: 'june-shoal/nibfin-e2e-sandbox-peer', badges: ['private', 'admin'] },
+  { name: 'june-shoal/nibfin-e2e-sandbox', badges: ['public', 'admin', 'Runs here'] },
   { name: 'taco3064/nibfin-e2e', badges: ['public', 'admin'] },
 ];
 const RUN_NAMES = [
   'taco3064/gh-nibfin',
   'taco3064/nibfin-core',
   'taco3064/nibfin-e2e',
-  'taco3064/nibfin-e2e-sandbox',
-  'taco3064/nibfin-e2e-sandbox-peer',
+  'june-shoal/nibfin-e2e-sandbox',
+  'june-shoal/nibfin-e2e-sandbox-peer',
 ];
-const SANDBOX = 'taco3064/nibfin-e2e-sandbox';
+const SANDBOX = 'june-shoal/nibfin-e2e-sandbox';
 
 test('the expanded picker reads each entry name without the badges drawn right after it', async (t) => {
   const p = await render(t, repoView(SANDBOX, false, { entries: RUN_ENTRIES }));
@@ -664,13 +664,13 @@ test('the expanded picker reads each entry name without the badges drawn right a
   const list = await repoOptions(p);
   equal(list.via, 'picker');
   deepEqual(list.names, RUN_NAMES);
-  ok(list.shown?.includes('taco3064/nibfin-e2e-sandbox public admin Runs here'), String(list.shown));
+  ok(list.shown?.includes('june-shoal/nibfin-e2e-sandbox public admin Runs here'), String(list.shown));
   equal(await p.getByRole('button', { name: 'Change' }).count(), 1);
   equal(await p.locator('#name').innerText(), SANDBOX);
   const text = describeRepoList(list);
   ok(text.startsWith(`the expanded repository picker listed ${RUN_NAMES.join(', ')}; its entries showed `), text);
-  ok(text.includes('"taco3064/nibfin-e2e-sandbox public admin Runs here"'), text);
-  ok(text.includes('"taco3064/nibfin-e2e-sandbox-peer private admin"'), text);
+  ok(text.includes('"june-shoal/nibfin-e2e-sandbox public admin Runs here"'), text);
+  ok(text.includes('"june-shoal/nibfin-e2e-sandbox-peer private admin"'), text);
 });
 
 test('an already-open picker reads bare names and is closed on the pressed entry it marks open', async (t) => {

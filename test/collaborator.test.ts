@@ -520,7 +520,7 @@ test('issue: an Issue that is not picked up names the host last read and why the
   w.intercept = (_, call) => (call.startsWith('PUT /user/installations/') ? { status: 403, data: { message: 'Resource not accessible' } } : undefined);
   const reason = await fails(w, 'issue');
   match(reason, /R5\.58: timed out after 1200 s waiting for the collaborator's Worker to ask for consent .*nibfin-host desk-1a2b3c4d: service active/);
-  match(reason, /note: the App may not be installed on o\/exec: .*returned 403: Resource not accessible; next step: give E2E_SANDBOX_TOKEN/);
+  match(reason, /note: the App may not be installed on o\/exec: .*returned 403: Resource not accessible; next step: give E2E_OWNER_TOKEN/);
 });
 
 test('issue: a failed clean-up at the end fails the scenario, and a slot not on scripted stops it before an Issue', async () => {
@@ -543,7 +543,7 @@ test('installation: the calls, an unchanged installation, a malformed id and eac
   equal(w.installed, true);
   const call = `/user/installations/${INSTALLATION}/repositories/${REPO_ID}`;
   deepEqual(w.writes, [`owner DELETE ${call}`, `owner DELETE ${call}`, `owner PUT ${call}`]);
-  for (const [status, next] of [[403, 'give E2E_SANDBOX_TOKEN'], [404, 'check that E2E_COLLABORATOR_INSTALLATION_ID'], [422, "set the installation of the collaborator's App to 'Only select"]] as const) {
+  for (const [status, next] of [[403, 'give E2E_OWNER_TOKEN'], [404, 'check that E2E_COLLABORATOR_INSTALLATION_ID'], [422, "set the installation of the collaborator's App to 'Only select"]] as const) {
     w.intercept = (_, c) => (c.includes('/installations/') ? { status, data: { message: 'why' } } : undefined);
     await rejects(withdrawApp(w.kit.github, INSTALLATION, EXEC), (e: Error) => e.message.includes(`DELETE ${call} returned ${status}: why; next step: ${next}`));
   }

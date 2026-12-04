@@ -105,7 +105,7 @@ test('the missing-button message of a repo view names the open repository and it
 test('the open repository is read from the collapsed picker text', () => {
   equal(openRepoFromText('Refresh Repositoryo/r Change'), 'o/r');
   equal(openRepoFromText('Repository github.com/o/r Change'), 'github.com/o/r');
-  equal(openRepoFromText('Repository taco3064/nibfin-e2e-sandbox'), 'taco3064/nibfin-e2e-sandbox');
+  equal(openRepoFromText('Repository june-shoal/nibfin-e2e-sandbox'), 'june-shoal/nibfin-e2e-sandbox');
   equal(openRepoFromText('Repositories using Nibfin o/a o/b'), undefined);
   equal(openRepoFromText('open a repository o/r by hand'), undefined);
   equal(openRepoFromText('Repository'), undefined);

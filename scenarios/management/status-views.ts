@@ -3,7 +3,7 @@ import type { GitHub } from '../../src/host/github.ts';
 import { userRuntimeDir } from '../../src/host/hoststate.ts';
 import type { RunContext, Scenario, ScenarioOutcome } from '../../src/types.ts';
 import { Check, message, precondition, redact, tail } from '../lib/check.ts';
-import { createIssue, runnerCount, whoami } from '../lib/github.ts';
+import { createIssue, READ_ONLY_REPO, runnerCount, whoami } from '../lib/github.ts';
 import type { Issue } from '../lib/github.ts';
 import { commandOutput, logDeletedIssueJobs, parseHostStatus, readHostStatus, withoutDeletedIssueJobs } from '../lib/host-status.ts';
 import { oldWorkflowsOnMain } from '../lib/init.ts';
@@ -411,16 +411,25 @@ async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames): 
   else if (!views.length || (unlisted && 'error' in unlisted))
     c.fail('R5.50', `not exercised for a Repository that is not registered: the registrations are not known${unlisted && 'error' in unlisted ? `: ${unlisted.error}` : ''}`);
   else if ('value' in publicRepos) {
-    const other = unregisteredRepo(publicRepos.value, registered, sandboxes);
-    if (other === undefined)
-      c.fail('R5.50', 'not exercised for a Repository that is not registered: nibfin.workers[].repos has every public repository GitHub lists for the sandboxes\' owner');
-    else {
-      const own = await attempt(() => statusJson<RepoView>(['-R', other]));
+    let other = unregisteredRepo(publicRepos.value, registered, sandboxes);
+    if (other === undefined) {
+      const foreign = await attempt(() => foreignUnregistered(gh, registered, sandboxes));
+      if ('error' in foreign)
+        c.fail('R5.50', `not exercised for a Repository that is not registered: nibfin.workers[].repos has every public repository GitHub lists for the sandboxes' owner, and ${foreign.error}`);
+      else {
+        other = foreign.value;
+        // Public, as GitHub has just reported, so reasons may name it.
+        names.nameable.add(other.toLowerCase());
+      }
+    }
+    if (other !== undefined) {
+      const chosen = other;
+      const own = await attempt(() => statusJson<RepoView>(['-R', chosen]));
       if ('error' in own) c.fail('R5.50', own.error);
       else {
         const errors = validate(own.value.data);
         c.that(!errors.length, 'R5.47', `${own.value.command} does not match status.schema.json: ${errors.join('; ')}`);
-        judgeUnregistered(c, other, own.value, views);
+        judgeUnregistered(c, chosen, own.value, views);
       }
     }
   }
@@ -447,6 +456,19 @@ async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames): 
   return c.outcome(
     "both status views match the schema and agree with the host, GitHub and the Worker on nibfin-host, its slots, the login, the queue, Issues, blockers, jobs, permissions and registrations; status wrote nothing; without a Cloudflare login it read the Worker in nibfin-host's settings and, without nibfin-host, the one in the gist with the guide to runner add",
   );
+}
+
+/**
+ * The public Repository of another owner that stands in when the sandboxes' owner has no public one
+ * that is not registered: `READ_ONLY_REPO`, only while GitHub reports it as public and no
+ * registration list that was read has it. Throws with the cause otherwise.
+ */
+async function foreignUnregistered(gh: GitHub, registered: string[], sandboxes: string[]): Promise<string> {
+  const { data } = await gh.rest<PublicRepo & { private?: unknown }>('GET', `/repos/${READ_ONLY_REPO}`);
+  if (data.private !== false) throw new Error(`GitHub does not report ${READ_ONLY_REPO} as public`);
+  const free = unregisteredRepo([{ full_name: READ_ONLY_REPO, open_issues_count: data.open_issues_count }], registered, sandboxes);
+  if (free === undefined) throw new Error(`nibfin.workers[].repos has ${READ_ONLY_REPO} too`);
+  return free;
 }
 
 /**

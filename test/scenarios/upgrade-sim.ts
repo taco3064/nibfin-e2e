@@ -282,7 +282,7 @@ export function upgradeSim(d: Deviations = {}) {
     await new Promise((r) => setImmediate(r));
   };
   const logs: string[] = [];
-  const services = createServices('/none', (m) => logs.push(m), d.noCloudflare ? {} : { CLOUDFLARE_API_TOKEN: CF_TOKEN, CLOUDFLARE_ACCOUNT_ID: CF_ACCOUNT });
+  const services = createServices('/none', (m) => logs.push(m), d.noCloudflare ? {} : { E2E_CLOUDFLARE_API_TOKEN: CF_TOKEN, E2E_CLOUDFLARE_ACCOUNT_ID: CF_ACCOUNT });
   const facts: RunContext['facts'] = (id) => (id === 'nibfin' ? { ...kit.facts(id), commands: [], hostBefore: {} } : undefined);
   const ctx = context(github, {
     facts,

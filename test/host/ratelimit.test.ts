@@ -117,7 +117,7 @@ function host(answer: { core?: unknown; status?: number }) {
     exec: exec.exec,
     start: (argv: string[]) => (order.push(`start ${argv.join(' ')}`), fakeRunning('ready on 8080')),
     repoRoot: '/tmp/x',
-    sandboxToken: () => TOKEN,
+    ownerToken: () => TOKEN,
     log: (l: string) => lines.push(l),
   } as unknown as HostServices;
   return { ctx: createHostContext(services), order, lines, exec };

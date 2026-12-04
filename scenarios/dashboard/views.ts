@@ -2,7 +2,7 @@
 import type { Locator, Page } from 'playwright-core';
 import type { Outcome, RunContext } from '../../src/types.ts';
 import { Check, message } from '../lib/check.ts';
-import { whoami } from '../lib/github.ts';
+import { READ_ONLY_REPO, whoami } from '../lib/github.ts';
 import { resolutionGate } from '../lib/resolution.ts';
 import { readSettings } from '../lib/runner-env.ts';
 import { runnerHostOf } from '../lib/runners.ts';
@@ -91,7 +91,7 @@ import {
   statusJson,
 } from './support.ts';
 import type { AutoShown, Dashboard, Secrets, View } from './support.ts';
-import { READ_ONLY_REPO, repoOperation, RUNNER_ADD, RUNNER_LOGIN, RUNNER_REMOVE, RUNNER_SETUP, RUNNER_UPGRADE } from './operations.ts';
+import { repoOperation, RUNNER_ADD, RUNNER_LOGIN, RUNNER_REMOVE, RUNNER_SETUP, RUNNER_UPGRADE } from './operations.ts';
 import { judgeDashboardLogin, judgeViewWorker, runnerStatusOf, runnerViewProblems, slotRows } from './runner-checks.ts';
 import type { RunnerStatus, RunnerViewRead } from './runner-checks.ts';
 import { inPage, visibleText, visibleTexts } from './visible-text.ts';

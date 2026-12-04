@@ -382,7 +382,7 @@ test('a 403 that persists after a visibility change fails naming the change, the
       (e as Error).message,
       'o/exec: the reset changed visibility from private to public in pass 1, and GitHub DELETE /repos/o/exec/git/refs/heads/e2e-hook-digest-1 returned 403: refused by fake in each of the 3 passes since then (3 of 3 passes made); ' +
         "the visibility read back as changed before these calls, so a 403 that keeps coming points to the token's permissions or an account policy rather than the change still settling; " +
-        "check the sandbox token's permissions on this repository, then rerun the sandboxes step",
+        'check that E2E_OWNER_TOKEN has the scope repo (and workflow for files under .github/workflows) and admin access to this repository, then rerun the sandboxes step',
     );
     const cause = (e as Error).cause;
     equal(cause instanceof GitHubError, true);

@@ -4,7 +4,7 @@ import { isOwnWorkerUrl, secretFindings } from './worker-gist.ts';
 /*
  * Reads and judges what the Nibfin Worker's owner endpoint reports about the App (Proposal R5.88).
  * Only `GET /app/status` is called, which changes nothing. The endpoint that writes the webhook
- * settings is never called, because the App also serves the Owner's other repositories.
+ * settings is never called, because the whole gate depends on this App and its repair can need a person.
  */
 
 const TIMEOUT_MS = 60_000;

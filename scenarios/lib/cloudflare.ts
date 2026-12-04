@@ -58,7 +58,7 @@ export async function readWorkerAccount(
   signal?: AbortSignal,
 ): Promise<WorkerAccount> {
   // Both go into a request path.
-  if (!/^[0-9a-f]{32}$/i.test(accountId)) throw new Error('CLOUDFLARE_ACCOUNT_ID is not 32 hexadecimal characters');
+  if (!/^[0-9a-f]{32}$/i.test(accountId)) throw new Error('E2E_CLOUDFLARE_ACCOUNT_ID is not 32 hexadecimal characters');
   if (!/^nibfin-[1-9]\d*$/.test(workerName)) throw new Error(`"${workerName}" is not a Nibfin Worker name`);
   const hideAccount = (text: string) => text.replaceAll(new RegExp(accountId, 'gi'), '<account>');
 

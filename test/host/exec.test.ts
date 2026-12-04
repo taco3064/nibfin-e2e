@@ -6,7 +6,7 @@ import { createServices } from '../../src/host/services.ts';
 test('children get no E2E_* variable, no NIBFIN_GITHUB_TOKEN and no inherited GH_TOKEN; GH_TOKEN only when given', () => {
   const env = {
     PATH: '/bin',
-    E2E_SANDBOX_TOKEN: 's',
+    E2E_OWNER_TOKEN: 's',
     e2e_claude_token: 'c',
     E2E_APP_READ_TOKEN: 'ghs_app-read',
     GH_TOKEN: 'old',
@@ -17,23 +17,30 @@ test('children get no E2E_* variable, no NIBFIN_GITHUB_TOKEN and no inherited GH
   deepEqual(childEnv(env, 's'), { PATH: '/bin', GH_TOKEN: 's' });
 });
 
-test('children inherit no Cloudflare credential; one command gets what its own options name', () => {
+test('children inherit no Cloudflare credential and no owner token; one command gets what its own options name', () => {
   const env = {
     PATH: '/bin',
-    CLOUDFLARE_API_TOKEN: 'owner-token',
+    CLOUDFLARE_API_TOKEN: 'relay-token',
     cloudflare_account_id: 'account',
     CLOUDFLARE_API_TOKEN_PEER: 'peer-token',
+    E2E_CLOUDFLARE_API_TOKEN: 'owner-cloudflare',
+    E2E_CLOUDFLARE_ACCOUNT_ID: 'owner-account',
+    E2E_OWNER_TOKEN: 'owner-token',
   };
   deepEqual(childEnv(env), { PATH: '/bin' });
   deepEqual(childEnv(env, 's', { CLOUDFLARE_API_TOKEN: 'given' }), { PATH: '/bin', CLOUDFLARE_API_TOKEN: 'given', GH_TOKEN: 's' });
 });
 
 test("the test owner's Cloudflare variables are read only when asked for, and a missing one is named", () => {
-  const all = { CLOUDFLARE_API_TOKEN: 'owner', CLOUDFLARE_ACCOUNT_ID: 'account', CLOUDFLARE_API_TOKEN_PEER: 'peer' };
+  const old = { CLOUDFLARE_API_TOKEN: 'relay', CLOUDFLARE_ACCOUNT_ID: 'relay-account', CLOUDFLARE_API_TOKEN_PEER: 'peer' };
+  const all = { ...old, E2E_CLOUDFLARE_API_TOKEN: 'owner', E2E_CLOUDFLARE_ACCOUNT_ID: 'account' };
   const host = createServices('/tmp/none', () => {}, all);
   deepEqual(host.cloudflareEnv(), { CLOUDFLARE_API_TOKEN: 'owner', CLOUDFLARE_ACCOUNT_ID: 'account' });
-  const none = createServices('/tmp/none', () => {}, {});
-  throws(() => none.cloudflareEnv(), /^Error: missing environment variable CLOUDFLARE_API_TOKEN$/);
+  const of = (env: Record<string, string>) => createServices('/tmp/none', () => {}, env);
+  throws(() => of(old).cloudflareEnv(), /^Error: missing environment variable E2E_CLOUDFLARE_API_TOKEN$/);
+  throws(() => of({ ...old, E2E_CLOUDFLARE_API_TOKEN: 'owner' }).cloudflareEnv(), /^Error: missing environment variable E2E_CLOUDFLARE_ACCOUNT_ID$/);
+  throws(() => of({ E2E_SANDBOX_TOKEN: 'old' }).ownerToken(), /^Error: missing environment variable E2E_OWNER_TOKEN$/);
+  equal(of({ E2E_OWNER_TOKEN: ' new\n', E2E_SANDBOX_TOKEN: 'old' }).ownerToken(), 'new');
 });
 
 test('the App read token is only an installation token; a missing one is named and another value is never shown', () => {
@@ -64,7 +71,7 @@ test('npm runs through node on Windows and as is elsewhere', () => {
 
 test('the real exec passes stdin, never a shell, and filters the environment', async () => {
   const exec = createExec(
-    { ...process.env, E2E_SANDBOX_TOKEN: 'secret-sandbox', E2E_CLAUDE_TOKEN: 'secret-claude' },
+    { ...process.env, E2E_OWNER_TOKEN: 'secret-sandbox', E2E_CLAUDE_TOKEN: 'secret-claude' },
     () => {},
   );
   const script =
@@ -90,7 +97,7 @@ test('mustRun reports the exit code and output, or only stderr when stdout may h
 
 test('the stream delivers lines, filters the environment and stops on request', async () => {
   const { createStream } = await import('../../src/host/exec.ts');
-  const stream = createStream({ ...process.env, E2E_SANDBOX_TOKEN: 'secret' }, () => {});
+  const stream = createStream({ ...process.env, E2E_OWNER_TOKEN: 'secret' }, () => {});
   const lines: string[] = [];
   const script =
     'console.log("a");console.log(Object.keys(process.env).filter(k=>/E2E_/.test(k)).length);setInterval(()=>{},1000)';

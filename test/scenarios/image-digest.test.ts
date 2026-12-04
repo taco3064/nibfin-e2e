@@ -52,7 +52,7 @@ async function run(o: Options = {}) {
   const app = routes({ 'GET /apps/app': o.app ?? { id: 7, slug: 'app', client_id: 'Iv1', owner: { id: 1 } } });
   const appToken = o.appToken === undefined ? 'ghs_made-up-app-read-token' : o.appToken;
   const env = {
-    ...(o.env ?? { CLOUDFLARE_API_TOKEN: TOKEN, CLOUDFLARE_ACCOUNT_ID: ACCOUNT }),
+    ...(o.env ?? { E2E_CLOUDFLARE_API_TOKEN: TOKEN, E2E_CLOUDFLARE_ACCOUNT_ID: ACCOUNT }),
     ...(appToken === null ? {} : { E2E_APP_READ_TOKEN: appToken }),
   };
   const { cloudflareEnv, appReadToken } = createServices('/none', () => {}, env);
@@ -135,7 +135,7 @@ test('image-digest: setup is not run on an account that is not in place, and nei
   match(broken.out.reason, /^precondition not reached: the Worker nibfin-1: the secrets .* are missing .* setup was not run/);
   const none = await run({ env: {} });
   deepEqual([none.ran, none.verified], [[], [verify(PIN)]]);
-  equal(none.out.reason, 'precondition not reached: missing environment variable CLOUDFLARE_API_TOKEN; setup and upgrade were not run');
+  equal(none.out.reason, 'precondition not reached: missing environment variable E2E_CLOUDFLARE_API_TOKEN; setup and upgrade were not run');
 });
 
 test('image-digest: setup is not run unless the App was shown public with an installation token; upgrade still runs', async () => {

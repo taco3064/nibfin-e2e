@@ -2,7 +2,7 @@
 // goes through its dialog to the confirm step; what the preview shows is not judged here.
 import type { Locator, Page } from 'playwright-core';
 import type { RunContext } from '../../src/types.ts';
-import { nibfinFacts } from '../lib/github.ts';
+import { nibfinFacts, READ_ONLY_REPO } from '../lib/github.ts';
 import { downProblem, hostText, providerProblem, readHostStatus, slotTotal } from '../lib/host-status.ts';
 import type { HostStatus } from '../lib/host-status.ts';
 import { requireProvider, restoreOwnerSlots, setRunnerProvider, slotsToClaude } from '../lib/runner-env.ts';
@@ -55,11 +55,6 @@ import type { Secrets } from './support.ts';
 import { inPage, visibleText, visibleTexts } from './visible-text.ts';
 import type { ReadElement } from './visible-text.ts';
 
-/**
- * A small public repository outside the sandboxes where the gate account has less than
- * triage. Small, because the repo view reads and draws every open Issue (R5.49, R9.15).
- */
-export const READ_ONLY_REPO = 'octocat/git-consortium';
 /** Above this many open Issues and PRs the read-only repository is too large to draw. */
 const READ_ONLY_MAX_OPEN = 100;
 

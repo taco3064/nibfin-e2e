@@ -34,7 +34,7 @@ test('peerArgv runs as e2epeer through sudo and passes the token only as the fir
 });
 
 test('the peer prelude exports GH_TOKEN from stdin, keeps the rest of stdin, and the child gets no E2E_* variable', async () => {
-  const exec = createExec({ ...process.env, E2E_COLLABORATOR_TOKEN: 'peer-secret', E2E_SANDBOX_TOKEN: 'sbx' }, () => {});
+  const exec = createExec({ ...process.env, E2E_COLLABORATOR_TOKEN: 'peer-secret', E2E_OWNER_TOKEN: 'sbx' }, () => {});
   const script =
     'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.stringify({s,cwd:process.cwd(),gh:process.env.GH_TOKEN,e2e:Object.keys(process.env).filter(k=>/^E2E_/i.test(k)),rt:process.env.XDG_RUNTIME_DIR})))';
   const p = peerArgv([process.execPath, '-e', script], { cwd: '/tmp', token: 'peer-secret', input: 'more input' });
@@ -103,10 +103,10 @@ test('freeRange starts after every used range and at least at 100000', () => {
   deepEqual(freeRange('runner:100000:65536\nother:231072:65536\n'), { start: 296608, end: 362143 });
 });
 
-const EXEC = 'taco3064/nibfin-e2e-sandbox';
-const PRIVATE = 'taco3064/nibfin-e2e-sandbox-peer';
+const EXEC = 'june-shoal/nibfin-e2e-sandbox';
+const PRIVATE = 'june-shoal/nibfin-e2e-sandbox-peer';
 const ID = 333159609;
-const PEER_WORKER = `https://nibfin-${ID}.june-shoal.workers.dev`;
+const PEER_WORKER = `https://nibfin-${ID}.peer-dev.workers.dev`;
 const TOKEN = 'collaborator-secret';
 const CLAUDE = 'claude-secret';
 
@@ -116,7 +116,7 @@ const withoutSudo: Exec = (argv, options) => realExec(argv.slice(5), options);
 
 interface Options {
   me?: { login: string; id: number };
-  /** june-shoal's permission by sandbox; `missing` answers 404. */
+  /** peer-dev's permission by sandbox; `missing` answers 404. */
   permission?: Record<string, string>;
   env?: Record<string, string>;
   /** What the starter gives of the collaborator's account; `null` gives none. */
@@ -132,14 +132,14 @@ interface Options {
  */
 function world(options: Options = {}) {
   const home = mkdtempSync(join(tmpdir(), 'e2epeer-'));
-  const me = options.me ?? { login: 'june-shoal', id: ID };
+  const me = options.me ?? { login: 'peer-dev', id: ID };
   const s = setup({ runners: 4 });
-  const mine = new FakeNibfinHost({ dataHome: join(home, '.local', 'share'), userId: ID, owner: 'june-shoal', worker: PEER_WORKER });
+  const mine = new FakeNibfinHost({ dataHome: join(home, '.local', 'share'), userId: ID, owner: 'peer-dev', worker: PEER_WORKER });
   mine.name = 'desk-peer';
   mine.execution = EXEC;
   s.fake.repos.set(EXEC, cleanRepo('public', 'base-tree'));
   s.fake.repos.set(PRIVATE, cleanRepo('private', 'base-tree'));
-  const env = options.env ?? { E2E_SANDBOX_TOKEN: 'sandbox-secret', E2E_CLAUDE_TOKEN: CLAUDE };
+  const env = options.env ?? { E2E_OWNER_TOKEN: 'sandbox-secret', E2E_CLAUDE_TOKEN: CLAUDE };
   const requests: { as: string; method: string; path: string }[] = [];
   const fetchAs =
     (as: string): typeof fetch =>
@@ -147,7 +147,7 @@ function world(options: Options = {}) {
         const path = new URL(String(input)).pathname;
         requests.push({ as, method: init?.method ?? 'GET', path });
         if (as === 'peer') return path === '/user' ? Response.json(me) : new Response('{}', { status: 404 });
-        const repo = /^\/repos\/(.+)\/collaborators\/june-shoal\/permission$/.exec(path)?.[1];
+        const repo = /^\/repos\/(.+)\/collaborators\/peer-dev\/permission$/.exec(path)?.[1];
         if (repo === undefined) return s.fake.fetch(input, init);
         const permission = options.permission?.[repo] ?? 'write';
         return permission === 'missing' ? new Response('{}', { status: 404 }) : Response.json({ permission });
@@ -189,7 +189,7 @@ function world(options: Options = {}) {
   const collaborator: CollaboratorAccount | undefined =
     options.collaborator === null
       ? undefined
-      : { login: 'june-shoal', token: TOKEN, github: createGitHub(() => TOKEN, fetchAs('peer')), ...options.collaborator };
+      : { login: 'peer-dev', token: TOKEN, github: createGitHub(() => TOKEN, fetchAs('peer')), ...options.collaborator };
   const github = createGitHub(() => 'sandbox-secret', fetchAs('owner'));
   const host: HostServices = {
     env,
@@ -198,7 +198,7 @@ function world(options: Options = {}) {
     github,
     repoRoot: '/tmp/none',
     workDir: () => '/tmp/none/.e2e-work',
-    sandboxToken: () => 'sandbox-secret',
+    ownerToken: () => 'sandbox-secret',
     appReadToken: () => 'ghs_app-read',
     appGithub: github,
     collaborator,
@@ -242,7 +242,7 @@ const failure = async (p: Promise<unknown>): Promise<string> => {
 
 test('preparePeer: the collaborator signs in, adds its own nibfin-host on scripted and registers both sandboxes with its own Worker', async () => {
   const w = world();
-  match(await w.prepare(), /is signed in as june-shoal \(write\); its nibfin-host desk-peer has 1 Runner on scripted; /);
+  match(await w.prepare(), /is signed in as peer-dev \(write\); its nibfin-host desk-peer has 1 Runner on scripted; /);
   const lines = w.lines();
   let at = -1;
   for (const o of [
@@ -271,7 +271,7 @@ test('preparePeer: the collaborator signs in, adds its own nibfin-host on script
 
   const { commands, providerRestart, nibfinHost, ...facts } = w.facts;
   deepEqual(facts, {
-    login: 'june-shoal',
+    login: 'peer-dev',
     id: ID,
     home: w.home,
     userReady: true,
@@ -304,7 +304,7 @@ test('preparePeer: the collaborator signs in, adds its own nibfin-host on script
   deepEqual([...new Set(w.ownerCalls.map((c) => c.argv.join(' ')))], ['gh nibfin status --json']);
 
   const peer = w.host.peer;
-  deepEqual([peer?.login, peer?.id, peer?.dir], ['june-shoal', ID, join(w.home, 'sandbox')]);
+  deepEqual([peer?.login, peer?.id, peer?.dir], ['peer-dev', ID, join(w.home, 'sandbox')]);
   const runnerHost = peer?.runnerHost(w.kit);
   equal((await runnerHost?.ghNibfin(['status', '--json']))?.stdout.includes('desk-peer'), true);
   equal(runnerHost?.facts('nibfin'), undefined, "the Owner's Runner count is never taken for the collaborator");
@@ -317,13 +317,13 @@ test('preparePeer: a missing variable or account, another account, wrong access 
     [{ env, collaborator: null }, /^the collaborator's account is missing; next step: whoever starts the collaborator scenarios must give the collaborator's account: /],
     [{ collaborator: { token: '  ' } }, /^the collaborator's token is blank; next step: whoever starts the collaborator scenarios must give /],
     [{ env: { ...env, E2E_CLAUDE_TOKEN: '' } }, /^missing environment variable E2E_CLAUDE_TOKEN$/],
-    [{ me: { login: 'taco3064', id: 1 } }, /^the collaborator's token belongs to taco3064, expected june-shoal; next step: give a token of june-shoal$/],
-    [{ collaborator: { login: 'someone-else' } }, /^the collaborator's token belongs to june-shoal, expected someone-else; /],
-    [{ me: { login: 'june-shoal', id: -1 } }, /is not a positive integer/],
+    [{ me: { login: 'taco3064', id: 1 } }, /^the collaborator's token belongs to taco3064, expected peer-dev; next step: give a token of peer-dev$/],
+    [{ collaborator: { login: 'someone-else' } }, /^the collaborator's token belongs to peer-dev, expected someone-else; /],
+    [{ me: { login: 'peer-dev', id: -1 } }, /is not a positive integer/],
     ...[EXEC, PRIVATE].flatMap((repo): [Options, RegExp][] => [
-      [{ permission: { [repo]: 'admin' } }, new RegExp(`^june-shoal is admin on ${repo}, .*next step: change its role to Write`)],
-      [{ permission: { [repo]: 'read' } }, new RegExp(`^june-shoal has read permission on ${repo}, expected write; next step: invite it`)],
-      [{ permission: { [repo]: 'missing' } }, new RegExp(`^june-shoal has none permission on ${repo}, expected write`)],
+      [{ permission: { [repo]: 'admin' } }, new RegExp(`^peer-dev is admin on ${repo}, .*next step: change its role to Write`)],
+      [{ permission: { [repo]: 'read' } }, new RegExp(`^peer-dev has read permission on ${repo}, expected write; next step: invite it`)],
+      [{ permission: { [repo]: 'missing' } }, new RegExp(`^peer-dev has none permission on ${repo}, expected write`)],
     ]),
   ];
   for (const [options, why] of cases) {
@@ -396,7 +396,7 @@ test('preparePeer: a failed command names the user, its HOME, the whole command 
 
 test('preparePeer: the read-back names another login, a wrong Worker, a sandbox not listed and a changed Owner host', async () => {
   const login = world({ peerAnswer: (cmd) => (cmd.join(' ') === 'gh api user' ? { stdout: '{"login":"taco3064","id":1}' } : undefined) });
-  match(await failure(login.prepare()), /^as e2epeer: checking the GitHub login: gh api user is taco3064 \(id 1\), expected june-shoal \(id 333159609\); peer session HOME=/);
+  match(await failure(login.prepare()), /^as e2epeer: checking the GitHub login: gh api user is taco3064 \(id 1\), expected peer-dev \(id 333159609\); peer session HOME=/);
   equal(login.facts.runnerAdd, undefined);
 
   const wrong = world();
@@ -404,7 +404,7 @@ test('preparePeer: the read-back names another login, a wrong Worker, a sandbox 
   match(await failure(wrong.prepare()), /registered with the Worker https:\/\/nibfin-1\.test\.workers\.dev, expected the collaborator's own https:\/\/nibfin-333159609\.<subdomain>\.workers\.dev/);
 
   const unlisted = world({ peerAnswer: (cmd) => (cmd.includes('-R') ? { stdout: 'ok' } : undefined) });
-  match(await failure(unlisted.prepare()), /sandbox-peer not registered with https:\/\/nibfin-333159609\.june-shoal\.workers\.dev after init; it lists taco3064\/nibfin-e2e-sandbox; /);
+  match(await failure(unlisted.prepare()), /sandbox-peer not registered with https:\/\/nibfin-333159609\.peer-dev\.workers\.dev after init; it lists june-shoal\/nibfin-e2e-sandbox; /);
   equal(unlisted.facts.registered, undefined);
 
   const taken = world({
@@ -562,8 +562,8 @@ test('teardownPeer: every problem is reported, the removal still runs, and a cha
   down = true;
   const problems = await w.teardown();
   equal(problems.length, 3, problems.join('\n'));
-  match(problems[0] ?? '', /^as e2epeer: ending the work left on taco3064\/nibfin-e2e-sandbox: podman ps exited 125: cannot connect to Podman; peer session HOME=/);
-  match(problems[1] ?? '', /^as e2epeer: ending the work left on taco3064\/nibfin-e2e-sandbox-peer: /);
+  match(problems[0] ?? '', /^as e2epeer: ending the work left on june-shoal\/nibfin-e2e-sandbox: podman ps exited 125: cannot connect to Podman; peer session HOME=/);
+  match(problems[1] ?? '', /^as e2epeer: ending the work left on june-shoal\/nibfin-e2e-sandbox-peer: /);
   match(problems[2] ?? '', /^the Owner's nibfin-host changed during the collaborator's cleanup, .*slots was scripted 4 and is scripted 3/);
   equal(w.mine.service, 'inactive');
 

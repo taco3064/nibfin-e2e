@@ -186,7 +186,7 @@ test('a refused gist list names the call, the status and the gist scope', async 
   const { github } = fake([], {}, 403);
   await rejects(readWorkerGist(github), (err: Error) => {
     match(err.message, /GET \/gists returned 403/);
-    match(err.message, /gist scope/);
+    match(err.message, /E2E_OWNER_TOKEN may lack the scope gist/);
     doesNotMatch(err.message, /\btok\b/);
     return true;
   });

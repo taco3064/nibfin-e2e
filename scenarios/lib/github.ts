@@ -6,6 +6,13 @@ import type { NibfinHost } from './host-status.ts';
 import type { MainReading } from './image.ts';
 import type { ProviderRestart } from './runners.ts';
 
+/**
+ * A small public Repository of another owner, where the gate account has less than triage and which
+ * is not registered with its Worker. Small, because the Dashboard's repo view reads and draws every
+ * open Issue (Proposal R5.49, R9.15).
+ */
+export const READ_ONLY_REPO = 'octocat/git-consortium';
+
 export interface Registration {
   id: number;
   name: string;
