@@ -123,6 +123,13 @@ test('the host, its link and the Worker with its queue must be shown as status r
   const unread = (h: FakeNibfinHost) => (h.queueError = { code: 'worker_unreachable', message: 'HTTP 502' });
   equal(problem({ queue: 'worker_unreachable: HTTP 502' }, unread), '');
   match(problem({ queue: '' }, unread), /does not say why its queue is unread \(worker_unreachable: HTTP 502\)/);
+  // Neither a queue nor an error is an unread source, whatever the view shows.
+  const silent = host();
+  for (const w of silent.status.workers) delete w.queue;
+  for (const queue of [PARTS.queue, ''])
+    deepEqual(runnerViewProblems(view({ queue }), [silent]), [
+      `R9.17: the queue of the Worker ${WORKER} could not be judged: status reports none and no error`,
+    ]);
 });
 
 test('each provider login must be the one status reports (R9.17)', () => {

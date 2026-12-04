@@ -2,7 +2,7 @@
 // real Chrome: every Runner row's text and `aria-current` stage come back in one read that never
 // waits for a missing stage element, so each busy-check poll judges fresh text (Proposal R9.23,
 // R9.5, R1.14) instead of stalling for the page timeout.
-import { deepEqual, equal, ok } from 'node:assert/strict';
+import { deepEqual, equal, ok, rejects } from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -12,7 +12,10 @@ import type { BrowserContext, Page } from 'playwright-core';
 import { busyRow, guideInOrder, guideSteps, judgeRows, rowsWithin, slotRows } from '../../scenarios/dashboard/runner-checks.ts';
 import type { JudgeRead } from '../../scenarios/dashboard/runner-checks.ts';
 import { browserLaunchOptions, labelTexts, readLists, readRunnerRows, readRunnerView } from '../../scenarios/dashboard/support.ts';
+import { localLog } from '../../scenarios/dashboard/updates.ts';
 import { childEnv } from '../../src/host/exec.ts';
+import { setup } from './kit.ts';
+import { jobId } from './nibfin-host.ts';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 /** Longer than any judge may take, like the scenarios' 15 s page timeout. */
@@ -181,4 +184,38 @@ test('the guide is read from its own list, not from the commands named elsewhere
   );
   if (!p) return;
   equal(guideInOrder(guideSteps(await readLists(p))), true);
+});
+
+/** Two busy slots and an idle one as the Dashboard draws them: no whitespace between adjacent elements. */
+const slotCards = (log: string) => {
+  const busy = (slot: number, n: number, text: string) =>
+    `<li><div><p>Scripted ${slot}</p><p>Busy</p></div><div><a href="#">o/exec#${n}<span> (opens GitHub)</span></a>` +
+    `<span> · shape · 3m</span></div><button onclick="document.getElementById('log').textContent='${text}';` +
+    `document.querySelector('dialog').showModal()">Open log</button></li>`;
+  return (
+    `<ul>${busy(1, 70, 'another job')}${busy(2, 7, log)}<li><p>Scripted 3</p><p>Idle</p></li></ul>` +
+    '<dialog><h2>Job log</h2><pre id="log"></pre><button onclick="this.closest(\'dialog\').close()">Close</button></dialog>'
+  );
+};
+
+test("a job's local log is opened from its own busy row, whose elements have no whitespace between them (R9.5)", async (t) => {
+  const p = await render(t, slotCards('image ok agent started'));
+  if (!p) return;
+  const h = setup();
+  h.nibfin.logs.set(jobId(1), 'image ok\nagent started\n');
+  await localLog(h.kit, p, 7, jobId(1));
+  equal(await p.locator('dialog').isVisible(), false);
+});
+
+test("a dialog with another job's log, and a busy row without a log control, fail R9.5 with what was shown", async (t) => {
+  const waits = { logMs: 1000, drawMs: 1000 };
+  const h = setup();
+  h.nibfin.logs.set(jobId(1), 'image ok\nagent started\n');
+  const other = await render(t, slotCards('some other log'));
+  if (!other) return;
+  await rejects(localLog(h.kit, other, 7, jobId(1), waits), /R9\.5: .*some other log.*not the first lines of the host log: "image ok agent started"/s);
+  const bare = await render(t, '<ul><li><p>Scripted 1</p><p>Busy</p><a href="#">o/exec#7</a></li></ul>');
+  if (!bare) return;
+  await rejects(localLog(h.kit, bare, 7, jobId(1), waits), /R9\.5: .*none; the row: "Scripted 1 Busy o\/exec#7"/s);
+  await rejects(localLog(h.kit, bare, 8, jobId(1), waits), /R9\.5: .*no such row; the Runner rows: "Scripted 1 Busy o\/exec#7"/s);
 });
