@@ -92,9 +92,10 @@ export function shownUrl(value: unknown): string {
  * Judges the endpoint's answer: a usable App private key, the App installed on the owner's account,
  * this Worker's webhook URL, the App's slug, a webhook secret that is not reported as wrong, and no key
  * or secret in the answer. `workerUrl` and `slug` (the App's slug as GitHub reports it) must come from
- * another source than the Worker, so that the Worker does not confirm itself. The installation has no such second source, because GitHub shows it only to the App
- * itself, and a suspended installation also counts as installed. Returns how the webhook secret
- * compares when that is acceptable; `hidden` means GitHub does not show it, so a match is not proven.
+ * another source than the Worker, so that the Worker does not confirm itself. The installation has no
+ * such second source, because GitHub shows it only to the App itself, and a suspended installation also
+ * counts as installed. Returns how the webhook secret compares when that is acceptable; `hidden` means
+ * GitHub does not show it, so a match is not proven.
  */
 export function judgeAppStatus(
   c: Check,
