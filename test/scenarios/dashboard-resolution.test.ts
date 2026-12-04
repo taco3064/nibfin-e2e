@@ -34,7 +34,7 @@ import {
   boundedWait,
   cutBy,
   failUnlessAborted,
-  fixtureRuns,
+  fixtureJobs,
   logQuote,
   notReached,
   RECORD_RESERVE_MS,
@@ -46,8 +46,8 @@ import {
   recordNotStarted,
   recordWaitFailure,
   repairCase,
-  repairRunsText,
-  runsAfterPending,
+  repairJobsText,
+  jobsAfterPending,
   stepsLine,
   waitBudget,
   waitLimit,
@@ -59,7 +59,9 @@ import type { RateLimitWaited } from '../../src/host/github.ts';
 import { createRateLimitTracker } from '../../src/host/ratelimit.ts';
 import { defineScenario } from '../../scenarios/dashboard/support.ts';
 import { Checks } from '../../scenarios/lib/analysis.ts';
-import type { Comment, Job, Run } from '../../scenarios/lib/analysis.ts';
+import type { Comment } from '../../scenarios/lib/analysis.ts';
+import type { IssueJob } from '../../scenarios/lib/issue-jobs.ts';
+import { jobId } from './nibfin-host.ts';
 import { parseRecord, resolutionRecord } from '../../scenarios/lib/resolution.ts';
 import type { RunContext } from '../../src/types.ts';
 
@@ -478,12 +480,12 @@ test('the work limit is named as the scenario own time limit or the harness budg
   match(m, /limit: the scenario's own time limit: 50 min left before the scenario's own time limit of 90 min, 20 min kept/);
 });
 
-test('recordWaitFailure names the fixture, pending age, labels and runs, the record, the states and the limit', () => {
+test('recordWaitFailure names the fixture, pending age, labels and jobs, the record, the states and the limit', () => {
   const record = resolutionRecord(
     [recordComment(`<!-- nibfin:repair -->\n${'x'.repeat(400)}<!-- hidden -->TAIL`, 60_000)],
     T0,
   );
-  const issue = 'o/exec#668 open [scope, pending] runs: shape completed/success, repair in_progress';
+  const issue = 'o/exec#668 open [scope, pending] jobs: shape success, repair running';
   const base = {
     fixture: { name: 'product-decision', n: 668 },
     cause: 'no resolution record on #668 within 10 min',
@@ -495,7 +497,7 @@ test('recordWaitFailure names the fixture, pending age, labels and runs, the rec
   const m = recordWaitFailure({ ...base, record, limit: { by: 'budget', leftMs: 30 * MIN, reserveMs: RECORD_RESERVE_MS } });
   match(m, /^the product-decision fixture #668 reached no finished resolution record: no resolution record on #668 within 10 min/);
   match(m, /pending added 2026-11-28T10:00:00\.000Z, on for 42 min/);
-  match(m, /issue: o\/exec#668 open \[scope, pending\] runs: shape completed\/success, repair in_progress/);
+  match(m, /issue: o\/exec#668 open \[scope, pending\] jobs: shape success, repair running/);
   match(m, /latest resolution record https:\/\/github\.com\/o\/exec\/issues\/9#issuecomment-42: x+/);
   match(m, /Dashboard states seen: 自動排除中 at 2026-11-28T10:01:00\.000Z/);
   match(m, /limit: the harness budget: 30 min left before the work limit, 20 min kept for the scenario's remaining work$/);
@@ -526,73 +528,49 @@ test('failUnlessAborted records the problem, but after an abort rethrows its rea
   equal(after.failed, false);
 });
 
-// The runs after pending, named when a record wait ends without a finished record (R9.52, R4.40, R1.14).
+// The jobs after pending, named when a record wait ends without a finished record (R9.52, R4.40, R1.14).
 const EXEC = 'o/exec';
-const fakeRun = (id: number, stage: string, created: number, extra: Partial<Run> = {}): Run => ({
-  id,
+const job = (id: number, stage: string, started: number, extra: Partial<IssueJob> = {}): IssueJob => ({
+  id: jobId(id),
   repo: EXEC,
-  name: 'Nibfin shared runner',
-  display_title: `Nibfin · ${EXEC}#803 · ${stage}`,
-  path: '.github/workflows/nibfin-shared-runner.yml',
-  event: 'workflow_dispatch',
-  status: 'completed',
-  conclusion: 'success',
-  created_at: at(created),
-  head_sha: 'abc',
+  issue: 803,
+  stage,
+  state: 'done',
+  host: 'desk-1a2b3c4d',
+  startedAt: at(started),
+  endedAt: at(started + 1000),
+  result: 'success',
   ...extra,
 });
-const fakeJob = (id: number, runId: number, extra: Partial<Job> = {}): Job => ({
-  id,
-  run_id: runId,
-  name: 'stage',
-  status: 'completed',
-  conclusion: 'success',
-  labels: [],
-  runner_name: null,
-  created_at: at(id * 1000),
-  started_at: at(id * 1000 + 100),
-  completed_at: at(id * 1000 + 200),
-  ...extra,
-});
-const reader = (runs: Run[], jobs: Record<number, Job[] | Error>, logs: Record<number, string | Error> = {}, secrets: string[] = []) => {
-  const read: number[] = [];
+const reader = (jobs: IssueJob[], logs: Record<number, string | Error> = {}, queued: number | null = 0) => {
+  const read: string[] = [];
   return {
     read,
     r: {
-      exec: EXEC,
-      runs: async () => runs,
-      jobs: async (id: number) => {
-        const j = jobs[id];
-        if (j instanceof Error) throw j;
-        return j ?? [];
-      },
-      log: async (id: number) => {
+      repo: EXEC,
+      jobs: async () => ({ jobs, ...(queued === null ? {} : { queued }) }),
+      log: async (id: string) => {
         read.push(id);
-        const l = logs[id];
+        const l = logs[Number(id.slice(-12))];
         if (l instanceof Error) throw l;
         return l ?? '';
       },
-      secrets,
+      secrets: [],
     },
   };
 };
-const ROUTE_RUNS = [fakeRun(11, 'route', MIN), fakeRun(12, 'shape', 2 * MIN, { conclusion: 'failure' }), fakeRun(13, 'route', 3 * MIN)];
+const BEFORE_REPAIR = [job(11, 'route', MIN), job(12, 'shape', 2 * MIN, { result: 'CONFIG_INVALID', exitCode: 1 }), job(13, 'route', 3 * MIN)];
 
-test('fixtureRuns keeps repair and unknown stage words and drops other Issues and runs before pending', () => {
-  const runs = [
-    fakeRun(1, 'route', -MIN),
-    fakeRun(2, 'repair', MIN),
-    fakeRun(3, 'triage', 2 * MIN),
-    fakeRun(4, 'route', 3 * MIN, { display_title: `Nibfin · ${EXEC}#804 · route` }),
-    fakeRun(5, 'route', 4 * MIN, { repo: 'o/peer' }),
-    fakeRun(6, 'wake', 5 * MIN, { display_title: `Nibfin · ${EXEC}#803 · wake` }),
-    fakeRun(7, 'route', 0, { display_title: `Nibfin · o/other#803 · route` }),
+test('fixtureJobs keeps repair and unknown stage words and drops other Issues and jobs before pending', () => {
+  const jobs = [
+    job(3, 'triage', 2 * MIN),
+    job(1, 'route', -MIN),
+    job(2, 'repair', MIN),
+    job(4, 'route', 3 * MIN, { issue: 804 }),
+    job(5, 'route', 4 * MIN, { repo: 'o/peer' }),
   ];
-  deepEqual(
-    fixtureRuns(runs, EXEC, 803, T0).map((r) => [r.id, r.stage]),
-    [[2, 'repair'], [3, 'triage'], [6, 'wake']],
-  );
-  deepEqual(fixtureRuns(runs, EXEC, 803, undefined).map((r) => r.id), [1, 2, 3, 6]);
+  deepEqual(fixtureJobs(jobs, EXEC, 803, T0).map((j) => j.stage), ['repair', 'triage']);
+  deepEqual(fixtureJobs(jobs, EXEC, 803, undefined).map((j) => j.stage), ['route', 'repair', 'triage']);
 });
 
 test('logQuote strips timestamps and ANSI codes, redacts secrets before the cut and keeps two distinct lines', () => {
@@ -612,89 +590,94 @@ test('logQuote strips timestamps and ANSI codes, redacts secrets before the cut 
   doesNotMatch(q.join(' '), /S3CRET|ghp_/);
 });
 
-test('with no repair run the text lists every run and job, says no repair Job was dispatched and names the Core next step', async () => {
-  const { r } = reader(ROUTE_RUNS, {
-    11: [fakeJob(1, 11)],
-    12: [fakeJob(2, 12, { name: 'agent', conclusion: 'failure' })],
-    13: [fakeJob(3, 13)],
-  }, { 2: '2026-11-28T10:00:01Z Error: CONFIG_INVALID refused the shape Job' });
-  const got = await runsAfterPending(r, 803, T0);
+test('with no repair job the text lists every job, says no repair Job was dispatched and names the Core next step', async () => {
+  const { r, read } = reader(BEFORE_REPAIR, { 12: '2026-11-28T10:00:01Z Error: CONFIG_INVALID refused the shape Job' });
+  const got = await jobsAfterPending(r, 803, T0);
+  deepEqual(read, [jobId(12)]);
   equal(repairCase(got), 'none');
-  const t = repairRunsText({ ...got, recordCodes: ['CONFIG_INVALID'] });
-  match(t, /run 11 "Nibfin shared runner" \(\.github\/workflows\/nibfin-shared-runner\.yml\) stage route completed\/success created 2026-11-28T10:01:00\.000Z: job "stage" completed\/success created 2026-11-28T10:00:01\.000Z started 2026-11-28T10:00:01\.100Z completed 2026-11-28T10:00:01\.200Z/);
-  match(t, /run 12 .* stage shape completed\/failure .*job "agent" completed\/failure .*; log: "Error: CONFIG_INVALID refused the shape Job"/);
+  const t = repairJobsText({ ...got, recordCodes: ['CONFIG_INVALID'] });
+  match(t, /^route job \S+011 of o\/exec#803: done on desk-1a2b3c4d, started 2026-11-28T10:01:00\.000Z, ended 2026-11-28T10:01:01\.000Z \(success\) \| /);
+  match(t, /shape job \S+012 of o\/exec#803: done .* \(CONFIG_INVALID, exit code 1\); log: "Error: CONFIG_INVALID refused the shape Job"/);
   match(t, /case: no repair Job was dispatched/);
   match(t, /next step: R4\.40 has the repair stage judge by the reason code CONFIG_INVALID first, so the unfinished record is a Core repair-stage defect for taco3064\/nibfin-core$/);
-  doesNotMatch(repairRunsText({ ...got, recordCodes: [] }), /next step/);
+  doesNotMatch(repairJobsText({ ...got, recordCodes: [] }), /next step/);
+});
+
+test('with no repair job and a queue that is not empty or not readable the case is not guessed', async () => {
+  for (const queued of [1, null]) {
+    const got = await jobsAfterPending(reader(BEFORE_REPAIR, {}, queued).r, 803, T0);
+    equal(repairCase(got), 'unknown');
+    match(repairJobsText({ ...got, recordCodes: [] }), /case: not shown, because .* the queue still holds jobs of unnamed Issues$/);
+  }
 });
 
 test('a refused repair Job is named with a bounded quote of its log and the Core next step', async () => {
-  const runs = [...ROUTE_RUNS, fakeRun(14, 'repair', 4 * MIN, { conclusion: 'failure' })];
-  const { r } = reader(runs, { 11: [fakeJob(1, 11)], 12: [], 13: [], 14: [fakeJob(4, 14, { name: 'repair', conclusion: 'failure' })] }, {
-    4: `2026-11-28T10:04:01Z CONFIG_INVALID: .nibfin.json is not valid, refusing the Job ${'z'.repeat(500)}`,
+  const { r } = reader([...BEFORE_REPAIR, job(14, 'repair', 4 * MIN, { result: 'CONFIG_INVALID' })], {
+    14: `2026-11-28T10:04:01Z CONFIG_INVALID: .nibfin.json is not valid, refusing the Job ${'z'.repeat(500)}`,
   });
-  const got = await runsAfterPending(r, 803, T0);
+  const got = await jobsAfterPending(r, 803, T0);
   equal(repairCase(got), 'refused');
-  const t = repairRunsText({ ...got, recordCodes: ['CONFIG_INVALID'] });
-  match(t, /stage repair completed\/failure .*job "repair" completed\/failure .*; log: "CONFIG_INVALID: \.nibfin\.json is not valid, refusing the Job z+"/);
+  const t = repairJobsText({ ...got, recordCodes: ['CONFIG_INVALID'] });
+  match(t, /repair job \S+014 .* \(CONFIG_INVALID\); log: "CONFIG_INVALID: \.nibfin\.json is not valid, refusing the Job z+"/);
   ok(!/z{200}/.test(t));
   match(t, /case: a repair Job was refused or failed/);
   match(t, /next step: .*Core repair-stage defect/);
 });
 
 test('a successful repair Job with an unfinished record is named without blaming the reason code', async () => {
-  const runs = [...ROUTE_RUNS, fakeRun(14, 'repair', 4 * MIN)];
-  const { r, read } = reader(runs, { 11: [], 12: [], 13: [], 14: [fakeJob(4, 14, { name: 'repair' })] }, { 4: 'all good' });
-  const got = await runsAfterPending(r, 803, T0);
-  deepEqual(read, [4]);
+  const { r, read } = reader([job(13, 'route', 3 * MIN), job(14, 'repair', 4 * MIN)], { 14: 'all good' });
+  const got = await jobsAfterPending(r, 803, T0);
+  deepEqual(read, [jobId(14)]);
   equal(repairCase(got), 'succeeded');
-  const t = repairRunsText({ ...got, recordCodes: ['CONFIG_INVALID'] });
+  const t = repairJobsText({ ...got, recordCodes: ['CONFIG_INVALID'] });
   match(t, /case: a repair Job succeeded but the record stayed unfinished/);
   doesNotMatch(t, /next step/);
 });
 
-test('a queued repair Job is named as running', async () => {
-  const runs = [fakeRun(14, 'repair', 4 * MIN, { status: 'queued', conclusion: null })];
-  const { r, read } = reader(runs, { 14: [fakeJob(4, 14, { status: 'queued', conclusion: null, completed_at: null })] });
-  const got = await runsAfterPending(r, 803, T0);
-  deepEqual(read, []);
-  match(repairRunsText({ ...got, recordCodes: [] }), /case: a repair Job is still queued or running/);
+test('a running or held repair Job is named with its state and its log is not read', async () => {
+  for (const [state, code, text] of [['running', undefined, 'running'], ['held', 'RESULT_NOT_SENT', 'held with RESULT_NOT_SENT']] as const) {
+    const open = { state, endedAt: undefined, result: undefined, ...(code ? { code } : {}) };
+    const { r, read } = reader([job(14, 'repair', 4 * MIN, open)]);
+    const got = await jobsAfterPending(r, 803, T0);
+    deepEqual(read, []);
+    const t = repairJobsText({ ...got, recordCodes: [] });
+    match(t, new RegExp(`repair job \\S+ of o/exec#803: ${text} on desk-1a2b3c4d, started `));
+    match(t, /case: a repair Job is still running or held/);
+  }
 });
 
-test('unreadable runs, job lists and logs are named, not thrown, and the case is not guessed', async () => {
-  const runs = [fakeRun(13, 'route', 3 * MIN), fakeRun(14, 'repair', 4 * MIN)];
-  const listFails = reader(runs, { 13: [], 14: new Error('GitHub GET jobs: 502') });
-  const got = await runsAfterPending(listFails.r, 803, T0);
-  equal(repairCase(got), 'unknown');
-  const t = repairRunsText({ ...got, recordCodes: ['CONFIG_INVALID'] });
-  match(t, /run 14 .* stage repair .*: jobs unreadable: GitHub GET jobs: 502/);
-  match(t, /case: not shown, because a run or job list could not be read/);
+test('unreadable jobs and logs, and a job without an id, are named, not thrown', async () => {
+  const failed = { result: 'JOB_FAILED' };
+  const { r, read } = reader([job(13, 'route', 3 * MIN, { ...failed, id: undefined }), job(14, 'repair', 4 * MIN, failed)], {
+    14: new Error('podman exec exited 1: no log'),
+  });
+  const t = repairJobsText({ ...(await jobsAfterPending(r, 803, T0)), recordCodes: [] });
+  deepEqual(read, [jobId(14)]);
+  match(t, /route job \(id not known\) .*; log unreadable: its job id is not known, so its host log is not reachable \| repair job/);
+  match(t, /repair job .*; log unreadable: podman exec exited 1: no log; case: a repair Job was refused or failed$/);
 
-  const logFails = reader(runs, { 13: [], 14: [fakeJob(4, 14, { conclusion: 'failure' })] }, { 4: new Error('GitHub GET logs: 404') });
-  match(repairRunsText({ ...(await runsAfterPending(logFails.r, 803, T0)), recordCodes: [] }), /log unreadable: GitHub GET logs: 404/);
-
-  const snapshotFails = {
-    ...listFails.r,
-    runs: async (): Promise<Run[]> => {
-      throw new Error('rate limited');
+  const listFails = {
+    ...r,
+    jobs: async (): Promise<never> => {
+      throw new Error('the job records could not be read');
     },
   };
-  const none = await runsAfterPending(snapshotFails, 803, T0);
-  match(repairRunsText({ ...none, recordCodes: [] }), /^runs unreadable: rate limited; case: not shown/);
+  const none = await jobsAfterPending(listFails, 803, T0);
+  equal(repairCase(none), 'unknown');
+  match(repairJobsText({ ...none, recordCodes: [] }), /^jobs unreadable: the job records could not be read; case: not shown/);
 });
 
-test('runsAfterPending reads at most 12 runs and 6 logs, newest first, and says how many runs it left out', async () => {
-  const runs = Array.from({ length: 15 }, (_, i) => fakeRun(100 + i, 'route', (i + 1) * MIN, { conclusion: 'failure' }));
-  const jobs = Object.fromEntries(runs.map((run, i) => [run.id, [fakeJob(i + 1, run.id, { conclusion: 'failure' })]]));
-  const { r, read } = reader(runs, jobs);
-  const got = await runsAfterPending(r, 803, T0);
+test('jobsAfterPending keeps at most 12 jobs and reads 6 logs, newest first, and says how many jobs it left out', async () => {
+  const jobs = Array.from({ length: 15 }, (_, i) => job(i + 1, 'route', (i + 1) * MIN, { result: 'JOB_FAILED' }));
+  const { r, read } = reader(jobs);
+  const got = await jobsAfterPending(r, 803, T0);
   equal(got.entries.length, 12);
   equal(got.omitted, 3);
-  deepEqual(read, [15, 14, 13, 12, 11, 10]);
-  match(repairRunsText({ ...got, recordCodes: [] }), /3 older runs left out; case: no repair Job was dispatched/);
+  deepEqual(read, [15, 14, 13, 12, 11, 10].map(jobId));
+  match(repairJobsText({ ...got, recordCodes: [] }), /3 older jobs left out; case: no repair Job was dispatched/);
 });
 
-test('recordWaitFailure adds the runs after pending before the limit, and leaves the message unchanged without them', () => {
+test('recordWaitFailure adds the jobs after pending before the limit, and leaves the message unchanged without them', () => {
   const base = {
     fixture: { name: 'invalid-config', n: 803 },
     cause: 'never finished',
@@ -706,10 +689,10 @@ test('recordWaitFailure adds the runs after pending before the limit, and leaves
     limit: { by: 'stage' as const, deadlineMs: 15 * MIN },
   };
   const without = recordWaitFailure(base);
-  doesNotMatch(without, /runs after pending/);
+  doesNotMatch(without, /jobs after pending/);
   match(without, /Dashboard states seen: none; limit: the stage deadline of 15 min$/);
-  match(recordWaitFailure({ ...base, runs: 'no run of the fixture; case: no repair Job was dispatched' }),
-    /Dashboard states seen: none; runs after pending: no run of the fixture; case: no repair Job was dispatched; limit: the stage deadline of 15 min$/);
+  match(recordWaitFailure({ ...base, jobs: 'no job of the fixture; case: no repair Job was dispatched' }),
+    /Dashboard states seen: none; jobs after pending: no job of the fixture; case: no repair Job was dispatched; limit: the stage deadline of 15 min$/);
 });
 
 test('replyStep previews the reply before sending it, and sends directly when the dialog has no preview step (R9.21, R9.54)', () => {
@@ -794,13 +777,13 @@ test('a 等你選擇 state still shown is not cleared, nor is a missing or empty
   equal(resolutionShown({ present: false, text: '', linkTexts: [] }), 'no element drawn');
 });
 
-test('the post-decision verdict names GitHub when it still had pending, with its runs (R1.14)', () => {
+test('the post-decision verdict names GitHub when it still had pending, with its jobs (R1.14)', () => {
   const v = postDecisionVerdict({
-    github: { labels: ['pending', 'pause'], runs: 'no run of the fixture; case: no repair Job was dispatched' },
+    github: { labels: ['pending', 'pause'], jobs: 'no job of the fixture; case: no repair Job was dispatched' },
     server: { ...shownRead(stillWaiting, [RECORD_LINK]), at: READ_AT },
     late: late(shownRead(stillWaiting, [RECORD_LINK])),
   });
-  match(v, /^verdict: GitHub still had pending; GitHub labels after the window: pending, pause; runs: no run of the fixture/);
+  match(v, /^verdict: GitHub still had pending; GitHub labels after the window: pending, pause; jobs: no job of the fixture/);
   match(v, /original page \(repo view, update marker live/);
   doesNotMatch(v, /late:/);
 });

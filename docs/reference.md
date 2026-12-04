@@ -484,8 +484,11 @@ reused). A selected rule with no entry is a coverage gap that files a `request`
    (line-based workflow reads), `statusValidator` (gh-nibfin's
    `schema/status.schema.json`, draft 2020-12, strict),
    `mainDigest`/`requireCurrentImage` (anonymous GHCR `:main`), the hold
-   fixture (a plain `self-hosted` workflow that keeps one Runner busy) and
-   `--help` and read-back parsing.
+   fixture (`startHold` in `hold.ts`: a fixture Issue whose scripted Shape
+   delays and which is then paused, so it keeps one Runner slot busy; it is
+   refused unless every slot is on `scripted`, `finishHold` takes the job's
+   result from the container's `died` event and `removeHold` closes the Issue)
+   and `--help` and read-back parsing.
 
 2. Import it in `scenarios/index.ts` and add it to the list `createScenarios`
    returns (a scenario that needs the host's processes takes the `HostServices`),
@@ -519,18 +522,26 @@ Scenarios that run fixture Issues use the shared library in `scenarios/lib/`:
   rewritten for nibfin-host.
 - `withScript(body, script)` (`script.ts`) appends the fixture's ` ```nibfin-script ` block, the
   known results the scripted provider gives each agent role.
-- `watchJobContainers` (`containers.ts`) follows the Job containers of an Issue
-  on `podman events` and keeps only an allowlisted projection of
-  `podman container inspect`: the container environment holds the Nibfin token.
-- `jobLog` (`joblog.ts`) downloads the stage Job's log to `.e2e-work/logs/`
-  without sending the token to the redirect; `initEvents` reads the Claude CLI's
-  `system`/`init` events from it.
+- `watchJobContainers` (`containers.ts`) follows the Job containers of a repository
+  on `podman events`, each with its Issue, job id, stage, provider and exit code from the event.
+  Given an Issue it counts only that Issue's agent stages, not `route` and `finish`. It keeps
+  only an allowlisted projection of `podman container inspect`: the container environment
+  holds the Nibfin token. `containerHistory` reads the past containers of a repository once.
+- `readIssueJobs` (`issue-jobs.ts`) lists the jobs of the fixture Issues with stage, state, start,
+  end and result. It joins the Worker's job records (kept 24 hours) and nibfin-host's running and
+  held jobs, both from `gh nibfin status --json`, with `containerHistory`, which gives a finished
+  job its id and exit code. Records that cannot be read throw with the reason; they are never taken for none.
+- `readHostLog` (`issue-jobs.ts`) reads a job's log by its id with `nibfin host log` in the test
+  owner's nibfin-host container (kept 7 days).
+- `jobLog` (`joblog.ts`) waits until nibfin-host has finished a job, then returns its log and its
+  record and saves the log, with secrets removed, to `.e2e-work/logs/`; `initEvents` reads the
+  Claude CLI's `system`/`init` events from it.
 - `e2e/probe.sh` (`probe.ts`) is committed by fixtures whose Skill text asks the
   agent to paste its output; it prints names, versions and booleans only.
 - Every local wait is event-driven; the deadlines are in `waits.ts`. The only
-  re-reads are for state no local event reports: the finish Job on a
-  GitHub-hosted runner, a Job's log becoming available after its container
-  ended, and nibfin-host's slots and Worker link in `gh nibfin status --json`.
+  re-reads are for state no local event reports: what a Job's stage shows on GitHub, and
+  nibfin-host's jobs, slots and Worker link and the Worker's job records in
+  `gh nibfin status --json`.
 
 `npm run verify` fails when the map and the registry disagree.
 
@@ -552,9 +563,9 @@ on them through this kit:
 
 - Fixture titles start with `[e2e <scenario>]` and end with the run's tag, so
   fixtures of one run never collide.
-- One shared observer (`observer.ts`) reads the sandboxes at most once per
-  interval. Every wait has a deadline and fails naming the last observed
-  labels, runs and comment; a wait on an Issue also ends once the Issue is
+- One shared observer (`observer.ts`) reads the sandboxes' Issues and pull requests
+  and, through `readIssueJobs`, their jobs at most once per interval. Every wait has a deadline and fails naming the last observed
+  labels, jobs and comment; a wait on an Issue also ends once the Issue is
   closed, has a `pending` the repair stage does not clear, or has a `pause` the
   harness did not add.
 - A scenario pauses its open fixtures in `finally`, so a failure does not keep

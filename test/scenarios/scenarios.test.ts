@@ -9,10 +9,12 @@ import { hostMemoryCheck } from '../../scenarios/host-memory-check.ts';
 import { imageProvenance } from '../../scenarios/image-provenance.ts';
 import { OVERRIDE_MARKER } from '../../scenarios/lib/files.ts';
 import { runFirstJob } from '../../scenarios/lib/single.ts';
-import { modelChoice } from '../../scenarios/model-choice.ts';
+import type { JobPin } from '../../scenarios/lib/single.ts';
+import { modelChoice, shapeProbeLine } from '../../scenarios/model-choice.ts';
 import { createGitHub } from '../../src/host/github.ts';
 import { EXEC, PEER } from './kit.ts';
-import { ctxFor, iso, simulate } from './sim.ts';
+import { ctxFor, simulate } from './sim.ts';
+import type { JobPlan } from './sim.ts';
 
 const init = (model: string) =>
   `2026-11-26T00:00:01Z {"type":"system","subtype":"init","model":"${model}","mcp_servers":[]}`;
@@ -295,11 +297,16 @@ const DEFAULT_PROBE = probe('marker=e2e-override-299', 'first_instruction_line='
  * job-log fetch of each repo, which comes after runFirstJob captured what it saw at shaped.
  */
 /** A compared Runner's .env as provisioning leaves it: on the scripted provider (R8.27). */
+/** The outcome of a run whose only problems are the two checks that need a Job's slot, which nibfin-host does not name. */
+const NO_SLOT = [
+  'R6.26: the Runner whose .env sets NIBFIN_MODEL=sonnet ran a Sonnet model (observed: not reachable: nibfin-host only counts its slots (#1124))',
+  'R6.27: the Runner without NIBFIN_MODEL ran the Claude default, Opus (observed: not reachable: nibfin-host only counts its slots (#1124))',
+].join('; ');
+
 const SCRIPTED_ENV = 'LANG=C.UTF-8\nNIBFIN_PROVIDER=scripted\n';
 
 function modelSim(
   opts: {
-    sameRunner?: boolean;
     failRestore?: boolean;
     /** Runners on the host (two unless given); `failStart` makes starting a stopped slot fail. */
     runners?: number;
@@ -321,14 +328,12 @@ function modelSim(
     (repo) =>
       repo === EXEC
         ? {
-            runner: 'myhost-1a2b3c4d-claude-1',
             log: init('claude-sonnet-4-5'),
             comments: opts.execComments ?? [DEFAULT_PROBE],
             labels: ['shaped'],
             during: during(repo),
           }
         : {
-            runner: `myhost-1a2b3c4d-claude-${opts.sameRunner ? 1 : 2}`,
             log: init('claude-opus-4-5'),
             labels: opts.peerLabels ?? ['shaped'],
             during: during(repo),
@@ -356,27 +361,24 @@ function modelSim(
   }
   if (opts.later) {
     const later = opts.later;
-    const inner = sim.kit.fetch;
+    const inner = sim.kit.exec;
     const done = new Set<string>();
-    const wrapped: typeof fetch = async (input, init) => {
-      const m = /\/actions\/jobs\/(\d+)\/logs$/.exec(new URL(String(input)).pathname);
-      const repo = m ? sim.runs.get(m[1] as string)?.repo : undefined;
+    sim.kit.exec = async (argv, o) => {
+      const repo = argv.includes('log') ? [...sim.jobs.values()].find((j) => j.id === argv.at(-1))?.repo : undefined;
       if (repo && !done.has(repo)) {
         done.add(repo);
         later(repo);
       }
-      return inner(input, init);
+      return inner(argv, o);
     };
-    sim.kit.fetch = wrapped;
-    sim.kit.github = createGitHub(() => 'tok', wrapped);
   }
   return { sim, envFile: envOf('claude-1'), atRestart, labelsDuringShape };
 }
 
-test('model-choice: the Runner .env model applies to that Runner only, the default is Opus, and the Runner is restored', async () => {
+test('model-choice: the checks by slot fail as not reachable, the others hold, and the Runner is restored', async () => {
   const { sim, envFile, atRestart, labelsDuringShape } = modelSim();
   const out = await modelChoice(() => sim.kit).run(ctxFor());
-  equal(out.status, 'passed', out.reason);
+  deepEqual([out.status, out.reason], ['failed', NO_SLOT]);
   // No pause while the Shape can still read it; pause only after the Shape was published.
   deepEqual([labelsDuringShape.get(EXEC), labelsDuringShape.get(PEER)], [['scope'], ['scope']]);
   // The slots run the Jobs on Claude (R8.27), claude-1 with its model, and go back to scripted.
@@ -393,18 +395,13 @@ test('model-choice: the Runner .env model applies to that Runner only, the defau
   }
 });
 
-test('model-choice: with no marked Shape comment, R7.6 falls back to the latest probe comment and says so', async () => {
-  const { sim } = modelSim();
-  const out = await modelChoice(() => sim.kit).run(ctxFor());
-  equal(out.status, 'passed', out.reason);
-  match(
-    out.reason,
-    /R7\.6: [^;]*\(no Shape comment; fallback: comment #1 of 1, the latest with an e2e-probe block: first_instruction_line is the override marker\)/,
-  );
-  match(
-    out.reason,
-    /R7\.2: [^(]*\(log read; labels when shaped was observed: scope, shaped; labels now: scope, shaped, pause\)/,
-  );
+test('model-choice: shapeProbeLine names where the override marker was read', () => {
+  const at = (...bodies: string[]) => shapeProbeLine(bodies.map((body) => ({ body })), []);
+  deepEqual(at(DEFAULT_PROBE), {
+    ok: true,
+    detail: 'no Shape comment; fallback: comment #1 of 1, the latest with an e2e-probe block: first_instruction_line is the override marker',
+  });
+  deepEqual(at(SHAPE(DEFAULT_PROBE), DEFAULT_PROBE), { ok: true, detail: 'the Shape comment: first_instruction_line is the override marker' });
 });
 
 test('model-choice: R7.2 holds when the peer showed shaped at the wait and lost it before the check', async () => {
@@ -415,11 +412,8 @@ test('model-choice: R7.2 holds when the peer showed shaped at the wait and lost 
     },
   });
   const out = await modelChoice(() => sim.kit).run(ctxFor());
-  equal(out.status, 'passed', out.reason);
-  match(
-    out.reason,
-    /R7\.2: [^(]*\(log read; labels when shaped was observed: scope, shaped; labels now: scope, pause\)/,
-  );
+  equal(out.reason, NO_SLOT);
+  equal(sim.repo(PEER).issues[0]?.labels?.includes('shaped'), false);
 });
 
 const SHAPE = (p: string) => `<!-- nibfin:shape -->\n## Goal\n\n${p}`;
@@ -438,8 +432,7 @@ test('model-choice: R7.6 reads the Shape comment captured at shaped, not a later
     },
   });
   const out = await modelChoice(() => sim.kit).run(ctxFor());
-  equal(out.status, 'passed', out.reason);
-  match(out.reason, /R7\.6: [^;]*\(the Shape comment: first_instruction_line is the override marker\)/);
+  equal(out.reason, NO_SLOT);
   equal(sim.repo(EXEC).issues[0]?.comments?.length, 4);
 });
 
@@ -470,7 +463,7 @@ for (const [name, execComments, expected] of [
     const out = await modelChoice(() => sim.kit).run(ctxFor());
     equal(out.status, 'failed');
     match(out.reason, expected);
-    equal(/R7\.2|R6\.2[678]/.test(out.reason), false, out.reason);
+    equal(/R7\.2|R6\.28/.test(out.reason), false, out.reason);
   });
 }
 
@@ -485,14 +478,6 @@ test('model-choice: R7.6 quotes a wrong first line up to its bound, with secrets
   equal((m[1] ?? '').length, 120);
   equal(out.reason.includes(secret), false);
   match(m[1] ?? '', /^You are \[secret value removed by nibfin-e2e\] x+$/);
-});
-
-test('model-choice: both Jobs on one Runner fail saying so, and the Runner is still restored', async () => {
-  const { sim, envFile } = modelSim({ sameRunner: true });
-  const out = await modelChoice(() => sim.kit).run(ctxFor());
-  equal(out.status, 'failed');
-  match(out.reason, /both Jobs landed on one Runner \(claude-1\)/);
-  equal(readFileSync(envFile, 'utf8'), SCRIPTED_ENV);
 });
 
 test('model-choice: a Shape Job that ends without shaped fails fast naming it, and the Runner is still restored', async () => {
@@ -521,7 +506,7 @@ test('model-choice: a Shape that ends with pending fails at once naming it', asy
 test('model-choice: on a host with four Runners, slots 3 and 4 are stopped while it runs and started again', async () => {
   const { sim } = modelSim({ runners: 4 });
   const out = await modelChoice(() => sim.kit).run(ctxFor());
-  equal(out.status, 'passed', out.reason);
+  equal(out.reason, NO_SLOT);
   const systemctl = sim.calls
     .filter((c) => c.argv[0] === 'systemctl' && c.argv[2] !== 'show')
     .map((c) => c.argv.slice(2).join(' '));
@@ -551,7 +536,7 @@ test('model-choice: a stopped slot that does not start again fails the scenario 
 
 test('model-choice: on a host with two Runners, no slot is stopped', async () => {
   const { sim } = modelSim();
-  equal((await modelChoice(() => sim.kit).run(ctxFor())).status, 'passed');
+  equal((await modelChoice(() => sim.kit).run(ctxFor())).reason, NO_SLOT);
   equal(
     sim.calls.some((c) => c.argv[0] === 'systemctl' && c.argv[2] !== 'restart' && c.argv[2] !== 'show'),
     false,
@@ -668,50 +653,55 @@ test('runFirstJob: pause and pauseWhenShaped cannot be combined, and nothing is 
   equal(sim.repo(EXEC).issues.length, 0);
 });
 
-test('runFirstJob: with the projection present the run comes from the container and no runs listing is read', async () => {
-  const sim = simulate(() => ({ log: 'from the container\n' }));
-  const job = await runFirstJob(sim.kit, EXEC, { title: 't', file: 'f', deadlineMs: 60_000, stage: 'Shape' });
-  equal(job.run?.from, 'container');
-  equal(job.run?.id, job.projection?.runId);
-  equal(job.run?.repo, 'o/exec');
-  equal(job.log?.text, 'from the container\n');
-  equal(job.logError, undefined);
-  equal(sim.runListings(), 0);
+test('runFirstJob: the Job comes from its start event and its log from the host, also when the container was gone before inspection', async () => {
+  for (const gone of [false, true]) {
+    const sim = simulate(() => ({ gone, log: 'from the host\n' }));
+    const job = await runFirstJob(sim.kit, EXEC, { title: 't', file: 'f', deadlineMs: 60_000, stage: 'Shape' });
+    const [own] = [...sim.jobs.values()];
+    // The route container of the Issue started first and is not the first Job.
+    equal(sim.nibfin.containers[0]?.stage, 'route');
+    deepEqual(job.job, { id: own?.id, repo: EXEC, issue: 1001, stage: 'shape' });
+    equal(job.projection === undefined, gone);
+    equal(job.log?.text, 'from the host\n');
+    equal(job.log?.job.result, 'success');
+    equal(job.log?.job.exitCode, 0);
+    equal(job.logError, undefined);
+    // Without onRun no commit is read.
+    equal(sim.calls.some((c) => c.argv.includes('rev-parse')), false);
+  }
 });
 
-test('runFirstJob: when the container was gone before inspection the oldest stage run of the Issue is found from its runs and its log read', async () => {
-  const sim = simulate(() => ({ gone: true, log: 'from the runs\n' }));
-  // Decoys: another Issue, another repository, and this Issue's route and finish runs; a later shape run is not the first Job's.
-  const decoys = (n: number) => [
-    { id: 7001, display_title: `Nibfin · ${EXEC}#${n + 1} · scope`, created_at: iso(0), head_sha: 'x' },
-    { id: 7002, display_title: `Nibfin · ${PEER}#${n} · scope`, created_at: iso(0), head_sha: 'x' },
-    { id: 7003, display_title: `Nibfin · ${EXEC}#${n} · route`, created_at: iso(0), head_sha: 'x' },
-    { id: 7004, display_title: `Nibfin · ${EXEC}#${n} · finish`, created_at: iso(0), head_sha: 'x' },
-    { id: 7005, display_title: `Nibfin · ${EXEC}#${n} · shape`, created_at: iso(3_600_000), head_sha: 'x' },
-  ];
-  sim.extraRuns.push(...decoys(1001));
+test('runFirstJob: a container whose labels name no job gives a logError naming the container, and no log', async () => {
+  const sim = simulate(() => ({ unlabelled: true }));
   const job = await runFirstJob(sim.kit, EXEC, { title: 't', file: 'f', deadlineMs: 60_000, stage: 'Shape' });
-  equal(job.issue, 1001);
-  equal(job.projection, undefined);
-  equal(job.run?.from, 'issue runs');
-  equal(job.run?.id, [...sim.runs.keys()][0]);
-  equal(job.log?.text, 'from the runs\n');
-  equal(job.logError, undefined);
-});
-
-test('runFirstJob: a gone container whose Issue has no stage run of its own within the bound gives a logError naming the Issue', async () => {
-  const sim = simulate(() => ({ gone: true, unlisted: true }));
-  sim.extraRuns.push(
-    { id: 7001, display_title: `Nibfin · ${EXEC}#1002 · scope`, created_at: iso(0), head_sha: 'x' },
-    { id: 7002, display_title: `Nibfin · ${PEER}#1001 · scope`, created_at: iso(0), head_sha: 'x' },
-    { id: 7003, display_title: `Nibfin · ${EXEC}#1001 · route`, created_at: iso(0), head_sha: 'x' },
-    { id: 7004, display_title: `Nibfin · ${EXEC}#1001 · finish`, created_at: iso(0), head_sha: 'x' },
-  );
-  const job = await runFirstJob(sim.kit, EXEC, { title: 't', file: 'f', deadlineMs: 60_000, stage: 'Shape' });
-  equal(job.run, undefined);
+  equal(job.job, undefined);
   equal(job.log, undefined);
-  match(
-    job.logError ?? '',
-    /^the container was gone before it could be inspected, and its run could not be found from the Issue's runs: timed out after 300 s waiting for a stage run of o\/exec#1001 in o\/exec; runs seen: .*"Nibfin · o\/exec#1001 · route"/,
-  );
+  equal(job.logError, 'the labels of the Job container 101 name no job id, so its host log is not reachable');
+});
+
+test('runFirstJob: a host log that cannot be read gives a logError naming the command', async () => {
+  const sim = simulate(() => ({}));
+  sim.nibfin.logs.set = () => sim.nibfin.logs;
+  const job = await runFirstJob(sim.kit, EXEC, { title: 't', file: 'f', deadlineMs: 60_000, stage: 'Shape' });
+  equal(job.log, undefined);
+  match(job.logError ?? '', /^podman exec nibfin-host-1 nibfin host log \S+ exited 1: nibfin host log: no log of job /);
+});
+
+test('runFirstJob: onRun is called once with the commit of the checkout, or with why it could not be read', async () => {
+  const pin = async (plan: JobPlan) => {
+    const sim = simulate(() => plan);
+    const pins: JobPin[] = [];
+    const job = await runFirstJob(sim.kit, EXEC, { title: 't', file: 'f', deadlineMs: 60_000, stage: 'Shape', onRun: (p) => pins.push(p) });
+    equal(pins.length, 1);
+    equal(pins[0]?.job?.id, [...sim.jobs.values()][0]?.id);
+    equal(job.commit, pins[0]?.commit);
+    return pins[0] as JobPin;
+  };
+  equal((await pin({ commit: 'a'.repeat(40) })).commit, 'a'.repeat(40));
+  const gone = await pin({ commitGone: true });
+  equal(gone.commit, undefined);
+  match(gone.error ?? '', /^the commit of the Job could not be read: podman exec 101 git -C \/workspace rev-parse HEAD exited 125: .*no such container/);
+  const malformed = await pin({ commit: `${'a'.repeat(40)}\nghs_secret` });
+  equal(malformed.commit, undefined);
+  equal(malformed.error, 'the commit of the Job could not be read: podman exec 101 git -C /workspace rev-parse HEAD did not print a 40-digit commit id');
 });

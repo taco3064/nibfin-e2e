@@ -11,17 +11,17 @@ export const DEADLINE = {
   rejected: 15 * MIN,
   quiesce: 15 * MIN,
   finish: 20 * MIN,
-  /** A Job's log after its container died: the Job's own post steps finish first. */
+  /** A Job's log after its container died: nibfin-host finishes its own steps and reports to the Worker first. */
   jobLog: 5 * MIN,
   /** A restarted nibfin-host connecting to the Worker again. */
   runnerOnline: 5 * MIN,
 } as const;
 
 /**
- * The only remote waits: state no local event reports (the finish Job on a
- * GitHub-hosted runner, a Job's log after its container ended, and nibfin-host's slots and its
- * link to the Worker, which `gh nibfin status --json` reports). Re-reads every `intervalMs` until `check` returns a value or the
- * deadline passes, then throws naming `what`. They observe the system under test and
+ * The only remote waits: state no local event reports (what a Job's stage shows on GitHub, and
+ * nibfin-host's jobs, its slots and its link to the Worker, which `gh nibfin status --json`
+ * reports). Re-reads every `intervalMs` until `check` returns a value or the deadline passes,
+ * then throws naming `what`. They observe the system under test and
  * drive no Nibfin work. They end with the abort reason once `kit.signal` aborts.
  */
 export async function remoteWait<T>(

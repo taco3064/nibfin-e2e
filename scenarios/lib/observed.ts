@@ -22,7 +22,8 @@ import {
   openFixture,
   prepareFixture,
 } from './fixture.ts';
-import { buildOutput, imageLine, initEvents, jobLog } from './joblog.ts';
+import { markerOf } from './analysis.ts';
+import { buildOutput, imageLine, initEvents, jobLog, jobRefOf } from './joblog.ts';
 import type { InitEvent } from './joblog.ts';
 import { message } from './kit.ts';
 import type { Kit } from './kit.ts';
@@ -46,7 +47,7 @@ export interface ObservedFacts {
   jobImages?: string[];
   /** The probe block of the published Shape, as key → values. */
   probe?: Record<string, string[]>;
-  shapeLog?: { imageRef?: string; buildOutput?: string; init: InitEvent[]; slot: string };
+  shapeLog?: { imageRef?: string; buildOutput?: string; init: InitEvent[]; job: string; host?: string };
   loginAfter?: LoginFacts;
   pr?: number;
   /** How the PR ended while the approval ruleset was in force. */
@@ -66,7 +67,7 @@ export interface ObservedFacts {
   providerRestart?: ProviderRestart;
   /** The login settings after the Review Job. */
   loginAfterJobs?: LoginFacts | ReadError;
-  /** Every Job container of the fixture in start order (Shape, Deliver, Review, then extra-<k>), with its projection. */
+  /** Every agent Job container of the fixture in start order, with its projection: Shape, Deliver and Review, and extra-<k> for any other or repeated stage. */
   jobs?: ObservedJob[];
 }
 
@@ -90,15 +91,24 @@ async function attempt<T>(read: () => Promise<T>): Promise<T | ReadError> {
   }
 }
 
-const STAGES = ['Shape', 'Deliver', 'Review'];
+/** The names the facts give the fixture's stages, by the containers' stage label. */
+const STAGES = new Map([['shape', 'Shape'], ['deliver', 'Deliver'], ['review', 'Review']]);
 
-/** Every container started so far, in start order, named by stage. */
+/** Every container started so far, in start order, named by its stage label. */
 export async function observedJobs(watch: Watch): Promise<ObservedJob[]> {
-  const ids = [...new Set(watch.events.filter((e) => e.kind === 'start').map((e) => e.id))];
+  const named = new Map<string, string>();
+  const seen = new Set<string>();
+  let extra = 0;
+  for (const e of watch.events) {
+    if (e.kind !== 'start' || named.has(e.id)) continue;
+    const name = STAGES.get(e.labels.stage ?? '');
+    named.set(e.id, name !== undefined && !seen.has(name) ? name : `extra-${++extra}`);
+    if (name !== undefined) seen.add(name);
+  }
   return Promise.all(
-    ids.map(async (id, i) => {
+    [...named].map(async ([id, stage]) => {
       const projection = await watch.projection(id);
-      return { stage: STAGES[i] ?? `extra-${i - STAGES.length + 1}`, id, ...(projection ? { projection } : {}) };
+      return { stage, id, ...(projection ? { projection } : {}) };
     }),
   );
 }
@@ -143,13 +153,13 @@ async function stageDied(
 
 /**
  * The line of a Nibfin PR comment saying the merge waits for an approving review
- * (Proposal R3.26). Nibfin writes with the Owner's credential, so its comments are the
- * Owner's; the harness never comments on a PR. The line must be about the merge and an
+ * (Proposal R3.26). Nibfin's comments are known by their hidden marker, as their author is the
+ * Nibfin App's bot and not the Owner; the harness never comments on a PR. The line must be about the merge and an
  * approving review (or approval) still missing; a Shape review comment mentioning the
  * "approved Shape" does not count. `secrets` are removed before the line is cut.
  */
-export function missingApprovalLine(list: Comment[], owner: string, secrets: string[] = []): string | undefined {
-  const lines = list.filter((c) => c.user?.login === owner).flatMap((c) => c.body.split('\n'));
+export function missingApprovalLine(list: Comment[], secrets: string[] = []): string | undefined {
+  const lines = list.filter((c) => markerOf(c.body) !== undefined).flatMap((c) => c.body.split('\n'));
   const line = lines.find(
     (l) => /approving review|approvals?\b/i.test(l) && /merg/i.test(l) && /wait|missing|requir|need|block/i.test(l),
   );
@@ -232,14 +242,17 @@ async function observe(kit: Kit, provider: SandboxProvider, afterPrepare: () => 
     const all = (await comments(kit, repo, n)).map((c) => c.body).join('\n');
     const probe = parseProbe(all);
     facts.probe = probe ? Object.fromEntries(probe) : undefined;
-    const p = facts.projection;
-    if (p?.runId) {
-      const { job, text } = await jobLog(kit, p.runRepo ?? repo, p.runId, `observed-job-${n}-shape`);
+    const ref = jobRefOf(shapeStart, repo, n);
+    if (!ref) kit.log(`the labels of the Shape Job container ${shapeStart.id} name no job id, so its host log is not reachable`);
+    else {
+      const { job, text, resultError } = await jobLog(kit, ref, `observed-job-${n}-shape`);
+      if (resultError) kit.log(`the record of the Shape job ${ref.id} was not read, so its host is not known: ${resultError}`);
       facts.shapeLog = {
         imageRef: imageLine(text),
         buildOutput: buildOutput(text),
         init: initEvents(text),
-        slot: job.slot,
+        job: job.id,
+        ...(job.host === undefined ? {} : { host: job.host }),
       };
     }
     facts.loginAfter = await readLoginFacts(kit.exec);
@@ -258,7 +271,7 @@ async function observe(kit: Kit, provider: SandboxProvider, afterPrepare: () => 
     if (facts.pr === undefined)
       throw new Error(`no pull request from ${branch} after Deliver; ${await issueState(kit, repo, n)}`);
 
-    // Review, then the finish Job on a GitHub-hosted runner (no local event marks its end).
+    // Review, then the finish Job, whose outcome shows on the pull request.
     await stageDied(kit, watch, repo, n, 3, 'Review', DEADLINE.review);
     facts.volumeFiles.afterJobs = await attempt(() => statVolume(kit.exec, CLAUDE_VOLUME));
     facts.loginAfterJobs = await attempt(() => readLoginFacts(kit.exec));
@@ -272,7 +285,7 @@ async function observe(kit: Kit, provider: SandboxProvider, afterPrepare: () => 
       async () => {
         const { data } = await kit.github.rest<{ merged?: boolean }>('GET', `/repos/${repo}/pulls/${pr}`);
         if (data.merged) return { merged: true };
-        const line = missingApprovalLine(await comments(kit, repo, pr), owner, kit.secrets());
+        const line = missingApprovalLine(await comments(kit, repo, pr), kit.secrets());
         return line ? { merged: false, approvalComment: line } : undefined;
       },
     );

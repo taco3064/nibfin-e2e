@@ -222,9 +222,9 @@ test('host requirements: job images are taken from every inspected start, in ord
   deepEqual(
     jobImagesOf({
       events: [
-        { kind: 'start', id: 'a' },
-        { kind: 'died', id: 'a' },
-        { kind: 'start', id: 'b' },
+        { kind: 'start', id: 'a', labels: {} },
+        { kind: 'died', id: 'a', labels: {} },
+        { kind: 'start', id: 'b', labels: {} },
       ],
       projections,
     }),
@@ -327,7 +327,7 @@ function scenario(fs: HostFs, opts: { observed?: Record<string, unknown>; releas
       sandboxEnabled: false,
       keys: ['env'],
     },
-    shapeLog: { imageRef: REF, init: [], slot: 'claude-1' },
+    shapeLog: { imageRef: REF, init: [], job: 'job-1', host: 'desk-1' },
     ...opts.observed,
   };
   h.kit.env = { HOME: '/h', PATH: '/usr/bin:/bin', XDG_RUNTIME_DIR: '/run/user/1001' };

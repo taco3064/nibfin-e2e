@@ -30,18 +30,13 @@ export function fakeStream() {
       closed,
     };
   };
-  /** Streams whose filters select this repository and Issue. */
-  const watching = (repo: string, issue: number) =>
-    [...open].filter(
-      (e) =>
-        e.argv.includes(`label=io.github.taco3064.nibfin.repo=${repo}`) &&
-        e.argv.includes(`label=io.github.taco3064.nibfin.issue=${issue}`),
-    );
+  /** Streams whose filters select this repository; which Issue counts is the watch's own check. */
+  const watching = (repo: string) => [...open].filter((e) => e.argv.includes(`label=io.github.taco3064.nibfin.repo=${repo}`));
   return {
     stream,
     argvs,
     emit: (line: string) => [...open].forEach((e) => e.onLine(line)),
-    emitFor: (repo: string, issue: number, line: string) => watching(repo, issue).forEach((e) => e.onLine(line)),
+    emitFor: (repo: string, line: string) => watching(repo).forEach((e) => e.onLine(line)),
     watching,
     get open() {
       return open.size;

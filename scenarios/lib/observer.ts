@@ -1,13 +1,14 @@
 // One shared, read-only view of the sandboxes. Waiters share a snapshot that is
-// refreshed at most once per interval; detail reads are cached for the same interval,
-// or for good once what they read can no longer change. After the first, each refresh
-// reads only what changed since shortly before the previous one, so its GitHub calls do
-// not grow with the sandboxes' history, and its log line says when it started, how long
-// it took and which calls the observer itself made.
+// refreshed at most once per interval; detail reads are cached for the same interval.
+// Nibfin's jobs come from one status read per refresh. Issues and pull requests come from
+// GitHub: after the first, each refresh reads only what changed since shortly before the
+// previous one, so its GitHub calls do not grow with the sandboxes' history, and its log
+// line says when it started, how long it took and which calls the observer itself made.
 import { abortError, throwIfAborted, untilAborted } from '../../src/abort.ts';
 import type { GitHub } from '../../src/host/github.ts';
 import { time } from './analysis.ts';
-import type { Comment, Issue, Job, Pull, Run } from './analysis.ts';
+import type { Comment, Issue, Pull } from './analysis.ts';
+import type { IssueJob, JobsRead } from './issue-jobs.ts';
 
 export interface Snapshot {
   gen: number;
@@ -19,15 +20,20 @@ export interface Snapshot {
    * old data look recent. The stall check measures recency from it, not from `at`.
    */
   startedAt: number;
-  /** Runs of every observed repository created since the observer started. */
-  runs: Run[];
+  /** The Nibfin jobs of every Issue that started since the observer started or that nibfin-host still lists, oldest first. */
+  jobs: IssueJob[];
+  /** The jobs queued in the Worker, of every Issue together; absent with `queueError` when they could not be read. */
+  queued?: number;
+  queueError?: string;
   issues: Map<string, Issue[]>;
   pulls: Map<string, Pull[]>;
 }
 
 export interface ObserverOptions {
-  /** Epoch ms; runs created before it are not read. */
+  /** Epoch ms; finished jobs that started before it are left out. */
   since: number;
+  /** Reads the jobs, once per snapshot; a failed read fails the snapshot. */
+  jobs: () => Promise<JobsRead>;
   /** How often the full snapshot of every repository is read (default 30 s). */
   intervalMs?: number;
   now?: () => number;
@@ -36,7 +42,7 @@ export interface ObserverOptions {
   /** The run's signal: a wait ends with its reason once it aborts (the harness budget). */
   signal?: AbortSignal;
   /**
-   * A wait not marked `quiet` fails once no snapshot changed and no run was in progress
+   * A wait not marked `quiet` fails once no snapshot changed and no job was running
    * for this long; absent, never. It fails only on a recent snapshot judged by the
    * wait's early-exit checks (its `gonePast` and the hold check) with no reason: one whose
    * read started no earlier than one interval before the decision, or one read anew for it.
@@ -77,8 +83,8 @@ interface CommonOptions {
 /**
  * Every wait decides whether it is about Issues' progress. With `issues`, the observer's
  * hold check ends it once one of them is held, except for the holds `expects` names with
- * why. With `noIssue`, it says why it waits on no Issue's progress (runs to complete, a
- * harness PR's check) and gets no hold check.
+ * why. With `noIssue`, it says why it waits on no Issue's progress (such as a harness PR's
+ * check) and gets no hold check.
  */
 export type UntilOptions = CommonOptions
   & (
@@ -87,10 +93,10 @@ export type UntilOptions = CommonOptions
   );
 
 /** What a snapshot shows of the sandboxes' activity; two equal fingerprints mean nothing changed. */
-function fingerprint(s: Pick<Snapshot, 'runs' | 'issues' | 'pulls'>): string {
-  const runs = s.runs
-    .map((r) => [r.repo, r.id, r.status, r.conclusion, r.run_attempt, r.updated_at])
-    .sort((a, b) => String(a[0]).localeCompare(String(b[0])) || Number(a[1]) - Number(b[1]));
+function fingerprint(s: Pick<Snapshot, 'jobs' | 'queued' | 'issues' | 'pulls'>): string {
+  const jobs = s.jobs
+    .map((j) => JSON.stringify([j.repo, j.issue, j.stage, j.startedAt, j.state, j.code, j.result]))
+    .sort();
   const issues = [...s.issues].map(([repo, list]) => [
     repo,
     list
@@ -103,42 +109,39 @@ function fingerprint(s: Pick<Snapshot, 'runs' | 'issues' | 'pulls'>): string {
       .map((p) => [p.number, p.state, p.head?.sha, p.updated_at, p.merged_at])
       .sort((a, b) => Number(a[0]) - Number(b[0])),
   ]);
-  return JSON.stringify([runs, issues.sort(), pulls.sort()]);
+  return JSON.stringify([jobs, s.queued, issues.sort(), pulls.sort()]);
 }
-
-const DONE_JOB = (j: Job) => j.status === 'completed';
 
 interface MemoEntry {
   gen: number;
-  final: boolean;
   value: Promise<unknown>;
 }
 /**
- * How far before the previous listing a refresh lists again, for runs GitHub creates
- * late, Issues and pull requests it updates late, or a clock skew.
+ * How far before the previous listing a refresh lists again, for Issues and pull requests
+ * GitHub updates late, or a clock skew.
  */
 const RELIST_MARGIN_MS = 10 * 60_000;
-/** The run statuses of a run not yet completed, each a filter of the run list. */
-const UNFINISHED_STATUSES = ['queued', 'in_progress', 'requested', 'waiting', 'pending'] as const;
 /** The page size of every list the observer reads (`createGitHub().list` pages by 100 as well). */
 const PAGE = 100;
 
 /** The kinds of GitHub call one snapshot read makes, as its log line names them. */
-const KINDS = ['run-list pages', 'run re-reads', 'Issue pages', 'PR pages'] as const;
+const KINDS = ['Issue pages', 'PR pages'] as const;
 type Kind = (typeof KINDS)[number];
 
 /** What one snapshot read has done so far: its calls per repository and kind, and its slowest and pending call. */
 interface ReadStats {
   startedAt: number;
   calls: Map<string, Record<Kind, number>>;
-  slowest?: { path: string; ms: number };
-  pending?: { path: string; since: number };
+  slowest?: { what: string; ms: number };
+  pending?: { what: string; since: number };
   /** Whether the read was still running one interval after it started. */
   slow: boolean;
 }
 
 /** An API path without its query string, as the log lines name it. */
 const bare = (path: string) => path.split('?')[0] ?? path;
+/** The jobs read as the slow-read lines name it, beside `GET <path>` for a GitHub call. */
+const JOBS_READ = 'gh nibfin status --json and podman events';
 /** A timestamp as the list filters take it: ISO 8601 to the second. */
 const filterTime = (ms: number) => new Date(ms).toISOString().replace(/\.\d+Z$/, 'Z');
 const seconds = (ms: number) => (ms / 1000).toFixed(1);
@@ -153,9 +156,6 @@ export class Observer {
   private pending?: Promise<Snapshot>;
   private lastAt?: number;
   private readonly cache = new Map<string, MemoEntry>();
-  /** Every run seen since the start, by "repo id". */
-  private readonly seen = new Map<string, Run>();
-  private readonly listedAt = new Map<string, number>();
   /** Every Issue (no pull requests) seen since the start, per repository and by number. */
   private readonly issueCache = new Map<string, Map<number, Issue>>();
   /** When the latest successful Issue listing of each repository started. */
@@ -166,10 +166,10 @@ export class Observer {
   private readonly pullsListedAt = new Map<string, number>();
   /** The read in flight, or the latest one: a failed read's log line names what it did. */
   private reading?: ReadStats;
-  /** Detail reads (`jobs`, `comments`) that went to GitHub since the latest snapshot was logged. */
+  /** Detail reads (`comments`) that went to GitHub since the latest snapshot was logged. */
   private detailReads = 0;
   private lastPrint?: string;
-  /** When the latest snapshot that showed activity was taken: a change from the one before, or a run in progress. */
+  /** When the latest snapshot that showed activity was taken: a change from the one before, or a running job. */
   private lastActivityAt?: number;
   /** When a refresh last failed: a failed read shows nothing, so the stall check counts calm only from after it. */
   private lastFailedAt?: number;
@@ -227,48 +227,6 @@ export class Observer {
   /** The next snapshot after the current one (at most one interval away). */
   fresh(): Promise<Snapshot> {
     return this.next(this.snap?.gen ?? -1);
-  }
-
-  /**
-   * Runs are merged across snapshots: GitHub answers a `created`-filtered run list with
-   * at most 1,000 results, so each refresh lists only runs created since shortly before
-   * the previous listing (`RELIST_MARGIN_MS`) and re-reads the runs seen earlier that had
-   * not completed. Up to one per unfinished status, those are read one by one; more are
-   * read from one status-filtered list per status, and only those still neither listed
-   * nor completed (most just completed) are then read one by one. So the calls follow
-   * the runs active or just finished, not every run seen.
-   */
-  private async readRuns(repo: string, stats: ReadStats): Promise<void> {
-    const r = `/repos/${repo}`;
-    const from = Math.max(this.opts.since, (this.listedAt.get(repo) ?? -Infinity) - RELIST_MARGIN_MS);
-    const listingAt = this.now();
-    const listed = new Set<number>();
-    const listRuns = async (query: string) => {
-      const runs = await this.call(stats, repo, 'run-list pages', `${r}/actions/runs?${query}`, (path) =>
-        this.gh.list<Omit<Run, 'repo'>>(path, 'workflow_runs'),
-      );
-      for (const run of runs) {
-        this.merge({ ...run, repo });
-        listed.add(run.id);
-      }
-    };
-    await listRuns(`created=${encodeURIComponent('>=' + filterTime(from))}`);
-    // Advanced only after a successful listing, so a failed one is listed again next time.
-    this.listedAt.set(repo, listingAt);
-    const unfinished = () =>
-      [...this.seen.values()].filter((run) => run.repo === repo && run.status !== 'completed' && !listed.has(run.id));
-    const stale = unfinished();
-    if (stale.length > UNFINISHED_STATUSES.length) {
-      const oldest = Math.min(...stale.map((run) => time(run.created_at)).filter((t) => !Number.isNaN(t)));
-      const created = encodeURIComponent('>=' + filterTime(Number.isFinite(oldest) ? oldest : from));
-      for (const status of UNFINISHED_STATUSES) await listRuns(`status=${status}&created=${created}`);
-    }
-    for (const run of stale.length > UNFINISHED_STATUSES.length ? unfinished() : stale) {
-      const { data } = await this.call(stats, repo, 'run re-reads', `${r}/actions/runs/${run.id}`, (path) =>
-        this.gh.rest<Omit<Run, 'repo'>>('GET', path),
-      );
-      this.merge({ ...data, repo });
-    }
   }
 
   /**
@@ -335,21 +293,28 @@ export class Observer {
     path: string,
     fn: (path: string) => Promise<T>,
   ): Promise<T> {
-    const since = this.now();
-    stats.pending = { path: bare(path), since };
     const counts = stats.calls.get(repo) ?? Object.fromEntries(KINDS.map((k) => [k, 0]));
     stats.calls.set(repo, counts as Record<Kind, number>);
     try {
-      const v = await fn(path);
+      const v = await this.timed(stats, `GET ${bare(path)}`, () => fn(path));
       // `list` reads pages of 100 until a short one.
       counts[kind] += Array.isArray(v) ? Math.floor(v.length / PAGE) + 1 : 1;
       return v;
     } catch (error) {
       counts[kind] += 1;
       throw error;
+    }
+  }
+
+  /** Times one call for the slow-read lines, where `what` names it. */
+  private async timed<T>(stats: ReadStats, what: string, fn: () => Promise<T>): Promise<T> {
+    const since = this.now();
+    stats.pending = { what, since };
+    try {
+      return await fn();
     } finally {
       const ms = this.now() - since;
-      if (!stats.slowest || ms > stats.slowest.ms) stats.slowest = { path: bare(path), ms };
+      if (!stats.slowest || ms > stats.slowest.ms) stats.slowest = { what, ms };
       stats.pending = undefined;
     }
   }
@@ -363,23 +328,6 @@ export class Observer {
       parts.push(`${repo}: ${KINDS.map((k) => `${counts[k]} ${k}`).join(', ')}`);
     }
     return `${total} GitHub calls by the observer${parts.length ? ` (${parts.join('; ')})` : ''}`;
-  }
-
-  /**
-   * Records a run read, unless the one already seen is newer: a later attempt or a later
-   * `updated_at` wins, and a completed attempt is never replaced by an unfinished read of
-   * the same one.
-   */
-  private merge(run: Run): void {
-    const key = `${run.repo} ${run.id}`;
-    const old = this.seen.get(key);
-    const attempt = (x: Run) => x.run_attempt ?? 1;
-    if (old && attempt(old) > attempt(run)) return;
-    if (old && attempt(old) === attempt(run)) {
-      if (old.status === 'completed' && run.status !== 'completed') return;
-      if (time(old.updated_at) > time(run.updated_at)) return;
-    }
-    this.seen.set(key, run);
   }
 
   /**
@@ -399,31 +347,33 @@ export class Observer {
     const cancel = (this.opts.timer ?? defaultTimer)(this.interval, () => {
       stats.slow = true;
       const p = stats.pending;
-      const waiting = p ? `; now waiting on GET ${p.path} for ${seconds(this.now() - p.since)} s` : '';
+      const waiting = p ? `; now waiting on ${p.what} for ${seconds(this.now() - p.since)} s` : '';
       this.opts.log?.(
         `observer: snapshot ${gen} still reading after ${seconds(this.now() - startedAt)} s (started at ${new Date(startedAt).toISOString()}): ${this.describe(stats)} so far${waiting}`,
       );
     });
+    let read: JobsRead;
     try {
+      read = await this.timed(stats, JOBS_READ, this.opts.jobs);
       for (const repo of this.repos) {
-        await this.readRuns(repo, stats);
         issues.set(repo, await this.readIssues(repo, stats));
         pulls.set(repo, await this.readPulls(repo, stats));
       }
     } finally {
       cancel();
     }
-    const runs = [...this.seen.values()];
-    const s: Snapshot = { gen: ++this.gen, at: this.now(), startedAt, runs, issues, pulls };
+    const jobs = read.jobs.filter((j) => j.state !== 'done' || !(time(j.startedAt) < this.opts.since));
+    const s: Snapshot = { ...read, jobs, gen: ++this.gen, at: this.now(), startedAt, issues, pulls };
     const print = fingerprint(s);
-    if (print !== this.lastPrint || runs.some((r) => r.status === 'in_progress')) this.lastActivityAt = s.at;
+    // A held job makes no progress, so it is no activity.
+    if (print !== this.lastPrint || jobs.some((j) => j.state === 'running')) this.lastActivityAt = s.at;
     this.lastPrint = print;
     const since = s.gen > 1 ? `since snapshot ${s.gen - 1}` : 'since the observer started';
     const head =
       `read started at ${new Date(startedAt).toISOString()}, took ${seconds(s.at - startedAt)} s, ${this.describe(stats)}; ` +
       `${this.detailReads} detail reads for waiters ${since}`;
     this.detailReads = 0;
-    const slow = stats.slow && stats.slowest ? `; slow: the longest call was GET ${stats.slowest.path}, ${seconds(stats.slowest.ms)} s` : '';
+    const slow = stats.slow && stats.slowest ? `; slow: the longest call was ${stats.slowest.what}, ${seconds(stats.slowest.ms)} s` : '';
     try {
       const { data } = await this.gh.rest<{
         resources?: { core?: { limit?: number; used?: number; remaining?: number; reset?: number } };
@@ -432,13 +382,13 @@ export class Observer {
       // `reset` is in UTC epoch seconds.
       const reset = typeof core.reset === 'number' ? new Date(core.reset * 1000).toISOString() : '?';
       this.opts.log?.(
-        `observer: snapshot ${s.gen}, ${runs.length} runs; ${head}; token total: ${core.used ?? '?'} used, ${core.remaining ?? '?'} remaining of ${core.limit ?? '?'} this hour, resets at ${reset}${slow}`,
+        `observer: snapshot ${s.gen}, ${jobs.length} jobs; ${head}; token total: ${core.used ?? '?'} used, ${core.remaining ?? '?'} remaining of ${core.limit ?? '?'} this hour, resets at ${reset}${slow}`,
       );
     } catch (error) {
       // The rate limit is only logged; the snapshot is still used.
       const message = error instanceof Error ? error.message : String(error);
       this.opts.log?.(
-        `observer: snapshot ${s.gen}: reading the GitHub API rate limit failed: ${message}; ${runs.length} runs; ${head}${slow}`,
+        `observer: snapshot ${s.gen}: reading the GitHub API rate limit failed: ${message}; ${jobs.length} jobs; ${head}${slow}`,
       );
     }
     return s;
@@ -599,38 +549,17 @@ export class Observer {
     }
   }
 
-  /**
-   * Caches `fn` for this snapshot generation, or for good once `final` says the value can
-   * no longer change.
-   */
-  private memo<T>(key: string, fn: () => Promise<T>, final: (v: T) => boolean = () => false): Promise<T> {
+  /** Caches `fn` for this snapshot generation. */
+  private memo<T>(key: string, fn: () => Promise<T>): Promise<T> {
     const hit = this.cache.get(key);
-    if (hit && (hit.final || hit.gen === this.gen)) return hit.value as Promise<T>;
+    if (hit && hit.gen === this.gen) return hit.value as Promise<T>;
     this.detailReads++;
-    const entry: MemoEntry = { gen: this.gen, final: false, value: fn() as Promise<unknown> };
+    const entry: MemoEntry = { gen: this.gen, value: fn() as Promise<unknown> };
     this.cache.set(key, entry);
-    entry.value.then(
-      (v) => {
-        entry.final = final(v as T);
-      },
-      () => {
-        if (this.cache.get(key) === entry) this.cache.delete(key);
-      },
-    );
+    entry.value.catch(() => {
+      if (this.cache.get(key) === entry) this.cache.delete(key);
+    });
     return entry.value as Promise<T>;
-  }
-
-  /**
-   * Every job of every attempt of a run. The list is cached per attempt of the run last
-   * seen, so a re-run's new jobs are read even after every job of an earlier attempt completed.
-   */
-  jobs(repo: string, runId: number): Promise<Job[]> {
-    const attempt = this.seen.get(`${repo} ${runId}`)?.run_attempt ?? 1;
-    return this.memo(
-      `jobs ${repo} ${runId} ${attempt}`,
-      () => this.gh.list<Job>(`/repos/${repo}/actions/runs/${runId}/jobs?filter=all`, 'jobs'),
-      (js) => js.length > 0 && js.every(DONE_JOB),
-    );
   }
 
   comments(repo: string, n: number): Promise<Comment[]> {

@@ -1,23 +1,25 @@
-import { deepEqual, equal, match, ok, rejects } from 'node:assert/strict';
+import { deepEqual, equal, rejects, throws } from 'node:assert/strict';
 import { mkdtempSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { indexPlatforms, predicateTypes } from '../../scenarios/image-provenance.ts';
 import { Checks, excerpt, freeOfSecrets, redact, redactDeep } from '../../scenarios/lib/checks.ts';
-import { parseEvent, project, watchJobContainers } from '../../scenarios/lib/containers.ts';
-import { buildOutput, causeCodes, imageLine, initEvents, jobLog, stageJob } from '../../scenarios/lib/joblog.ts';
+import { containerHistory, parseEvent, project, watchJobContainers } from '../../scenarios/lib/containers.ts';
+import { buildOutput, causeCodes, imageLine, initEvents, jobLog } from '../../scenarios/lib/joblog.ts';
 import { PROBE_SCRIPT, parseProbe } from '../../scenarios/lib/probe.ts';
 import { editRunnerEnv, runnerDir, withEnvLine } from '../../scenarios/lib/runner-env.ts';
 import { createKit } from '../../scenarios/lib/kit.ts';
 import { loginFacts } from '../../scenarios/lib/volume.ts';
 import type { HostServices } from '../../src/host/services.ts';
 import { EXEC, setup } from './kit.ts';
+import { WORKER, eventLine, jobId } from './nibfin-host.ts';
+import type { FakeContainer } from './nibfin-host.ts';
 import { ctxFor } from './sim.ts';
 
 const TOKEN = 'nibfin-token-value-123';
 
-test('the inspect projection keeps only allowlisted fields and the two run ids', () => {
+test('the inspect projection keeps only allowlisted fields and no environment value', () => {
   const raw = [
     {
       ImageName: 'ghcr.io/taco3064/nibfin@sha256:abc',
@@ -60,39 +62,54 @@ test('the inspect projection keeps only allowlisted fields and the two run ids',
       { source: '/home/u/work', destination: '/workspace', type: 'bind' },
     ],
     credentialEnv: ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN'],
-    runId: '42',
-    runRepo: 'o/exec',
   });
   equal(JSON.stringify(p).includes(TOKEN), false);
   equal(project([]), undefined);
 });
 
-test('the events parser keeps start and died only', () => {
-  deepEqual(parseEvent('{"ID":"abc","Status":"start","Type":"container"}'), { kind: 'start', id: 'abc' });
-  deepEqual(parseEvent('{"ID":"abc","Status":"died"}'), { kind: 'died', id: 'abc' });
+test('the events parser keeps start and died with their labels and time', () => {
+  const c = { id: 'abc', repo: EXEC, issue: 9, job: jobId(1), stage: 'shape', provider: 'scripted', startedAt: 1000, endedAt: 2000 };
+  const labels = { repo: EXEC, issue: 9, job: jobId(1), stage: 'shape', provider: 'scripted' };
+  // A start event has no exit code, whatever the line says.
+  deepEqual(parseEvent(eventLine('start', c, { ContainerExitCode: 0 })), { kind: 'start', id: 'abc', labels, at: 1000 });
+  // 4.9.3 leaves the key out when the exit code is 0; 5.x and 6.x print it.
+  deepEqual(parseEvent(eventLine('died', c)), { kind: 'died', id: 'abc', labels, at: 2000, exitCode: 0 });
+  equal(eventLine('died', c).includes('ContainerExitCode'), false);
+  equal(parseEvent(eventLine('died', c, { ContainerExitCode: 0, Time: undefined, time: 3, timeNano: 3_500_000_000 }))?.exitCode, 0);
+  equal(parseEvent(eventLine('died', c, { Time: undefined, time: 3, timeNano: 3_500_000_000 }))?.at, 3500);
+  equal(parseEvent(eventLine('died', { ...c, exitCode: 137 }))?.exitCode, 137);
+  for (const code of ['0', null, 1.5])
+    throws(
+      () => parseEvent(eventLine('died', c, { ContainerExitCode: code })),
+      new RegExp(`^Error: the died event of container abc has the exit code ${JSON.stringify(code)}, which is not an integer$`),
+    );
+  deepEqual(parseEvent('{"ID":"abc","Status":"start"}'), { kind: 'start', id: 'abc', labels: {} });
   equal(parseEvent('{"ID":"abc","Status":"create"}'), undefined);
   equal(parseEvent('not json'), undefined);
 });
 
+/** A Job container of `issue` in the execution sandbox; ids differ so prefixes never match another. */
+const container = (id: string, issue: number, stage = 'shape'): FakeContainer => ({
+  id, repo: EXEC, issue, job: jobId(issue), stage, startedAt: 1000, endedAt: 2000,
+});
+
 test('a watch inspects on start, keeps the projection, counts died events and fails at the deadline naming the stage', async () => {
-  const inspectOut = JSON.stringify([
-    {
-      ImageName: 'img',
-      HostConfig: { Memory: 1 },
-      Config: { Env: ['NIBFIN_RUN_ID=7', 'NIBFIN_GITHUB_TOKEN=' + TOKEN] },
-    },
-  ]);
+  const inspectOut = JSON.stringify([{ ImageName: 'img', HostConfig: { Memory: 1 }, Config: { Env: ['GH_TOKEN=' + TOKEN] } }]);
   const h = setup({
     respond: (argv) => (argv[1] === 'container' && argv[2] === 'inspect' ? { stdout: inspectOut } : undefined),
   });
   const starts: number[] = [];
   const w = watchJobContainers(h.kit, EXEC, 9, (_e, i) => void starts.push(i));
-  deepEqual(h.events.argvs[0]?.slice(0, 6), ['podman', 'events', '--format', 'json', '--since', '10s']);
-  ok(h.events.argvs[0]?.includes('label=io.github.taco3064.nibfin.issue=9'));
-  h.events.emit('{"ID":"c1","Status":"start"}');
+  // Podman ORs repeated label filters, so only the repository is passed.
+  deepEqual(h.events.argvs[0], [
+    'podman', 'events', '--format', 'json', '--since', '10s',
+    '--filter', 'type=container', '--filter', 'label=io.github.taco3064.nibfin.repo=o/exec',
+  ]);
+  const c1 = container('c1', 9);
+  h.events.emit(eventLine('start', c1));
   const s = await w.started(1, 1000, 'Shape');
-  equal((await w.projection(s.id))?.runId, '7');
-  h.events.emit('{"ID":"c1","Status":"died"}');
+  equal((await w.projection(s.id))?.imageName, 'img');
+  h.events.emit(eventLine('died', c1));
   await w.died(1, 1000, 'Shape');
   deepEqual(starts, [0]);
   await rejects(
@@ -102,6 +119,57 @@ test('a watch inspects on start, keeps the projection, counts died events and fa
   w.stop();
   await rejects(w.died(2, 1000, 'Review'), /the watch was stopped while waiting for Review/);
   equal(h.logs.join('\n').includes(TOKEN), false);
+});
+
+test('a watch of an Issue ignores other Issues and the route and finish containers; one of a repository counts them all', async () => {
+  const h = setup();
+  const mine = watchJobContainers(h.kit, EXEC, 9);
+  const all = watchJobContainers(h.kit, EXEC);
+  const list = [
+    container('a1', 8),
+    container('b1', 9, 'route'),
+    { ...container('c1', 9), repo: 'o/peer' },
+    container('d1', 9, 'shape'),
+    container('e1', 9, 'finish'),
+    container('f1', 9, 'repair'),
+  ];
+  for (const c of list) h.events.emit(eventLine('start', c));
+  equal((await mine.started(2, 1000, 'two agent stages')).id, 'f1');
+  equal((await all.started(5, 1000, 'every container')).id, 'f1');
+  deepEqual(mine.events.map((e) => e.id), ['d1', 'f1']);
+  deepEqual(all.events.map((e) => e.id), ['a1', 'b1', 'd1', 'e1', 'f1']);
+  mine.stop();
+  all.stop();
+});
+
+test('a died event with an unreadable exit code ends a watch with the reason, and makes a history read fail', async () => {
+  const h = setup();
+  const w = watchJobContainers(h.kit, EXEC, 9);
+  const bad = eventLine('died', container('c1', 9), { ContainerExitCode: 'x' });
+  h.events.emit(bad);
+  await rejects(w.died(1, 1000, 'Shape'), /^Error: handling a container event failed: the died event of container c1 has the exit code "x", which is not an integer while waiting for Shape$/);
+  w.stop();
+  await rejects(containerHistory(async () => ({ code: 0, stdout: bad, stderr: '' }), EXEC, 0), /container c1 has the exit code "x"/);
+});
+
+test('the container history is one bounded read that joins each start with its end; a running container has no exit code', async () => {
+  const done = { ...container('c1', 9), exitCode: 3 };
+  const running = container('c2', 9, 'deliver');
+  const argvs: string[][] = [];
+  const out = [eventLine('start', done), eventLine('start', running), eventLine('died', done)].join('\n');
+  const got = await containerHistory(async (argv) => (argvs.push(argv), { code: 0, stdout: out, stderr: '' }), EXEC, 1_000_000);
+  deepEqual(got, [
+    { container: 'c1', repo: EXEC, issue: 9, job: jobId(9), stage: 'shape', startedAt: 1000, endedAt: 2000, exitCode: 3 },
+    { container: 'c2', repo: EXEC, issue: 9, job: jobId(9), stage: 'deliver', startedAt: 1000 },
+  ]);
+  deepEqual(argvs, [[
+    'podman', 'events', '--format', 'json', '--stream=false', '--since', '1970-01-01T00:16:40.000Z',
+    '--filter', 'type=container', '--filter', 'label=io.github.taco3064.nibfin.repo=o/exec',
+  ]]);
+  await rejects(
+    containerHistory(async () => ({ code: 125, stdout: '', stderr: 'cannot connect to Podman' }), EXEC, 0),
+    /^Error: podman events --format json --stream=false .* exited 125: cannot connect to Podman$/,
+  );
 });
 
 test('init events, the image line, build output and cause codes are read from a Job log', () => {
@@ -131,106 +199,72 @@ test('the image line is the printed digest reference, not the echoed step script
   equal(imageLine('Nibfin image: ghcr.io/taco3064/nibfin:latest'), undefined);
 });
 
-test('the stage Job is the one on a local Runner; its runner_name maps to a slot, and an unmatched set fails naming every Job', async () => {
+/** A kit whose nibfin-host finished the Shape job of o/exec#9, with its container, record and log. */
+function finishedJob() {
   const h = setup();
-  const jobs = [
-    { id: 1, name: 'route', runner_name: 'GitHub Actions 12', status: 'completed', head_sha: 'h1' },
-    { id: 2, name: 'stage', runner_name: 'myhost-1a2b3c4d-claude-2', status: 'completed', head_sha: 'h1' },
+  const c = { ...container('c1', 9), provider: 'scripted' };
+  h.nibfin.containers = [c];
+  h.nibfin.records = [
+    { repo: EXEC, issue: 9, stage: 'shape', host: 'desk-1a2b3c4d', startedAt: '1970-01-01T00:00:00Z', endedAt: '1970-01-01T00:00:03Z', result: 'success' },
   ];
-  const original = h.fake.fetch;
-  let logAuth: string | null = 'unset';
-  let logBody = 'the log\n';
-  h.kit.github = (await import('../../src/host/github.ts')).createGitHub(
-    () => 'tok',
-    async (input, init) => {
-      const url = new URL(String(input));
-      if (url.pathname.endsWith('/runs/42/jobs'))
-        return new Response(JSON.stringify({ total_count: jobs.length, jobs }), { status: 200 });
-      if (url.pathname.endsWith('/jobs/2/logs'))
-        return new Response(null, { status: 302, headers: { Location: 'https://logs.example/x' } });
-      if (url.host === 'logs.example')
-        return ((logAuth = new Headers(init?.headers).get('authorization')), new Response(logBody));
-      return original(input, init);
-    },
-  );
-  deepEqual(await stageJob(h.kit, EXEC, '42'), {
-    id: 2,
-    name: 'stage',
-    runnerName: 'myhost-1a2b3c4d-claude-2',
-    slot: 'claude-2',
-    status: 'completed',
-    conclusion: null,
-    headSha: 'h1',
-  });
-  const work = mkdtempSync(join(tmpdir(), 'e2e-joblog-'));
-  const got = await jobLog({ ...h.kit, workDir: work }, EXEC, '42', 'case-1');
-  equal(got.text, 'the log\n');
-  equal(logAuth, null);
-  equal(readFileSync(join(work, 'logs', 'case-1.log'), 'utf8'), 'the log\n');
-  equal(got.secretFound, false);
-  // A secret in the log is reported and never saved.
-  logBody = 'leaked claude-token-value here\n';
-  const leaked = await jobLog({ ...h.kit, workDir: work }, EXEC, '42', 'case-2');
-  equal(leaked.secretFound, true);
-  equal(readFileSync(join(work, 'logs', 'case-2.log'), 'utf8').includes('claude-token-value'), false);
-  jobs[1] = { ...jobs[1], runner_name: 'otherhost-claude' } as (typeof jobs)[number];
-  const err = await stageJob(h.kit, EXEC, '42').catch((e: Error) => e.message);
-  match(String(err), /expected one Job on a local Runner .*saw route on GitHub Actions 12, stage on otherhost-claude/);
-});
-
-/** A kit whose run 42 lists the Jobs `jobsAt(read)` gives on each read (counted from 1); the stage Job's log is `the log`. */
-async function jobsKit(jobsAt: (read: number) => { id: number; name: string; runner_name: string | null; status: string; head_sha: string }[]) {
-  const h = setup();
-  const original = h.fake.fetch;
-  let reads = 0;
-  h.kit.github = (await import('../../src/host/github.ts')).createGitHub(
-    () => 'tok',
-    async (input, init) => {
-      const url = new URL(String(input));
-      if (url.pathname.endsWith('/runs/42/jobs')) {
-        const jobs = jobsAt(++reads);
-        return new Response(JSON.stringify({ total_count: jobs.length, jobs }), { status: 200 });
-      }
-      if (url.pathname.endsWith('/jobs/2/logs')) return new Response('the log\n');
-      return original(input, init);
-    },
-  );
+  h.nibfin.logs.set(c.job, 'the log\n');
   // Saved logs stay under the repository's ignored work directory.
   mkdirSync('.e2e-work', { recursive: true });
-  return { kit: { ...h.kit, workDir: mkdtempSync(join('.e2e-work', 'joblog-test-')) }, reads: () => reads };
+  const kit = { ...h.kit, workDir: mkdtempSync(join('.e2e-work', 'joblog-test-')) };
+  const saved = (file: string) => readFileSync(join(kit.workDir, 'logs', `${file}.log`), 'utf8');
+  return { h, kit, saved, ref: { id: c.job, repo: EXEC, issue: 9, stage: 'shape' } };
 }
 
-const ROUTE = { id: 1, name: 'route', runner_name: 'GitHub Actions 12', status: 'completed', head_sha: 'h1' };
-const STAGE = { id: 2, name: 'stage', runner_name: 'myhost-1a2b3c4d-claude-2', status: 'completed', head_sha: 'h1' };
+test('jobLog: waits until nibfin-host no longer lists the job, then reads its host log and its record', async () => {
+  const { h, kit, saved, ref } = finishedJob();
+  h.nibfin.jobs = [{ ...ref, state: 'running', startedAt: '1970-01-01T00:00:01Z' }];
+  let reads = 0;
+  const status = kit.ghNibfin;
+  kit.ghNibfin = (args) => {
+    if (++reads === 4) h.nibfin.jobs = [];
+    return status(args);
+  };
+  const got = await jobLog(kit, ref, 'case-1');
+  equal(reads, 4);
+  deepEqual(got.job, {
+    ...ref, state: 'done', host: 'desk-1a2b3c4d', provider: 'scripted', exitCode: 0, result: 'success',
+    startedAt: '1970-01-01T00:00:00Z', endedAt: '1970-01-01T00:00:03Z',
+  });
+  deepEqual([got.text, got.secretFound, got.resultError], ['the log\n', false, undefined]);
+  equal(saved('case-1'), 'the log\n');
+  deepEqual(h.calls.find((c) => c.argv[1] === 'exec')?.argv, ['podman', 'exec', 'nibfin-host-1', 'nibfin', 'host', 'log', ref.id]);
+  // A secret in the log is reported and never saved.
+  h.nibfin.logs.set(ref.id, 'leaked claude-token-value here\n');
+  equal((await jobLog(kit, ref, 'case-2')).secretFound, true);
+  equal(saved('case-2').includes('claude-token-value'), false);
+});
 
-test('jobLog: a run that lists no Job on a local Runner yet is re-read until its stage Job shows, then that Job is returned', async () => {
-  const k = await jobsKit((read) => (read < 4 ? [ROUTE] : [ROUTE, STAGE]));
-  const got = await jobLog(k.kit, EXEC, '42', 'late');
-  equal(got.job.id, 2);
-  equal(got.job.slot, 'claude-2');
+test('jobLog: a job nibfin-host holds times out naming its code', async () => {
+  const { h, kit, ref } = finishedJob();
+  h.nibfin.jobs = [{ ...ref, state: 'held', code: 'RESULT_NOT_SENT', startedAt: '1970-01-01T00:00:01Z' }];
+  await rejects(
+    jobLog(kit, ref, 'held'),
+    new RegExp(`^Error: timed out after 300 s waiting for nibfin-host to finish the shape job ${ref.id} of o/exec#9; last read: the job is held with RESULT_NOT_SENT; nibfin-host desk-1a2b3c4d: .*held with RESULT_NOT_SENT`),
+  );
+});
+
+test('jobLog: a job list that could not be read is not taken for an ended job', async () => {
+  const { h, kit, ref } = finishedJob();
+  h.nibfin.error = { code: 'jobs_malformed', message: '1 job left out' };
+  await rejects(jobLog(kit, ref, 'x'), /last read: it reports jobs_malformed: 1 job left out; /);
+});
+
+test('jobLog: the log is returned also when the record cannot be read, with why', async () => {
+  const { h, kit, ref } = finishedJob();
+  h.nibfin.records = undefined;
+  h.nibfin.statusError = { code: 'worker_unreachable', message: 'timed out' };
+  const got = await jobLog(kit, ref, 'x');
   equal(got.text, 'the log\n');
-  equal(k.reads(), 4);
-});
-
-test('jobLog: a run listing two Jobs on local Runners fails at once with the stageJob message', async () => {
-  const k = await jobsKit(() => [ROUTE, STAGE, { ...STAGE, id: 3, runner_name: 'myhost-1a2b3c4d-claude-1' }]);
-  await rejects(
-    jobLog(k.kit, EXEC, '42', 'two'),
-    /^Error: o\/exec run 42: expected one Job on a local Runner \(a registration ending in -claude-<n>\); saw route on GitHub Actions 12, stage on myhost-1a2b3c4d-claude-2, stage on myhost-1a2b3c4d-claude-1$/,
-  );
-  equal(k.reads(), 1);
-});
-
-test('jobLog: a run that never lists a Job on a local Runner times out naming the Jobs last read and when', async () => {
-  const k = await jobsKit(() => [ROUTE]);
-  await rejects(
-    jobLog(k.kit, EXEC, '42', 'none'),
-    /^Error: timed out after 300 s waiting for the stage Job of run 42 to complete; last read at 300 s: expected one Job on a local Runner \(a registration ending in -claude-<n>\); saw route on GitHub Actions 12$/,
-  );
-  ok(k.reads() > 1);
-  // A stage Job that never completes names its last status.
-  const running = await jobsKit(() => [ROUTE, { ...STAGE, status: 'in_progress' }]);
-  await rejects(jobLog(running.kit, EXEC, '42', 'running'), /; last read at 300 s: its Job on a local Runner was in_progress; saw route/);
+  deepEqual(got.job, { ...ref, state: 'done' });
+  equal(got.resultError, `the job records of the Nibfin Worker ${WORKER} could not be read: worker_unreachable: timed out`);
+  h.nibfin.records = [];
+  h.nibfin.statusError = undefined;
+  equal((await jobLog(kit, ref, 'x')).resultError, `no job record of the Worker belongs to the shape job ${ref.id} of o/exec#9`);
 });
 
 test('the probe script prints no environment value but the memory switch, and the last block is parsed', () => {

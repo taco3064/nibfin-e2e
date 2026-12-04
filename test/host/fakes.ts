@@ -430,7 +430,7 @@ export class FakeGitHub {
       return { status: 201, data: { sha } };
     }
     if (rest === '/git/commits') {
-      const sha = `c${++this.n}`;
+      const sha = `c${String(++this.n).padStart(39, '0')}`;
       repo.commits.set(sha, { tree: String(body?.tree), parents: body?.parents as string[] });
       return { status: 201, data: { sha } };
     }

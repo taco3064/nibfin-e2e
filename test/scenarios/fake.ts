@@ -1,6 +1,8 @@
 import { createGitHub } from '../../src/host/github.ts';
 import type { RunContext } from '../../src/types.ts';
 import { fakeHostContext } from '../host/fakes.ts';
+import { WORKER, eventLine } from './nibfin-host.ts';
+import type { FakeContainer, FakeJob, FakeRecord } from './nibfin-host.ts';
 
 export type Handler = (
   body: Record<string, unknown> | undefined,
@@ -37,10 +39,47 @@ export function routes(table: Record<string, Handler | object>) {
   return { fetchFn, calls, github: createGitHub(() => 'tok', fetchFn) };
 }
 
+/** What a test's host and Worker show at one moment. */
+export interface HostShows {
+  jobs?: FakeJob[];
+  records?: FakeRecord[];
+  containers?: FakeContainer[];
+  queued?: number;
+  /** Extra or replaced fields of the Worker's status. */
+  worker?: Record<string, unknown>;
+}
+
+/** The `ghNibfin` and `exec` of a host that answers the jobs reads with what `shows` gives at that moment. */
+export function jobsHost(shows: () => HostShows): Pick<RunContext, 'ghNibfin' | 'exec'> {
+  return {
+    ghNibfin: async () => {
+      const s = shows();
+      const worker = {
+        url: WORKER,
+        owner: 'o',
+        queue: { queued: s.queued ?? 0, running: 0, hostsOnline: 1, hostsTotal: 1 },
+        records: s.records ?? [],
+        repos: [],
+        ...s.worker,
+      };
+      const nibfinHost = { installed: true, service: 'active', name: 'desk-1', link: { state: 'connected' }, slots: [], jobs: s.jobs ?? [] };
+      const stdout = JSON.stringify({ host: { nibfinHost }, nibfin: { path: 'worker', source: 'host', host: 'present', workers: [worker] } });
+      return { code: 0, stdout, stderr: '' };
+    },
+    exec: async (argv) => {
+      const lines = (shows().containers ?? [])
+        .filter((c) => argv.includes(`label=io.github.taco3064.nibfin.repo=${c.repo}`))
+        .flatMap((c) => [eventLine('start', c), ...(c.endedAt === undefined ? [] : [eventLine('died', c)])]);
+      return { code: 0, stdout: lines.join('\n'), stderr: '' };
+    },
+  };
+}
+
 /** A run context over the fake GitHub, with the given secrets and log sink. */
 export function context(github: RunContext['github'], extra: Partial<RunContext> = {}): RunContext {
   return {
     ...fakeHostContext,
+    ...jobsHost(() => ({})),
     sandbox: { execution: 'o/exec', peer: 'o/peer' },
     github,
     target: { ghNibfinCommit: 'a'.repeat(40), platform: 'linux', realAi: false },

@@ -2706,8 +2706,8 @@ export function resolutionShown(r: ElementRead): string {
 const readText = (r: ElementRead) =>
   `${resolutionShown(r)}${r.present ? `: ${quote(shownResolution(r).judged, 200)}` : ''}`;
 
-/** The labels read from GitHub after the window, with the run state when `pending` is still there; or why they could not be read. */
-export type GithubRead = { labels: string[]; runs?: string } | { unreadable: string };
+/** The labels read from GitHub after the window, with its jobs when `pending` is still there; or why they could not be read. */
+export type GithubRead = { labels: string[]; jobs?: string } | { unreadable: string };
 /** The element read on a fresh page of the same Dashboard server, with its time; or why it could not be read. */
 export type ServerRead = (ElementRead & { at: number }) | { unreadable: string };
 /** One more read of the original page after the window, with its update marker and time. */
@@ -2738,7 +2738,7 @@ export function postDecisionVerdict(x: { github: GithubRead; server: ServerRead;
   const reads = [
     'unreadable' in github
       ? `GitHub labels unreadable: ${github.unreadable}`
-      : `GitHub labels after the window: ${github.labels.length ? github.labels.join(', ') : 'none'}${github.runs === undefined ? '' : `; runs: ${github.runs}`}`,
+      : `GitHub labels after the window: ${github.labels.length ? github.labels.join(', ') : 'none'}${github.jobs === undefined ? '' : `; jobs: ${github.jobs}`}`,
     'unreadable' in server
       ? `server data unreadable: ${server.unreadable}`
       : `server data (a fresh page on the same Dashboard at ${isoAt(server.at)}): ${readText(server)}`,
