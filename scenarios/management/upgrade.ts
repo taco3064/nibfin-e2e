@@ -19,16 +19,22 @@ import {
   settingsDuringJob,
   upgradeDuringJob,
   upgradeWithToken,
+  upgradeWithoutCloudflare,
   withRestoredHost,
 } from '../lib/host-image.ts';
 import type { EarlierImage, HostInstall, Started } from '../lib/host-image.ts';
-import { downProblem, hostText, readHostStatus } from '../lib/host-status.ts';
+import { downProblem, hostText, readHostStatus, sameUrl } from '../lib/host-status.ts';
 import type { HostStatus } from '../lib/host-status.ts';
 import { requireCurrentImage } from '../lib/image.ts';
 import type { Kit, KitFor } from '../lib/kit.ts';
 import { DEADLINE, remoteWait } from '../lib/waits.ts';
+import { detectCloudflareLogin, isOwnWorkerUrl, recordFileName } from '../lib/worker-gist.ts';
+import type { WorkerRecord } from '../lib/worker-gist.ts';
 import { readLiveBuild } from '../lib/worker-live.ts';
-import { parseReadBack, withCloudflare, workerName, workerUrlOf } from './setup.ts';
+import { readGistRecord, shortGistIds } from '../lib/worker-source.ts';
+import { checkWorkerOfGist } from './runner-add-setup.ts';
+import { parseReadBack, stateOf, withCloudflare, workerName, workerUrlOf } from './setup.ts';
+import type { Owner } from './setup.ts';
 
 /** How long the Worker may keep reporting its old build after a deploy. */
 const LIVE_WAIT = 2 * 60_000;
@@ -60,6 +66,102 @@ export function judgeUpgradeEnd(c: Check, r: ExecResult): string[] {
   const onlyPermissions = permissions.length > 0 && !others.length && /\bnot_applied\b/.test(`${r.stdout}\n${r.stderr}`);
   c.that(r.code === 0 || onlyPermissions, 'R5.38', `gh nibfin upgrade --yes exited ${r.code}: ${tail(r)}`);
   return permissions;
+}
+
+const UPGRADE = 'gh nibfin upgrade --yes';
+const SIGN_IN = 'sign in to Cloudflare';
+const REDEPLOY = 'redeploy Nibfin Worker';
+
+const outputOf = (r: ExecResult) => `${r.stdout}\n${r.stderr}`;
+
+/** The first read-back item or progress line of an action, such as `[confirmed] <action> …` or `started: <action> …`. */
+const actionLine = (r: ExecResult, action: string): string | undefined =>
+  new RegExp(`^[ \\t]*((?:\\[(?:not )?confirmed\\]|\\w+:) +${action}\\b.*)$`, 'm').exec(outputOf(r))?.[1]?.trim();
+
+/**
+ * Judges the sign-in of an `upgrade` that had the API token, whatever its exit code (Proposal R5.92).
+ * The sign-in item reads the same for a token and for a device login, so only the login's own output
+ * tells them apart. With the Worker current from the start, a sign-in is accepted only beside a
+ * redeploy, which can be that of an organization's Worker in the same gist. `r` must already be hidden.
+ */
+export function judgeTokenSignIn(c: Check, r: ExecResult, workerWasCurrent: boolean): void {
+  const login = detectCloudflareLogin(outputOf(r));
+  const signIn = actionLine(r, SIGN_IN);
+  if (login)
+    c.fail(
+      'R5.92',
+      `${UPGRADE} should use the API token from the environment and no device login, but its output has the ` +
+        `Cloudflare sign-in line "${login.line}"; output read: ${tail(r)}`,
+    );
+  else if (workerWasCurrent && signIn !== undefined && actionLine(r, REDEPLOY) === undefined)
+    c.fail(
+      'R5.92',
+      `${UPGRADE} must sign in to Cloudflare only to redeploy a Worker, but its output has "${signIn}" and no "${REDEPLOY}" item; output read: ${tail(r)}`,
+    );
+}
+
+const deploymentText = (a: WorkerAccount) => (a.deployment ? `${a.deployment.id} (${a.deployment.createdOn})` : 'missing');
+
+/** The Worker at one moment: the build it reports and what Cloudflare has. */
+interface WorkerState {
+  build: string | null;
+  account: WorkerAccount;
+}
+
+/**
+ * Judges that a Worker that was behind became current through a redeploy of this `upgrade` (Proposal
+ * R5.92): its read-back confirms the sign-in and the redeploy, and Cloudflare has a new deployment.
+ */
+export function judgeRedeploy(c: Check, r: ExecResult, workerUrl: string, before: WorkerState, after: WorkerState): void {
+  const { items } = parseReadBack(r.stdout);
+  for (const label of [SIGN_IN, `${REDEPLOY} ${workerUrl}`]) {
+    const s = stateOf(items, label);
+    const problem = 'problem' in s ? s.problem : s.confirmed ? undefined : `it read [not confirmed] ${label}: ${s.state}`;
+    if (problem) c.fail('R5.92', `${UPGRADE} did not finish the step "${label}" with the API token: ${problem}`);
+  }
+  c.that(
+    after.account.deployment !== undefined && after.account.deployment.id !== before.account.deployment?.id,
+    'R5.92',
+    `${UPGRADE} must redeploy the Worker, but its latest deployment on Cloudflare was ${deploymentText(before.account)} before it and is ` +
+      `${deploymentText(after.account)} after it, while GET /live reported the build ${before.build ?? 'null'} before it and ${after.build ?? 'null'} after it`,
+  );
+}
+
+/** Judges that an `upgrade` with nothing to redeploy did not sign in to Cloudflare, whatever its exit code (Proposal R5.92). */
+export function judgeNoSignIn(c: Check, command: string, r: ExecResult): void {
+  const line = detectCloudflareLogin(outputOf(r))?.line ?? actionLine(r, SIGN_IN);
+  if (line !== undefined)
+    c.fail('R5.92', `${command} must not sign in to Cloudflare, but its output has the line "${line}"; output read: ${tail(r)}`);
+}
+
+/**
+ * Judges that an `upgrade` worked on the Worker the owner's gist names (Proposal R5.89). Its `workers:`
+ * line lists every Worker it looked at, an organization's too, so only the owner's own are compared.
+ * The command takes Workers from nibfin-host's settings as well, which would hide that the gist was
+ * not used, so its notes that say so fail too. A failed command without the line is left to the
+ * judge of its exit code. Returns the Worker that was compared.
+ */
+export function judgeUpgradeWorker(
+  c: Check,
+  command: string,
+  r: ExecResult,
+  ownerId: number,
+  gist: { record: WorkerRecord } | { error: string },
+): string | undefined {
+  const lines = outputOf(r).split(/\r?\n/).map((l) => l.trim());
+  const note = lines.find(
+    (l) => l.includes('cannot read your gists') || (l.includes(recordFileName(ownerId)) && l.includes('that Worker is skipped')),
+  );
+  if (note !== undefined) c.fail('R5.89', `${command} did not use the Worker record in the owner's gist; it printed "${shortGistIds(note)}"`);
+  const listed = lines.find((l) => l.startsWith('workers:'));
+  if (listed === undefined && r.code !== 0) return undefined;
+  const urls = [...(listed ?? '').matchAll(/\burl:([^\s\]]+)/g)].map((m) => m[1] as string);
+  const own = urls.filter((url) => isOwnWorkerUrl(url, ownerId));
+  const named = 'record' in gist ? gist.record.workerUrl : undefined;
+  // Of several, one that the gist does not name is the one to report.
+  const worker = own.find((url) => !sameUrl(url, named)) ?? own[0];
+  checkWorkerOfGist(c, { command, worker, source: "the test owner's Worker in the workers line of the output", gist });
+  return worker;
 }
 
 /** Compares nibfin-host's files with the ones before, under `rule`; `when` says which command ran between. */
@@ -109,6 +211,7 @@ function judgeRepos(c: Check, when: string, before: RepoState[], after: RepoStat
 
 /** What the checks compare with: everything as it was before nibfin-host was put on the earlier image. */
 interface Before {
+  owner: Owner;
   found: EarlierImage;
   host: HostInstall;
   login: Record<string, unknown>;
@@ -122,8 +225,6 @@ interface Reads {
   account: () => Promise<WorkerAccount>;
   live: () => Promise<string | null>;
 }
-
-const deploymentText = (a: WorkerAccount) => (a.deployment ? `${a.deployment.id} (${a.deployment.createdOn})` : 'missing');
 
 /** The service active and connected, as one bounded wait: a redeploy of the Worker can drop the link for a moment. */
 async function connected(kit: Kit): Promise<void> {
@@ -179,11 +280,13 @@ async function checks(
       'R5.40',
       `nibfin-host must restart only when idle, but its container started at ${startedAt ?? 'an unknown time'} and ${describeHold(hold)} ended at ${ended ?? 'an unknown time'}`,
     );
-  const upgraded = 'gh nibfin upgrade --yes';
-  judgeFiles(c, 'R5.40', upgraded, before.host, after);
+  const workerWasCurrent = before.live === newSha;
+  judgeTokenSignIn(c, r, workerWasCurrent);
+  judgeFiles(c, 'R5.40', UPGRADE, before.host, after);
   await c.part('R5.40', () => connected(kit));
 
   let build: string | null = null;
+  let workerIsCurrent = false as boolean;
   await c.part('R5.38', async () => {
     // A failed read is repeated too, and the last one is named when the time is over.
     let error: string | undefined;
@@ -195,28 +298,35 @@ async function checks(
       if (kit.signal.aborted) throw e;
       return false;
     });
-    c.that(is, 'R5.38', `after ${upgraded} the Worker's GET /live reports the build ${build ?? error ?? 'null'}, expected ${newSha}, the commit of ${ref}`);
+    workerIsCurrent = is;
+    c.that(is, 'R5.38', `after ${UPGRADE} the Worker's GET /live reports the build ${build ?? error ?? 'null'}, expected ${newSha}, the commit of ${ref}`);
   });
   const login = changedKeys(before.login, await ctx.claudeSettings());
-  c.that(!login.length, 'R6.22', `${upgraded} changed the login volume's settings.json keys ${login.join(', ')}`);
+  c.that(!login.length, 'R6.22', `${UPGRADE} changed the login volume's settings.json keys ${login.join(', ')}`);
   const repos = await read.repos();
-  judgeRepos(c, upgraded, before.repos, repos);
+  judgeRepos(c, UPGRADE, before.repos, repos);
   const account = await read.account();
   for (const key of ['vars', 'secretNames'] as const)
     c.that(
       isDeepStrictEqual(account[key], before.account[key]),
       'R5.38',
-      `${upgraded} must keep the Worker's settings, but its ${key === 'vars' ? 'variables' : 'secret names'} are ${JSON.stringify(account[key])}, before ${JSON.stringify(before.account[key])}`,
+      `${UPGRADE} must keep the Worker's settings, but its ${key === 'vars' ? 'variables' : 'secret names'} are ${JSON.stringify(account[key])}, before ${JSON.stringify(before.account[key])}`,
     );
 
-  // Already current: only judged after an upgrade that applied, or one cause would show twice.
-  if (applied) {
+  let used: string | undefined;
+  // After an upgrade that did not apply, or left the Worker behind, one cause would show twice. A correct
+  // second run would also have to redeploy, and without the token it would wait for a sign-in nobody approves.
+  if (applied && workerIsCurrent) {
+    if (!workerWasCurrent)
+      judgeRedeploy(c, r, workerUrlOf(before.owner, before.account.subdomain), { build: before.live, account: before.account }, { build, account });
     const moved = await requireCurrentImage(dNew, kit.fetch);
     // The first upgrade took the expected image, so what it did wrong is still reported.
     if (moved) return { ...moved, reason: [moved.reason, ...c.problems].join('; ') };
-    const again = `a second ${upgraded}, with everything current,`;
-    const r2 = await upgradeWithToken(ctx, token, hide);
+    const again = `a second ${UPGRADE}, with everything current and no Cloudflare credential,`;
+    const r2 = await upgradeWithoutCloudflare(ctx, hide);
     judgeUpgradeEnd(c, r2);
+    judgeNoSignIn(c, again, r2);
+    used = judgeUpgradeWorker(c, again, r2, before.owner.id, await readGistRecord(kit.github, kit.signal));
     const now = await readHostInstall(kit, before.host.userId);
     c.that(
       now.container !== undefined && now.container.startedAt === startedAt,
@@ -232,14 +342,15 @@ async function checks(
       `${again} must not deploy the Worker, whose latest deployment was ${deploymentText(account)} before it and is ${deploymentText(unchanged)} after it; a deploy made outside this run would look the same`,
     );
   }
-  const worker =
-    before.live === newSha
-      ? `the Worker already reported ${newSha}, so no redeploy was seen in this run`
-      : `the Worker went from the build ${before.live ?? 'null'} to ${newSha}`;
+  const worker = workerWasCurrent
+    ? `the Worker already reported ${newSha}, so a redeploy with the API token (R5.92) was not exercised in this run`
+    : `the Worker went from the build ${before.live ?? 'null'} to ${newSha} with the API token and no device login, ` +
+      `and its deployment from ${deploymentText(before.account)} to ${deploymentText(account)}`;
   return c.outcome(
     `gh nibfin upgrade --yes moved nibfin-host from ${old.digest} to ${dNew} after ${describeHold(hold)} had ended at ${ended}, ` +
       `put its settings and unit in line with the provider and slots kept, and kept the login settings; ${worker}; ` +
-      'no repository changed, and a second upgrade changed nothing' +
+      'no repository changed, and a second upgrade without a Cloudflare credential changed nothing, did not sign in to Cloudflare ' +
+      `and used the Worker ${used}, which the owner's gist names` +
       (permissions.length ? `; not done by upgrade, with the link printed: ${permissions.join(' | ')}` : ''),
   );
 }
@@ -280,7 +391,7 @@ async function upgradeScenario(
     const host = await readHostInstall(kit);
     if (host.container?.image !== imageRef(dNew))
       return stop(precondition(`R5.38: nibfin-host runs ${runningImage(host)}, expected ${imageRef(dNew)}, which runner add installed`));
-    before = { host, login, account: worker, live: await live(), repos: await repos(), found: await earlierImage(ctx, kit, dNew) };
+    before = { owner, host, login, account: worker, live: await live(), repos: await repos(), found: await earlierImage(ctx, kit, dNew) };
   } catch (error) {
     if (ctx.signal.aborted) throw error;
     return stop(precondition(`R5.38: the state before the upgrade: ${message(error)}`));
@@ -308,13 +419,16 @@ async function upgradeScenario(
  * R6.22). nibfin-host is first put on an earlier signed image, and one of its jobs runs when the
  * command starts. The Worker is never put back, because it also serves the Owner's other
  * repositories: it must report the latest build afterwards, and whether it was behind before is only
- * named in the evidence. Whether `upgrade` signs in to Cloudflare, and on what it decides a redeploy,
- * is not judged here.
+ * named in the evidence. On what `upgrade` decides a redeploy is not judged here.
+ *
+ * `upgrade` must sign in to Cloudflare only for a redeploy, and then with the API token from the
+ * environment and no device login (R5.92). The first run gets the token. The second, with everything
+ * current, gets no Cloudflare credential and must still work on the Worker the owner's gist names (R5.89).
  */
 export function upgrade(kitFor: KitFor, host: Pick<HostServices, 'cloudflareEnv'>): Scenario {
   return {
     id: 'upgrade',
-    rules: ['R5.38', 'R5.39', 'R5.40', 'R6.22'],
+    rules: ['R5.38', 'R5.39', 'R5.40', 'R5.89', 'R5.92', 'R6.22'],
     platforms: ['linux'],
     requires: ['nibfin'],
     run: (ctx) => withCloudflare(host, ctx, (env, hide) => upgradeScenario(ctx, kitFor(ctx), env, hide)),

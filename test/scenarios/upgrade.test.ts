@@ -1,5 +1,5 @@
 // The upgrade and image-switch scenarios over a simulated product that follows or breaks the rules
-// (Proposal R5.38, R5.40, R5.55, R6.22), and the starting state the harness makes for them.
+// (Proposal R5.38, R5.40, R5.55, R5.89, R5.92, R6.22), and the starting state the harness makes for them.
 import { deepEqual, doesNotMatch, equal, match, ok, throws } from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -7,16 +7,18 @@ import { test } from 'node:test';
 import { Check } from '../../scenarios/lib/check.ts';
 import { unitFile, withUnitImage } from '../../scenarios/lib/host-image.ts';
 import { imageSwitch } from '../../scenarios/management/image-switch.ts';
-import { judgeUpgradeEnd, upgrade } from '../../scenarios/management/upgrade.ts';
+import { judgeNoSignIn, judgeUpgradeEnd, upgrade } from '../../scenarios/management/upgrade.ts';
 import { CLOUDFLARE_ENV_BLANK } from '../../scenarios/lib/worker-gist.ts';
 import { EXEC } from './kit.ts';
-import { CF_TOKEN, LINK, NEW_REF, NEW_SHA, OLD_REF, upgradeSim } from './upgrade-sim.ts';
+import { WORKER } from './nibfin-host.ts';
+import { CF_ACCOUNT, CF_TOKEN, LINK, NEW_REF, NEW_SHA, OLD_REF, ORG_WORKER, upgradeSim } from './upgrade-sim.ts';
 import type { Deviations } from './upgrade-sim.ts';
 
 async function run(which: typeof upgrade | typeof imageSwitch, d: Deviations = {}) {
   const sim = upgradeSim(d);
   const before = { settings: sim.nibfin.settings(), unit: readFileSync(unitFile(sim.kit.env, 1), 'utf8') };
   const out = await which(() => sim.kit, sim.services).run(sim.ctx);
+  ok(![CF_TOKEN, CF_ACCOUNT].some((v) => out.reason.includes(v)), 'no reason has the token or the account id');
   /** Whatever happened, nibfin-host is back as it was. */
   const restored = () => {
     deepEqual(sim.nibfin.settings(), before.settings);
@@ -33,7 +35,6 @@ async function fails(which: typeof upgrade | typeof imageSwitch, d: Deviations, 
   const r = await run(which, d);
   equal(r.out.status, 'failed', r.out.reason);
   for (const w of why) match(r.out.reason, w);
-  ok(!r.out.reason.includes(CF_TOKEN));
   r.restored();
   return r;
 }
@@ -41,21 +42,89 @@ async function fails(which: typeof upgrade | typeof imageSwitch, d: Deviations, 
 test('upgrade: a product that follows the rules passes and leaves nibfin-host as it was', async () => {
   const r = await run(upgrade);
   equal(r.out.status, 'passed', r.out.reason);
-  match(r.out.reason, new RegExp(`the Worker went from the build c{40} to ${NEW_SHA}; no repository changed, and a second upgrade changed nothing$`));
+  match(
+    r.out.reason,
+    new RegExp(
+      `the Worker went from the build c{40} to ${NEW_SHA} with the API token and no device login, and its deployment from d1 \\(\\S+\\) to d2 \\(\\S+\\); ` +
+        `no repository changed, and a second upgrade without a Cloudflare credential changed nothing, did not sign in to Cloudflare and used the Worker ${WORKER}, which the owner's gist names$`,
+    ),
+  );
   r.restored();
   equal(statSync(r.nibfin.file).mode & 0o777, 0o600);
-  // Two commands, each with the API token as its only Cloudflare value; the first does not wait for the limit again.
-  const env = { ...Object.fromEntries(CLOUDFLARE_ENV_BLANK.map((k) => [k, ''])), CLOUDFLARE_API_TOKEN: CF_TOKEN };
-  deepEqual(r.upgrades, [{ limitWaited: true, env }, { env }]);
+  // The first command gets the API token as its only Cloudflare value and does not wait for the limit again.
+  // The second gets no Cloudflare value and keeps its own wait.
+  const blank = Object.fromEntries(CLOUDFLARE_ENV_BLANK.map((k) => [k, '']));
+  deepEqual(r.upgrades, [{ limitWaited: true, env: { ...blank, CLOUDFLARE_API_TOKEN: CF_TOKEN } }, { env: blank }]);
   // The Worker is asked without a credential, and Cloudflare is only read.
   deepEqual([...r.sent].sort(), [`api.cloudflare.com Bearer ${CF_TOKEN}`, 'nibfin-1.test.workers.dev null']);
   ok(r.web.calls.every((c) => c.startsWith('GET ')));
 });
 
-test('upgrade: a Worker that was already current passes and says that no redeploy was seen', async () => {
+test('upgrade: a Worker that was already current passes and says that the redeploy was not exercised', async () => {
   const r = await run(upgrade, { workerCurrent: true });
   equal(r.out.status, 'passed', r.out.reason);
-  match(r.out.reason, /the Worker already reported a{40}, so no redeploy was seen in this run/);
+  match(r.out.reason, /the Worker already reported a{40}, so a redeploy with the API token \(R5\.92\) was not exercised in this run/);
+  doesNotMatch(r.out.reason, /no device login/);
+  // An organization's Worker in the same gist can be behind, and its redeploy needs the sign-in too.
+  const org = await run(upgrade, { workerCurrent: true, redeploysOrg: true });
+  equal(org.out.status, 'passed', org.out.reason);
+});
+
+/** The problems of a failed reason that name this rule. */
+const problemsOf = (reason: string, rule: string) => reason.split(/; (?=R\d+\.\d+: )/).filter((p) => p.startsWith(`${rule}: `));
+
+test('upgrade: a device login fails R5.92 with its line, the command and the output', async () => {
+  const line = '"failed: sign in to Cloudflare \\(cloudflare_login_failed: .*timed out after 300 seconds\\)"; output read: [^]*enter code WXYZ1234';
+  for (const workerCurrent of [false, true]) {
+    const first = await fails(upgrade, { deviceLogin: 1, workerCurrent }, new RegExp(`R5\\.92: gh nibfin upgrade --yes should use the API token .* sign-in line ${line}`));
+    equal(problemsOf(first.out.reason, 'R5.92').length, 1);
+    equal(first.upgrades.length, 1, 'no second run after one that did not apply');
+  }
+  const second = await fails(upgrade, { deviceLogin: 2 }, new RegExp(`R5\\.92: a second gh nibfin upgrade --yes, .* must not sign in to Cloudflare, but its output has the line ${line}`));
+  equal(problemsOf(second.out.reason, 'R5.92').length, 1);
+  deepEqual(problemsOf(second.out.reason, 'R5.89'), [], 'the failed command lists no Worker, which is not a second cause');
+});
+
+test('upgrade: a sign-in with nothing to redeploy fails R5.92 in either run', async () => {
+  await fails(upgrade, { workerCurrent: true, idleSignIn: 1 }, /^R5\.92: gh nibfin upgrade --yes must sign in to Cloudflare only to redeploy a Worker, but its output has "\[confirmed\] sign in to Cloudflare: [^"]*" and no "redeploy Nibfin Worker" item; output read: /);
+  await fails(upgrade, { idleSignIn: 2 }, /^R5\.92: a second .* must not sign in to Cloudflare, but its output has the line "\[confirmed\] sign in to Cloudflare: /);
+  // Without a read-back the progress line shows it.
+  const c = new Check();
+  judgeNoSignIn(c, 'CMD', { code: 1, stdout: '', stderr: 'started: sign in to Cloudflare\r\nnot_applied: upgrade did not sign in to Cloudflare' });
+  match(c.problems.join(), /^R5\.92: CMD must not .* the line "started: sign in to Cloudflare"; output read: /);
+  const none = new Check();
+  judgeNoSignIn(none, 'CMD', { code: 1, stdout: '', stderr: 'x: upgrade did not sign in to Cloudflare' });
+  deepEqual(none.problems, []);
+});
+
+test('upgrade: a Worker that became current without a confirmed redeploy on Cloudflare fails R5.92', async () => {
+  await fails(upgrade, { sameDeployment: true }, /^R5\.92: gh nibfin upgrade --yes must redeploy the Worker, but .* was d1 \(\S+\) before it and is d1 \(\S+\) after it, while GET \/live reported the build c{40} before it and a{40} after it$/);
+  await fails(upgrade, { noRedeployItem: true }, new RegExp(`^R5\\.92: .* did not finish the step "redeploy Nibfin Worker ${WORKER}" .*: the read-back lists .* not at all; lines read: [^;]*; nothing stored$`));
+});
+
+test('upgrade: a second run on another Worker than the gist names, or without the gist, fails R5.89', async () => {
+  const other = 'https://nibfin-1.other.workers.dev';
+  const differs = new RegExp(`^R5\\.89: a second gh nibfin upgrade --yes, .*: the test owner's Worker in the workers line of the output is ${other}, but workerUrl in the owner's gist is ${WORKER}$`);
+  await fails(upgrade, { secondWorkers: [other] }, differs);
+  await fails(upgrade, { secondWorkers: [WORKER, other] }, differs);
+  await fails(upgrade, { gistWorker: other }, new RegExp(`^R5\\.89: .* is ${WORKER}, but workerUrl in the owner's gist is ${other}$`));
+  for (const secondWorkers of [[], [ORG_WORKER]])
+    await fails(upgrade, { secondWorkers }, new RegExp(`^R5\\.89: .* names no Worker, but workerUrl in the owner's gist is ${WORKER}$`));
+  await fails(upgrade, { gistWorker: null }, /^R5\.89: the Worker of a second .* cannot be compared with the owner's gist: worker gist: GET \/gists listed 0 gist/);
+
+  // nibfin-host's settings name the same Worker, so only the notes show that the gist was not used.
+  const unread = "The gh login cannot read your gists, where gh nibfin setup records its Workers, so only this host's Worker is checked";
+  await fails(upgrade, { secondNote: unread }, /^R5\.89: a second .* did not use the Worker record in the owner's gist; it printed "- The gh login cannot read your gists, [^"]*"$/);
+  const skipped = (id: number) => `the Nibfin Worker record nibfin-worker-${id}.json in https://gist.github.com/${'0a'.repeat(10)} is not usable (version 2); that Worker is skipped: run gh nibfin setup`;
+  const bad = await fails(upgrade, { secondNote: skipped(1) }, /^R5\.89: .* it printed "- the Nibfin Worker record nibfin-worker-1\.json in https:\/\/gist\.github\.com\/0a0a0a0a… is not usable/);
+  ok(!bad.out.reason.includes('0a'.repeat(10)), 'the whole gist id is the link to a secret gist');
+  const org = await run(upgrade, { secondNote: skipped(7) });
+  equal(org.out.status, 'passed', org.out.reason);
+});
+
+test('upgrade: a Worker that stays behind fails only R5.38 and gets no second run', async () => {
+  const r = await fails(upgrade, { workerStaysBehind: true }, /^R5\.38: [^;]*GET \/live reports the build c{40}, expected a{40}[^;]*$/);
+  equal(r.upgrades.length, 1);
 });
 
 test('upgrade: each broken rule fails with the command and the values compared', async () => {
@@ -67,7 +136,6 @@ test('upgrade: each broken rule fails with the command and the values compared',
   await fails(upgrade, { settings: (s) => ({ ...s, limits: { memory: 1 } }) }, /^R5\.40: .* left limits in .* as \{"memory":1\}, expected missing$/);
   await fails(upgrade, { unit: (t) => `${t}# extra\n` }, /^R5\.40: .*quadlet unit different: line 7 is "# extra", expected ""$/);
   await fails(upgrade, { keepsOldImage: true }, new RegExp(`R5\\.38: after gh nibfin upgrade --yes nibfin-host runs ${OLD_REF}, expected ${NEW_REF} \\(settings\\.json names ${NEW_REF}\\)`));
-  await fails(upgrade, { workerStaysBehind: true }, /^R5\.38: .*GET \/live reports the build c{40}, expected a{40}/);
   await fails(upgrade, { losesVariable: true }, /^R5\.38: .* must keep the Worker's settings, but its variables are .*NIBFIN_APP_SLUG/);
   await fails(upgrade, { changesLogin: true }, /^R6\.22: .* settings\.json keys env$/);
 });
