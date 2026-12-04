@@ -876,21 +876,20 @@ interface PointElement {
   hasAttribute(n: string): boolean;
   getAttribute(n: string): string | null;
   getBoundingClientRect(): { x: number; y: number; width: number; height: number };
-  scrollIntoView(o: { block: 'center'; inline: 'center' }): void;
+  scrollIntoView(o: { block: 'center'; inline: 'center'; behavior: 'instant' }): void;
 }
 
 /**
  * Runs in the page on a marker candidate: a viewport point that belongs to the candidate itself,
  * where the element hit is the candidate or inside it with no link and no other control between
  * them, so pointing there never acts on something nested in it, such as a pause button. Without
- * `only` it scrolls an out-of-view candidate into view and tries its centre and the points at 25%
- * and 75% of its width and height; with `only` it checks that point alone. It must stay
- * self-contained, because its source text is sent into the page.
+ * `only` it scrolls the candidate into view, which also reveals one clipped by a scrolling container
+ * inside the window, and tries its centre and the points at 25% and 75% of its width and height;
+ * with `only` it checks that point alone. It must stay self-contained, because its source text is
+ * sent into the page.
  */
 function ownPoint(this: PointElement, only: [number, number] | null): [number, number] | null {
   const win = globalThis as unknown as {
-    innerWidth: number;
-    innerHeight: number;
     document: { elementFromPoint(x: number, y: number): PointElement | null };
   };
   const WIDGET =
@@ -907,9 +906,7 @@ function ownPoint(this: PointElement, only: [number, number] | null): [number, n
     return at === this;
   };
   if (only) return own(only) ? only : null;
-  const seen = this.getBoundingClientRect();
-  if (seen.x < 0 || seen.y < 0 || seen.x + seen.width > win.innerWidth || seen.y + seen.height > win.innerHeight)
-    this.scrollIntoView({ block: 'center', inline: 'center' });
+  this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
   const r = this.getBoundingClientRect();
   const at: [number, number][] = [
     [0.5, 0.5],
@@ -945,25 +942,58 @@ async function pointOn(
 }
 
 /**
- * The page's shown text, and the text of what closed `<details>` fold away: the browser keeps that
- * content styled as displayed, so the text reader reads it although nobody sees it.
+ * The page's shown text, and for each closed `<details>` its whole text and that of its summary.
+ * The browser keeps what a closed `<details>` folds away, loose text included, styled as displayed,
+ * so the text reader reads it although nobody sees it: all of a closed one but its summary.
  */
 const shownAndFolded = inPage((body, _arg: unknown, read) => {
   const el = body as ReadElement;
-  const FOLDED = 'details:not([open]) > :not(summary)';
+  const FOLDED = 'details:not([open]) > :not(summary:first-of-type)';
   return {
     all: read.text(el),
-    folded: Array.from(el.querySelectorAll(FOLDED))
-      .filter((e) => !e.parentElement?.closest(FOLDED))
-      .map((e) => read.text(e)),
+    closed: Array.from(el.querySelectorAll('details:not([open])'))
+      .filter((d) => !d.closest(FOLDED))
+      .map((d) => {
+        const summary = d.querySelectorAll(':scope > summary:first-of-type')[0];
+        return { whole: read.text(d), summary: summary ? read.text(summary) : '' };
+      }),
   };
 });
 
 /** How often the page's visible text mentions the Issue of `fx`. */
 async function timesShown(page: Page, fx: GraphFixture, issues: GraphIssues): Promise<number> {
-  const { all, folded } = await page.locator('body').evaluate(shownAndFolded);
+  const { all, closed } = await page.locator('body').evaluate(shownAndFolded);
   const count = (text: string) => readName(text, issues).issues.filter((i) => i === fx).length;
-  return count(all) - folded.reduce((sum, text) => sum + count(text), 0);
+  return closed.reduce((sum, d) => sum - (count(d.whole) - count(d.summary)), count(all));
+}
+
+/** A scrolling element in the page; the project has no DOM typings. */
+interface ScrollElement {
+  scrollLeft: number;
+  scrollTop: number;
+  scrollWidth: number;
+  scrollHeight: number;
+  clientWidth: number;
+  clientHeight: number;
+  scrollTo(o: { left: number; top: number; behavior: 'instant' }): void;
+}
+
+/**
+ * Notes where the page and every element whose content overflows it are scrolled to, and returns a
+ * handle to a function in the page that scrolls them all back.
+ */
+function keepScroll(page: Page) {
+  return page.evaluateHandle(() => {
+    const doc = (globalThis as unknown as {
+      document: { scrollingElement: ScrollElement; querySelectorAll(s: string): ArrayLike<ScrollElement> };
+    }).document;
+    const kept = [doc.scrollingElement, ...Array.from(doc.querySelectorAll('*'))]
+      .filter((e) => e.scrollWidth > e.clientWidth || e.scrollHeight > e.clientHeight)
+      .map((e) => ({ e, left: e.scrollLeft, top: e.scrollTop }));
+    return () => {
+      for (const { e, left, top } of kept) e.scrollTo({ left, top, behavior: 'instant' });
+    };
+  });
 }
 
 /**
@@ -981,10 +1011,7 @@ async function expandMarker(
   issues: GraphIssues,
   redrawMs: number,
 ): Promise<{ listed: boolean; tried: string[] }> {
-  const scrolled = await page.evaluate(() => {
-    const w = globalThis as unknown as { scrollX: number; scrollY: number };
-    return [w.scrollX, w.scrollY] as [number, number];
-  });
+  const restoreScroll = await keepScroll(page);
   const session = await page.context().newCDPSession(page);
   const tried: string[] = [];
   try {
@@ -1030,9 +1057,8 @@ async function expandMarker(
     return { listed: false, tried };
   } finally {
     await session.detach().catch(() => {});
-    await page
-      .evaluate(([x, y]) => (globalThis as unknown as { scrollTo(x: number, y: number): void }).scrollTo(x, y), scrolled)
-      .catch(() => {});
+    // Pointing at a candidate scrolled to it; the checks that follow find the page as it was.
+    await restoreScroll.evaluate((restore) => restore()).catch(() => {});
   }
 }
 
