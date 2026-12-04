@@ -796,6 +796,49 @@ GitHub lists as public for their owner and, once GitHub has reported it as publi
 registered, that fallback Repository. `hideRepos` (`status-view-checks.ts`) replaces any other name
 with `<owner>/another-repository` and keeps the code, HTTP status, message, stage and job id.
 
+### The `offline-requeue-setting` scenario
+
+`offline-requeue-setting` checks what a user sees of `offlineRequeueMinutes` in `.nibfin.json`
+(R7.14): `gh nibfin status` shows a diagnostic when the value is invalid. It writes three values to
+the execution sandbox's default branch, one after the other, each as the file's only setting:
+
+| Phase | Value | Expected in `status` |
+| --- | --- | --- |
+| 1 | `0`, an integer that is not positive | the diagnostic appears |
+| 2 | `90`, valid and not the default | no diagnostic about the setting |
+| 3 | `"30"`, a string | the diagnostic appears |
+
+The valid value is in the middle. First, "no diagnostic" would also pass while the product had not
+read the file; after phase 1 it passes only once that diagnostic has gone, and phase 3 starts from a
+state known to be clean. The first phase that does not reach its state ends the run, and the reason
+names the phases that did not run.
+
+For each value the scenario opens an Issue with `scope` and `pause`. No agent runs, and the
+Issue's `route` job is the job of the Repository. Any finished job will do: how a Job ends with such
+a value is not judged. It then re-reads `gh nibfin status --json` and `gh nibfin status`, the person
+view, for up to 10 minutes. A read counts only when both exit 0 and the Worker was read. An invalid
+value needs the diagnostic in both outputs; the valid one needs two such reads in a row without it
+in either. The JSON must match gh-nibfin's `status.schema.json`.
+
+The Proposal fixes no wording or field, so the diagnostic is any text that names
+`offlineRequeueMinutes` and is the execution sandbox's. A plain search would not do, because
+`status` also lists other repositories and Issue titles:
+
+- In the JSON, a string value that names the setting is the diagnostic when the first level outward
+  from it that names a repository names the sandbox: the string itself, the `repo` field or another
+  string field of the object around it, or the key it stands under. `title` values never count, and
+  neither does a key that only names the setting, as a field showing the configured value does.
+- In the text, a line that names the setting counts when it names the sandbox, or, when it names no
+  repository, when the nearest less indented line above that names one names the sandbox.
+
+Repository names are matched whole, so the peer sandbox is not taken for the execution sandbox. The
+fixture Issues' titles do not name the setting. Reasons quote only what is the sandbox's and strings
+below `nibfin` or `host`, and name no repository but the two sandboxes.
+
+Only the diagnostic is tested. Whether and when work is taken back from an offline host after the
+limit is automatic workflow, which Nibfin's own development verifies (R8.15). The scenario closes
+its Issues, puts `main` back to the baseline and waits for idle slots, also after a failure.
+
 ### The `setup` scenario
 
 `setup` (`scenarios/management/setup.ts`, Linux) reruns `gh nibfin setup --yes` for the test owner,
