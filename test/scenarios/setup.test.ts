@@ -7,10 +7,12 @@ import type { GhNibfinOptions } from '../../src/types.ts';
 import { Check } from '../../scenarios/lib/check.ts';
 import { readWorkerAccount } from '../../scenarios/lib/cloudflare.ts';
 import type { WorkerAccount } from '../../scenarios/lib/cloudflare.ts';
+import { CLOUDFLARE_ENV_BLANK } from '../../scenarios/lib/worker-gist.ts';
 import {
   accountItems,
   hider,
   judgeAccount,
+  judgeCloudflareLogin,
   judgeReadBack,
   parseReadBack,
   rerunBlocker,
@@ -227,6 +229,51 @@ test('another Worker URL, or none, fails R5.83', () => {
   match(judged(output().replace(/^workerUrl.*\n/, '')).join(), /^R5\.83: setup printed the workerUrl \(none\)/);
 });
 
+/** What gh-nibfin prints on stderr without a terminal: with a token, and during a device login. */
+const PROGRESS = 'started: sign in to Cloudflare\n';
+const DEVICE_URL = 'open https://dash.cloudflare.com/oauth2/device/verify';
+const DEVICE_LOGIN = `${PROGRESS}${DEVICE_URL}\nenter code ABCD-1234\n`;
+const loginProblems = (result: Partial<ExecResult>) => {
+  const c = new Check();
+  judgeCloudflareLogin(c, { code: 0, stdout: output(), stderr: PROGRESS, ...result }, OWNER);
+  return c.problems;
+};
+
+test('a rerun that used the token has no R5.92 problem, and a failure without a login is left to the exit code', () => {
+  deepEqual(loginProblems({}), []);
+  deepEqual(loginProblems({ code: 1, stdout: '', stderr: `${PROGRESS}cloudflare_api_failed: GET /accounts returned 403` }), []);
+});
+
+test('a device-login prompt fails R5.92 and is quoted, whatever the exit code', () => {
+  for (const result of [{ code: 0 }, { code: 1, stdout: '' }]) {
+    const problems = loginProblems({ ...result, stderr: DEVICE_LOGIN });
+    equal(problems.length, 1);
+    match(problems[0] ?? '', /^R5\.92: gh nibfin setup --yes should .*API token from the environment and no device login/);
+    ok(problems[0]?.includes(`"${DEVICE_URL}"`), problems[0]);
+    match(problems[0] ?? '', /output read: .*enter code ABCD-1234$/s);
+  }
+});
+
+test('wrangler login output fails R5.92', () => {
+  const failed = 'cloudflare_login_failed: wrangler login exited with status 1';
+  const problems = loginProblems({ code: 1, stdout: '', stderr: `${PROGRESS}${failed}\n` });
+  equal(problems.length, 1);
+  ok(problems[0]?.startsWith('R5.92: ') && problems[0].includes(`"${failed}"`), problems[0]);
+});
+
+test('an unconfirmed or missing subdomain or Worker item fails R5.92', () => {
+  for (const key of ['subdomain', 'worker'] as const) {
+    const open = loginProblems({ stdout: output({ [key]: line(LABELS[key], 'unknown (timeout)', 'not confirmed') }) });
+    deepEqual(open, [
+      `R5.92: gh nibfin setup --yes did not finish the Cloudflare step "${LABELS[key]}" with the API token: ` +
+        `it read [not confirmed] ${LABELS[key]}: unknown (timeout)`,
+    ]);
+    const missing = loginProblems({ stdout: output({ [key]: '' }) });
+    equal(missing.length, 1);
+    match(missing[0] ?? '', /^R5\.92: .* not at all; lines read: \[confirmed\] set up for/);
+  }
+});
+
 test('the account is compared with the state before: a new deployment names both ids and times', () => {
   const problems = (after: WorkerAccount) => {
     const c = new Check();
@@ -292,15 +339,18 @@ async function run(
   return { out, calls, cloudflare, peer, logs };
 }
 
-test('setup reruns once with exactly the two Cloudflare variables and passes on an unchanged account', async () => {
+test('setup reruns once with the token as its only Cloudflare value and passes on an unchanged account', async () => {
   const r = await run();
   equal(r.out.status, 'passed', r.out.reason);
   deepEqual(r.calls, [
-    { args: ['setup', '--yes'], options: { env: { CLOUDFLARE_API_TOKEN: TOKEN, CLOUDFLARE_ACCOUNT_ID: ACCOUNT } } },
+    {
+      args: ['setup', '--yes'],
+      options: { env: { ...Object.fromEntries(CLOUDFLARE_ENV_BLANK.map((k) => [k, ''])), CLOUDFLARE_API_TOKEN: TOKEN } },
+    },
   ]);
   equal(r.cloudflare.calls.length, 8);
   ok([...r.cloudflare.calls, ...r.peer.calls].every((c) => c.startsWith('GET ')));
-  match(r.out.reason, /Worker nibfin-42 and the App nibfin-owner in place: all 7 account items.*Not proven/);
+  match(r.out.reason, /Worker nibfin-42 and the App nibfin-owner in place: all 7 account items.*no device login\. Not proven/);
 });
 
 test('a missing Cloudflare variable is a named precondition before any call', async () => {
@@ -350,6 +400,23 @@ test("a failed command keeps the product's code, is reported once and shows no p
     ok(!r.logs.join('\n').includes(hidden), `the log shows ${hidden}`);
   }
   equal(r.cloudflare.calls.length, 8);
+});
+
+test('a device login fails the scenario and its quoted line shows no private value, also across the cut', async () => {
+  const email = 'someone@example.com';
+  const plain = await run({ result: { stderr: `${DEVICE_URL}?a=${ACCOUNT}&t=${TOKEN} for ${email}` } });
+  equal(plain.out.status, 'failed');
+  match(plain.out.reason, /^R5\.92: .*sign-in line "open https:\/\/dash\.cloudflare\.com\/oauth2\/device\/verify\?a=\[secret value removed/);
+  for (const value of [TOKEN, ACCOUNT, email]) {
+    // The quoted line is cut at 200 characters, in the middle of the value.
+    const start = `${DEVICE_URL}?`;
+    const pad = 'x'.repeat(200 - start.length - 11) + ' ';
+    const crossing = await run({ result: { stderr: `${start}${pad}${value} end` } });
+    match(crossing.out.reason, /^R5\.92: /);
+    for (const { out, logs } of [plain, crossing])
+      for (const shown of [out.reason, ...logs])
+        ok(!shown.includes(value.slice(0, 8)), `the start of ${value} is shown: ${shown}`);
+  }
 });
 
 test('a change Cloudflare or GitHub shows after setup fails although the read-back claims none', async () => {
