@@ -698,7 +698,8 @@ export async function run(input: RunInput): Promise<RunResult> {
     started = groups.length;
 
     // Teardown is not stopped by the work limit's abort: it gets a signal of its own and is bounded only by the final limit.
-    // After an interruption no teardown starts: the next round's sandbox reset owns the sandbox state (Proposal R8.19).
+    // After an interruption no teardown starts. The next round's reset clears the sandbox content (Proposal R8.19).
+    // The run's nibfin-host is not removed: the Worker stops counting it once it is silent, and its registration stays.
     const tearCleanups: (() => Promise<unknown>)[] = [];
     const tearCtx = contextWith(tearCleanups, () => started, 'teardown', new AbortController().signal);
     let cut = false;

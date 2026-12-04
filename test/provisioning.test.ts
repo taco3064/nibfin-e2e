@@ -159,30 +159,58 @@ test('sandboxes: without a Worker record nothing is written, and the reason name
 test('sandboxes: another online host that leaves within the wait lets the reset run', async () => {
   let reads = 0;
   const { exec } = fakeExec((argv) => {
-    if (argv[2] === 'status' && ++reads === 4) h.nibfin.others = [];
+    if (argv[2] !== 'status') return undefined;
+    // Nothing is reset before the read that shows the host offline.
+    deepEqual([h.fake.writes, h.repo(PEER).labels], [[], ['scope']]);
+    if (++reads === 4) h.nibfin.others = [{ name: 'other', online: false }];
     return undefined;
   });
   const h = harness({ exec });
   h.nibfin.others = [{ name: 'other', online: true }];
+  h.repo(PEER).labels.push('scope');
   const out = await h.runStep('sandboxes');
   equal(out.status, 'passed', out.reason);
   equal(reads, 4);
+  deepEqual(h.repo(PEER).labels, []);
+  deepEqual(out.facts, { guard: 'passed' });
 });
 
-test('sandboxes: another host that stays online is refused after the bounded wait, with nothing written or cleaned', async () => {
-  const h = harness();
-  h.nibfin.others = [{ name: 'other', online: true }];
-  h.repo(PEER).labels.push('scope');
-  const out = await h.runStep('sandboxes');
-  equal(out.status, 'failed');
-  match(
-    out.reason,
-    new RegExp(`^another host appears to be using the sandboxes: 1 host\\(s\\) online on ${WORKER} after waiting ${GUARD_WAIT_MS / 1000} s; nothing was reset\\. .*one after another$`),
-  );
-  deepEqual(out.facts, { guard: 'refused' });
-  equal((await h.teardown('sandboxes'))?.reason, 'this host did not reset the sandboxes; nothing to clean');
-  deepEqual(h.fake.writes, []);
-});
+/** The whole refusal for what status showed: the causes and next steps are the same whatever the counts are. */
+const refusal = (seen: string) =>
+  `another host stayed online: ${seen}, after waiting ${GUARD_WAIT_MS / 1000} s; nothing was reset. ` +
+  'gh nibfin status cannot tell which of two causes applies. ' +
+  '(1) Another run or machine is using the sandboxes: wait for it to end, then run again. ' +
+  '(2) A host left by an interrupted leg is still counted as online: check that the deployed Worker has nibfin-core#882, which stops counting silent hosts. ' +
+  `\`build\` at ${WORKER}/live is the nibfin-core commit it was built from; if that lacks the change, taco3064 runs gh nibfin upgrade`;
+
+const refusals: [string, (n: FakeNibfinHost) => void, string][] = [
+  ['an idle queue', () => {}, `1 host(s) online of 2 registered on ${WORKER}; jobs: 0 queued, 0 running`],
+  ['a busy queue', (n) => Object.assign(n, { queued: 3, running: 2 }), `1 host(s) online of 2 registered on ${WORKER}; jobs: 3 queued, 2 running`],
+  [
+    'a Worker URL with a final slash',
+    (n) => (n.worker = `${WORKER}/`),
+    `1 host(s) online of 2 registered on ${WORKER}/; jobs: 0 queued, 0 running`,
+  ],
+  [
+    'a nibfin-host of its own, which names the other host',
+    (n) => n.install({ claude: 1 }),
+    `host(s) other online on ${WORKER}; 2 host(s) online of 3 registered, this machine's included; jobs: 0 queued, 0 running`,
+  ],
+];
+for (const [name, change, seen] of refusals)
+  test(`sandboxes: another host that stays online is refused after the bounded wait, with nothing written or cleaned: ${name}`, async () => {
+    const h = harness();
+    h.nibfin.others = [{ name: 'other', online: true }, { name: 'gone', online: false }];
+    change(h.nibfin);
+    h.repo(PEER).labels.push('scope');
+    const out = await h.runStep('sandboxes');
+    equal(out.status, 'failed');
+    equal(out.reason, refusal(seen));
+    deepEqual(out.facts, { guard: 'refused' });
+    equal((await h.teardown('sandboxes'))?.reason, 'this host did not reset the sandboxes; nothing to clean');
+    deepEqual(h.fake.writes, []);
+    deepEqual(h.repo(PEER).labels, ['scope']);
+  });
 
 test('sandboxes: a missing token fails naming the variable', async () => {
   const h = harness({ env: { E2E_CLAUDE_TOKEN: 'c' } });

@@ -149,8 +149,19 @@ checkpoint is marked `interrupted` with the reason `the run did not reach its en
 harness that stops early for any reason (cancelled, killed, crashed) leaves the last finished
 state. The first `SIGINT` or `SIGTERM` interrupts the run through the same run-wide abort the
 budget uses. The harness then writes the result so far, marked `interrupted by <signal>`,
-starts no teardown (the next round's sandbox reset owns that state, R8.19) and exits `1`. A
-second signal exits at once.
+starts no teardown and exits `1`. A second signal exits at once.
+
+A leg interrupted after provisioning began can leave:
+
+- The sandbox content, which the next round's reset clears (R8.19).
+- Its nibfin-host, which no reset touches. When the VM ends, the host goes silent, and the
+  Worker stops counting it as online 100 s after its last sign of life. This needs a Worker and
+  a nibfin-host that both have nibfin-core#882, the change that stops counting silent hosts. On
+  a machine that keeps running, the nibfin-host keeps running too and stays online.
+- The host's registration with the Worker, which stays.
+
+If the `collaborator` step ran, the same holds for the collaborator's nibfin-host and its
+registration on the collaborator's own Worker, which the `sandboxes` guard does not read.
 
 An `interrupted` result has `interrupted: { reason, notRun: { provisioning, scenarios,
 teardown } }`. Its `provisioning`, `scenarios` and `teardown` hold only what finished;
@@ -389,10 +400,23 @@ Nibfin Worker and the App installation are not touched.
 **Only one host at a time may use the sandboxes.** A matrix of hosts must run its
 legs one after another (`strategy.max-parallel: 1`). Before the first reset the `sandboxes` step
 reads which hosts the owner's Worker has online. The Worker may still count a host whose VM just
-ended, so it reads again for up to 5 minutes and then refuses with nothing reset. A host list
-that cannot be read is an error, never taken for none; on a machine used before, that happens
-while the `settings.json` of a removed nibfin-host is left without its key, so delete that file
-first. The check catches only some overlaps; it does not make concurrent hosts safe.
+ended, until 100 s after its last sign of life, so the step reads again for up to 5 minutes. That
+wait must stay longer than the Worker's limit, so that such a host drops out of the count within it.
+
+If another host is still online then, the step refuses with nothing reset. The reason gives the
+Worker URL, the hosts online (by name when this machine has its own nibfin-host) and registered,
+the jobs queued and running, and how long it waited. `status` cannot prove which of two causes
+applies, and running jobs do not either, since a vanished host's started jobs stay:
+
+- Another run or machine is using the sandboxes. Wait for it to end, then run again.
+- A host left by an interrupted leg is still counted as online. Check that the deployed Worker has
+  nibfin-core#882: `build` at `<Worker URL>/live` is the nibfin-core commit it was built from. If
+  that lacks the change, the Worker's owner runs `gh nibfin upgrade`. The limit also needs a
+  nibfin-host that has the change; an older one counts as online until its connection closes.
+
+A host list that cannot be read is an error, never taken for none; on a machine used before, that
+happens while the `settings.json` of a removed nibfin-host is left without its key, so delete that
+file first. The check catches only some overlaps; it does not make concurrent hosts safe.
 
 ## Dashboard and site scenarios
 

@@ -391,11 +391,17 @@ export function jobListProblem(status: HostStatus): string | undefined {
 /** Whether the Worker lists the repository as registered; GitHub names ignore case. */
 export const listsRepo = (w: WorkerStatus, repo: string): boolean => w.repos.some((r) => same(r, repo));
 
+/** The Worker's counts of hosts and jobs as text; `of` follows the host counts and says what they cover. */
+const queueText = (q: NonNullable<WorkerStatus['queue']>, of: string) =>
+  `${q.hostsOnline} host(s) online of ${q.hostsTotal} registered${of}; jobs: ${q.queued} queued, ${q.running} running`;
+
 /**
- * The hosts other than this one that the Worker of `owner` has online, as text, or undefined when
- * there are none. With this machine's own nibfin-host status names each host; without one it
- * only counts them, and each is another host. A list or count that could not be read throws, so
- * it is never taken for none.
+ * The hosts other than this one that the Worker of `owner` has online, as text with the Worker's
+ * counts of hosts and jobs, or undefined when there are none. With this machine's own nibfin-host
+ * status names each host, and the names alone decide: the counts then include this machine's host,
+ * and counts that could not be read are only said to be so. Without one status only counts the
+ * hosts, and each is another host. A list, or a count that decides, that could not be read throws,
+ * so it is never taken for none.
  */
 export function otherHostsOnline(status: HostStatus, owner: string): string | undefined {
   const w = workerOfOwner(status, owner);
@@ -407,9 +413,13 @@ export function otherHostsOnline(status: HostStatus, owner: string): string | un
     if (w.statusError || !w.hosts) throw unread('the hosts', w.statusError);
     if (!name) throw new Error("gh nibfin status --json reports no name for this machine's nibfin-host");
     const others = w.hosts.filter((h) => h.online && h.name !== name).map((h) => h.name);
-    return others.length ? `host(s) ${others.join(', ')} online on ${w.url}` : undefined;
+    if (!others.length) return undefined;
+    const counts =
+      w.queueError || !w.queue
+        ? `the queue could not be read: ${w.queueError ? errorLine(w.queueError) : 'status reports none and no error'}`
+        : queueText(w.queue, ", this machine's included");
+    return `host(s) ${others.join(', ')} online on ${w.url}; ${counts}`;
   }
   if (w.queueError || !w.queue) throw unread('the queue', w.queueError);
-  const n = w.queue.hostsOnline;
-  return n ? `${n} host(s) online on ${w.url}` : undefined;
+  return w.queue.hostsOnline ? queueText(w.queue, ` on ${w.url}`) : undefined;
 }
