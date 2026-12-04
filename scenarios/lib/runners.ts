@@ -186,6 +186,31 @@ export function hostContainer(userId: number): string {
 export const hostUnit = (userId: number): string => `${hostContainer(userId)}.service`;
 
 /**
+ * Runs `systemctl --user <verb>` on nibfin-host's user service, inside the podman machine VM on
+ * Windows (Proposal R5.10). A non-zero exit throws. It waits for nothing beyond the command.
+ */
+export async function controlHostUnit(
+  host: Pick<RunnerHost, 'exec' | 'env' | 'platform'>,
+  unit: string,
+  verb: 'restart' | 'stop' | 'start',
+): Promise<void> {
+  if (host.platform === 'windows') {
+    const machine = await readMachine(host.exec);
+    await vmExec(
+      host.exec,
+      machine.name,
+      `export XDG_RUNTIME_DIR="\${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; systemctl --user ${verb} ${shQuote(unit)}`,
+    );
+    return;
+  }
+  const runtime = userRuntimeDir(host.env);
+  const options = runtime === undefined ? {} : { env: { XDG_RUNTIME_DIR: runtime } };
+  const r = await host.exec(['systemctl', '--user', verb, unit], options);
+  if (r.code !== 0)
+    throw new Error(`systemctl --user ${verb} ${unit} exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(-1000)}`);
+}
+
+/**
  * Restarts the test owner's nibfin-host, so it reads its settings file again, and waits until the
  * new process is connected to the Worker: its service is active and its link is `connected` since
  * another time than before the restart. The slot totals cannot show that, as status reads them
@@ -196,20 +221,7 @@ export async function restartHost(host: RunnerHost): Promise<Pick<ProviderRestar
   const unit = hostUnit((await whoami(host.github)).id);
   const before = (await readHostStatus(host.ghNibfin)).nibfinHost?.link?.since;
   const restartedAt = host.now();
-  if (host.platform === 'windows') {
-    const machine = await readMachine(host.exec);
-    await vmExec(
-      host.exec,
-      machine.name,
-      `export XDG_RUNTIME_DIR="\${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; systemctl --user restart ${shQuote(unit)}`,
-    );
-  } else {
-    const runtime = userRuntimeDir(host.env);
-    const options = runtime === undefined ? {} : { env: { XDG_RUNTIME_DIR: runtime } };
-    const r = await host.exec(['systemctl', '--user', 'restart', unit], options);
-    if (r.code !== 0)
-      throw new Error(`systemctl --user restart ${unit} exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(-1000)}`);
-  }
+  await controlHostUnit(host, unit, 'restart');
   let last: HostStatus | undefined;
   let fatal: unknown;
   try {
