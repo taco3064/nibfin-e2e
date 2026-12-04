@@ -36,7 +36,7 @@ const cfError = (status: number, code: number, text: string) => ({
 });
 const text = (name: string, value: string) => ({ type: 'plain_text', name, text: value });
 const VARS = {
-  NIBFIN_OWNER: 'owner',
+  NIBFIN_OWNER: 'Owner',
   NIBFIN_OWNER_ID: '42',
   NIBFIN_OWNER_TYPE: 'User',
   NIBFIN_APP_CLIENT_ID: 'Iv23made-up',
@@ -134,6 +134,7 @@ test('the guard lets only a complete account through and names what differs', ()
     [{ subdomain: '' }, /no workers\.dev subdomain/],
     [{ exists: false }, /no Worker nibfin-42/],
     [{ vars: { ...VARS, NIBFIN_OWNER: 'other' } }, /NIBFIN_OWNER is "other", expected "Owner"/],
+    [{ vars: { ...VARS, NIBFIN_OWNER: 'owner' } }, /NIBFIN_OWNER is "owner", expected "Owner"/],
     [{ vars: { ...VARS, NIBFIN_OWNER_ID: '43' } }, /NIBFIN_OWNER_ID is "43", expected "42"/],
     [{ vars: { ...VARS, NIBFIN_OWNER_TYPE: undefined } }, /NIBFIN_OWNER_TYPE is missing/],
     [{ vars: { ...VARS, NIBFIN_APP_CLIENT_ID: '' } }, /NIBFIN_APP_CLIENT_ID is missing/],
@@ -313,7 +314,10 @@ test('a missing Cloudflare variable is a named precondition before any call', as
 
 test('setup is not run on an account that is not in place', async () => {
   const limited = { status: 403, data: { message: 'API rate limit exceeded' } };
+  const recased = cf({ bindings: Object.entries({ ...VARS, NIBFIN_OWNER: 'owner' }).map(([k, v]) => text(k, v)) });
   const cases: [Parameters<typeof run>[0], RegExp][] = [
+    // `setup` would redeploy the Worker when the owner's login differs only in letter case.
+    [{ cloudflare: account({ [`GET ${SCRIPT}/settings`]: recased }) }, /^precondition.*NIBFIN_OWNER is "owner", expected "Owner"/],
     [{ cloudflare: account({ [`GET ${SCRIPT}/settings`]: cfError(404, 10007, 'none') }) }, /^precondition.*no Worker nibfin-42/],
     [{ cloudflare: account({ [`GET ${SCRIPT}/secrets`]: cf([]) }) }, /^precondition.*secrets \[NIBFIN_APP_PRIVATE_KEY, /],
     [{ cloudflare: account({ [`GET ${CF}/workers/subdomain`]: cfError(404, 10007, 'none') }) }, /^precondition.*workers\/subdomain returned 404: 10007/],
