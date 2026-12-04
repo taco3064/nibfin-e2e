@@ -140,3 +140,24 @@ export function oldCandidates(chain: CommitImage[], dNew: string, max = 3): OldC
     return { reason: `no nibfin-core main commit older than ${current.sha} has an image other than ${dNew}` };
   return { current, older };
 }
+
+/** Where the commit a Worker reports stands against the commit of the latest image. */
+export type CommitPlace = { at: 'current' } | { at: 'behind' } | { at: 'unmatched'; reason: string };
+
+/**
+ * Places `commit`, what the Worker's `/live` names, against `newSha`, the commit of the latest image.
+ * `commits` is nibfin-core's main commits, newest first. Only a full SHA from that list that comes
+ * after `newSha` is behind; anything else that is not `newSha` is unmatched, with the reason, and
+ * never guessed.
+ */
+export function placeCommit(commit: string | null, newSha: string, commits: string[]): CommitPlace {
+  if (commit === newSha) return { at: 'current' };
+  const unmatched = (reason: string): CommitPlace => ({ at: 'unmatched', reason });
+  if (commit === null) return unmatched('it names no commit');
+  if (!/^[0-9a-f]{40}$/.test(commit)) return unmatched(`"${commit}" is not a full commit SHA`);
+  const at = commits.indexOf(commit);
+  if (at < 0) return unmatched(`${commit} is not among the latest ${commits.length} nibfin-core main commits`);
+  const latest = commits.indexOf(newSha);
+  if (latest < 0) return unmatched(`${newSha}, the commit of the latest image, is not among the latest ${commits.length} nibfin-core main commits`);
+  return at > latest ? { at: 'behind' } : unmatched(`${commit} is newer than ${newSha}, the commit of the latest image`);
+}

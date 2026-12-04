@@ -210,6 +210,7 @@
   { "id": "R5.38", "platforms": ["linux"], "scenarios": ["upgrade"] },
   { "id": "R5.39", "platforms": ["linux"], "scenarios": ["upgrade"] },
   { "id": "R5.40", "platforms": ["linux"], "scenarios": ["upgrade"] },
+  { "id": "R5.93", "platforms": ["linux"], "scenarios": ["upgrade"] },
   { "id": "R5.41", "notE2e": "規則已刪除" },
   { "id": "R5.1", "notE2e": "規則已刪除" },
   { "id": "R5.42", "platforms": ["linux"], "scenarios": ["status-views"] },

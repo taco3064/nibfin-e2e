@@ -43,6 +43,14 @@ export interface Deviations {
   keepsOldImage?: boolean;
   /** The Worker reports the latest build from the start. */
   workerCurrent?: boolean;
+  /** The build the Worker reports at the start, instead of the earlier image's commit; null when it names none. */
+  startBuild?: string | null;
+  /** The first `upgrade` deploys a Worker that is already current. */
+  firstDeploys?: boolean;
+  /** The Worker names no build once it was redeployed. */
+  losesBuild?: boolean;
+  /** After the second `upgrade` the Worker reports this build, for that many reads or for good. */
+  secondBuild?: { build: string; reads?: number };
   /** `upgrade` does not deploy the Worker. */
   workerStaysBehind?: boolean;
   /** A deploy drops a variable of the Worker. */
@@ -119,7 +127,9 @@ export function upgradeSim(d: Deviations = {}) {
   const repo = h.repo(EXEC);
   if (d.gistWorker !== null) recordGist(h, d.gistWorker);
 
-  let live = d.workerCurrent ? NEW_SHA : OLD_SHA;
+  let live: string | null = d.workerCurrent ? NEW_SHA : d.startBuild === undefined ? OLD_SHA : d.startBuild;
+  /** What `/live` answers instead of `live`, and for how many reads. */
+  let other: { build: string | null; reads: number } = { build: null, reads: 0 };
   let deployments = 1;
   const vars: Record<string, string> = { NIBFIN_OWNER: 'owner', NIBFIN_OWNER_ID: '1', NIBFIN_APP_SLUG: 'nibfin-owner' };
   const cf = (result: unknown) => ({ data: { success: true, result } });
@@ -129,7 +139,7 @@ export function upgradeSim(d: Deviations = {}) {
     [`GET ${script}/settings`]: () => cf({ bindings: Object.entries(vars).map(([name, text]) => ({ type: 'plain_text', name, text })) }),
     [`GET ${script}/secrets`]: cf([{ name: 'NIBFIN_WEBHOOK_SECRET' }]),
     [`GET ${script}/deployments`]: () => cf({ deployments: [{ id: `d${deployments}`, created_on: '2026-12-01T00:00:00Z' }] }),
-    'GET /live': () => ({ data: { build: live } }),
+    'GET /live': () => ({ data: { build: other.reads-- > 0 ? other.build : live } }),
     'GET /token': { token: 'anon' },
   });
   const tags: Record<string, string> = { main: D_NEW, [NEW_SHA]: D_NEW, [OLD_SHA]: D_OLD };
@@ -225,11 +235,13 @@ export function upgradeSim(d: Deviations = {}) {
         step = undefined;
         if (d.deviceLogin === nth) return resolve({ code: 1, stdout: '', stderr: DEVICE_LOGIN.join('\n') });
         const redeploys = [...(live === NEW_SHA ? [] : [WORKER]), ...(first && d.redeploysOrg ? [ORG_WORKER] : [])];
-        if (!d.workerStaysBehind && (live !== NEW_SHA || (!first && d.secondDeploys))) {
+        if (!d.workerStaysBehind && (live !== NEW_SHA || (first ? d.firstDeploys : d.secondDeploys))) {
           live = NEW_SHA;
           if (!d.sameDeployment) deployments++;
           if (d.losesVariable) delete vars.NIBFIN_APP_SLUG;
         }
+        if (first && d.losesBuild) other = { build: null, reads: Infinity };
+        if (!first && d.secondBuild) other = { reads: Infinity, ...d.secondBuild };
         if (first && d.mainMoves) tags.main = `sha256:${'e'.repeat(64)}`;
         if (first && d.opensPull) {
           repo.branches.set('nibfin/upgrade', 'c9');
