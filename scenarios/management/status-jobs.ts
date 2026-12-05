@@ -7,16 +7,18 @@ import { Check, message, outcomeOf, precondition, tail } from '../lib/check.ts';
 import { containerHistory } from '../lib/containers.ts';
 import { TASK_BODY } from '../lib/files.ts';
 import { close, openFixture } from '../lib/fixture.ts';
-import { whoami } from '../lib/github.ts';
+import { nibfinFacts, whoami } from '../lib/github.ts';
 import { holdTitle, readHoldJob, startHold } from '../lib/hold.ts';
 import type { Hold } from '../lib/hold.ts';
 import { commandOutput, otherHostsOnline, readHostStatus } from '../lib/host-status.ts';
+import { latestImageCommit } from '../lib/image.ts';
 import { changeHostSettings, readSettings, withProviderSlots, withRestoredSettings } from '../lib/runner-env.ts';
 import { controlHostUnit, hostUnit, runnerHostOf } from '../lib/runners.ts';
 import type { RunnerHost } from '../lib/runners.ts';
 import { statusValidator } from '../lib/schema.ts';
 import { tryExec } from '../lib/vm.ts';
 import { remoteWait } from '../lib/waits.ts';
+import { readLiveBuild } from '../lib/worker-live.ts';
 import {
   JSON_COMMAND,
   OFFLINE,
@@ -28,9 +30,10 @@ import {
   judgeQueued,
   judgeReadErrors,
   judgeRunning,
+  placeUnlisted,
   readWorkerJobs,
 } from './status-job-checks.ts';
-import type { Seen, TextNames, WantedJob, WorkerJobs } from './status-job-checks.ts';
+import type { Seen, TextNames, UnlistedFacts, WantedJob, WorkerJobs } from './status-job-checks.ts';
 import { hideOutput, hideRepos } from './status-view-checks.ts';
 import type { Read, RepoNames } from './status-view-checks.ts';
 
@@ -46,8 +49,15 @@ const OFFLINE_DEADLINE = 3 * MIN;
 const INTERVAL = 10_000;
 export const WAITING_TITLE = 'e2e status jobs: wait for a free slot';
 
-/** Runs the scenario on `base`, whose clock tests replace; every reason and log line leaves through `hideRepos`. */
-export async function runStatusJobs(ctx: RunContext, base: RunnerHost = runnerHostOf(ctx)): Promise<ScenarioOutcome> {
+/**
+ * Runs the scenario on `base`, whose clock tests replace; `fetchFn` reads the Worker's `/live` and
+ * GHCR. Every reason and log line leaves through `hideRepos`.
+ */
+export async function runStatusJobs(
+  ctx: RunContext,
+  base: RunnerHost = runnerHostOf(ctx),
+  fetchFn: typeof fetch = fetch,
+): Promise<ScenarioOutcome> {
   const { execution, peer } = ctx.sandbox;
   const names: RepoNames = {
     owner: execution.split('/')[0] as string,
@@ -61,7 +71,7 @@ export async function runStatusJobs(ctx: RunContext, base: RunnerHost = runnerHo
     log: (m) => base.log(hideRepos(m, names)),
   };
   try {
-    const out = await checkJobs(ctx, base, host, names);
+    const out = await checkJobs(ctx, base, host, names, fetchFn);
     return { ...out, reason: hideRepos(out.reason, names) };
   } catch (error) {
     if (ctx.signal.aborted) throw error;
@@ -69,7 +79,13 @@ export async function runStatusJobs(ctx: RunContext, base: RunnerHost = runnerHo
   }
 }
 
-async function checkJobs(ctx: RunContext, base: RunnerHost, host: RunnerHost, names: RepoNames): Promise<ScenarioOutcome> {
+async function checkJobs(
+  ctx: RunContext,
+  base: RunnerHost,
+  host: RunnerHost,
+  names: RepoNames,
+  fetchFn: typeof fetch,
+): Promise<ScenarioOutcome> {
   const { execution, peer } = ctx.sandbox;
   const validate = statusValidator(ctx.workPath('gh-nibfin'));
   const me = await whoami(ctx.github);
@@ -157,8 +173,40 @@ async function checkJobs(ctx: RunContext, base: RunnerHost, host: RunnerHost, na
       notReached.push(`${when}: ${message(error)}`);
     }
   };
-  /** Judges a situation that existed; of one that did not, only the failed status reads are product facts. */
-  const conclude = (when: string, seen: Seen, why: string | undefined, judge: () => void) => {
+  /** A read that explains a missing job list; its failure is a fact to name, not the scenario's end. */
+  const fact = async <T>(read: () => Promise<T>): Promise<T | { error: string }> => {
+    try {
+      return await read();
+    } catch (error) {
+      if (ctx.signal.aborted) throw error;
+      return { error: message(error) };
+    }
+  };
+  const readImage = async (): Promise<UnlistedFacts['image']> => {
+    const digest = await fact(async () => nibfinFacts(ctx).imageDigest);
+    if (typeof digest !== 'string') return digest;
+    return { digest, ...(await fact(() => latestImageCommit(host.github, digest, fetchFn))) };
+  };
+  /** The latest image's commit, read at most once a run. */
+  let image: Promise<UnlistedFacts['image']> | undefined;
+  /** For a judged read whose Worker entry has no job list: the Worker's build against the latest image. */
+  const unlistedFacts = async (json: Seen['json']) => {
+    if (!('value' in json) || json.value.list !== 'absent') return undefined;
+    const build = await fact(async () => ({ commit: await readLiveBuild(fetchFn, { workerUrl: worker, ownerId: me.id }, ctx.signal) }));
+    return placeUnlisted({ build, image: await (image ??= readImage()), queue: json.value.queue });
+  };
+
+  /**
+   * Judges a situation that existed; of one that did not, only the failed status reads are product
+   * facts. A Worker without a job list that is behind the latest image also gives no verdict.
+   */
+  const conclude = async (when: string, seen: Seen, harness: string | undefined, judge: () => void) => {
+    const unlisted = await unlistedFacts(seen.json);
+    if (unlisted) seen.unlisted = unlisted.text;
+    const behind = unlisted?.behind
+      ? `the Worker runs a build behind the latest image, so its status has no job list (run state, not an R5.43 verdict): ${unlisted.text}`
+      : undefined;
+    const why = harness ?? behind;
     if (why === undefined) return judge();
     judgeReadErrors(c, when, seen);
     notReached.push(`${when}: ${why}`);
@@ -168,7 +216,7 @@ async function checkJobs(ctx: RunContext, base: RunnerHost, host: RunnerHost, na
     const before = await holdProblem(hold);
     if (before !== undefined) throw new Error(before);
     const seen = await observe(await readJson());
-    conclude(RUNNING, seen, await holdProblem(hold), () => judgeRunning(c, seen, want, text));
+    await conclude(RUNNING, seen, await holdProblem(hold), () => judgeRunning(c, seen, want, text));
   };
 
   const queued = async (hold: Hold) => {
@@ -199,7 +247,7 @@ async function checkJobs(ctx: RunContext, base: RunnerHost, host: RunnerHost, na
       if (ctx.signal.aborted) throw error;
       why = message(error);
     }
-    conclude(QUEUED, seen, why, () => judgeQueued(c, seen, want, text));
+    await conclude(QUEUED, seen, why, () => judgeQueued(c, seen, want, text));
   };
 
   const offline = async (hold: Hold, want: WantedJob) => {
@@ -226,7 +274,7 @@ async function checkJobs(ctx: RunContext, base: RunnerHost, host: RunnerHost, na
     const why = record
       ? `not exercised: the Worker has a finished record of the ${want.stage} job of ${want.repo}#${want.issue} (ended ${record.endedAt}, ${record.result}), so it had ended before the host went offline`
       : undefined;
-    conclude(OFFLINE, seen, why, () => judgeOffline(c, seen, want, text));
+    await conclude(OFFLINE, seen, why, () => judgeOffline(c, seen, want, text));
   };
 
   const situations = async (): Promise<Outcome> => {

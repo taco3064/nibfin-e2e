@@ -1,7 +1,10 @@
+import type { GitHub } from '../../src/host/github.ts';
 import type { Outcome } from '../../src/types.ts';
 import { message, precondition } from './check.ts';
 
 const REPO = 'taco3064/nibfin';
+/** The repository whose main commits the images are built from and tagged with. */
+const SOURCE = 'taco3064/nibfin-core';
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
 
 /**
@@ -160,4 +163,20 @@ export function placeCommit(commit: string | null, newSha: string, commits: stri
   const latest = commits.indexOf(newSha);
   if (latest < 0) return unmatched(`${newSha}, the commit of the latest image, is not among the latest ${commits.length} nibfin-core main commits`);
   return at > latest ? { at: 'behind' } : unmatched(`${commit} is newer than ${newSha}, the commit of the latest image`);
+}
+
+/**
+ * The nibfin-core main commit whose image tag points at `digest`, the latest image, with the main
+ * commits that were listed, newest first. Tags are read newest first until one points at it; when
+ * none of those commits does, this throws with the number read.
+ */
+export async function latestImageCommit(
+  github: Pick<GitHub, 'rest'>,
+  digest: string,
+  fetchFn: typeof fetch = fetch,
+): Promise<{ newSha: string; commits: string[] }> {
+  const { data } = await github.rest<{ sha: string }[]>('GET', `/repos/${SOURCE}/commits?sha=main&per_page=100`);
+  const commits = data.map((c) => c.sha);
+  for (const sha of commits) if ((await tagDigest(sha, fetchFn)) === digest) return { newSha: sha, commits };
+  throw new Error(`no nibfin-core main commit tag among the ${commits.length} read points at ${digest}`);
 }

@@ -10,10 +10,11 @@ import {
   judgeOffline,
   judgeQueued,
   judgeRunning,
+  placeUnlisted,
   readTextJobs,
   readWorkerJobs,
 } from '../../scenarios/management/status-job-checks.ts';
-import type { Seen, TextNames, WantedJob } from '../../scenarios/management/status-job-checks.ts';
+import type { Seen, TextNames, UnlistedFacts, WantedJob } from '../../scenarios/management/status-job-checks.ts';
 import { WAITING_TITLE, runStatusJobs } from '../../scenarios/management/status-jobs.ts';
 import { EXEC, PEER, contextOf, setup } from './kit.ts';
 import { WORKER, jobId } from './nibfin-host.ts';
@@ -65,7 +66,8 @@ test('each situation passes with its facts in JSON and in text', () => {
 
 test('JSON: a missing job, Repository, Issue, stage, host or reason fails, and so does a host on a queued job', () => {
   const json = (judge: typeof judgeRunning, jobs: Item[] | undefined, text: string) => problems(judge, seen(jobs, text));
-  match(json(judgeRunning, undefined, RUNNING_TEXT), /^R5\.43: .*gh nibfin status --json: expected the shape job of o\/exec#12 .*it is not listed: the Worker's entry in nibfin\.workers has no list of jobs$/);
+  match(json(judgeRunning, undefined, RUNNING_TEXT), /^R5\.43: .*gh nibfin status --json: expected the shape job of o\/exec#12 .*it is not listed: the Worker's entry in nibfin\.workers has no `jobs` field$/);
+  match(json(judgeRunning, [], RUNNING_TEXT), /not listed: the Worker's job list has no job of o\/exec#12$/);
   for (const other of [{ repo: PEER }, { issue: 13 }])
     match(json(judgeRunning, [{ ...running, ...other }], RUNNING_TEXT), /not listed: the Worker's job list has no job of o\/exec#12$/);
   match(json(judgeRunning, [routeJob], RUNNING_TEXT), /not listed: the Worker's job list has only the stage\(s\) route of o\/exec#12$/);
@@ -85,6 +87,55 @@ test('the Worker that status could not read fails with the original error', () =
   const c = new Check();
   judgeRunning(c, { json: { error: 'status exited 1: boom' }, text: { value: RUNNING_TEXT } }, SHAPE, NAMES);
   deepEqual(c.problems, ['R5.43: a job running on this host: gh nibfin status --json: status exited 1: boom']);
+});
+
+test('the Worker entry tells a missing job list from an empty one and from one with items', () => {
+  const read = (jobs: Item[] | undefined, worker: Item = {}) => readWorkerJobs(stdout(jobs, worker), WORKER);
+  const queue = { queued: 2, running: 1, hostsOnline: 1, hostsTotal: 1 };
+  const absent = read(undefined, { queue, diagnostics: [{ repo: EXEC, stage: 'shape' }] });
+  deepEqual([absent.list, absent.jobs, absent.queue], ['absent', [], { queued: 2, running: 1 }]);
+  equal(read(undefined, { jobs: null }).list, 'absent');
+  deepEqual([read([]).list, read([]).jobs], ['empty', []]);
+  deepEqual([read([running]).list, read([running]).jobs.length], ['items', 1]);
+  deepEqual(read(undefined, { queueError: { code: 'q', message: 'HTTP 500' } }).queue, { error: 'q: HTTP 500' });
+  deepEqual(read(undefined).queue, { error: 'status prints no queue and no queueError' });
+  const dropped = read([], { jobsError: { code: 'bad_entry', message: '1 left out' } });
+  equal(dropped.jobsError, 'bad_entry: 1 left out');
+  const judged = (value: ReturnType<typeof read>, unlisted?: string) =>
+    problems(judgeRunning, { json: { value }, text: { value: RUNNING_TEXT }, unlisted });
+  match(judged(dropped), /job list has no job of o\/exec#12; jobsError bad_entry: 1 left out$/);
+  match(judged(read(undefined, { jobs: 'soon' })), /has a `jobs` field that is no list but a string$/);
+  match(judged(absent, 'THE FACTS'), /has no `jobs` field; THE FACTS$/);
+  match(problems(judgeRunning, { json: { value: absent }, text: { value: '' }, unlisted: 'THE FACTS' }), /--json: .*; THE FACTS\n.*it has no lines of that job; THE FACTS$/);
+});
+
+const OLD = '1'.repeat(40);
+const NEW = '2'.repeat(40);
+const NEWER = '3'.repeat(40);
+const DIGEST = 'sha256:' + 'd'.repeat(64);
+
+test('a Worker without a job list is run state only when its build is behind the latest image', () => {
+  const image = { digest: DIGEST, newSha: NEW, commits: [NEWER, NEW, OLD] };
+  const place = (facts: Partial<UnlistedFacts>) => placeUnlisted({ build: { commit: OLD }, image, queue: { queued: 2, running: 1 }, ...facts });
+  const behind = place({});
+  equal(behind.behind, true);
+  for (const fact of [OLD, NEW, DIGEST, "the Worker's place: behind", 'shows 2 queued and 1 running']) ok(behind.text.includes(fact), fact);
+  const current = place({ build: { commit: NEW } });
+  equal(current.behind, false);
+  match(current.text, new RegExp(`names the commit ${NEW}; .*of the commit ${NEW}; the Worker's place: current;`));
+  for (const [facts, why] of [
+    [{ build: { commit: null } }, /names no commit; .*unmatched: it names no commit/],
+    [{ build: { commit: 'abc' } }, /unmatched: "abc" is not a full commit SHA/],
+    [{ build: { commit: NEWER } }, /unmatched: 3+ is newer than/],
+    [{ build: { error: 'GET /live returned 500: boom' } }, /could not be read: GET \/live returned 500: boom; .*of the commit 2+; .*unmatched/],
+    [{ image: { digest: DIGEST, error: 'GHCR token request returned 503' } }, /names the commit 1+; .*sha256:d+ could not be found: GHCR token request returned 503; .*unmatched/],
+  ] as const) {
+    const out = place(facts);
+    equal(out.behind, false);
+    match(out.text, why);
+    match(out.text, /shows 2 queued and 1 running/);
+  }
+  match(place({ queue: { error: 'q: HTTP 500' } }).text, /queue counts .*could not be read: q: HTTP 500$/);
 });
 
 function rejectsWith(run: () => unknown, pattern: RegExp) {
@@ -399,8 +450,31 @@ function scenario(opts: { list?: boolean } = {}) {
   const cleanups: (() => Promise<unknown>)[] = [];
   ctx.defer = (f) => void cleanups.push(f);
   const before = n.settings();
+  /** The commit `/live` names and the image tag of each listed nibfin-core commit, newest first; the extra reads are recorded. */
+  const live: { build: unknown; tags: Record<string, string>; reads: string[] } = {
+    build: NEW,
+    tags: { [NEW]: DIGEST, [OLD]: 'sha256:' + 'e'.repeat(64) },
+    reads: [],
+  };
+  const github = h.kit.github;
+  const rest: typeof github.rest = <T>(...args: Parameters<typeof github.rest>) => {
+    const path = args[1];
+    if (!path.startsWith('/repos/taco3064/nibfin-core/commits')) return github.rest<T>(...args);
+    live.reads.push(path);
+    return Promise.resolve({ status: 200, data: Object.keys(live.tags).map((sha) => ({ sha })) as T });
+  };
+  h.kit.github = { ...github, rest };
+  ctx.github = h.kit.github;
+  const fetchFn: typeof fetch = async (input) => {
+    const url = String(input);
+    live.reads.push(url);
+    if (url === `${WORKER}/live`) return Response.json({ build: live.build });
+    if (url.startsWith('https://ghcr.io/token')) return Response.json({ token: 'anonymous' });
+    const digest = live.tags[url.split('/').at(-1) as string];
+    return digest ? new Response(null, { headers: { 'docker-content-digest': digest } }) : new Response(null, { status: 404 });
+  };
   const run = async () => {
-    const out = await runStatusJobs(ctx, h.kit);
+    const out = await runStatusJobs(ctx, h.kit, fetchFn);
     for (const said of [out.reason, ...h.logs]) ok(!said.includes('secret-plan'), said);
     return out;
   };
@@ -412,13 +486,14 @@ function scenario(opts: { list?: boolean } = {}) {
     deepEqual([EXEC, PEER].flatMap((r) => h.repo(r).issues.filter((i) => i.state === 'open')), []);
   };
   const commands = () => h.calls.map((c) => c.argv.join(' ')).filter((c) => /^systemctl --user (stop|start|restart) /.test(c));
-  return { h, n, ctx, world, schema, run, clean, cleanups, commands, hold: () => hold };
+  return { h, n, ctx, world, schema, live, run, clean, cleanups, commands, hold: () => hold };
 }
 
 test('the scenario passes when all three jobs are listed, and leaves the host as it was', async () => {
   const t = scenario();
   const out = await t.run();
   equal(out.status, 'passed', out.reason);
+  deepEqual(t.live.reads, []);
   deepEqual(t.commands().map((c) => c.split(' ')[2]), ['restart', 'stop', 'restart']);
   deepEqual(t.n.restarts[0]?.providers, { scripted: { slots: 1 } });
   await t.clean();
@@ -429,11 +504,48 @@ test('a product without the list of jobs fails and names each fixture job', asyn
   const t = scenario({ list: false });
   const out = await t.run();
   equal(out.status, 'failed');
-  match(out.reason, /a job queued because no slot is free: .*expected the shape job of o\/peer#\d+ .*has no list of jobs/);
-  match(out.reason, /a job left on the stopped nibfin-host: .*expected the shape job of o\/exec#\d+ .*has no list of jobs/);
+  match(out.reason, /a job queued because no slot is free: .*expected the shape job of o\/peer#\d+ .*has no `jobs` field; the Worker's \/live names the commit 2+; .*the Worker's place: current; .*shows 0 queued and 0 running/);
+  match(out.reason, /a job left on the stopped nibfin-host: .*expected the shape job of o\/exec#\d+ .*has no `jobs` field/);
+  match(out.reason, /gh nibfin status: the text output .*it has no lines of that job; the Worker's \/live names the commit/);
+  // The image's commit is found once, and /live is read for each of the three situations.
+  equal(t.live.reads.filter((r) => r.startsWith('/repos/')).length, 1);
+  equal(t.live.reads.filter((r) => r.endsWith('/live')).length, 3);
   match(out.reason, /a job running on this host: .*expected the shape job of o\/exec#\d+/);
   ok(!out.reason.includes('precondition'), out.reason);
   await t.clean();
+});
+
+test('a Worker without a job list that is behind the latest image leaves every situation not reached', async () => {
+  const t = scenario({ list: false });
+  t.live.build = OLD;
+  const out = await t.run();
+  equal(out.status, 'failed');
+  match(out.reason, /^precondition not reached: a job running on this host: the Worker runs a build behind the latest image/);
+  for (const when of ['a job queued because no slot is free', 'a job left on the stopped nibfin-host'])
+    ok(out.reason.includes(`${when}: the Worker runs a build behind`), out.reason);
+  match(out.reason, /names the commit 1+; the latest image sha256:d+ is of the commit 2+; the Worker's place: behind; .*0 queued and 0 running/);
+  ok(!out.reason.includes('R5.43:'), out.reason);
+  await t.clean();
+
+  // A failed status command stays a product fact beside it.
+  const down = scenario({ list: false });
+  down.live.build = OLD;
+  const exec = down.h.kit.ghNibfin;
+  down.h.kit.ghNibfin = async (args) => (args.length === 1 ? { code: 1, stdout: '', stderr: 'boom' } : exec(args));
+  match((await down.run()).reason, /^R5\.43: a job running on this host: gh nibfin status: .*exited 1: stderr: boom.*; precondition not reached: /);
+});
+
+test('a Worker without a job list stays an R5.43 failure when its build cannot be placed', async () => {
+  const none = scenario({ list: false });
+  none.live.build = undefined;
+  match((await none.run()).reason, /^R5\.43: .*names no commit; .*unmatched: it names no commit/);
+
+  const untagged = scenario({ list: false });
+  untagged.live.tags = { [OLD]: 'sha256:' + 'e'.repeat(64) };
+  const out = await untagged.run();
+  match(out.reason, /^R5\.43: .*could not be found: no nibfin-core main commit tag among the 1 read points at sha256:d+; .*unmatched/);
+  ok(!out.reason.includes('precondition'), out.reason);
+  await untagged.clean();
 });
 
 test('the re-reads go on while only the route job of the Issue has a reason', async () => {
