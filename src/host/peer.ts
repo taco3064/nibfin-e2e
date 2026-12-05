@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { PEER_RUNNER_COUNT, PEER_USER, SANDBOX, requireEnv } from './config.ts';
+import { PEER_PROFILE, PEER_RUNNER_COUNT, PEER_USER, SANDBOX, requireEnv } from './config.ts';
 import { mustRun } from './exec.ts';
 import type { Exec, ExecResult, Stream } from './exec.ts';
 import type { GitHub } from './github.ts';
@@ -20,6 +20,7 @@ import type { HostSlots, HostStatus } from '../../scenarios/lib/host-status.ts';
 import type { Kit } from '../../scenarios/lib/kit.ts';
 import { removeClaudeSlots, setRunnerProvider, slotsToClaude } from '../../scenarios/lib/runner-env.ts';
 import { hostUnit } from '../../scenarios/lib/runners.ts';
+import { isOwnWorkerUrl } from '../../scenarios/lib/worker-gist.ts';
 import type { HostFiles, ProviderRestart, RunnerHost } from '../../scenarios/lib/runners.ts';
 
 /**
@@ -29,8 +30,10 @@ import type { HostFiles, ProviderRestart, RunnerHost } from '../../scenarios/lib
  * 125 and the command does not run. The default working directory and the XDG config,
  * data, cache and state folders derive from that home, and \`GH_CONFIG_DIR\` is unset, so gh
  * and Podman never read another user's folders. The user manager's runtime directory and
- * bus make \`systemctl --user\` and rootless Podman work through sudo. Nothing in it is
- * built from data.
+ * bus make \`systemctl --user\` and rootless Podman work through sudo. Every session is the
+ * collaborator's, so it also sets \`NIBFIN_PROFILE\` to the collaborator's test profile, which
+ * makes each of its \`gh nibfin\` commands use that profile's set (Proposal R8.30, R8.32).
+ * Nothing in it is built from data.
  */
 const PRELUDE = [
   'user=$(id -un) || exit 125',
@@ -45,6 +48,7 @@ const PRELUDE = [
   'export XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"',
   'export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share" XDG_CACHE_HOME="$HOME/.cache" XDG_STATE_HOME="$HOME/.local/state"',
   'unset GH_CONFIG_DIR',
+  `export NIBFIN_PROFILE=${PEER_PROFILE}`,
 ];
 /** With a token: its first stdin line becomes GH_TOKEN, so it never appears in an argument. */
 const WITH_TOKEN = [...PRELUDE, 'IFS= read -r GH_TOKEN || exit 125', 'export GH_TOKEN', 'exec "$@"'].join('\n');
@@ -261,6 +265,7 @@ export function peerRunnerHost(host: HostServices, home: string, run: HostRun): 
     github: account.github,
     sandbox: { execution: SANDBOX.execution, peer: SANDBOX.peer },
     platform: 'linux',
+    profile: PEER_PROFILE,
     facts: () => undefined,
     log: run.log,
     now: run.now,
@@ -378,7 +383,7 @@ async function preflight(host: HostServices): Promise<{ login: string; id: numbe
     throw new Error(
       `the collaborator's token belongs to ${me.login}, expected ${account.login}; next step: give a token of ${account.login}`,
     );
-  hostUnit(me.id); // Refuses an id that cannot form a path or a unit name.
+  hostUnit(me.id, PEER_PROFILE); // Refuses an id that cannot form a path or a unit name.
   const repo = SANDBOX.peer;
   const r = await host.github.rest<{ permission?: string }>(
     'GET',
@@ -401,9 +406,9 @@ function readBack(status: HostStatus, id: number): string[] {
   const down = downProblem(status);
   if (down !== undefined) throw new Error(`nibfin-host does not serve its slots: ${down}; ${hostText(status)}`);
   const url = status.nibfinHost?.worker;
-  if (!new RegExp(`^https://nibfin-${id}\\.[a-z0-9-]+\\.workers\\.dev/?$`).test(url ?? ''))
+  if (!isOwnWorkerUrl(url ?? '', id, PEER_PROFILE))
     throw new Error(
-      `nibfin-host is registered with the Worker ${url ?? 'none'}, expected the collaborator's own https://nibfin-${id}.<subdomain>.workers.dev (Proposal R5.57)`,
+      `nibfin-host is registered with the Worker ${url ?? 'none'}, expected the collaborator's own https://nibfin-${id}-${PEER_PROFILE}.<subdomain>.workers.dev (Proposal R5.57, R8.30)`,
     );
   const worker = workerAt(status, url);
   if (!worker) throw new Error(`gh nibfin status --json does not list the Worker of nibfin-host (${url})`);

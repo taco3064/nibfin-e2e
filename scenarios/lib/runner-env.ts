@@ -7,7 +7,7 @@ import type { Outcome } from '../../src/types.ts';
 import { runnerCount, whoami } from './github.ts';
 import { commandOutput, hostText, providerProblem, readHostStatus } from './host-status.ts';
 import { message } from './kit.ts';
-import { gapText, hostUnit, restartHost, slotGaps, slotsOf, waitForIdleRunners } from './runners.ts';
+import { gapText, hostContainer, profileSuffix, restartHost, slotGaps, slotsOf, waitForIdleRunners } from './runners.ts';
 import type { ProviderRestart, RunnerHost, SlotGaps } from './runners.ts';
 import { readMachine, shQuote, vmExec } from './vm.ts';
 
@@ -68,11 +68,16 @@ function providersOf(settings: HostSettings): Record<string, HostSettings> {
 
 const MARK = 'nibfin-e2e-settings';
 
-/** The directory of the user's nibfin-host on the host (gh-nibfin docs, "nibfin-host"). */
-export const hostDir = (env: Env, userId: number) => join(dataDir(env), 'host', String(userId));
+/**
+ * The directory of the user's nibfin-host on the host (gh-nibfin docs, "nibfin-host"), of the test
+ * profile's set when one is given (Proposal R8.30).
+ */
+export const hostDir = (env: Env, userId: number, profile?: string) =>
+  join(dataDir(env), 'host', `${userId}${profileSuffix(profile)}`);
 
 /** The same settings file inside the podman machine VM, as a shell word (Proposal R5.10). */
-const vmSettings = (userId: number) => `"\${XDG_DATA_HOME:-$HOME/.local/share}/nibfin/host/${userId}/settings.json"`;
+const vmSettings = (userId: number, profile?: string) =>
+  `"\${XDG_DATA_HOME:-$HOME/.local/share}/nibfin/host/${userId}${profileSuffix(profile)}/settings.json"`;
 
 /**
  * The settings of the user's nibfin-host, or undefined when the file does not exist. Inside the
@@ -80,16 +85,16 @@ const vmSettings = (userId: number) => `"\${XDG_DATA_HOME:-$HOME/.local/share}/n
  * part of it. Only this file is read, never the `host-key` beside it.
  */
 export async function readSettings(host: RunnerHost, userId: number): Promise<HostSettings | undefined> {
-  hostUnit(userId); // Refuses an id that cannot form a path.
+  const name = hostContainer(userId, host.profile); // Also refuses an id that cannot form a path.
   let where: string;
   let text: string;
   if (host.platform === 'windows') {
     const machine = await readMachine(host.exec);
-    where = `settings.json of nibfin-host-${userId} inside podman machine ${machine.name}`;
+    where = `settings.json of ${name} inside podman machine ${machine.name}`;
     const out = await vmExec(
       host.exec,
       machine.name,
-      `f=${vmSettings(userId)}; if [ -e "$f" ]; then b=$(base64 -w0 "$f") || exit 3; printf '%s %s\\n' ${MARK} "$b"; else printf '%s -\\n' ${MARK}; fi`,
+      `f=${vmSettings(userId, host.profile)}; if [ -e "$f" ]; then b=$(base64 -w0 "$f") || exit 3; printf '%s %s\\n' ${MARK} "$b"; else printf '%s -\\n' ${MARK}; fi`,
     );
     const line = out.replace(/\r/g, '').split('\n').find((l) => l.startsWith(`${MARK} `));
     if (line === undefined) throw new Error(`${where}: the read printed no ${MARK} line`);
@@ -97,7 +102,7 @@ export async function readSettings(host: RunnerHost, userId: number): Promise<Ho
     if (value === '-') return undefined;
     text = Buffer.from(value, 'base64').toString('utf8');
   } else {
-    where = join(hostDir(host.env, userId), 'settings.json');
+    where = join(hostDir(host.env, userId, host.profile), 'settings.json');
     try {
       const read = host.files ? await host.files.read(where) : readFileSync(where, 'utf8');
       if (read === undefined) return undefined;
@@ -125,17 +130,17 @@ export async function writeSettings(host: RunnerHost, userId: number, settings: 
     await vmExec(
       host.exec,
       machine.name,
-      `umask 077; f=${vmSettings(userId)}; t="$f.e2e"; rm -f "$t"; printf %s ${shQuote(Buffer.from(text).toString('base64'))} | base64 -d > "$t" && mv -f "$t" "$f" || { rm -f "$t"; exit 4; }`,
+      `umask 077; f=${vmSettings(userId, host.profile)}; t="$f.e2e"; rm -f "$t"; printf %s ${shQuote(Buffer.from(text).toString('base64'))} | base64 -d > "$t" && mv -f "$t" "$f" || { rm -f "$t"; exit 4; }`,
     );
   } else if (host.files) {
-    const file = join(hostDir(host.env, userId), 'settings.json');
+    const file = join(hostDir(host.env, userId, host.profile), 'settings.json');
     try {
       await host.files.replace(file, text);
     } catch (error) {
       throw new Error(`${file} cannot be written: ${(error as Error).message}`, { cause: error });
     }
   } else {
-    const file = join(hostDir(host.env, userId), 'settings.json');
+    const file = join(hostDir(host.env, userId, host.profile), 'settings.json');
     const temporary = `${file}.e2e`;
     try {
       // A leftover of an interrupted write could have another mode.
@@ -148,14 +153,14 @@ export async function writeSettings(host: RunnerHost, userId: number, settings: 
     }
   }
   if (!isDeepStrictEqual(await readSettings(host, userId), settings))
-    throw new Error(`settings.json of nibfin-host-${userId} reads back different from what was written`);
+    throw new Error(`settings.json of ${hostContainer(userId, host.profile)} reads back different from what was written`);
 }
 
-/** The settings of the test owner's nibfin-host and its user id; a host without the file throws as run state. */
+/** The settings of this host's nibfin-host and its user id; a host without the file throws as run state. */
 async function currentSettings(host: RunnerHost): Promise<{ id: number; settings: HostSettings }> {
   const { id } = await whoami(host.github);
   const settings = await readSettings(host, id);
-  if (!settings) throw new Error(`run state: nibfin-host-${id} has no settings.json, so its provider cannot be set`);
+  if (!settings) throw new Error(`run state: ${hostContainer(id, host.profile)} has no settings.json, so its provider cannot be set`);
   return { id, settings };
 }
 
@@ -262,7 +267,7 @@ export async function slotsToClaude(host: RunnerHost, keepScripted = 0): Promise
   const settings = await readSettings(host, id);
   const total = Object.values(settings ? providersOf(settings) : {}).reduce((n, p) => n + (typeof p.slots === 'number' ? p.slots : 0), 0);
   if (!Number.isInteger(keepScripted) || keepScripted < 0 || keepScripted > total)
-    throw new Error(`cannot keep ${keepScripted} slot(s) on scripted: the settings of nibfin-host-${id} have ${total} slot(s)`);
+    throw new Error(`cannot keep ${keepScripted} slot(s) on scripted: the settings of ${hostContainer(id, host.profile)} have ${total} slot(s)`);
   if (!settings || total === 0) return;
   const next = withProviderSlots(settings, 'claude', total - keepScripted);
   const providers = providersOf(next);

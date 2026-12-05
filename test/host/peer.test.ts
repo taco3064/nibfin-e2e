@@ -98,6 +98,22 @@ test('the peer prelude points the XDG folders at the peer home and unsets GH_CON
   }
 });
 
+test('the peer prelude selects the profile e2e for every session, before the command, and the token stays on stdin', async () => {
+  const exec = createExec({ ...process.env, NIBFIN_PROFILE: 'mine' }, () => {});
+  const script = 'console.log(process.env.NIBFIN_PROFILE)';
+  for (const token of ['peer-secret', undefined]) {
+    const p = peerArgv([process.execPath, '-e', script], { cwd: '/tmp', token });
+    const prelude = p.argv[7] ?? '';
+    const lines = prelude.split('\n');
+    equal(lines.indexOf('export NIBFIN_PROFILE=e2e') >= 0, true, prelude);
+    equal(lines.indexOf('export NIBFIN_PROFILE=e2e') < lines.indexOf('exec "$@"'), true, prelude);
+    equal(p.argv.some((a) => a.includes('peer-secret')), false);
+    equal(p.input, token === undefined ? '' : `${token}\n`);
+    // Without sudo: the same /bin/sh script and positional arguments.
+    equal((await exec(p.argv.slice(5), { input: p.input })).stdout, 'e2e\n');
+  }
+});
+
 test('freeRange starts after every used range and at least at 100000', () => {
   deepEqual(freeRange(''), { start: 100000, end: 165535 });
   deepEqual(freeRange('runner:100000:65536\nother:231072:65536\n'), { start: 296608, end: 362143 });
@@ -106,7 +122,7 @@ test('freeRange starts after every used range and at least at 100000', () => {
 const EXEC = 'june-shoal/nibfin-e2e-sandbox';
 const PRIVATE = 'june-shoal/nibfin-e2e-sandbox-peer';
 const ID = 333159609;
-const PEER_WORKER = `https://nibfin-${ID}.peer-dev.workers.dev`;
+const PEER_WORKER = `https://nibfin-${ID}-e2e.peer-dev.workers.dev`;
 const TOKEN = 'collaborator-secret';
 const CLAUDE = 'claude-secret';
 /** The clone of the private sandbox as the peer user: git asks only gh for the credential. */
@@ -137,7 +153,7 @@ function world(options: Options = {}) {
   const home = mkdtempSync(join(tmpdir(), 'e2epeer-'));
   const me = options.me ?? { login: 'peer-dev', id: ID };
   const s = setup({ runners: 4 });
-  const mine = new FakeNibfinHost({ dataHome: join(home, '.local', 'share'), userId: ID, owner: 'peer-dev', worker: PEER_WORKER });
+  const mine = new FakeNibfinHost({ dataHome: join(home, '.local', 'share'), userId: ID, profile: 'e2e', owner: 'peer-dev', worker: PEER_WORKER });
   mine.name = 'desk-peer';
   s.fake.repos.set(EXEC, cleanRepo('public', 'base-tree'));
   s.fake.repos.set(PRIVATE, cleanRepo('private', 'base-tree'));
@@ -259,7 +275,7 @@ test('preparePeer: the collaborator signs in, adds its own nibfin-host on script
     'peer: podman volume create --ignore nibfin-home-claude',
     'peer: gh api user',
     'peer: gh nibfin runner add claude --count 1 --yes',
-    `peer: systemctl --user restart nibfin-host-${ID}.service`,
+    `peer: systemctl --user restart nibfin-host-${ID}-e2e.service`,
     `peer: gh nibfin init -R ${PRIVATE} --yes`,
   ]) {
     const i = lines.indexOf(o);
@@ -403,7 +419,7 @@ test('preparePeer: a failed command names the user, its HOME, the whole command 
     'gh extension install .',
     'gh api user',
     'gh nibfin runner add claude --count 1 --yes',
-    `systemctl --user restart nibfin-host-${ID}.service`,
+    `systemctl --user restart nibfin-host-${ID}-e2e.service`,
     `gh nibfin init -R ${PRIVATE} --yes`,
   ]) {
     const w = world({ peerAnswer: fails(line) });
@@ -436,11 +452,11 @@ test('preparePeer: the read-back names another login, a wrong Worker, a sandbox 
 
   const wrong = world();
   wrong.mine.worker = 'https://nibfin-1.test.workers.dev';
-  match(await failure(wrong.prepare()), /registered with the Worker https:\/\/nibfin-1\.test\.workers\.dev, expected the collaborator's own https:\/\/nibfin-333159609\.<subdomain>\.workers\.dev/);
+  match(await failure(wrong.prepare()), /registered with the Worker https:\/\/nibfin-1\.test\.workers\.dev, expected the collaborator's own https:\/\/nibfin-333159609-e2e\.<subdomain>\.workers\.dev/);
 
   const unlisted = world({ peerAnswer: (cmd) => (cmd.includes('-R') ? { stdout: 'ok' } : undefined) });
   unlisted.mine.repos = [EXEC];
-  match(await failure(unlisted.prepare()), /sandbox-peer not registered with https:\/\/nibfin-333159609\.peer-dev\.workers\.dev after init; it lists june-shoal\/nibfin-e2e-sandbox; /);
+  match(await failure(unlisted.prepare()), /sandbox-peer not registered with https:\/\/nibfin-333159609-e2e\.peer-dev\.workers\.dev after init; it lists june-shoal\/nibfin-e2e-sandbox; /);
   equal(unlisted.facts.registered, undefined);
 
   const taken = world({

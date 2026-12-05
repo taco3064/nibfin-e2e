@@ -3,6 +3,7 @@
 // cannot be taken back by a command, so a run shows that the private sandbox is registered, not that
 // it was new.
 import { isDeepStrictEqual } from 'node:util';
+import { PEER_PROFILE } from '../../src/host/config.ts';
 import { readOwner, requireOwnerUnchanged } from '../../src/host/peer.ts';
 import type { ExecResult } from '../../src/host/exec.ts';
 import type { GitHub } from '../../src/host/github.ts';
@@ -17,7 +18,7 @@ import { commandOutput, downProblem, errorLine, hostText, readHostStatus, readRe
 import type { HostStatus, RegistrationStatus } from '../lib/host-status.ts';
 import { initWrites } from '../lib/init.ts';
 import type { Kit, KitFor } from '../lib/kit.ts';
-import { hostUnit } from '../lib/runners.ts';
+import { hostUnit, profileSuffix } from '../lib/runners.ts';
 import type { RunnerHost } from '../lib/runners.ts';
 import { isOwnWorkerUrl } from '../lib/worker-gist.ts';
 import { actionsConfig, actionsConfigChanges } from '../management/init-settings.ts';
@@ -125,17 +126,17 @@ export function judgeInit(c: Check, command: string, r: ExecResult): string | un
   return slugs.length === 1 ? slugs[0] : undefined;
 }
 
-/** Judges that a sandbox is registered with the Worker of the account `id`. */
-export function judgeRegistration(c: Check, repo: string, r: RegistrationStatus, id: number): void {
+/** Judges that a sandbox is registered with the Worker of the account `id`, of its test profile's set when one is given. */
+export function judgeRegistration(c: Check, repo: string, r: RegistrationStatus, id: number, profile?: string): void {
   const read = `gh nibfin status -R ${repo} --json, run as the collaborator,`;
   if (r.error || r.registered === undefined)
     c.fail('R5.57', `${read} could not tell whether it is registered: ${r.error ? errorLine(r.error) : 'it reports neither registered nor an error'}`);
   else if (!r.registered) c.fail('R5.57', `${read} reports it as not registered after the collaborator's init`);
   else
     c.that(
-      isOwnWorkerUrl(r.worker ?? '', id),
+      isOwnWorkerUrl(r.worker ?? '', id, profile),
       'R5.57',
-      `${read} names the Worker ${r.worker ?? 'none'}, expected the collaborator's own https://nibfin-${id}.<subdomain>.workers.dev`,
+      `${read} names the Worker ${r.worker ?? 'none'}, expected the collaborator's own https://nibfin-${id}${profileSuffix(profile)}.<subdomain>.workers.dev`,
     );
 }
 
@@ -143,31 +144,33 @@ export function judgeRegistration(c: Check, repo: string, r: RegistrationStatus,
 export interface HostSeen {
   login: string;
   id: number;
+  /** The test profile of the judged account's set; none for the Owner. */
+  profile?: string;
   status: HostStatus;
   service: string;
 }
 
 /**
- * Judges that an account's nibfin-host runs and is connected to that account's own Worker. Both hosts
- * of one machine have the same name, so only the GitHub user id in the unit and in the Worker's
- * address tells them apart.
+ * Judges that an account's nibfin-host runs and is connected to that account's own Worker. The
+ * GitHub user id, with the profile of a test profile's set, in the unit and in the Worker's address
+ * tells the two hosts of one machine apart.
  */
-export function judgeHost(c: Check, { login, id, status, service }: HostSeen): void {
+export function judgeHost(c: Check, { login, id, profile, status, service }: HostSeen): void {
   const down = downProblem(status);
   const problems = [
-    ...(service === 'active' ? [] : [`systemctl --user is-active ${hostUnit(id)} says ${service}`]),
+    ...(service === 'active' ? [] : [`systemctl --user is-active ${hostUnit(id, profile)} says ${service}`]),
     ...(down === undefined ? [] : [down]),
-    ...(isOwnWorkerUrl(status.nibfinHost?.worker ?? '', id)
+    ...(isOwnWorkerUrl(status.nibfinHost?.worker ?? '', id, profile)
       ? []
-      : [`it is registered with the Worker ${status.nibfinHost?.worker ?? 'none'}, not with nibfin-${id}`]),
+      : [`it is registered with the Worker ${status.nibfinHost?.worker ?? 'none'}, not with nibfin-${id}${profileSuffix(profile)}`]),
   ];
   c.that(!problems.length, 'R5.75', `the nibfin-host of ${login} does not serve beside the other account's: ${problems.join('; ')}; ${hostText(status)}`);
 }
 
-async function serviceState(host: Pick<RunnerHost, 'exec' | 'env'>, id: number): Promise<string> {
+async function serviceState(host: Pick<RunnerHost, 'exec' | 'env' | 'profile'>, id: number): Promise<string> {
   const runtime = userRuntimeDir(host.env);
   const r = await host.exec(
-    ['systemctl', '--user', 'is-active', hostUnit(id)],
+    ['systemctl', '--user', 'is-active', hostUnit(id, host.profile)],
     runtime === undefined ? {} : { env: { XDG_RUNTIME_DIR: runtime } },
   );
   return r.stdout.trim() || `nothing (exit ${r.code}: ${r.stderr.trim().slice(-300) || 'no output'})`;
@@ -225,7 +228,7 @@ async function run(ctx: RunContext, kit: Kit): Promise<ScenarioOutcome> {
 
     if (slug !== undefined) await c.part('R5.57', () => requireOwnApp(who, slug));
     await c.part('R5.57', async () =>
-      judgeRegistration(c, peer, await asPeer(who, () => readRegistration(who.kit.ghNibfin, peer)), who.peer.id),
+      judgeRegistration(c, peer, await asPeer(who, () => readRegistration(who.kit.ghNibfin, peer)), who.peer.id, PEER_PROFILE),
     );
 
     await c.part('R5.75', async () => {
@@ -237,7 +240,7 @@ async function run(ctx: RunContext, kit: Kit): Promise<ScenarioOutcome> {
         asPeer(who, () => serviceState(who.host, who.peer.id)),
       ]);
       judgeHost(c, { login, id, status: ownerStatus, service: ownerService });
-      judgeHost(c, { login: who.peer.login, id: who.peer.id, status: peerStatus, service: peerService });
+      judgeHost(c, { login: who.peer.login, id: who.peer.id, profile: PEER_PROFILE, status: peerStatus, service: peerService });
     });
     await c.part('R5.75', async () => void (await requireOwnerUnchanged(kit, owner.state, "the collaborator's init")));
   } catch (error) {

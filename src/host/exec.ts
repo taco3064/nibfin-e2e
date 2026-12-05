@@ -18,7 +18,8 @@ export interface ExecOptions {
   ghToken?: string;
   /**
    * Extra variables set after the filter (for example `PATH` or `XDG_DATA_HOME`). A key
-   * that is `GH_TOKEN` or starts with `E2E_` throws, so the credential rule holds.
+   * that is `GH_TOKEN` or `NIBFIN_PROFILE` or starts with `E2E_` throws, so no credential and
+   * no profile reaches a child this way.
    */
   env?: Record<string, string>;
 }
@@ -43,7 +44,9 @@ const DROPPED_CLOUDFLARE: readonly string[] = ['CLOUDFLARE_API_TOKEN', 'CLOUDFLA
  * The environment a child gets: the host environment without any `E2E_*` secret, without
  * the Owner's `NIBFIN_GITHUB_TOKEN`, without inherited Cloudflare variables and
  * without an inherited `GH_TOKEN`. `GH_TOKEN` is set only when the caller passes one, and a
- * Cloudflare variable only when `extra` names it for this one command.
+ * Cloudflare variable only when `extra` names it for this one command. No child gets a
+ * `NIBFIN_PROFILE` either: the test owner's `gh nibfin` commands run without a profile
+ * (Proposal R8.29), whatever the person's shell sets. Only the peer session sets one for itself.
  */
 export function childEnv(
   env: Env,
@@ -55,12 +58,13 @@ export function childEnv(
   for (const [k, v] of Object.entries(env)) {
     const upper = k.toUpperCase();
     if (upper.startsWith('E2E_') || upper === 'GH_TOKEN' || upper === 'NIBFIN_GITHUB_TOKEN') continue;
+    if (upper === 'NIBFIN_PROFILE') continue;
     if (DROPPED_CLOUDFLARE.includes(upper)) continue;
     out[k] = v;
   }
   for (const [k, v] of Object.entries(extra)) {
     const upper = k.toUpperCase();
-    if (upper.startsWith('E2E_') || upper === 'GH_TOKEN')
+    if (upper.startsWith('E2E_') || upper === 'GH_TOKEN' || upper === 'NIBFIN_PROFILE')
       throw new Error(`exec: the variable ${k} cannot be set for a child`);
     out[envKey(out, k, platform)] = v;
   }

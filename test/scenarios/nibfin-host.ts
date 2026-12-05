@@ -18,6 +18,8 @@ export const socketRow = (local: string, state: string, remote = `${'0'.repeat(l
 export interface FakeHostOptions {
   /** The GitHub user id whose nibfin-host it is; the FakeGitHub's user is 1. */
   userId?: number;
+  /** The test profile whose set it is; every name then ends in `-<profile>`. */
+  profile?: string;
   /** Where `nibfin/host/<id>/settings.json` lies. */
   dataHome: string;
   /** Where `containers/systemd/nibfin-host-<id>.container` lies; without it there is no unit file. */
@@ -188,11 +190,12 @@ export class FakeNibfinHost {
   machine = 'running';
 
   constructor(opts: FakeHostOptions) {
-    this.file = join(opts.dataHome, 'nibfin', 'host', String(opts.userId ?? 1), 'settings.json');
-    this.unit = `nibfin-host-${opts.userId ?? 1}.service`;
+    const set = `${opts.userId ?? 1}${opts.profile ? `-${opts.profile}` : ''}`;
+    this.file = join(opts.dataHome, 'nibfin', 'host', set, 'settings.json');
+    this.unit = `nibfin-host-${set}.service`;
     this.data = opts.dataHome;
     this.quadlet =
-      opts.configHome && join(opts.configHome, 'containers', 'systemd', `nibfin-host-${opts.userId ?? 1}.container`);
+      opts.configHome && join(opts.configHome, 'containers', 'systemd', `nibfin-host-${set}.container`);
     this.now = opts.now ?? (() => 0);
     this.owner = opts.owner ?? 'o';
     this.worker = opts.worker ?? WORKER;

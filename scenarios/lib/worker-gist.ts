@@ -3,6 +3,7 @@ import type { GitHub } from '../../src/host/github.ts';
 import type { ExecResult } from '../../src/host/exec.ts';
 import type { GhNibfinOptions, HostContext } from '../../src/types.ts';
 import { whoami } from './github.ts';
+import { profileSuffix } from './runners.ts';
 
 /*
  * The Nibfin Worker record that `gh nibfin setup` keeps in the caller's own secret gist
@@ -71,10 +72,13 @@ function keyPaths(value: unknown, prefix = ''): string[] {
 /**
  * Whether `url` is the owner's own Worker as gh-nibfin deploys it:
  * `https://nibfin-<owner id>.<subdomain>.workers.dev`, with no userinfo, port, path, query or fragment.
+ * With a test profile, only the Worker of that profile's set, `nibfin-<owner id>-<profile>`
+ * (Proposal R8.30).
  */
-export function isOwnWorkerUrl(url: string, ownerId: number): boolean {
+export function isOwnWorkerUrl(url: string, ownerId: number, profile?: string): boolean {
   const host = /^https:\/\/([^/?#@:\\]+)\/?$/.exec(url)?.[1];
-  return host !== undefined && new RegExp(`^nibfin-${ownerId}\\.[a-z0-9-]+\\.workers\\.dev$`).test(host);
+  const name = `nibfin-${ownerId}${profileSuffix(profile)}`;
+  return host !== undefined && new RegExp(`^${name}\\.[a-z0-9-]+\\.workers\\.dev$`).test(host);
 }
 
 /**

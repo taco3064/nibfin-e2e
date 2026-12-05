@@ -14,8 +14,9 @@ import {
   withModel,
   withProviderSlots,
   withRestoredSettings,
+  hostDir,
 } from '../../scenarios/lib/runner-env.ts';
-import { hostUnit, restartHost } from '../../scenarios/lib/runners.ts';
+import { hostContainer, hostUnit, restartHost } from '../../scenarios/lib/runners.ts';
 import { EXEC, setup } from './kit.ts';
 
 test('withProviderSlots moves every slot to the provider and keeps the model, the limits, other fields and the order', () => {
@@ -60,6 +61,10 @@ test('withLimits merges into the limits, or adds them, and keeps everything else
 
 test('the user id must be a positive integer before it forms a unit name or a path', () => {
   equal(hostUnit(7), 'nibfin-host-7.service');
+  equal(hostUnit(7, 'e2e'), 'nibfin-host-7-e2e.service');
+  deepEqual([hostContainer(7), hostContainer(7, ''), hostContainer(7, 'e2e')], ['nibfin-host-7', 'nibfin-host-7', 'nibfin-host-7-e2e']);
+  const env = { XDG_DATA_HOME: '/d' };
+  deepEqual([hostDir(env, 7), hostDir(env, 7, 'e2e')], ['/d/nibfin/host/7', '/d/nibfin/host/7-e2e']);
   for (const id of [0, -1, 1.5, Number.NaN, '1; rm' as unknown as number]) throws(() => hostUnit(id), /is not a positive integer/);
 });
 

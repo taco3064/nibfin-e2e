@@ -5,7 +5,7 @@
 // host are used, and that the collaborator's outputs and the Job's log hold no known secret), and that
 // the collaborator signed in to a real AI CLI (only that the Job uses the collaborator's own login
 // volume; sandbox slots run on `scripted`, Proposal R8.27).
-import { PEER_USER, SCRIPTED_VOLUME } from '../../src/host/config.ts';
+import { PEER_PROFILE, PEER_USER, SCRIPTED_VOLUME } from '../../src/host/config.ts';
 import { mainHead } from '../../src/host/sandbox.ts';
 import type { RunContext, Scenario, ScenarioOutcome } from '../../src/types.ts';
 import { markerOf } from '../lib/analysis.ts';
@@ -84,9 +84,9 @@ export function judgeComments(c: Check, issue: string, slug: string, all: Commen
 /** Judges that the collaborator's host uses its own Worker, which is none of the Owner's. */
 export function judgeWorker(c: Check, id: number, url: string | undefined, owner: HostStatus): void {
   c.that(
-    isOwnWorkerUrl(url ?? '', id),
+    isOwnWorkerUrl(url ?? '', id, PEER_PROFILE),
     'R5.59',
-    `the collaborator's nibfin-host uses the Worker ${url ?? 'none'}, expected its own https://nibfin-${id}.<subdomain>.workers.dev`,
+    `the collaborator's nibfin-host uses the Worker ${url ?? 'none'}, expected its own https://nibfin-${id}-${PEER_PROFILE}.<subdomain>.workers.dev`,
   );
   c.that(
     url === undefined || !owner.workers.some((w) => sameUrl(w.url, url)),

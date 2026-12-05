@@ -50,6 +50,13 @@ export const PEER_USER = 'e2epeer';
  */
 export const INSTALLATION_VARIABLE = 'E2E_COLLABORATOR_INSTALLATION_ID';
 
+/**
+ * The test profile of the collaborator (Proposal R8.32): with `NIBFIN_PROFILE` set to it, every
+ * `gh nibfin` command uses that account's own set of App, Worker, gist record and nibfin-host, whose
+ * names end in `-<profile>` (R8.30). Only the environment variable selects it (R8.31).
+ */
+export const PEER_PROFILE = 'e2e';
+
 /** How many Runner slots the collaborator's own nibfin-host gets on the shared machine. */
 export const PEER_RUNNER_COUNT = 1;
 
