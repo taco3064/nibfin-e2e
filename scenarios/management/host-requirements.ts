@@ -8,6 +8,8 @@ import { Checks } from '../lib/checks.ts';
 import { containerHistory } from '../lib/containers.ts';
 import type { JobContainer, Projection } from '../lib/containers.ts';
 import { hostText, readHostStatus } from '../lib/host-status.ts';
+import { describeJob, readIssueJobs } from '../lib/issue-jobs.ts';
+import type { IssueJob } from '../lib/issue-jobs.ts';
 import { containerProblem, readHostContainer, readHostUnit, showText } from '../lib/host-unit.ts';
 import type { Kit, KitFor } from '../lib/kit.ts';
 import { IMAGE } from '../lib/observed-facts.ts';
@@ -80,20 +82,43 @@ const under = (path: string, base: string) => path === base || path.startsWith(b
 /** Whether a container's whole command is `nibfin host run`, whatever init or directory comes before the program. */
 export const runsHost = (command: string[]): boolean => /(^|[\s/])nibfin host run$/.test(command.join(' '));
 
-/** The stages that run no agent; the watch of the observed fixture leaves them out, so only Podman's event log has them. */
-const LIGHT_STAGES = ['route', 'finish'];
+/**
+ * The finish jobs of the observed fixture Issue that started at or after `readAt` (epoch milliseconds).
+ * The Worker's records cover the last 24 hours, so an earlier run's job of the same Issue number is
+ * left out by its start. A job without a readable start is kept, so no running or held job is missed.
+ */
+export function fixtureFinishJobs(jobs: IssueJob[], repo: string, issue: number, readAt: number): IssueJob[] {
+  return jobs.filter(
+    (j) => j.repo === repo && j.issue === issue && j.stage === 'finish' && !(Date.parse(j.startedAt ?? '') < readAt),
+  );
+}
 
-/** The fixture's containers whose image the event log does not show to be `ref`: another image, or none that could be read. */
-export function stageImages(history: JobContainer[], ref: string): { other: string[]; unread: string[] } {
+/**
+ * The fixture's containers whose image the event log does not show to be `ref` (another image, or none
+ * that could be read), and those it should show but does not: the `route` container, and the container
+ * of each of `finishJobs`. `route` and `finish` run no agent, so the watch of the observed fixture leaves
+ * them out and only Podman's event log has them. A fixture need not have a finish job (its PR can be
+ * merged by Shape or wait for an approving review); with none and no finish container, that part is
+ * not exercised.
+ */
+export function stageImages(
+  history: JobContainer[],
+  ref: string,
+  finishJobs: IssueJob[],
+): { other: string[]; unread: string[]; finishNotExercised: boolean } {
   const name = (c: JobContainer) => `${c.stage ?? '(no stage)'} container ${c.container.slice(0, 12)}`;
   return {
     other: history
       .filter((c) => c.image !== undefined && c.image !== ref)
       .map((c) => `${name(c)} runs ${c.image}`),
     unread: [
-      ...LIGHT_STAGES.filter((s) => !history.some((c) => c.stage === s)).map((s) => `no ${s} container`),
+      ...(history.some((c) => c.stage === 'route') ? [] : ['no route container']),
+      ...finishJobs
+        .filter((j) => j.id === undefined || !history.some((c) => c.job === j.id))
+        .map((j) => `finish job has no container: ${describeJob(j)}`),
       ...history.filter((c) => c.image === undefined).map((c) => `${name(c)} names no image`),
     ],
+    finishNotExercised: !finishJobs.length && !history.some((c) => c.stage === 'finish'),
   };
 }
 
@@ -114,7 +139,9 @@ const isProvider = (p: unknown): p is SandboxProvider => p === 'scripted' || p =
  * Proposal R5.9: the host needs only Podman, nibfin-host and a CLI login; it does not install Core,
  * and every Job runs the Core inside the Nibfin image. Proposal R5.7: nibfin-host itself and every
  * container of the observed fixture, `route` and `finish` included, run the Nibfin image by the
- * installed digest. The login checks expect the home volume of the provider the observed Jobs ran on;
+ * installed digest. Each finish job the Worker or nibfin-host shows for the fixture must have its
+ * container; when no finish job ran (Proposal R3.24, R3.26), the finish part is reported as not
+ * exercised. The login checks expect the home volume of the provider the observed Jobs ran on;
  * the Claude CLI login itself is checked only when they ran on Claude, in a run with real AI (Proposal
  * R8.27). Reads the host (status, systemd, Podman, /proc and lstat metadata) and writes nothing.
  */
@@ -327,20 +354,40 @@ export function hostRequirements(kitFor: KitFor, fs: HostFs = hostFs, home: stri
         `${f.shapeLog?.imageRef ?? 'no "Nibfin image:" line'}, ${expected}`,
       );
       const everyStage = 'every container of the observed fixture, route and finish included, runs the installed image';
-      const history = await reads('R5.7', everyStage, async () => {
-        if (f.issue === undefined) throw new Error('not reachable: the observed-job facts name no Issue');
-        return (await containerHistory(kit.exec, f.repo, readAt)).filter((x) => x.issue === f.issue);
+      const observed = await reads('R5.7', everyStage, async () => {
+        const issue = f.issue;
+        if (issue === undefined) throw new Error('not reachable: the observed-job facts name no Issue');
+        // The jobs are read before the containers, so a job that is listed already has its container
+        // in the event log, even one that started during these reads.
+        const { jobs } = await readIssueJobs(
+          { exec: (a) => kit.exec(a), ghNibfin: (a) => kit.ghNibfin(a) },
+          [f.repo],
+          readAt,
+        );
+        const history = (await containerHistory(kit.exec, f.repo, readAt)).filter((x) => x.issue === issue);
+        return { history, finishJobs: fixtureFinishJobs(jobs, f.repo, issue, readAt) };
       });
-      const seen = history && ref !== undefined ? stageImages(history, ref) : { other: [], unread: [] };
-      if (history) {
+      const seen =
+        observed && ref !== undefined
+          ? stageImages(observed.history, ref, observed.finishJobs)
+          : { other: [], unread: [], finishNotExercised: false };
+      if (observed) {
         const where = `podman events of ${f.repo}#${f.issue} since ${new Date(readAt).toISOString()}`;
         const unread = seen.unread.length ? `not reachable in ${where}: ${seen.unread.join(', ')}` : '';
         c.hold(
           'R5.7',
-          everyStage,
+          seen.finishNotExercised
+            ? 'every container of the observed fixture, route included, runs the installed image'
+            : everyStage,
           ref !== undefined && !seen.other.length && !seen.unread.length,
           [expected, seen.other.join(', '), unread].filter(Boolean).join('; '),
         );
+      }
+      if (seen.finishNotExercised) {
+        const ended = f.finish
+          ? ` (PR #${f.pr} ${f.finish.merged ? 'was merged by Shape, Proposal R3.24' : 'waits for an approving review, Proposal R3.26'})`
+          : '';
+        notExercised += `R5.7: the finish container of the observed fixture runs the installed image: not exercised: no finish job of ${f.repo}#${f.issue} ran since ${new Date(readAt).toISOString()}${ended}; `;
       }
       const foreign = [...new Set([...others, ...seen.other])];
       c.hold(

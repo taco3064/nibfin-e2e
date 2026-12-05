@@ -4,6 +4,7 @@ import type { RunContext } from '../../src/types.ts';
 import type { HostFs } from '../../scenarios/management/host-requirements.ts';
 import {
   changedSince,
+  fixtureFinishJobs,
   hostRequirements,
   mountsVolume,
   newEntries,
@@ -11,6 +12,8 @@ import {
   runsHost,
   stageImages,
 } from '../../scenarios/management/host-requirements.ts';
+import { describeJob } from '../../scenarios/lib/issue-jobs.ts';
+import type { IssueJob } from '../../scenarios/lib/issue-jobs.ts';
 import { jobImagesOf } from '../../scenarios/lib/observed.ts';
 import { EXEC, setup } from './kit.ts';
 import { jobId } from './nibfin-host.ts';
@@ -38,14 +41,78 @@ test("host requirements: only nibfin host run is nibfin-host's command", () => {
     equal(runsHost(c), false, c.join(' '));
 });
 
+const at = (stage: string, image?: string) => ({
+  container: `${stage}-0123456789`,
+  job: `${stage}-job`,
+  stage,
+  ...(image ? { image } : {}),
+});
+const finishJob = (extra: Partial<IssueJob> = {}): IssueJob => ({
+  repo: EXEC,
+  issue: 7,
+  stage: 'finish',
+  state: 'done',
+  id: 'finish-job',
+  startedAt: new Date(2000).toISOString(),
+  ...extra,
+});
+
 test('host requirements: each stage with another image, and each read that is missing, is named', () => {
-  const at = (stage: string, image?: string) => ({ container: `${stage}-0123456789`, stage, ...(image ? { image } : {}) });
-  deepEqual(stageImages([at('route', 'a'), at('shape', 'a'), at('finish', 'a')], 'a'), { other: [], unread: [] });
-  deepEqual(stageImages([at('route', 'b'), at('shape', 'a')], 'a'), {
-    other: ['route container route-012345 runs b'],
-    unread: ['no finish container'],
+  deepEqual(stageImages([at('route', 'a'), at('shape', 'a'), at('finish', 'a')], 'a', [finishJob()]), {
+    other: [],
+    unread: [],
+    finishNotExercised: false,
   });
-  deepEqual(stageImages([at('route'), at('finish', 'a')], 'a').unread, ['route container route-012345 names no image']);
+  deepEqual(stageImages([at('route', 'b'), at('finish', 'b')], 'a', [finishJob()]).other, [
+    'route container route-012345 runs b',
+    'finish container finish-01234 runs b',
+  ]);
+  deepEqual(stageImages([at('route'), at('finish', 'a')], 'a', [finishJob()]).unread, [
+    'route container route-012345 names no image',
+  ]);
+});
+
+test('host requirements: a finish job without its container is named', () => {
+  const job = finishJob();
+  deepEqual(stageImages([at('route', 'a')], 'a', [job]), {
+    other: [],
+    unread: [`finish job has no container: ${describeJob(job)}`],
+    finishNotExercised: false,
+  });
+  // Another finish container is not this job's, and a job without an id has none.
+  for (const j of [finishJob({ id: 'other-job' }), finishJob({ id: undefined, state: 'held' })])
+    deepEqual(stageImages([at('route', 'a'), { container: 'x', stage: 'finish', image: 'a' }], 'a', [j]).unread, [
+      `finish job has no container: ${describeJob(j)}`,
+    ]);
+});
+
+test('host requirements: with no finish job the finish part is not exercised, and route is still required', () => {
+  deepEqual(stageImages([at('shape', 'a')], 'a', []), {
+    other: [],
+    unread: ['no route container'],
+    finishNotExercised: true,
+  });
+  // A finish container the records do not show yet is still judged by its image.
+  deepEqual(stageImages([at('route', 'a'), at('finish', 'b')], 'a', []), {
+    other: ['finish container finish-01234 runs b'],
+    unread: [],
+    finishNotExercised: false,
+  });
+});
+
+test('host requirements: only the finish jobs of the fixture Issue since the read time count', () => {
+  const kept = [
+    finishJob({ startedAt: new Date(1000).toISOString() }),
+    finishJob({ state: 'running', startedAt: undefined }),
+    finishJob({ state: 'held', startedAt: 'unknown' }),
+  ];
+  const left = [
+    finishJob({ startedAt: new Date(999).toISOString() }),
+    finishJob({ issue: 8 }),
+    finishJob({ repo: 'o/other' }),
+    finishJob({ stage: 'review' }),
+  ];
+  deepEqual(fixtureFinishJobs([...left, ...kept], EXEC, 7, 1000), kept);
 });
 
 test('host requirements: changes since runner add are found by ctime, with the exact paths', () => {
@@ -292,14 +359,87 @@ test('host-requirements fails under R5.7 naming the container or stage and both 
   match(await failure(() => {}, { shapeLog: { init: [], job: 'job-1' } }), /R5\.7: the Job log names the installed image \(observed: no "Nibfin image:" line/);
 });
 
+/** The Worker's record of a finish job of the observed Issue. */
+const finishRecord = (startedAt: number) => ({
+  repo: EXEC,
+  issue: 7,
+  stage: 'finish',
+  host: 'desk-1',
+  startedAt: new Date(startedAt).toISOString(),
+  endedAt: new Date(startedAt + 5).toISOString(),
+  result: 'success',
+  source: 'host',
+});
+
+/** Moves the finish container to another Issue, so the observed one has none. */
+const noFinishContainer = ({ h }: ReturnType<typeof scenario>) => {
+  (h.nibfin.containers[4] as FakeContainer).issue = 8;
+};
+
 test('host-requirements does not pass when the event log no longer shows a stage of the observed Issue', async () => {
-  const gone = await failure(({ h }) => {
+  const gone = await failure((s) => {
     // Another Issue's finish is not the observed one's.
-    (h.nibfin.containers[4] as FakeContainer).issue = 8;
+    noFinishContainer(s);
+    s.h.nibfin.records = [finishRecord(2040)];
   });
-  match(gone, /R5\.7: every container.*not reachable in podman events of o\/exec#7 since 1970-01-01T00:00:01\.000Z: no finish container/);
-  ok(!/R5\.9:/.test(gone), gone);
+  match(
+    gone,
+    /R5\.7: every container of the observed fixture, route and finish included, .*not reachable in podman events of o\/exec#7 since 1970-01-01T00:00:01\.000Z: finish job has no container: finish job \(id not known\) of o\/exec#7: done on desk-1, started 1970-01-01T00:00:02\.040Z, ended 1970-01-01T00:00:02\.045Z \(success\)/,
+  );
+  ok(!/R5\.9:|not exercised: no finish job/.test(gone), gone);
+  const route = await failure(({ h }) => ((h.nibfin.containers[0] as FakeContainer).issue = 8));
+  match(route, /R5\.7: every container.*: no route container/);
   match(await failure(() => {}, { issue: undefined }), /not reachable: the observed-job facts name no Issue/);
+});
+
+test('host-requirements passes with a recorded finish job that has its container', async () => {
+  const s = scenario(host());
+  s.h.nibfin.records = [finishRecord(2040)];
+  const out = await s.run();
+  equal(out.status, 'passed', out.reason);
+  match(out.reason, /every container of the observed fixture, route and finish included/);
+  ok(!/not exercised/.test(out.reason), out.reason);
+});
+
+test('host-requirements reports the finish part as not exercised when no finish job ran', async () => {
+  for (const [finish, why] of [
+    [{ merged: true }, ' \\(PR #9 was merged by Shape, Proposal R3\\.24\\)'],
+    [{ merged: false, approvalComment: 'waiting' }, ' \\(PR #9 waits for an approving review, Proposal R3\\.26\\)'],
+    [undefined, ''],
+  ] as const) {
+    const s = scenario(host(), { observed: { pr: 9, finish } });
+    noFinishContainer(s);
+    const out = await s.run();
+    equal(out.status, 'passed', out.reason);
+    match(
+      out.reason,
+      new RegExp(
+        `R5\\.7: the finish container of the observed fixture runs the installed image: not exercised: no finish job of o/exec#7 ran since 1970-01-01T00:00:01\\.000Z${why}; `,
+      ),
+    );
+    equal(out.reason.match(/not exercised: no finish job/g)?.length, 1);
+    match(out.reason, /every container of the observed fixture, route included, runs the installed image/);
+    ok(!/route and finish included/.test(out.reason), out.reason);
+  }
+});
+
+test("host-requirements does not count an earlier run's finish record of the same Issue number", async () => {
+  const s = scenario(host());
+  noFinishContainer(s);
+  s.h.nibfin.records = [finishRecord(500)];
+  const out = await s.run();
+  equal(out.status, 'passed', out.reason);
+  match(out.reason, /not exercised: no finish job of o\/exec#7/);
+  ok(!/finish job has no container/.test(out.reason), out.reason);
+});
+
+test("host-requirements fails under R5.7 naming the read error when the Worker's records cannot be read", async () => {
+  const out = await failure((s) => {
+    noFinishContainer(s);
+    s.h.nibfin.statusError = { code: 'worker_unreachable', message: 'the Worker did not answer' };
+  });
+  match(out, /R5\.7: every container of the observed fixture, route and finish included, .*worker_unreachable/);
+  ok(!/not exercised: no finish job|no finish container/.test(out), out);
 });
 
 test('host-requirements fails at once when the host state before runner add lacks the read time', async () => {
