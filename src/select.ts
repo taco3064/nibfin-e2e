@@ -26,6 +26,31 @@ export const NOT_IN_MODE = 'real-AI smoke rule (Proposal R8.27): runs only in a 
 const SECTION = /^(0|[1-9]\d*)$/;
 
 /**
+ * The selection of a manual run of the collaborator scenarios (Proposal R8.32): exactly these
+ * scenarios, with the map entries of every rule they declare. The map does not test those rules,
+ * so `select` would drop the scenarios; here each such rule is listed as excluded with its reason.
+ * A declared rule that the map lacks is an error.
+ */
+export function collaboratorSelected(entries: MapEntry[], scenarios: Scenario[]): { selected: Selected; errors: string[] } {
+  const declared = new Set(scenarios.flatMap((s) => s.rules));
+  const known = new Set(entries.map((e) => e.id));
+  const errors = scenarios.flatMap((s) =>
+    s.rules.filter((r) => !known.has(r)).map((r) => `scenario ${s.id}: declares ${r}, which is not in the coverage map`),
+  );
+  const chosen = entries.filter((e) => declared.has(e.id));
+  return {
+    selected: {
+      entries: chosen,
+      excluded: chosen.flatMap((e) => (isExcluded(e) ? [{ id: e.id, reason: e.notE2e }] : [])),
+      scenarios: [...scenarios],
+      leftOut: [],
+      notInMode: [],
+    },
+    errors,
+  };
+}
+
+/**
  * Resolves a selection against the map. `--rule` and `--section` combine as a union. Without
  * `realAi` (the default), real-AI smoke scenarios are left out, and the selected rules only they
  * declare are listed as not run in this mode (Proposal R8.27); a rule that another scenario also

@@ -8,8 +8,8 @@ import { collaboratorWithdraw } from './withdraw.ts';
 
 /**
  * A collaborator works on the Owner's repository with its own App, Worker and nibfin-host (Proposal
- * R5.57–R5.62, R5.75, R5.87). These scenarios are run by hand (R8.32), so the gate's registry does
- * not list them. Each checks its own start state, so any selection of them works. Each declares that
+ * R5.57–R5.62, R5.75, R5.87). These scenarios are run by hand (R8.32, `npm run e2e --
+ * --collaborator`), so the gate's registry does not list them. Each checks its own start state, so any selection of them works. Each declares that
  * it runs after the ones before it here; `collaborator-remove` is last because it ends the
  * collaborator's host.
  */

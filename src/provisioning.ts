@@ -454,7 +454,8 @@ export function createProvisioning(host: HostServices): ProvisioningStep[] {
 /**
  * The collaborator's own login, nibfin-host and Worker registration beside the Owner's (Proposal
  * R5.57, R5.75), with the account the starter gave the host (`HostServices.collaborator`). The
- * collaborator scenarios are run by hand (R8.32), so `createProvisioning` does not list this step.
+ * collaborator scenarios are run by hand (R8.32), so `createProvisioning` does not list this step;
+ * only the manual run adds it.
  * Its teardown must run before nibfin's and the sandbox reset.
  */
 export function collaboratorStep(host: HostServices): ProvisioningStep {

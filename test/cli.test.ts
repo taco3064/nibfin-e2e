@@ -52,6 +52,12 @@ test('usage errors exit 2 with one JSON document', async () => {
   match((await cli(['--all', ...commit], { nodePlatform: 'aix' })).json.error.messages[0], /unsupported platform/);
 });
 
+test('--collaborator is a usage error where no manual run is given', async () => {
+  const r = await cli(['--collaborator', ...commit]);
+  equal(r.code, 2);
+  deepEqual(r.json.error, { kind: 'usage', messages: ['--collaborator is not available here'] });
+});
+
 test('validation errors exit 2 in every mode', async () => {
   const broken = { scenarios: [scenario('x', ['R5.14'], ['macos'], passed)] };
   for (const argv of [['--list'], ['--uncovered'], ['--all', ...commit]]) {
