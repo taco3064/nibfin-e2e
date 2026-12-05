@@ -119,11 +119,11 @@ export async function ownApp(who: Collaborator): Promise<string> {
 export const botOf = (slug: string): string => `${slug}[bot]`;
 
 /**
- * Ends the work both accounts left on the execution sandbox, and requires the collaborator's one slot
+ * Ends the work both accounts left on the private sandbox, and requires the collaborator's one slot
  * to be idle and on `scripted` (Proposal R8.27).
  */
 export async function startQuiet(kit: Kit, who: Collaborator): Promise<void> {
-  const repo = kit.sandbox.execution;
+  const repo = kit.sandbox.peer;
   await quiesceSandbox(kit, repo);
   await asPeer(who, async () => {
     await quiesceSandbox(who.kit, repo);
@@ -141,7 +141,7 @@ export function workEnder(ctx: RunContext, who: Collaborator): () => Promise<voi
   let ended = false;
   const end = async () => {
     if (ended) return;
-    await asPeer(who, () => quiesceSandbox(who.kit, who.kit.sandbox.execution));
+    await asPeer(who, () => quiesceSandbox(who.kit, who.kit.sandbox.peer));
     ended = true;
   };
   ctx.defer(end);
@@ -168,7 +168,7 @@ export async function readIssue(gh: GitHub, repo: string, n: number): Promise<Is
  * Assignee is read back.
  */
 export async function openForCollaborator(kit: Kit, who: Collaborator, title: string): Promise<number> {
-  const repo = kit.sandbox.execution;
+  const repo = kit.sandbox.peer;
   const body = withScript(TASK_BODY, { 'shape-author': { delay: 60 } });
   const n = await openFixture(kit, repo, title, body, who.peer.login);
   const { assignees } = await readIssue(kit.github, repo, n);
@@ -200,7 +200,7 @@ export async function awaitIssue<T>(
   what: string,
   until: (issue: IssueRead) => Promise<T | undefined>,
 ): Promise<T> {
-  const repo = kit.sandbox.execution;
+  const repo = kit.sandbox.peer;
   let host = 'the host of the collaborator was not read';
   try {
     return await remoteWait(kit, what, PICKUP_MS, INTERVAL_MS, async () => {

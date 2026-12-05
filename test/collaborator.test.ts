@@ -55,13 +55,13 @@ interface Options {
 /** One shared machine and GitHub. A test changes what the product does through the fields. */
 function world(options: Options = {}) {
   const s = setup({ runners: 4 });
-  const main = s.repo(EXEC);
+  const main = s.repo(PEER);
   main.branches.set('main', MAIN);
   main.commits.set(MAIN, { tree: 'base-tree', parents: [] });
   s.nibfin.repos = [EXEC, PEER];
   const dataHome = testDataHome();
   const mine = new FakeNibfinHost({ dataHome, userId: ID, owner: LOGIN, worker: WORKER }).install({ scripted: 1 });
-  mine.repos = [EXEC, PEER];
+  mine.repos = [PEER];
   const events = fakeStream();
 
   const w = {
@@ -95,7 +95,6 @@ function world(options: Options = {}) {
       id: ID,
       home: HOME,
       commands: [
-        { args: ['init', '--yes'], code: 0, stdout: LINK, stderr: '' },
         { args: ['init', '-R', PEER, '--yes'], code: 0, stdout: LINK, stderr: '' },
       ],
     } as PeerFacts,
@@ -105,18 +104,18 @@ function world(options: Options = {}) {
   let jobs = 0;
   const run = (i: Issue, stage: string, host: FakeNibfinHost = mine): FakeContainer => {
     const n = ++jobs;
-    const x: FakeContainer = { id: `${n}`.padStart(64, 'a'), repo: EXEC, issue: i.number, job: jobId(n), stage, startedAt: s.kit.now() + n, ...(stage === 'route' ? {} : { provider: 'scripted' }) };
+    const x: FakeContainer = { id: `${n}`.padStart(64, 'a'), repo: PEER, issue: i.number, job: jobId(n), stage, startedAt: s.kit.now() + n, ...(stage === 'route' ? {} : { provider: 'scripted' }) };
     host.containers.push(x);
     host.logs.set(x.job, w.log);
-    (host === mine ? events : s.events).emitFor(EXEC, eventLine('start', x));
+    (host === mine ? events : s.events).emitFor(PEER, eventLine('start', x));
     return x;
   };
   const end = (x: FakeContainer, result = 'success', host: FakeNibfinHost = mine) => {
     x.endedAt = x.startedAt + 1000;
     x.exitCode = 0;
     const iso = (ms: number) => new Date(ms).toISOString();
-    host.records.push({ repo: EXEC, issue: x.issue, stage: x.stage, host: host.name, startedAt: iso(x.startedAt), endedAt: iso(x.endedAt), result });
-    (host === mine ? events : s.events).emitFor(EXEC, eventLine('died', x));
+    host.records.push({ repo: PEER, issue: x.issue, stage: x.stage, host: host.name, startedAt: iso(x.startedAt), endedAt: iso(x.endedAt), result });
+    (host === mine ? events : s.events).emitFor(PEER, eventLine('died', x));
   };
   const comment = (i: Issue, marker: string, login = w.author) => i.comments.push({ body: `<!-- nibfin:${marker} -->\ntext`, user: { login } });
   const shape = (i: Issue) => {
@@ -142,15 +141,15 @@ function world(options: Options = {}) {
     const call = `${method} ${path}`;
     if (path === '/user' && as === LOGIN) return { status: 200, data: { login: LOGIN, id: ID } };
     if (path === `/apps/${SLUG}`) return { status: 200, data: { owner: w.appOwner } };
-    if (call === `GET /repos/${EXEC}`) return { status: 200, data: { id: REPO_ID, ...main.settings } };
+    if (call === `GET /repos/${PEER}`) return { status: 200, data: { id: REPO_ID, ...main.settings } };
     if (path === `/user/installations/${INSTALLATION}/repositories/${REPO_ID}`) {
       const want = method === 'PUT';
       if (w.installed === want) return { status: 304 };
       w.installed = want;
       return { status: 204 };
     }
-    if (call === `GET /repos/${EXEC}/branches`) return { status: 200, data: [...main.branches].map(([name, sha]) => ({ name, commit: { sha } })) };
-    const r = new RegExp(`^/repos/${EXEC}/(.*)$`).exec(path)?.[1] ?? '';
+    if (call === `GET /repos/${PEER}/branches`) return { status: 200, data: [...main.branches].map(([name, sha]) => ({ name, commit: { sha } })) };
+    const r = new RegExp(`^/repos/${PEER}/(.*)$`).exec(path)?.[1] ?? '';
     if (r === 'labels') {
       if (method === 'POST') w.labels.push(body as never);
       return { status: method === 'POST' ? 201 : 200, data: w.labels };
@@ -209,7 +208,7 @@ function world(options: Options = {}) {
       const x = host.containers.find((y) => y.id === argv[2]);
       if (x) {
         x.endedAt = x.startedAt + 1;
-        emit.emitFor(EXEC, eventLine('died', x));
+        emit.emitFor(PEER, eventLine('died', x));
       }
       return {};
     }
@@ -239,7 +238,7 @@ function world(options: Options = {}) {
     dir: `${HOME}/sandbox`,
     ghNibfin: asPeer.ghNibfin,
     github: peerGithub,
-    runnerHost: (r) => ({ ...asPeer, env: { XDG_DATA_HOME: dataHome }, github: peerGithub, sandbox: { execution: EXEC, peer: PEER }, platform: 'linux', facts: () => undefined, log: r.log, now: r.now, sleep: r.sleep, signal: r.signal }),
+    runnerHost: (r) => ({ ...asPeer, env: { XDG_DATA_HOME: dataHome }, github: peerGithub, sandbox: { execution: PEER, peer: PEER }, platform: 'linux', facts: () => undefined, log: r.log, now: r.now, sleep: r.sleep, signal: r.signal }),
     kit: (k) => ({ ...k, ...asPeer, stream: events.stream }),
   };
   const ctx: RunContext = context(kit.github, {
@@ -280,7 +279,10 @@ const fails = async (w: World, name: string) => {
   equal(out.status, 'failed', out.reason);
   return out.reason;
 };
+/** The collaborator flow is verified on the private sandbox only, so the public one is never written. */
+const leftAlone = (w: World) => deepEqual([...w.writes, ...w.fake.writes].filter((x) => new RegExp(`/repos/${EXEC}(/|$)`).test(x)), []);
 const ended = (w: World) => {
+  leftAlone(w);
   equal(w.issues.every((i) => i.state === 'closed'), true, 'every Issue is closed');
   equal(w.installed, true, 'the App is installed');
   equal(w.labels.some((l) => l.name === 'request'), true, 'the label is there');
@@ -303,7 +305,7 @@ test('register: an init that only registers passes, the label is put back as it 
   const w = world();
   await passes(w, 'register');
   deepEqual(w.labels.find((l) => l.name === 'request'), REQUEST);
-  const writes = [`owner DELETE /repos/${EXEC}/labels/request`, `owner POST /repos/${EXEC}/labels`];
+  const writes = [`owner DELETE /repos/${PEER}/labels/request`, `owner POST /repos/${PEER}/labels`];
   deepEqual(w.writes, writes);
   await w.cleanups();
   deepEqual(w.writes, writes);
@@ -313,9 +315,9 @@ test('register: an init that only registers passes, the label is put back as it 
 test('register: what an init without admin must not do, or must do and did not, fails R5.87 and the label is still restored', async () => {
   const cases: [string, (w: World) => void, RegExp][] = [
     ['recreated label', (w) => w.labels.push({ ...REQUEST, color: '000000' }), /R5\.87: gh nibfin init --yes as june-shoal added the label request \{"color":"000000"/],
-    ['setting', (w) => Object.assign(w.repo(EXEC).settings, { allow_squash_merge: false }), /R5\.87: .*changed allow_squash_merge from true to false/],
-    ['variable', (w) => w.repo(EXEC).variables.push('NEW'), /R5\.87: .*added the variable NEW/],
-    ['pull request', (w) => w.repo(EXEC).pulls.push({ number: 9, state: 'open', head: { sha: 'x', ref: 'nibfin/init' } }), /R5\.87: .*opened pull request #9/],
+    ['setting', (w) => Object.assign(w.repo(PEER).settings, { allow_squash_merge: false }), /R5\.87: .*changed allow_squash_merge from true to false/],
+    ['variable', (w) => w.repo(PEER).variables.push('NEW'), /R5\.87: .*added the variable NEW/],
+    ['pull request', (w) => w.repo(PEER).pulls.push({ number: 9, state: 'open', head: { sha: 'x', ref: 'nibfin/init' } }), /R5\.87: .*opened pull request #9/],
   ];
   for (const [what, effect, want] of cases) {
     const w = world();
@@ -334,7 +336,7 @@ test('register: what an init without admin must not do, or must do and did not, 
   refused.init = () => ({ code: 1, stdout: LINK, stderr: 'worker_missing: no record' });
   match(await fails(refused, 'register'), /R5\.87: gh nibfin init --yes as june-shoal exited 1: stderr: worker_missing: no record/);
   const other = world();
-  (other.facts.commands ?? [])[1] = { args: ['init', '-R', PEER, '--yes'], code: 0, stdout: 'registered', stderr: '' };
+  (other.facts.commands ?? [])[0] = { args: ['init', '-R', PEER, '--yes'], code: 0, stdout: 'registered', stderr: '' };
   match(await fails(other, 'register'), /R5\.87: gh nibfin init -R o\/peer --yes as june-shoal in the collaborator step printed no App install link/);
 });
 
@@ -367,18 +369,18 @@ test('register: a host on the wrong Worker, a stopped one and a changed Owner ho
 });
 
 test('register: a failed restore fails the scenario with its cause, beside the problems found before it', async () => {
-  const refuse = (w: World) => (w.intercept = (_, call) => (call === `POST /repos/${EXEC}/labels` ? { status: 502, data: { message: 'bad gateway' } } : undefined));
+  const refuse = (w: World) => (w.intercept = (_, call) => (call === `POST /repos/${PEER}/labels` ? { status: 502, data: { message: 'bad gateway' } } : undefined));
   const clean = world();
   refuse(clean);
-  equal(await fails(clean, 'register'), `run state: restoring the label request of ${EXEC} failed: GitHub POST /repos/${EXEC}/labels returned 502: bad gateway`);
+  equal(await fails(clean, 'register'), `run state: restoring the label request of ${PEER} failed: GitHub POST /repos/${PEER}/labels returned 502: bad gateway`);
   // The fallback creates what the scenario could not.
   clean.intercept = () => undefined;
   await clean.cleanups();
   ended(clean);
 
   const lost = world();
-  lost.intercept = (_, call) => (call === `POST /repos/${EXEC}/labels` ? { status: 201, data: {} } : undefined);
-  equal(await fails(lost, 'register'), `run state: restoring the label request of ${EXEC} failed: ${EXEC}: the label request reads back missing after it was created again`);
+  lost.intercept = (_, call) => (call === `POST /repos/${PEER}/labels` ? { status: 201, data: {} } : undefined);
+  equal(await fails(lost, 'register'), `run state: restoring the label request of ${PEER} failed: ${PEER}: the label request reads back missing after it was created again`);
 
   const both = world();
   refuse(both);
@@ -389,9 +391,9 @@ test('register: a failed restore fails the scenario with its cause, beside the p
 test('register: without the label at the start nothing is written; restoreLabel creates a missing one after an abort', async () => {
   const w = world();
   w.labels = [];
-  match(await fails(w, 'register'), /^precondition not reached: o\/exec has no label request/);
+  match(await fails(w, 'register'), /^precondition not reached: o\/peer has no label request/);
   deepEqual(w.writes, []);
-  await restoreLabel(w.kit.github, EXEC, { ...REQUEST, description: null });
+  await restoreLabel(w.kit.github, PEER, { ...REQUEST, description: null });
   deepEqual(w.labels, [{ ...REQUEST, description: '' }]);
 });
 
@@ -414,7 +416,7 @@ test("issue: the collaborator gives consent, its Worker shapes the Issue, and th
   ended(w);
   const [i] = w.issues;
   deepEqual(i?.assignees, [LOGIN]);
-  equal(w.writes.filter((x) => x.startsWith(LOGIN)).join(), `${LOGIN} DELETE /repos/${EXEC}/issues/10/labels/pause`);
+  equal(w.writes.filter((x) => x.startsWith(LOGIN)).join(), `${LOGIN} DELETE /repos/${PEER}/issues/10/labels/pause`);
   equal(i?.labels.includes('pause'), true, 'no later stage follows');
   const writes = w.writes.length;
   await w.cleanups();
@@ -449,9 +451,9 @@ test('issue: the consent container is never taken for the Shape', async () => {
     });
   };
   const reason = await fails(w, 'issue');
-  match(reason, /R5\.58: no Shape container of o\/exec#10 ran in the Podman of e2epeer, besides a consent job/);
+  match(reason, /R5\.58: no Shape container of o\/peer#10 ran in the Podman of e2epeer, besides a consent job/);
   match(reason, /R5\.58: the Owner's Podman ran shape container /);
-  match(reason, /R5\.57, R5\.59: Nibfin comments on o\/exec#10 must be by nibfin-june-shoal\[bot\], but there are shape by nibfin-owner\[bot\]/);
+  match(reason, /R5\.57, R5\.59: Nibfin comments on o\/peer#10 must be by nibfin-june-shoal\[bot\], but there are shape by nibfin-owner\[bot\]/);
   match(reason, /R5\.60: the Owner's status has a shape record/);
   ended(w);
 });
@@ -490,18 +492,18 @@ test('issue: a failed Shape record, a secret in the log, another volume and anot
   match(reason, /R5\.58: the collaborator's Worker must have a shape record .*AGENT_RUN_FAILED/);
   match(reason, new RegExp(`R5\\.59: a secret value of the harness is in the output of the host log of job ${jobId(2)} \\(value not shown\\)`));
   match(reason, /R5\.62: the Shape container .* \(below \/home\/e2epeer\) at \/nibfin\/home, but has nibfin-home-scripted from \/home\/runner/);
-  match(reason, /R5\.62: the Shape of o\/exec#10 worked on d{40}, expected main of the sandbox, c{40}/);
+  match(reason, /R5\.62: the Shape of o\/peer#10 worked on d{40}, expected main of the sandbox, c{40}/);
   equal(reason.includes('sandbox-token-value'), false);
 });
 
 test('issue: pending, a closed Issue and a held job end the wait at once and name that state', async () => {
   const cases: [string, (w: World, i: Issue) => void, RegExp][] = [
-    ['pending', (_, i) => i.labels.push('pending'), /R5\.58: o\/exec#10 has pending while waiting for the Shape .*labels \[scope, pending\]; latest comment: /],
-    ['closed', (_, i) => (i.state = 'closed'), /R5\.58: o\/exec#10 is closed while waiting for the Shape/],
+    ['pending', (_, i) => i.labels.push('pending'), /R5\.58: o\/peer#10 has pending while waiting for the Shape .*labels \[scope, pending\]; latest comment: /],
+    ['closed', (_, i) => (i.state = 'closed'), /R5\.58: o\/peer#10 is closed while waiting for the Shape/],
     [
       'held',
-      (w, i) => w.mine.jobs.push({ id: jobId(9), repo: EXEC, issue: i.number, stage: 'shape', state: 'held', code: 'JOB_TOKEN_REFUSED', startedAt: '2026-12-01T00:00:00Z' }),
-      /R5\.58: the collaborator's nibfin-host holds the shape job .* of o\/exec#10 with JOB_TOKEN_REFUSED/,
+      (w, i) => w.mine.jobs.push({ id: jobId(9), repo: PEER, issue: i.number, stage: 'shape', state: 'held', code: 'JOB_TOKEN_REFUSED', startedAt: '2026-12-01T00:00:00Z' }),
+      /R5\.58: the collaborator's nibfin-host holds the shape job .* of o\/peer#10 with JOB_TOKEN_REFUSED/,
     ],
   ];
   for (const [what, effect, want] of cases) {
@@ -520,13 +522,13 @@ test('issue: an Issue that is not picked up names the host last read and why the
   w.intercept = (_, call) => (call.startsWith('PUT /user/installations/') ? { status: 403, data: { message: 'Resource not accessible' } } : undefined);
   const reason = await fails(w, 'issue');
   match(reason, /R5\.58: timed out after 1200 s waiting for the collaborator's Worker to ask for consent .*nibfin-host desk-1a2b3c4d: service active/);
-  match(reason, /note: the App may not be installed on o\/exec: .*returned 403: Resource not accessible; next step: give E2E_OWNER_TOKEN/);
+  match(reason, /note: the App may not be installed on o\/peer: .*returned 403: Resource not accessible; next step: give E2E_OWNER_TOKEN/);
 });
 
 test('issue: a failed clean-up at the end fails the scenario, and a slot not on scripted stops it before an Issue', async () => {
   const w = world();
-  w.intercept = (_, call) => (call === `PATCH /repos/${EXEC}/issues/10` ? { status: 500, data: { message: 'broken' } } : undefined);
-  match(await fails(w, 'issue'), /^run state: closing the fixture Issue of o\/exec and ending its containers failed: as june-shoal \(e2epeer\): GitHub PATCH .* returned 500: broken$/);
+  w.intercept = (_, call) => (call === `PATCH /repos/${PEER}/issues/10` ? { status: 500, data: { message: 'broken' } } : undefined);
+  match(await fails(w, 'issue'), /^run state: closing the fixture Issue of o\/peer and ending its containers failed: as june-shoal \(e2epeer\): GitHub PATCH .* returned 500: broken$/);
 
   const claude = world();
   claude.mine.install({ claude: 1 });
@@ -536,16 +538,16 @@ test('issue: a failed clean-up at the end fails the scenario, and a slot not on 
 
 test('installation: the calls, an unchanged installation, a malformed id and each refusal with its next step', async () => {
   const w = world();
-  await withdrawApp(w.kit.github, INSTALLATION, EXEC);
-  await withdrawApp(w.kit.github, INSTALLATION, EXEC);
+  await withdrawApp(w.kit.github, INSTALLATION, PEER);
+  await withdrawApp(w.kit.github, INSTALLATION, PEER);
   equal(w.installed, false);
-  await approveApp(w.kit.github, INSTALLATION, EXEC);
+  await approveApp(w.kit.github, INSTALLATION, PEER);
   equal(w.installed, true);
   const call = `/user/installations/${INSTALLATION}/repositories/${REPO_ID}`;
   deepEqual(w.writes, [`owner DELETE ${call}`, `owner DELETE ${call}`, `owner PUT ${call}`]);
   for (const [status, next] of [[403, 'give E2E_OWNER_TOKEN'], [404, 'check that E2E_COLLABORATOR_INSTALLATION_ID'], [422, "set the installation of the collaborator's App to 'Only select"]] as const) {
     w.intercept = (_, c) => (c.includes('/installations/') ? { status, data: { message: 'why' } } : undefined);
-    await rejects(withdrawApp(w.kit.github, INSTALLATION, EXEC), (e: Error) => e.message.includes(`DELETE ${call} returned ${status}: why; next step: ${next}`));
+    await rejects(withdrawApp(w.kit.github, INSTALLATION, PEER), (e: Error) => e.message.includes(`DELETE ${call} returned ${status}: why; next step: ${next}`));
   }
   equal(installationId({}), undefined);
   for (const bad of ['0', '-1', 'abc', '1/2', '1e3']) {
@@ -594,7 +596,7 @@ test('withdraw: a comment or a label fails R5.59 and R5.61, a job alone fails R5
     ended(w);
     return reason;
   };
-  match(await during((w, i) => w.comment(i, 'consent')), /^R5\.59, R5\.61: while the collaborator's App was not installed, o\/exec#10 got a comment by nibfin-june-shoal\[bot\]: <!-- nibfin:consent -->\ntext$/);
+  match(await during((w, i) => w.comment(i, 'consent')), /^R5\.59, R5\.61: while the collaborator's App was not installed, o\/peer#10 got a comment by nibfin-june-shoal\[bot\]: <!-- nibfin:consent -->\ntext$/);
   match(await during((_, i) => i.labels.push('pause')), /^R5\.59, R5\.61: .* got the label pause$/);
   const job = await during((w, i) => w.end(w.run(i, 'shape'), 'JOB_TOKEN_REFUSED'));
   match(job, /^R5\.61: .* still ran on the collaborator's Worker or host: shape job .*JOB_TOKEN_REFUSED.*; the shape container /);
@@ -604,7 +606,7 @@ test('withdraw: a comment or a label fails R5.59 and R5.61, a job alone fails R5
 test('withdraw: an Issue that stays silent after the App is back proves nothing, and is no pass for either rule', async () => {
   const w = world();
   w.onEvent = () => {};
-  match(await fails(w, 'withdraw'), /^run state: o\/exec#10 was not picked up after the App was installed again either, so the silence before proves nothing for R5\.59 and R5\.61: timed out/);
+  match(await fails(w, 'withdraw'), /^run state: o\/peer#10 was not picked up after the App was installed again either, so the silence before proves nothing for R5\.59 and R5\.61: timed out/);
   ended(w);
 });
 
@@ -633,7 +635,7 @@ test('withdraw: what was seen before or beside a failed read, a closed Issue or 
   };
   const consent = (w: World, i: Issue) => void w.comment(i, 'consent');
   const unreadable = (w: World) => void (w.mine.statusError = { code: 'worker_unreachable', message: 'no answer' });
-  const quoted = /^R5\.59, R5\.61: while the collaborator's App was not installed, o\/exec#10 got a comment by nibfin-june-shoal\[bot\]: <!-- nibfin:consent -->\ntext; /;
+  const quoted = /^R5\.59, R5\.61: while the collaborator's App was not installed, o\/peer#10 got a comment by nibfin-june-shoal\[bot\]: <!-- nibfin:consent -->\ntext; /;
   const readError = /; run state: as june-shoal \(e2epeer\): the job records .* could not be read: worker_unreachable: no answer$/;
 
   const before = await during(consent, unreadable);
@@ -649,9 +651,9 @@ test('withdraw: what was seen before or beside a failed read, a closed Issue or 
   match(beside, readError);
   const closed = await during(consent, (_, i) => void (i.state = 'closed'));
   match(closed, quoted);
-  match(closed, /; run state: o\/exec#10 is closed while the App is not installed, so its silence proves nothing$/);
+  match(closed, /; run state: o\/peer#10 is closed while the App is not installed, so its silence proves nothing$/);
   const refused = await during(consent, (w) => {
-    w.intercept = (_, call) => (call === `GET /repos/${EXEC}/issues/10/comments` ? { status: 403, data: { message: 'no access' } } : undefined);
+    w.intercept = (_, call) => (call === `GET /repos/${PEER}/issues/10/comments` ? { status: 403, data: { message: 'no access' } } : undefined);
   });
   match(refused, quoted);
   match(refused, /; run state: .*403: no access/);
@@ -661,16 +663,27 @@ test('withdraw: what was seen before or beside a failed read, a closed Issue or 
 test('withdraw: a refused removal and a failed restore are named, both restores are tried, and the fallback installs the App again', async () => {
   const refused = world();
   refused.intercept = (_, call) => (call.startsWith('DELETE /user/installations/') ? { status: 403, data: { message: 'Resource not accessible' } } : undefined);
-  match(await fails(refused, 'withdraw'), /^run state: removing o\/exec from the installation .*returned 403: Resource not accessible; next step: /);
+  match(await fails(refused, 'withdraw'), /^run state: removing o\/peer from the installation .*returned 403: Resource not accessible; next step: /);
   deepEqual(refused.issues, []);
 
   const w = world();
   w.intercept = (_, call) => (call.startsWith('PUT /user/installations/') ? { status: 502, data: { message: 'bad gateway' } } : undefined);
-  match(await fails(w, 'withdraw'), /run state: installing the collaborator's App on o\/exec again failed: .*502: bad gateway/);
+  match(await fails(w, 'withdraw'), /run state: installing the collaborator's App on o\/peer again failed: .*502: bad gateway/);
   equal(w.issues[0]?.state, 'closed');
   equal(w.installed, false);
   w.intercept = () => undefined;
   await w.cleanups();
+  ended(w);
+});
+
+test("withdraw: GitHub refusing to remove the installation's last repository fails with the next step, before any Issue", async () => {
+  const w = world();
+  w.intercept = (_, call) => (call.startsWith('DELETE /user/installations/') ? { status: 422, data: { message: 'last repository' } } : undefined);
+  match(
+    await fails(w, 'withdraw'),
+    /^run state: removing o\/peer from the installation .*returned 422: last repository; next step: set the installation of the collaborator's App to 'Only select repositories' with the private sandbox; .*also select another repository of the Owner's that the scenarios do not use$/,
+  );
+  deepEqual(w.issues, []);
   ended(w);
 });
 
@@ -691,6 +704,7 @@ test("remove: the collaborator's host ends and the Owner's is as before", async 
   deepEqual([w.nibfin.slots(), w.nibfin.service], [{ scripted: 4 }, 'active']);
   deepEqual(w.mine.loadedAtRemove, [{ scripted: 1 }], 'no job could run on Claude before the removal');
   deepEqual(w.writes, []);
+  leftAlone(w);
 });
 
 test('remove: a slot left, a changed Owner host, an unlisted sandbox and a changed branch are each named', async () => {
@@ -708,7 +722,7 @@ test('remove: a slot left, a changed Owner host, an unlisted sandbox and a chang
   match(await during((w) => w.mine.install({ claude: 1 })), /^R5\.61: after gh nibfin runner remove claude --yes as june-shoal the collaborator's nibfin-host must have no slot and not run; .*slots claude 1/);
   match(await during((w) => w.nibfin.install({ scripted: 3 })), /^R5\.75: the Owner's nibfin-host changed during the collaborator's runner remove, .*slots was scripted 4 and is scripted 3/);
   match(await during((w) => (w.nibfin.repos = [EXEC])), /^R5\.61: after .* the Owner's Worker no longer lists o\/peer$/);
-  match(await during((w) => w.repo(EXEC).branches.set('main', 'e'.repeat(40))), /^R5\.61: .* changed the branches of o\/exec: lost main c{40}, gained main e{40}$/);
+  match(await during((w) => w.repo(PEER).branches.set('main', 'e'.repeat(40))), /^R5\.61: .* changed the branches of o\/peer: lost main c{40}, gained main e{40}$/);
 });
 
 test("remove: a status that does not say what is left of the collaborator's host is no removal", async () => {
@@ -750,11 +764,11 @@ test('remove: a collaborator without a served slot is a precondition, before any
 });
 
 test("remove: a held job of a deleted Issue is confirmed with the collaborator's credential, never the Owner's", async () => {
-  const path = `GET /repos/${EXEC}/issues/99`;
+  const path = `GET /repos/${PEER}/issues/99`;
   for (const reader of [LOGIN, 'owner']) {
     const w = world();
     const asked: string[] = [];
-    w.mine.jobs = [{ id: jobId(50), repo: EXEC, issue: 99, stage: 'shape', provider: 'scripted', state: 'held', code: 'GITHUB_READ_FAILED', startedAt: '2026-12-01T10:00:00Z' }];
+    w.mine.jobs = [{ id: jobId(50), repo: PEER, issue: 99, stage: 'shape', provider: 'scripted', state: 'held', code: 'GITHUB_READ_FAILED', startedAt: '2026-12-01T10:00:00Z' }];
     w.intercept = (as, call) => {
       if (call !== path) return undefined;
       asked.push(as);
@@ -771,9 +785,9 @@ test("issue jobs are read from the Worker of the given account, and by default f
   const w = world();
   const i: Issue = { number: 10, state: 'open', labels: [], assignees: [], comments: [] };
   w.end(w.run(i, 'shape'));
-  const theirs = await readIssueJobs(w.peerKit, [EXEC], 0, LOGIN);
+  const theirs = await readIssueJobs(w.peerKit, [PEER], 0, LOGIN);
   deepEqual(theirs.jobs.map((j) => [j.issue, j.id, j.result]), [[10, jobId(1), 'success']]);
-  equal((await readFinishedJobs(w.peerKit, [EXEC], 0, LOGIN)).length, 1);
-  await rejects(readIssueJobs(w.peerKit, [EXEC], 0), /lists no Nibfin Worker of o$/);
-  deepEqual((await readIssueJobs(w.kit, [EXEC], 0)).jobs, []);
+  equal((await readFinishedJobs(w.peerKit, [PEER], 0, LOGIN)).length, 1);
+  await rejects(readIssueJobs(w.peerKit, [PEER], 0), /lists no Nibfin Worker of o$/);
+  deepEqual((await readIssueJobs(w.kit, [PEER], 0)).jobs, []);
 });

@@ -68,7 +68,7 @@ export function judgeQuiet(c: Check, issue: string, { writes, runs }: Activity):
  * other sources of the same round were read.
  */
 async function watchQuiet(kit: Kit, who: Collaborator, n: number, slug: string, since: number, seen: Activity): Promise<void> {
-  const repo = kit.sandbox.execution;
+  const repo = kit.sandbox.peer;
   const secrets = kit.secrets();
   const end = kit.now() + QUIET_MS;
   for (;;) {
@@ -119,7 +119,7 @@ export function collaboratorWithdraw(kitFor: KitFor): Scenario {
 async function run(ctx: RunContext, kit: Kit): Promise<ScenarioOutcome> {
   const c = new Check();
   const who = collaboratorOf(ctx, kit);
-  const repo = kit.sandbox.execution;
+  const repo = kit.sandbox.peer;
 
   let id: number | undefined;
   let slug: string;
@@ -144,7 +144,7 @@ async function run(ctx: RunContext, kit: Kit): Promise<ScenarioOutcome> {
   ctx.defer(approve);
   const endWork = workEnder(ctx, who);
   try {
-    // The other sandbox stays installed, so this is never the installation's last repository.
+    // The private sandbox may be the installation's only repository; a refused removal fails with its next step.
     await withdrawApp(kit.github, installation, repo);
     // A minute earlier, so no start is lost to a clock that differs a little.
     const since = kit.now() - 60_000;
