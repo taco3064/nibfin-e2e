@@ -7,6 +7,7 @@ import {
   RECORD_DESCRIPTION,
   detectCloudflareLogin,
   ghNibfinWithoutCloudflare,
+  isOwnWorkerUrl,
   parseWorkerRecord,
   readWorkerGist,
   secretFindings,
@@ -250,4 +251,11 @@ test('the runner adds back only an explicit token and does not pass the option o
   });
   const blanks = Object.fromEntries(CLOUDFLARE_ENV_BLANK.map((k) => [k, '']));
   deepEqual(seen, [{ input: 'y\n', env: { KEEP: '1', ...blanks, CLOUDFLARE_API_TOKEN: 'explicit-token' } }]);
+});
+
+test("isOwnWorkerUrl takes only the Worker of the asked set: without a profile or with the profile's suffix", () => {
+  const plain = 'https://nibfin-4242.acct.workers.dev';
+  const test = 'https://nibfin-4242-e2e.acct.workers.dev';
+  deepEqual([isOwnWorkerUrl(plain, 4242), isOwnWorkerUrl(plain, 4242, ''), isOwnWorkerUrl(plain, 4242, 'e2e')], [true, true, false]);
+  deepEqual([isOwnWorkerUrl(test, 4242, 'e2e'), isOwnWorkerUrl(test, 4242), isOwnWorkerUrl(test, 4243, 'e2e')], [true, false, false]);
 });

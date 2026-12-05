@@ -216,9 +216,10 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
  * then the Job container's output. The log is kept 7 days. The text holds agent output, so a caller
  * that stores or quotes it removes secrets first.
  */
-export async function readHostLog(host: Pick<RunnerHost, 'exec' | 'github'>, jobId: string): Promise<string> {
+export async function readHostLog(host: Pick<RunnerHost, 'exec' | 'github' | 'profile'>, jobId: string): Promise<string> {
   if (!UUID.test(jobId)) throw new Error(`the job id ${JSON.stringify(jobId.slice(0, 80))} is not a UUID, so its host log is not read`);
-  const argv = ['podman', 'exec', hostContainer((await whoami(host.github)).id), 'nibfin', 'host', 'log', jobId];
+  const name = hostContainer((await whoami(host.github)).id, host.profile);
+  const argv = ['podman', 'exec', name, 'nibfin', 'host', 'log', jobId];
   const r = await tryExec(host.exec, argv);
   if (r.code !== 0) throw new Error(`${argv.join(' ')} exited ${r.code}: ${tail(r) || 'no output'}`);
   return r.stdout;

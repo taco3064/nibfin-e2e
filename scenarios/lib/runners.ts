@@ -102,6 +102,8 @@ export interface RunnerHost {
   github: GitHub;
   sandbox: { execution: string; peer: string };
   platform: Platform;
+  /** The test profile whose set this nibfin-host belongs to (Proposal R8.30); none for the test owner's. */
+  profile?: string;
   facts(stepId: string): Record<string, unknown> | undefined;
   log(message: string): void;
   now(): number;
@@ -173,17 +175,20 @@ export async function waitForIdleRunners(host: RunnerHost, count: number = runne
   }
 }
 
+/** What gh-nibfin appends to the names of a test profile's set (Proposal R8.30): `-<profile>`, nothing without one. */
+export const profileSuffix = (profile?: string): string => (profile ? `-${profile}` : '');
+
 /**
- * The container of a GitHub user's nibfin-host. The id forms a container name, a unit name and a
- * path, so it must be a positive integer.
+ * The container of a GitHub user's nibfin-host, of the test profile's set when one is given. The id
+ * forms a container name, a unit name and a path, so it must be a positive integer.
  */
-export function hostContainer(userId: number): string {
+export function hostContainer(userId: number, profile?: string): string {
   if (!Number.isSafeInteger(userId) || userId <= 0) throw new Error(`the GitHub user id ${String(userId)} is not a positive integer`);
-  return `nibfin-host-${userId}`;
+  return `nibfin-host-${userId}${profileSuffix(profile)}`;
 }
 
 /** The user service of a GitHub user's nibfin-host. */
-export const hostUnit = (userId: number): string => `${hostContainer(userId)}.service`;
+export const hostUnit = (userId: number, profile?: string): string => `${hostContainer(userId, profile)}.service`;
 
 /**
  * Runs `systemctl --user <verb>` on nibfin-host's user service, inside the podman machine VM on
@@ -211,14 +216,14 @@ export async function controlHostUnit(
 }
 
 /**
- * Restarts the test owner's nibfin-host, so it reads its settings file again, and waits until the
+ * Restarts this host's nibfin-host, so it reads its settings file again, and waits until the
  * new process is connected to the Worker: its service is active and its link is `connected` since
  * another time than before the restart. The slot totals cannot show that, as status reads them
  * from the file. Running Job containers survive the restart. On Windows the service runs inside
  * the podman machine VM (Proposal R5.10). Returns when the restart was issued and when it settled.
  */
 export async function restartHost(host: RunnerHost): Promise<Pick<ProviderRestart, 'restartedAt' | 'settledAt'>> {
-  const unit = hostUnit((await whoami(host.github)).id);
+  const unit = hostUnit((await whoami(host.github)).id, host.profile);
   const before = (await readHostStatus(host.ghNibfin)).nibfinHost?.link?.since;
   const restartedAt = host.now();
   await controlHostUnit(host, unit, 'restart');

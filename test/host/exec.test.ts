@@ -17,6 +17,12 @@ test('children get no E2E_* variable, no NIBFIN_GITHUB_TOKEN and no inherited GH
   deepEqual(childEnv(env, 's'), { PATH: '/bin', GH_TOKEN: 's' });
 });
 
+test('no child inherits a NIBFIN_PROFILE, and no command can be given one', () => {
+  deepEqual(childEnv({ PATH: '/bin', NIBFIN_PROFILE: 'e2e', nibfin_profile: 'x' }), { PATH: '/bin' });
+  for (const name of ['NIBFIN_PROFILE', 'Nibfin_Profile'])
+    throws(() => childEnv({}, undefined, { [name]: 'e2e' }), /cannot be set for a child/);
+});
+
 test('children inherit no Cloudflare credential and no owner token; one command gets what its own options name', () => {
   const env = {
     PATH: '/bin',

@@ -27,7 +27,7 @@ import type { FakeContainer } from './scenarios/nibfin-host.ts';
 /** The collaborator's login in these tests. */
 const LOGIN = 'june-shoal';
 const ID = 2;
-const WORKER = `https://nibfin-${ID}.june.workers.dev`;
+const WORKER = `https://nibfin-${ID}-e2e.june.workers.dev`;
 const SLUG = 'nibfin-june-shoal';
 const BOT = `${SLUG}[bot]`;
 const LINK = `https://github.com/apps/${SLUG}/installations/new`;
@@ -60,7 +60,7 @@ function world(options: Options = {}) {
   main.commits.set(MAIN, { tree: 'base-tree', parents: [] });
   s.nibfin.repos = [EXEC, PEER];
   const dataHome = testDataHome();
-  const mine = new FakeNibfinHost({ dataHome, userId: ID, owner: LOGIN, worker: WORKER }).install({ scripted: 1 });
+  const mine = new FakeNibfinHost({ dataHome, userId: ID, profile: 'e2e', owner: LOGIN, worker: WORKER }).install({ scripted: 1 });
   mine.repos = [PEER];
   const events = fakeStream();
 
@@ -238,7 +238,7 @@ function world(options: Options = {}) {
     dir: `${HOME}/sandbox`,
     ghNibfin: asPeer.ghNibfin,
     github: peerGithub,
-    runnerHost: (r) => ({ ...asPeer, env: { XDG_DATA_HOME: dataHome }, github: peerGithub, sandbox: { execution: PEER, peer: PEER }, platform: 'linux', facts: () => undefined, log: r.log, now: r.now, sleep: r.sleep, signal: r.signal }),
+    runnerHost: (r) => ({ ...asPeer, env: { XDG_DATA_HOME: dataHome }, github: peerGithub, sandbox: { execution: PEER, peer: PEER }, platform: 'linux', profile: 'e2e', facts: () => undefined, log: r.log, now: r.now, sleep: r.sleep, signal: r.signal }),
     kit: (k) => ({ ...k, ...asPeer, stream: events.stream }),
   };
   const ctx: RunContext = context(kit.github, {
@@ -355,10 +355,10 @@ test("register: another account's App, another Worker and an unregistered sandbo
 test('register: a host on the wrong Worker, a stopped one and a changed Owner host fail R5.75', async () => {
   const wrong = world();
   wrong.mine.install({ scripted: 1 }, { worker: 'https://nibfin-1.test.workers.dev' }).worker = 'https://nibfin-1.test.workers.dev';
-  match(await fails(wrong, 'register'), /R5\.75: the nibfin-host of june-shoal .*registered with the Worker https:\/\/nibfin-1\.test\.workers\.dev, not with nibfin-2/);
+  match(await fails(wrong, 'register'), /R5\.75: the nibfin-host of june-shoal .*registered with the Worker https:\/\/nibfin-1\.test\.workers\.dev, not with nibfin-2-e2e/);
   const down = world();
   down.mine.service = 'failed';
-  match(await fails(down, 'register'), /R5\.75: .*is-active nibfin-host-2\.service says failed; its service is failed/);
+  match(await fails(down, 'register'), /R5\.75: .*is-active nibfin-host-2-e2e\.service says failed; its service is failed/);
   const changed = world();
   const init = changed.init;
   changed.init = () => {
@@ -466,7 +466,7 @@ test("issue: the Owner's status must not name the collaborator's job or Worker, 
   };
   const reason = await fails(named, 'issue');
   match(reason, new RegExp(`R5\\.60: the Owner's status names the collaborator's job ${jobId(2)}`));
-  match(reason, /R5\.60: the Owner's status names the collaborator's Worker https:\/\/nibfin-2\.june\.workers\.dev/);
+  match(reason, /R5\.60: the Owner's status names the collaborator's Worker https:\/\/nibfin-2-e2e\.june\.workers\.dev/);
 
   const unread = world();
   unread.nibfin.statusError = { code: 'worker_unreachable', message: 'no answer' };
