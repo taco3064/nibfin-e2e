@@ -127,7 +127,7 @@ function harness(after: (h: Harness, n: number) => Partial<ExecResult> | undefin
     equal(r.protection, undefined);
     deepEqual((r.rulesets as FakeRuleset[]).map((x) => [x.name, x.rules]), [['Nibfin', initRules(true)]]);
   };
-  return { h, run: async () => initSettings(() => h.kit).run(ctx), restored };
+  return { h, commands, run: async () => initSettings(() => h.kit).run(ctx), restored };
 }
 /** The parts of the fake's status output the host tests change. */
 interface StatusJson {
@@ -148,6 +148,19 @@ test('init-settings passes when init registers, applies the settings and writes 
   const inits = t.h.calls.filter((x) => x.argv.join(' ') === 'gh nibfin init --yes');
   equal(inits.length, 2);
   for (const { options } of inits) for (const name of CLOUDFLARE_ENV_BLANK) equal(options.env?.[name], '', name);
+});
+
+test('a provisioning init that reports no CI job passes without a required check and names the part not exercised', async () => {
+  const t = harness();
+  // The provisioning init ran on a main without the CI workflow; the later inits see it again.
+  const rulesets = t.h.repo(EXEC).rulesets as FakeRuleset[];
+  rulesets.splice(0, rulesets.length, { ...(rulesets[0] as FakeRuleset), rules: initRules(false) });
+  const command = t.commands[0] as { stdout: string };
+  command.stdout = command.stdout.replace(`require status checks ${CI_JOB}`, 'no CI job found');
+  const out = outcome(await t.run());
+  equal(out.status, 'passed', out.reason);
+  match(out.reason, /every R5\.76 rule except the required status check/);
+  match(out.reason, /note: R5\.76's required status check for the CI job test was not exercised: .*\("no CI job found"\)$/);
 });
 
 test('a later init that signs in to Cloudflare or fails without it fails R5.36, and the sandbox is restored', async () => {

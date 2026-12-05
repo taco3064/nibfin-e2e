@@ -3,8 +3,8 @@ import type { GitHub } from '../../src/host/github.ts';
 import { branchProtection, branchRules, describeRulesets, rulesets } from '../../src/host/sandbox.ts';
 import type { BranchRule } from '../../src/host/sandbox.ts';
 import type { ExecResult } from '../../src/host/exec.ts';
-import type { RunContext, Scenario } from '../../src/types.ts';
-import { Check, message, tail } from '../lib/check.ts';
+import type { Outcome, RunContext, Scenario } from '../../src/types.ts';
+import { Check, message, redact, tail } from '../lib/check.ts';
 import { LIBRARY_VARIABLES, RULESET_FIELDS, removeInitWrites, rulesetBody, writeFixtureContent } from '../lib/fixture.ts';
 import type { RulesetDetail } from '../lib/fixture.ts';
 import { nibfinFacts, repoRefs, whoami } from '../lib/github.ts';
@@ -229,8 +229,8 @@ export const CI_JOB = 'test';
 const CI_WORKFLOW = '.github/workflows/ci.yml';
 
 /**
- * Added to a failure that only concerns the CI job: init may legitimately have found none
- * (Proposal R5.77), and the reason can be this scenario's own step rather than the product.
+ * Added to a failure of the drift step that only concerns the CI job: init may legitimately have
+ * found none (Proposal R5.77), and the reason can be this scenario's own step rather than the product.
  */
 export const CI_HISTORY_NOTE =
   'note: init finds the CI jobs from the CI workflow\'s pull-request runs, and init-settings\' no-CI-job step deletes .github/workflows/ci.yml from main and adds it back in every run; if GitHub does not keep that workflow\'s pull-request runs across the delete and re-add, init legitimately finds no CI job on the next run (Proposal R5.77), so this failure comes from the harness and not from a product defect';
@@ -368,25 +368,49 @@ export function rulesetGaps(rules: Rule[], ci: string[] | 'none', created = fals
   return R576_TYPES.flatMap((t) => ruleGaps(t, rules.find((r) => r.type === t), ci, created));
 }
 
+/** The sentence naming R5.76's required-check part as not exercised, when init's output `out` says it found no CI job. */
+export function ciNotExercisedNote(out: string): string | undefined {
+  const line = noCiJobLine(out);
+  if (line === undefined) return undefined;
+  return `R5.76's required status check for the CI job ${CI_JOB} was not exercised: the provisioning init reported no CI job ("${redact(line)}")`;
+}
+
 /**
- * The problems of the execution sandbox's default-branch ruleset after the provisioning init:
- * `covering` is the detail of every ruleset covering main, `out` init's output. Exactly one
- * active ruleset must cover main and have every R5.76 rule with 0 approvals. When the only gaps
- * concern the CI job, or init said it found none, CI_HISTORY_NOTE is added last.
+ * The execution sandbox's default-branch ruleset after the provisioning init: `covering` is the
+ * detail of every ruleset covering main, `out` init's output. Exactly one active ruleset must
+ * cover main and have every R5.76 rule with 0 approvals. The required status check follows what
+ * init reported: when it says it found no CI job there must be none (R5.77) and `ciNotExercised`
+ * names R5.76's required-check part; otherwise the CI job is required.
  */
-export function provisioningRulesetProblems(covering: RulesetDetail[], out: string): string[] {
+export function provisioningRulesetJudgment(
+  covering: RulesetDetail[],
+  out: string,
+): { findings: Finding[]; ciNotExercised?: string } {
+  const ciNotExercised = ciNotExercisedNote(out);
+  const findings: Finding[] = [];
   if (covering.length !== 1) {
-    const problems = [`${covering.length} rulesets cover main, expected exactly one`];
-    return namesNoCiJob(out) ? [...problems, CI_HISTORY_NOTE] : problems;
+    findings.push({ rule: 'R5.76', text: `${covering.length} rulesets cover main, expected exactly one` });
+  } else {
+    const d = covering[0] as RulesetDetail;
+    if (d.enforcement !== 'active')
+      findings.push({ rule: 'R5.76', text: `its enforcement is ${show(d.enforcement)}, expected active` });
+    if (ciNotExercised !== undefined) findings.push(...rulesetGaps(rulesOf(d), 'none', true));
+    else {
+      for (const g of rulesetGaps(rulesOf(d), [CI_JOB], true)) {
+        const absent = g.ci && /^no required_status_checks rule|missing the CI job/.test(g.text);
+        findings.push(absent ? { ...g, text: `${g.text}, and init's output does not say it found no CI job (R5.77)` } : g);
+      }
+    }
   }
-  const d = covering[0] as RulesetDetail;
-  const problems: string[] = [];
-  if (d.enforcement !== 'active') problems.push(`its enforcement is ${show(d.enforcement)}, expected active`);
-  const gaps = rulesetGaps(rulesOf(d), [CI_JOB], true);
-  problems.push(...gaps.map((g) => g.text));
-  if (!problems.length) return [];
-  const ciOnly = !!gaps.length && gaps.length === problems.length && gaps.every((g) => g.ci);
-  return ciOnly || namesNoCiJob(out) ? [...problems, CI_HISTORY_NOTE] : problems;
+  return ciNotExercised === undefined ? { findings } : { findings, ciNotExercised };
+}
+
+/**
+ * The ruleset items the provisioning init's output `out` must name: all of them, except the
+ * status check when init says it found no CI job, since that notice stands in for it (R5.77).
+ */
+export function provisioningRulesetItems(out: string): RulesetItem[] {
+  return noCiJobLine(out) === undefined ? RULESET_ITEMS : RULESET_ITEMS.filter((i) => i !== 'status check');
 }
 
 const entryKey = (e: Record<string, unknown>) => show(e);
@@ -567,11 +591,17 @@ export function namesRulesetItems(out: string, items: RulesetItem[]): RulesetIte
   return items.filter((i) => !lines.some(ITEM_TERMS[i]));
 }
 
-/** Whether init's output says it found no CI job (Proposal R5.77): a line naming CI with a negation and find/found. */
-export function namesNoCiJob(out: string): boolean {
+/** The line of init's output saying it found no CI job (Proposal R5.77): one naming CI with a negation and find/found. */
+export function noCiJobLine(out: string): string | undefined {
   return out
     .split(/\r?\n/)
-    .some((l) => /\bCI\b/.test(l) && /\b(?:no|not|none)\b/i.test(l) && /found|find/i.test(l));
+    .find((l) => /\bCI\b/.test(l) && /\b(?:no|not|none)\b/i.test(l) && /found|find/i.test(l))
+    ?.trim();
+}
+
+/** Whether init's output says it found no CI job (Proposal R5.77). */
+export function namesNoCiJob(out: string): boolean {
+  return noCiJobLine(out) !== undefined;
 }
 
 /** Whether init's output says the plan has no rulesets (Proposal R5.78): a line naming rulesets with the plan, 403 or the upgrade. */
@@ -703,6 +733,11 @@ export async function seedDrift(gh: GitHub, repo: string): Promise<number> {
   return seededId;
 }
 
+/** `outcome` with the part this run did not exercise named at the end of its reason, without a rule verdict. */
+function withNote(outcome: Outcome, note: string | undefined): Outcome {
+  return note === undefined ? outcome : { ...outcome, reason: `${outcome.reason}; note: ${note}` };
+}
+
 export function initSettings(kitFor: KitFor): Scenario {
   return {
     id: 'init-settings',
@@ -768,16 +803,17 @@ async function run(ctx: RunContext, kit: Kit) {
   const outOf = (cmd: { stdout: string; stderr: string } | undefined) => (cmd ? cmd.stdout + cmd.stderr : '');
   const execOut = outOf(inits[0]);
   const peerOut = outOf(inits[1]);
+  const ciNotExercised = ciNotExercisedNote(execOut);
+  const initText = inits[0] ? `init output: ${tail(inits[0])}` : 'no init command was recorded';
   await c.part('R5.76', async () => {
     const read = await covering(gh, execution);
-    const problems = provisioningRulesetProblems(read.details, execOut);
-    c.that(
-      !problems.length,
-      'R5.76',
-      `${execution}: the default-branch ruleset after the provisioning init: ${problems.join('; ')}; ${describeRead(read)}`,
-    );
+    for (const f of provisioningRulesetJudgment(read.details, execOut).findings)
+      c.fail(
+        f.rule,
+        `${execution}: the default-branch ruleset after the provisioning init: ${f.text}; ${describeRead(read)}; ${initText}`,
+      );
   });
-  const missing = namesRulesetItems(execOut, RULESET_ITEMS);
+  const missing = namesRulesetItems(execOut, provisioningRulesetItems(execOut));
   c.that(
     !missing.length,
     'R5.76',
@@ -1093,7 +1129,14 @@ async function run(ctx: RunContext, kit: Kit) {
   }
   await finish('the no-CI-job step', noCiFailure);
 
-  return c.outcome(
-    `both sandboxes registered with the gh login's Worker, which this host uses; labels, PR creation policy, rebase-only merge and settings link set on both, with no Secret or variable from init; the public one got the default-branch ruleset with every R5.76 rule and the private one, without rulesets on its plan, none and no protection; a second init converged without writing to main, opening a PR, creating a branch or changing nibfin-host or the Worker's hosts, left the sandbox registered with the Worker the owner's gist names, restored rebase-only, completed a seeded ruleset in place and turned off only the up-to-date requirement of it and of branch protection; with no CI workflow init created the ruleset without required checks and said so; both of these inits ran with no Cloudflare credential and showed no Cloudflare login; init's rulesets were restored`,
+  const publicRuleset =
+    ciNotExercised === undefined
+      ? 'the public one got the default-branch ruleset with every R5.76 rule'
+      : 'the public one got the default-branch ruleset with every R5.76 rule except the required status check, and no required check, as R5.77 requires when init finds no CI job';
+  return withNote(
+    c.outcome(
+      `both sandboxes registered with the gh login's Worker, which this host uses; labels, PR creation policy, rebase-only merge and settings link set on both, with no Secret or variable from init; ${publicRuleset}, and the private one, without rulesets on its plan, none and no protection; a second init converged without writing to main, opening a PR, creating a branch or changing nibfin-host or the Worker's hosts, left the sandbox registered with the Worker the owner's gist names, restored rebase-only, completed a seeded ruleset in place and turned off only the up-to-date requirement of it and of branch protection; with no CI workflow init created the ruleset without required checks and said so; both of these inits ran with no Cloudflare credential and showed no Cloudflare login; init's rulesets were restored`,
+    ),
+    ciNotExercised,
   );
 }

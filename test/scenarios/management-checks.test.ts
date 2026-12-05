@@ -23,7 +23,9 @@ import {
   namesNoRulesetsPlan,
   namesRebaseOnly,
   namesRulesetItems,
-  provisioningRulesetProblems,
+  noCiJobLine,
+  provisioningRulesetItems,
+  provisioningRulesetJudgment,
   rulesetGaps,
   snapshotProblems,
 } from '../../scenarios/management/init-settings.ts';
@@ -524,32 +526,66 @@ test('completionProblems names a changed, removed or extra rule, a missing added
   match(noTest[0]?.text ?? '', /missing the CI job test/);
 });
 
-test('provisioningRulesetProblems adds the CI history note only when the gaps concern the CI job or init found none', () => {
-  const detail = (rules: Rule[], enforcement = 'active') => ({ id: 1, name: 'Nibfin protected default branch', enforcement, rules });
-  deepEqual(provisioningRulesetProblems([detail(initRules())], ''), []);
-  const noTest = provisioningRulesetProblems([detail(initRules().filter((r) => r.type !== 'required_status_checks'))], '');
-  equal(noTest.at(-1), CI_HISTORY_NOTE);
-  equal(noTest.length, 2);
-  const lint = provisioningRulesetProblems(
-    [detail(withParams(initRules(), 'required_status_checks', { required_status_checks: [{ context: 'lint' }] }))],
+const detail = (rules: Rule[], enforcement = 'active') => ({ id: 1, name: 'Nibfin protected default branch', enforcement, rules });
+const without = (...types: string[]) => initRules().filter((r) => !types.includes(r.type));
+const NO_CI = 'no required status checks: no CI job found';
+const UNSAID = /init's output does not say it found no CI job \(R5\.77\)/;
+
+test('provisioningRulesetJudgment without a no-CI-job notice requires the CI job test, with no harness note', () => {
+  deepEqual(provisioningRulesetJudgment([detail(initRules())], 'ok'), { findings: [] });
+  for (const rules of [
+    without('required_status_checks'),
+    withParams(initRules(), 'required_status_checks', { required_status_checks: [{ context: 'lint' }] }),
+  ]) {
+    const j = provisioningRulesetJudgment([detail(rules)], '');
+    equal(j.ciNotExercised, undefined);
+    deepEqual(j.findings.map((f) => f.rule), ['R5.76']);
+    match(j.findings[0]?.text ?? '', /CI job test/);
+    match(j.findings[0]?.text ?? '', UNSAID);
+    equal(texts(j.findings).join().includes(CI_HISTORY_NOTE), false);
+  }
+  const lintStrict = provisioningRulesetJudgment(
+    [
+      detail(
+        withParams(initRules(), 'required_status_checks', {
+          required_status_checks: [{ context: 'lint' }],
+          strict_required_status_checks_policy: true,
+        }),
+      ),
+    ],
     '',
-  );
-  equal(lint.at(-1), CI_HISTORY_NOTE);
-  const other = provisioningRulesetProblems([detail(initRules().filter((r) => r.type !== 'deletion'))], '');
-  deepEqual(other, ['no deletion rule (deletion not restricted)']);
-  const mixed = provisioningRulesetProblems(
-    [detail(initRules().filter((r) => r.type !== 'deletion' && r.type !== 'required_status_checks'))],
+  ).findings;
+  deepEqual(lintStrict.map((f) => UNSAID.test(f.text)), [true, false]);
+  const strict = provisioningRulesetJudgment(
+    [detail(withParams(initRules(), 'required_status_checks', { strict_required_status_checks_policy: true }))],
     '',
+  ).findings;
+  equal(strict.length, 1);
+  equal(UNSAID.test(strict[0]?.text ?? ''), false);
+});
+
+test('provisioningRulesetJudgment after a no-CI-job notice expects no required check and names the unexercised part', () => {
+  const ok = provisioningRulesetJudgment([detail(without('required_status_checks'))], `plan:\n  ${NO_CI}\n`);
+  deepEqual(ok.findings, []);
+  equal(
+    ok.ciNotExercised,
+    `R5.76's required status check for the CI job test was not exercised: the provisioning init reported no CI job ("${NO_CI}")`,
   );
-  equal(mixed.includes(CI_HISTORY_NOTE), false);
-  const said = provisioningRulesetProblems(
-    [detail(initRules().filter((r) => r.type !== 'required_status_checks' && r.type !== 'deletion'))],
-    'no required status checks: no CI job found',
-  );
-  equal(said.at(-1), CI_HISTORY_NOTE);
-  deepEqual(provisioningRulesetProblems([], ''), ['0 rulesets cover main, expected exactly one']);
-  deepEqual(provisioningRulesetProblems([detail(initRules()), { ...detail(initRules()), id: 2 }], '').length, 1);
-  deepEqual(provisioningRulesetProblems([detail(initRules(), 'evaluate')], ''), [
+  const other = provisioningRulesetJudgment([detail(without('required_status_checks', 'deletion'))], NO_CI);
+  deepEqual(other.findings, [{ rule: 'R5.76', text: 'no deletion rule (deletion not restricted)' }]);
+  const present = provisioningRulesetJudgment([detail(initRules())], NO_CI);
+  deepEqual(present.findings.map((f) => f.rule), ['R5.77']);
+  equal(present.ciNotExercised, ok.ciNotExercised);
+});
+
+test('provisioningRulesetJudgment judges the covering count and enforcement with or without the notice', () => {
+  deepEqual(provisioningRulesetJudgment([], ''), {
+    findings: [{ rule: 'R5.76', text: '0 rulesets cover main, expected exactly one' }],
+  });
+  const two = provisioningRulesetJudgment([detail(initRules()), { ...detail(initRules()), id: 2 }], NO_CI);
+  deepEqual(texts(two.findings), ['2 rulesets cover main, expected exactly one']);
+  match(two.ciNotExercised ?? '', /was not exercised/);
+  deepEqual(texts(provisioningRulesetJudgment([detail(initRules(), 'evaluate')], '').findings), [
     'its enforcement is "evaluate", expected active',
   ]);
   match(CI_HISTORY_NOTE, /deletes \.github\/workflows\/ci\.yml from main and adds it back/);
@@ -577,6 +613,17 @@ test("namesRulesetItems: gh-nibfin's wording and variants name every item; outpu
   deepEqual(namesRulesetItems('require status checks\nCI job: test', ['status check']), ['status check']);
   deepEqual(namesRulesetItems('require status checks testing', ['status check']), ['status check']);
   deepEqual(namesRulesetItems(GH_NIBFIN_RULESET.replace('  block force pushes\n', ''), RULESET_ITEMS), ['force push']);
+});
+
+test('the provisioning output-items check accepts the no-CI-job notice in place of the status-check item', () => {
+  const unchecked = GH_NIBFIN_RULESET.replace('  require status checks test\n', '');
+  const said = `${unchecked}\n  ${NO_CI}`;
+  deepEqual(namesRulesetItems(said, provisioningRulesetItems(said)), []);
+  deepEqual(namesRulesetItems(unchecked, provisioningRulesetItems(unchecked)), ['status check']);
+  const noForce = said.replace('  block force pushes\n', '');
+  deepEqual(namesRulesetItems(noForce, provisioningRulesetItems(noForce)), ['force push']);
+  equal(noCiJobLine(said), NO_CI);
+  equal(noCiJobLine(GH_NIBFIN_RULESET), undefined);
 });
 
 test("namesNoCiJob and namesNoRulesetsPlan: gh-nibfin's wording and variants pass, other lines do not", () => {
