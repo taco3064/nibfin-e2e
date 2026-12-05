@@ -146,6 +146,9 @@ jobs:
       cancel-in-progress: false
       queue: max
     timeout-minutes: 240
+    permissions:
+      contents: read
+      actions: read
     defaults:
       run:
         shell: bash
@@ -194,7 +197,8 @@ jobs:
         if: always()
         timeout-minutes: 10
         env:
-          NIBFIN_GITHUB_TOKEN: ${{ secrets.NIBFIN_GITHUB_TOKEN }}
+          # Read-only: the report reads this run and its jobs; Nibfin Plus files the requests (R13.4).
+          NIBFIN_GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
           mkdir -p leg
@@ -211,7 +215,7 @@ jobs:
           path: requests.json
           if-no-files-found: ignore
 
-  # Files one request per root failure, failed job without a result and plan gap.
+  # Writes one request per root failure, failed job without a result and plan gap; Nibfin Plus files them.
   # Runs even when earlier jobs fail, time out or are cancelled.
   report:
     needs: [select, run]
@@ -242,7 +246,8 @@ jobs:
           path: results
       - name: Report and file requests
         env:
-          NIBFIN_GITHUB_TOKEN: ${{ secrets.NIBFIN_GITHUB_TOKEN }}
+          # Read-only: the report reads this run and its jobs; Nibfin Plus files the requests (R13.4).
+          NIBFIN_GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
           mkdir -p results
