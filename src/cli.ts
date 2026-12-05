@@ -1,16 +1,26 @@
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { computeCoverage, crossCheck, loadMap, validateRegistry } from './coverage.ts';
-import { host, provisioning, scenarios } from './registry.ts';
+import { collaboratorRun, host, provisioning, scenarios } from './registry.ts';
 import { detectPlatform, run } from './run.ts';
 import type { RunResult, WaitingRule } from './run.ts';
 import { LEG_PLATFORMS, parsePlan } from './plan-file.ts';
 import type { LegPlatform, PlanFile } from './plan-file.ts';
-import { select } from './select.ts';
-import type { Selection } from './select.ts';
+import { collaboratorSelected, select } from './select.ts';
+import type { Selected, Selection } from './select.ts';
 import type { HostContext, MapEntry, ProvisioningStep, Scenario } from './types.ts';
 
+/** The collaborator scenarios as `--collaborator` runs them by hand (Proposal R8.32). */
+export interface ManualRun {
+  scenarios: Scenario[];
+  steps: ProvisioningStep[];
+  /** Gets the collaborator's account before anything runs; writes nothing and throws without a usable one. */
+  prepare(): Promise<void>;
+}
+
 export interface CliDeps {
+  /** What `--collaborator` runs; without it the option is refused. */
+  collaborator?: ManualRun;
   loadMap(): { entries: MapEntry[]; errors: string[] };
   scenarios: Scenario[];
   steps: ProvisioningStep[];
@@ -56,6 +66,9 @@ export const USAGE = `usage: npm run e2e -- <selection> [--list | --uncovered | 
   --real-ai             only with --all: also run the real-AI smoke scenarios with real Claude (Proposal R8.27);
                         without it they are left out and their rules are listed as not run in this mode
   --list, --uncovered   report without running anything (default selection: --all)
+  --collaborator        run by hand, on Linux only, the collaborator scenarios with your gh login (Proposal R8.32);
+                        no selection or report option goes with it:
+                        npm run e2e -- --collaborator --gh-nibfin-commit <sha> [--budget-minutes <n>] [--result <path>]
   --budget-minutes <n>  the harness's final limit from its start (default ${DEFAULT_BUDGET_MINUTES}): provisioning and
                         scenarios stop ${TEARDOWN_RESERVE_MINUTES} min before it, teardown at it, and the result is written
   --result <path>       write the result to <path> instead of stdout: a checkpoint marked "interrupted" before the
@@ -69,7 +82,7 @@ export const USAGE = `usage: npm run e2e -- <selection> [--list | --uncovered | 
  */
 export async function main(argv: string[], deps: CliDeps): Promise<number> {
   const print = (doc: unknown) => deps.stdout(JSON.stringify(doc, null, 2) + '\n');
-  const fail = (kind: 'usage' | 'validation', messages: string[]) => {
+  const fail = (kind: 'usage' | 'validation' | 'account', messages: string[]) => {
     for (const m of messages) deps.stderr(`${kind} error: ${m}\n`);
     if (kind === 'usage') deps.stderr(USAGE + '\n');
     print({ error: { kind, messages } });
@@ -93,6 +106,7 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
         plan: { type: 'string' },
         'budget-minutes': { type: 'string' },
         result: { type: 'string' },
+        collaborator: { type: 'boolean' },
       },
     }));
   } catch (error) {
@@ -122,17 +136,27 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
   } else {
     if (!(budgetMinutes > TEARDOWN_RESERVE_MINUTES))
       usage.push(`--budget-minutes must be an integer above the teardown reserve of ${TEARDOWN_RESERVE_MINUTES}`);
-    if (!values.all && !hasSelection && planPath === undefined)
+    if (!values.all && !hasSelection && planPath === undefined && !values.collaborator)
       usage.push('execution needs --all or a --rule/--section selection');
     if (commit === undefined || !COMMIT.test(commit)) usage.push('--gh-nibfin-commit must be a full 40-hex commit sha');
   }
   const platform = detectPlatform(deps.nodePlatform);
-  if (!report && !platform) usage.push(`unsupported platform ${deps.nodePlatform}`);
+  const manual = values.collaborator ? deps.collaborator : undefined;
+  if (values.collaborator) {
+    const others = (['all', 'rule', 'section', 'plan', 'real-ai', 'list', 'uncovered'] as const).filter(
+      (name) => values[name] !== undefined,
+    );
+    if (others.length) usage.push(`use --collaborator without ${others.map((name) => `--${name}`).join(', ')}`);
+    if (platform !== 'linux') usage.push(`the collaborator scenarios are Linux only, not for ${deps.nodePlatform}`);
+    if (!manual) usage.push('--collaborator is not available here');
+  } else if (!report && !platform) usage.push(`unsupported platform ${deps.nodePlatform}`);
   if (usage.length) return fail('usage', usage);
 
   const map = deps.loadMap();
   const invalid = [...map.errors, ...validateRegistry(deps.scenarios, deps.steps)];
   if (!invalid.length) invalid.push(...crossCheck(map.entries, deps.scenarios));
+  // The manual run's scenarios declare rules the map does not test, so they are not cross-checked.
+  if (manual) invalid.push(...validateRegistry(manual.scenarios, manual.steps));
   if (invalid.length) return fail('validation', invalid);
 
   let selection: Selection = hasSelection ? { all: false, rules, sections } : { all: true };
@@ -145,8 +169,17 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     if ('error' in plan) return fail('usage', [plan.error]);
     ({ selection, waiting, realAi, scenarios: restriction, history } = plan);
   }
-  const { selected, errors } = select(map.entries, deps.scenarios, selection, { realAi });
-  if (errors.length) return fail('usage', errors);
+  let selected: Selected;
+  if (manual) {
+    const own = collaboratorSelected(map.entries, manual.scenarios);
+    if (own.errors.length) return fail('validation', own.errors);
+    selected = own.selected;
+    selection = { all: false, rules: selected.entries.map((e) => e.id), sections: [] };
+  } else {
+    const chosen = select(map.entries, deps.scenarios, selection, { realAi });
+    if (chosen.errors.length) return fail('usage', chosen.errors);
+    selected = chosen.selected;
+  }
   const selectedRules = selected.entries.filter((e) => !('notE2e' in e)).map((e) => e.id);
 
   if (values.list) {
@@ -175,10 +208,20 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     return 0;
   }
 
+  // Before anything runs or is written: without a usable account no step starts.
+  try {
+    await manual?.prepare();
+  } catch (error) {
+    return fail('account', [(error as Error).message]);
+  }
+
+  const steps = manual?.steps ?? deps.steps;
   const resultPath = values.result;
   const files = deps.files ?? { write: (path, text) => writeFileSync(path, text), rename: renameSync };
   /** Writes the result where it goes: stdout, or the `--result` file replaced whole by a rename. */
-  const write = (doc: RunResult) => {
+  const write = (result: RunResult) => {
+    // The map tests none of a manual run's rules, so its result names each of them with the map's reason.
+    const doc = manual ? { ...result, excluded: selected.excluded } : result;
     if (resultPath === undefined) return print(doc);
     files.write(`${resultPath}.tmp`, JSON.stringify(doc, null, 2) + '\n');
     files.rename(`${resultPath}.tmp`, resultPath);
@@ -216,7 +259,7 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
   const result = await run({
     selection,
     selected,
-    steps: deps.steps,
+    steps,
     target: { ghNibfinCommit: commit as string, platform: platform as NonNullable<typeof platform>, realAi },
     host: deps.host,
     log: (m) => deps.stderr(m + '\n'),
@@ -267,6 +310,7 @@ if (import.meta.main) {
     loadMap: () => loadMap(new URL('../coverage-map.json', import.meta.url)),
     scenarios,
     steps: provisioning,
+    collaborator: collaboratorRun,
     host,
     nodePlatform: process.platform,
     stdout: (t) => process.stdout.write(t),

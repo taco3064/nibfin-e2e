@@ -1,10 +1,12 @@
 import { fileURLToPath } from 'node:url';
 import { MANAGEMENT_IDS, OTHER_IDS, createScenarios } from '../scenarios/index.ts';
 import { createKit } from '../scenarios/lib/kit.ts';
+import { collaboratorScenarios } from '../scenarios/collaborator/index.ts';
+import { readCollaboratorAccount } from './host/collaborator-account.ts';
 import { createHostContext } from './host/context.ts';
 import { createServices } from './host/services.ts';
 import { ordered } from './order.ts';
-import { createProvisioning } from './provisioning.ts';
+import { collaboratorStep, createProvisioning } from './provisioning.ts';
 import type { ProvisioningStep, Scenario } from './types.ts';
 import { dashboardLoginRelay } from '../scenarios/dashboard/login-relay.ts';
 import { dashboardOperations } from '../scenarios/dashboard/operations.ts';
@@ -126,6 +128,20 @@ export const scenarios: Scenario[] = [
 
 /** Provisioning steps, in the order they run. */
 export const provisioning: ProvisioningStep[] = createProvisioning(services);
+
+/**
+ * The collaborator scenarios as a person runs them by hand (Proposal R8.32), apart from `scenarios`
+ * and `provisioning`, so no selection of the gate reaches them. `prepare` gives the services the
+ * collaborator's account from the person's gh login; it writes nothing and throws without a usable
+ * one. The `collaborator` step comes last, so its teardown runs first.
+ */
+export const collaboratorRun = {
+  scenarios: collaboratorScenarios((ctx) => createKit(services, ctx)),
+  steps: [...provisioning, collaboratorStep(services)],
+  async prepare(): Promise<void> {
+    services.collaborator = await readCollaboratorAccount(services);
+  },
+};
 
 /** The host and sandboxes scenarios reach through their context. */
 export const host = createHostContext(services);

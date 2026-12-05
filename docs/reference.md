@@ -188,7 +188,8 @@ A leg interrupted after provisioning began can leave:
 The gate runs no collaborator step. Where the kept
 [collaborator step](#collaborator-scenarios-kept-for-a-manual-run) ran, the same holds for the
 collaborator's nibfin-host and its registration on the collaborator's own Worker, which the
-`sandboxes` guard does not read.
+`sandboxes` guard does not read; see
+[after an interrupted manual run](#after-an-interrupted-manual-run).
 
 An `interrupted` result has `interrupted: { reason, notRun: { provisioning, scenarios,
 teardown } }`. Its `provisioning`, `scenarios` and `teardown` hold only what finished;
@@ -423,7 +424,8 @@ missing variable only when it is called. A command that signs in to Cloudflare g
 [maintenance change](#owner-maintenance-change-secrets-of-the-gates-run).
 
 No child process gets any `E2E_*` variable, and none inherits `CLOUDFLARE_API_TOKEN`,
-`CLOUDFLARE_ACCOUNT_ID` or `CLOUDFLARE_API_TOKEN_PEER` from the harness's environment. Clones and
+`CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN_PEER` or `NIBFIN_PROFILE` from the harness's
+environment, so the Owner's `gh nibfin` commands run without a profile (Proposal R8.29). Clones and
 builds go under `.e2e-work/`, which is deleted at the start of a run and ignored by Git and lint.
 
 The sandboxes are fixed: `june-shoal/nibfin-e2e-sandbox` (execution, public) and
@@ -460,41 +462,115 @@ file first. The check catches only some overlaps; it does not make concurrent ho
 
 The collaborator scenarios (Proposal R5.57–R5.59, R5.75, R5.87) are run by hand: they are not part
 of the automatic retest or the release gate, and CI stores no token of the collaborator's account
-(R8.32). Their code stays in the repository, typechecked and unit tested, for that manual run
-(nibfin-e2e #1322): the step `collaboratorStep` (`src/provisioning.ts`), the four scenarios of
-`collaboratorScenarios` (`scenarios/collaborator/`), `src/host/peer.ts` and
-`scenarios/lib/installation.ts`. The registry lists none of them, no way to start them exists yet,
-and the coverage map records their rules as not e2e.
+(R8.32). The collaborator is Nibfin's own development account with the test profile `e2e`, and it
+acts only on the private sandbox. The gate's registry lists none of these scenarios, `--all`,
+`--rule`, `--section` and `--plan` never select them, and the coverage map records their rules as
+not e2e.
 
-Whoever starts them gives the collaborator's account as `HostServices.collaborator`: its login,
-its token and a GitHub client for it. `createServices` sets none, and no variable or fixed login
-supplies it. Without the account, or with a blank token, the step fails before any command or write
-and says what to give. The account must be a collaborator with write, not admin, access on the
-private sandbox, the only one these scenarios act on (R8.32). The harness invites nobody and changes
-no access; the step fails naming the sandbox and the next step. The token needs to be a classic one with the scopes `repo` and `gist`: without
-`gist`, gh-nibfin cannot find the account's Worker and `runner add` fails with `scope_missing`.
-The harness sends it in its own GitHub API calls as that account and as `GH_TOKEN` to `e2epeer`'s
-`gh`, on the first stdin line of the `sudo` wrapper: never as an argument, and never stored in
-`e2epeer`'s home. The clone of the private sandbox uses it too: for that one command git asks only
-`gh` for the credential. It is redacted from reasons and facts.
+### Starting the run
 
-The scenarios that change the installation of the collaborator's App also need:
+```sh
+npm run e2e -- --collaborator --gh-nibfin-commit <40-hex sha> [--budget-minutes <n>] [--result <path>]
+```
 
-- On `E2E_OWNER_TOKEN`, the scope `repo`, with which they remove the private sandbox from that
-  installation and add it again (Proposal R5.61).
-- `E2E_COLLABORATOR_INSTALLATION_ID`: the id of that installation, the number at the end of the URL
-  of the App's Configure page (GitHub Settings of the test owner, Applications, Installed GitHub
+It goes with no selection or report option (`--all`, `--real-ai`, `--rule`, `--section`, `--plan`,
+`--list`, `--uncovered`).
+
+**It is Linux only, and it changes the machine it runs on.** It uses `sudo` without a person, and as
+the user who starts it:
+
+- replaces that user's `gh nibfin` extension with the build of the commit, and leaves it installed
+  (to go back: `gh extension remove nibfin`, then `gh extension install taco3064/gh-nibfin`);
+- writes the Owner's Claude token into that user's `nibfin-home-claude` volume;
+- runs the Owner's `runner add`, which installs the test owner's nibfin-host, and removes it again in
+  the teardown;
+- creates the OS user `e2epeer` with subordinate ids and linger, and its own nibfin-host. The user
+  stays after the run.
+
+### What to set up first
+
+- **Tools:** those the [Owner steps](#host-provisioning) use (Node 24 or later, Git, Go, `gh`,
+  rootless Podman with a systemd user manager), with `gh`, `git` and `podman` installed system-wide,
+  so that `e2epeer` runs them too, and `sudo` without a password.
+- **gh login:** `gh auth login` on this machine as the development account, with the scopes `repo`
+  and `gist` (`gh auth refresh -h github.com -s repo,gist` adds them). The harness reads it with
+  `gh auth token --hostname github.com`, ignoring an inherited `GH_TOKEN` or `GITHUB_TOKEN`, and asks
+  `GET /user` for its login and scopes. Without `gist`, gh-nibfin cannot find the account's Worker.
+- **Access:** that account is a collaborator with the role Write, not Admin, on the private sandbox.
+  The harness invites nobody and changes no access.
+- **The `e2e` profile set:** that account's set of the profile `e2e`, its own App and Worker
+  (Proposal R8.30), already set up, with that App installed on the private sandbox.
+- **`E2E_COLLABORATOR_INSTALLATION_ID`:** the id of that installation, the number at the end of the
+  URL of the App's Configure page (GitHub Settings of the test owner, Applications, Installed GitHub
   Apps). It is not a secret. The installation must select its repositories ("Only select
   repositories") and have the private sandbox. GitHub refuses to remove an installation's last
   repository (documented for organizations); if it refuses here, also select another repository of
   the Owner's that the scenarios do not use. Without the variable `collaborator-withdraw` reports
-  `precondition not reached` and writes nothing.
+  `precondition not reached` and writes nothing. With `E2E_OWNER_TOKEN`'s scope `repo` that scenario
+  removes the private sandbox from the installation and adds it again (R5.61).
+- **The Owner's variables**, in the environment at run time (see
+  [Host provisioning](#host-provisioning)): `E2E_OWNER_TOKEN`, `E2E_CLAUDE_TOKEN`,
+  `E2E_CLOUDFLARE_API_TOKEN` and `E2E_CLOUDFLARE_ACCOUNT_ID`. `E2E_APP_READ_TOKEN` is not needed.
 
-The step requires `gh-nibfin`, `podman` and `nibfin`:
+### The account and the profile
+
+Without a gh login, without the scope `repo` or `gist` (or with a token whose OAuth scopes GitHub
+does not report), with a token GitHub rejects, or with a login that is the test owner, the run exits
+`2` with `{"error":{"kind":"account",…}}` and the next step, before any step runs or anything is
+written.
+
+The token is held only in memory, as `HostServices.collaborator`, and is redacted from reasons and
+facts like the harness's other secrets. The harness sends it in its own GitHub API calls as that
+account and as `GH_TOKEN` to `e2epeer`'s `gh`, on the first stdin line of the `sudo` wrapper: never
+as an argument, and never stored in the repository, `.e2e-work/` or `e2epeer`'s home. The clone of
+the private sandbox uses it too: for that one command git asks only `gh` for the credential.
+
+Every command that runs as `e2epeer`, so every `gh nibfin` command of the collaborator, has
+`NIBFIN_PROFILE=e2e`, and the Owner's never do, whatever the shell that starts the run sets. With the
+profile gh-nibfin suffixes every name of the set (R8.30): the collaborator's nibfin-host container
+and unit are `nibfin-host-<id>-e2e`, its settings directory is `nibfin/host/<id>-e2e` and its Worker
+is `nibfin-<id>-e2e`. A Worker without the suffix is not taken for its own.
+
+### Order and result
+
+The provisioning steps run in this order: `gh-nibfin`, `podman`, `claude-login`, `sandboxes`,
+`nibfin` (the [Owner steps](#host-provisioning)), then `collaborator`. Then the four scenarios run,
+and the teardowns of the steps that ran, in reverse order, `collaborator` first.
+
+The result is the `RunResult` JSON of the other runs, on stdout or in `--result`, with the same
+checkpoints, [budget](#running), signals and exit codes `0` and `1`. Its `meta.mode` is `select`, it
+has no `gate`, and its `excluded` lists the rules the four scenarios declare, each with the coverage
+map's reason. The `sandboxes` guard refuses to start while another run's host is online on the test
+owner's Worker.
+
+### After an interrupted manual run
+
+No teardown runs after an interruption. Besides what [any interrupted run](#running) leaves, both
+nibfin-hosts of this machine keep running with their slots on `scripted`, registered with their
+Workers. The `sandboxes` guard refuses neither: it does not count this machine's own host and does
+not read the collaborator's Worker. Remove both before you start again.
+
+In each host's `settings.json`, move the slots back to `claude` (give `providers.claude.slots` the
+total and every other provider `slots` 0), because `runner remove claude` answers `no_runners` for
+slots on `scripted`. Then:
+
+- The Owner's, as the user who started the run: the file is
+  `~/.local/share/nibfin/host/<test owner id>/settings.json`. With `NIBFIN_PROFILE` unset and
+  `GH_TOKEN` set to the value of `E2E_OWNER_TOKEN` in the environment (not as an argument), run
+  `gh nibfin runner remove claude --yes`.
+- The collaborator's, in a shell of `e2epeer` (`sudo -u e2epeer -H /bin/bash`): the file is
+  `~/.local/share/nibfin/host/<development account id>-e2e/settings.json`. Then run
+  `export XDG_RUNTIME_DIR=/run/user/$(id -u) NIBFIN_PROFILE=e2e`,
+  `IFS= read -rs GH_TOKEN && export GH_TOKEN` (paste the development account's token) and
+  `cd ~/sandbox && gh nibfin runner remove claude --yes`.
+
+### Steps and scenarios
+
+The `collaborator` step requires `gh-nibfin`, `podman` and `nibfin`:
 
 | Step | What it does |
 | --- | --- |
-| `collaborator` | Linux only. Before any write, checks that the token belongs to the given login and that this account has write (not admin) access to the private sandbox. Creates the OS user `e2epeer` (subordinate ids, linger and its user manager); installs the built gh-nibfin for it; clones the private sandbox into its home with the collaborator's token on stdin; writes its `nibfin-home-claude` volume; checks that its `gh` is signed in as that account. Then, as the collaborator, `runner add claude --count 1` installs its own nibfin-host beside the Owner's and registers it with its own Worker (R5.57, R5.75), the slot goes to `scripted`, and `init` registers the private sandbox with that Worker (R5.58). It reads back the collaborator's host, Worker and that registration, and that the Owner's nibfin-host is as before |
+| `collaborator` | Linux only. Before any write, checks that the token belongs to the given login and that this account has write (not admin) access to the private sandbox. Creates the OS user `e2epeer` (subordinate ids, linger and its user manager); installs the built gh-nibfin for it; clones the private sandbox into its home with the collaborator's token on stdin; writes its `nibfin-home-claude` volume; checks that its `gh` is signed in as that account. Then, as the collaborator, `runner add claude --count 1` installs its own nibfin-host (`nibfin-host-<id>-e2e`) beside the Owner's and registers it with its own Worker, `nibfin-<id>-e2e` (R5.57, R5.75, R8.30), the slot goes to `scripted`, and `init` registers the private sandbox with that Worker (R5.58). It reads back the collaborator's host, Worker and that registration, and that the Owner's nibfin-host is as before |
 
 Four scenarios judge the collaborator's side, in this order. Each can also run alone: it needs only
 the `collaborator` step. Each declares that it runs after the ones before it.
@@ -733,8 +809,9 @@ Scenarios that run fixture Issues use the shared library in `scenarios/lib/`:
   job its id and exit code. Records that cannot be read throw with the
   reason, and so does nibfin-host's job list when status reports an error for it or its service is
   not active; they are never taken for none. Status prints no list when the Worker was read and has none, which counts as empty.
-- `readHostLog` (`issue-jobs.ts`) reads a job's log by its id with `nibfin host log` in the test
-  owner's nibfin-host container (kept 7 days).
+- `readHostLog` (`issue-jobs.ts`) reads a job's log by its id with `nibfin host log` in the
+  nibfin-host container of the account of the Runner host it is given, the test owner's unless that is
+  the collaborator's (kept 7 days).
 - `jobLog` (`joblog.ts`) waits until nibfin-host has finished a job, then returns its log and its
   record, which it takes from a new status read, and saves the log, with secrets removed, to
   `.e2e-work/logs/`; `initEvents` reads the Claude CLI's `system`/`init` events from it.

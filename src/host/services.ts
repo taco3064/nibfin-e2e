@@ -51,7 +51,10 @@ export interface HostServices {
   cloudflareEnv(): Record<string, string>;
   /** The harness log (stderr): one line per message, never a credential. */
   log(message: string): void;
-  /** The collaborator's account, given by whoever starts the collaborator scenarios; `createServices` sets none. */
+  /**
+   * The collaborator's account, given by whoever starts the collaborator scenarios: the manual run
+   * reads it from the person's gh login. `createServices` sets none.
+   */
   collaborator?: CollaboratorAccount;
   /** Set by the `collaborator` step once the peer user is ready. */
   peer?: PeerHandle;

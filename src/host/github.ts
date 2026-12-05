@@ -168,7 +168,7 @@ const DEFAULT_NO_RESPONSE_DELAY_MS = 3000;
  * `cause` chain (an `AggregateError` without its own code is followed into its first
  * entry), otherwise the deepest message.
  */
-function rootCause(error: unknown): { code?: string; message?: string } {
+export function rootCause(error: unknown): { code?: string; message?: string } {
   let code: string | undefined;
   let message: string | undefined;
   let cur: unknown = error;
