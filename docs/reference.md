@@ -218,11 +218,12 @@ The code is `withoutDeletedIssueJobs` in `scenarios/lib/host-status.ts`.
 
 ## Gate
 
-`npm run gate -- <subcommand>` decides what to rerun and files `request` Issues
-in this repository for what the Scope stage or a person must judge. No agent
-runs in it and it never reads the Proposal. Each subcommand prints one JSON
-document to stdout (with a Markdown `summary` for `$GITHUB_STEP_SUMMARY`) and
-writes no file.
+`npm run gate -- <subcommand>` decides what to rerun and which `request` Issues
+to open in this repository for what the Scope stage or a person must judge;
+Nibfin Plus writes them (Proposal R13.4, R8.20). No agent runs in the gate and it
+never reads the Proposal. Each subcommand prints one JSON document to stdout
+(with a Markdown `summary` for `$GITHUB_STEP_SUMMARY`); the only file it writes
+is the one `report` is given with `--requests-out`.
 
 - `select --delivered <owner/repo>#<n>` (nibfin-core, gh-nibfin or nibfin-e2e),
   `select --rule … --section …` or `select --all [--real-ai]`: prints the plan, with `realAi`
