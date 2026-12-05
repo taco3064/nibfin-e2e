@@ -14,7 +14,6 @@ const base: Env = {
   GITHUB_RUN_ID: '7',
   GITHUB_SERVER_URL: 'https://github.com',
   GITHUB_REPOSITORY: 'taco3064/nibfin-e2e',
-  GITHUB_EVENT_PATH: 'event.json',
 };
 
 async function gate(
@@ -60,10 +59,6 @@ async function gate(
 }
 
 test('bad input exits 2 with one JSON document and makes no GitHub call', async () => {
-  const event = JSON.stringify({
-    action: 'proposal-updated',
-    client_payload: { page_id: 'p', block_ids: [], timestamp: '2026-11-27T00:00:00Z' },
-  });
   const cases: [string[], Env, Record<string, string>, RegExp][] = [
     [['bogus'], base, {}, /unknown subcommand/],
     [['select'], base, {}, /exactly one of/],
@@ -97,10 +92,7 @@ test('bad input exits 2 with one JSON document and makes no GitHub call', async 
       /--requests-out needs a file path/,
     ],
     [['report', '--results', 'r', '--requests-out'], base, {}, /requests-out/],
-    [['proposal-updated'], base, {}, /cannot read GITHUB_EVENT_PATH/],
-    [['proposal-updated'], base, { 'event.json': '{"action":"other"}' }, /action must be proposal-updated/],
-    [['proposal-updated'], { ...base, GITHUB_EVENT_PATH: undefined }, { 'event.json': event }, /GITHUB_EVENT_PATH/],
-    [['proposal-updated'], { ...base, NIBFIN_GITHUB_TOKEN: undefined }, { 'event.json': event }, /NIBFIN_GITHUB_TOKEN/],
+    [['proposal-updated'], base, {}, /unknown subcommand "proposal-updated"/],
   ];
   for (const [argv, env, files, expected] of cases) {
     const r = await gate(argv, { env, files });
@@ -147,7 +139,7 @@ test('select --delivered for a nibfin-e2e Issue maps its changed scenario files 
   deepEqual(r.json.source.pulls, ['https://github.com/taco3064/nibfin-e2e/pull/9']);
 });
 
-test('report and proposal-updated exit 1 on a failure and 0 when all is well', async () => {
+test('report exits 1 on a failure and 0 when all is well', async () => {
   const plan = JSON.stringify({
     selection: { all: false, rules: [] },
     gaps: [],
@@ -176,16 +168,6 @@ test('report and proposal-updated exit 1 on a failure and 0 when all is well', a
     source: null,
   });
   equal((await gate(['report', '--plan', 'plan.json', '--results', 'r'], { files: { 'plan.json': all } })).code, 1);
-  const event = JSON.stringify({
-    action: 'proposal-updated',
-    client_payload: { page_id: 'p', block_ids: ['b'], timestamp: '2026-11-27T00:00:00Z' },
-  });
-  const filed = await gate(['proposal-updated'], { files: { 'event.json': event } });
-  equal(filed.code, 0);
-  equal(filed.json.filed[0].decision, 'created');
-  const gh = new FakeGate();
-  gh.dropOnCreate = { assignees: true };
-  equal((await gate(['proposal-updated'], { files: { 'event.json': event }, gh })).code, 1);
 });
 
 test('report --leg files its own job when it left no result, and exits 0 when its job is not in the run', async () => {

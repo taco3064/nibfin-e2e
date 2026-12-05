@@ -312,11 +312,6 @@ export class FakeGate implements GitHub {
       issue.updated_at = c.updated_at;
       return c;
     }
-    if (method === 'PATCH' && issue) {
-      if (typeof body?.body === 'string') issue.body = body.body;
-      issue.updated_at = this.now();
-      return this.view(repo, issue);
-    }
     throw new GitHubError(method, path, 404, 'Not Found');
   }
 

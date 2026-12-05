@@ -16,7 +16,7 @@ export type PathKind = 'scenario' | 'harness' | 'other';
 /**
  * `scenarios/**` changes the scenarios defined in or importing the file; `src/**` outside
  * `src/gate/**` (harness and provisioning, `src/host/*` included) and `sandbox-template/**`
- * can change every scenario; anything else (docs, tests, gate code, relay, config) changes none.
+ * can change every scenario; anything else (docs, tests, gate code, config) changes none.
  */
 export function classifyPath(path: string): PathKind {
   if (path.startsWith('scenarios/')) return 'scenario';
