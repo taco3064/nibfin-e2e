@@ -73,14 +73,14 @@ export function collaboratorRemove(kitFor: KitFor): Scenario {
 async function run(ctx: RunContext, kit: Kit): Promise<ScenarioOutcome> {
   const c = new Check();
   const who = collaboratorOf(ctx, kit);
-  const { execution, peer } = kit.sandbox;
+  const { peer } = kit.sandbox;
 
   const owner = await readOwner(kit);
   const down = downProblem(owner.status);
   if (down !== undefined) return precondition(`the Owner's nibfin-host does not serve before the collaborator's removal: ${down}; ${hostText(owner.status)}`);
-  const missing = unregistered(owner.status, [execution, peer]);
+  const missing = unregistered(owner.status, [peer]);
   if (missing.length) return precondition(`the Owner's Worker does not list ${missing.join(' and ')} before the collaborator's removal`);
-  const refs = await refsOf(kit.github, execution);
+  const refs = await refsOf(kit.github, peer);
   // `runner remove` waits without a limit for running work, so nothing may run.
   try {
     await asPeer(who, () => waitForIdleRunners(who.host, PEER_RUNNER_COUNT));
@@ -100,17 +100,17 @@ async function run(ctx: RunContext, kit: Kit): Promise<ScenarioOutcome> {
     c.that(now === undefined, 'R5.75', `the Owner's nibfin-host no longer serves after ${command}: ${now}; ${hostText(status)}`);
   });
   await c.part('R5.61', async () => {
-    const gone = unregistered(await readHostStatus(kit.ghNibfin), [execution, peer]);
+    const gone = unregistered(await readHostStatus(kit.ghNibfin), [peer]);
     c.that(!gone.length, 'R5.61', `after ${command} the Owner's Worker no longer lists ${gone.join(' and ')}`);
   });
   await c.part('R5.61', async () => {
-    const now = await refsOf(kit.github, execution);
+    const now = await refsOf(kit.github, peer);
     const changed = [...refs.filter((r) => !now.includes(r)).map((r) => `lost ${r}`), ...now.filter((r) => !refs.includes(r)).map((r) => `gained ${r}`)];
-    c.that(!changed.length, 'R5.61', `${command} changed the branches of ${execution}: ${changed.join(', ')}`);
+    c.that(!changed.length, 'R5.61', `${command} changed the branches of ${peer}: ${changed.join(', ')}`);
   });
   return redactedOutcome(
     c,
     kit,
-    `the collaborator's runner remove left its own nibfin-host without a slot and stopped; the Owner's nibfin-host is unchanged and connected, the Owner's Worker still lists both sandboxes, and the branches of ${execution} are the same`,
+    `the collaborator's runner remove left its own nibfin-host without a slot and stopped; the Owner's nibfin-host is unchanged and connected, the Owner's Worker still lists the private sandbox, and the branches of ${peer} are the same`,
   );
 }

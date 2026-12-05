@@ -29,7 +29,7 @@ export const NO_INSTALLATION_ID = `the variable ${INSTALLATION_VARIABLE} is not 
 const NEXT_STEP: Record<number, string> = {
   403: 'give E2E_OWNER_TOKEN the scope repo',
   404: `check that ${INSTALLATION_VARIABLE} is the installation of the collaborator's App, and that E2E_OWNER_TOKEN has the scope repo`,
-  422: "set the installation of the collaborator's App to 'Only select repositories' with both sandboxes",
+  422: "set the installation of the collaborator's App to 'Only select repositories' with the private sandbox; GitHub refuses to remove an installation's last repository (documented for organizations), so if it is the only one, also select another repository of the Owner's that the scenarios do not use",
 };
 
 async function change(gh: GitHub, method: 'PUT' | 'DELETE', id: number, repo: string): Promise<void> {

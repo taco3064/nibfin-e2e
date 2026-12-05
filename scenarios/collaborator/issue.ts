@@ -181,7 +181,7 @@ export function collaboratorIssue(kitFor: KitFor): Scenario {
 async function repairInstallation(kit: Kit): Promise<string | undefined> {
   try {
     const id = installationId(kit.env);
-    if (id !== undefined) await approveApp(kit.github, id, kit.sandbox.execution);
+    if (id !== undefined) await approveApp(kit.github, id, kit.sandbox.peer);
     return undefined;
   } catch (error) {
     return message(error);
@@ -190,7 +190,7 @@ async function repairInstallation(kit: Kit): Promise<string | undefined> {
 
 /** The container history of the Issue in one account's Podman. */
 const historyOf = async (kit: Kit, n: number, since: number): Promise<JobContainer[]> =>
-  (await containerHistory(kit.exec, kit.sandbox.execution, since)).filter((x) => x.issue === n);
+  (await containerHistory(kit.exec, kit.sandbox.peer, since)).filter((x) => x.issue === n);
 
 /**
  * Follows the Issue to its published Shape: the collaborator removes the consent `pause` when there is
@@ -198,7 +198,7 @@ const historyOf = async (kit: Kit, n: number, since: number): Promise<JobContain
  * Returns the containers that had started when the consent `pause` showed.
  */
 async function shapeIssue(kit: Kit, who: Collaborator, n: number, since: number): Promise<Set<string>> {
-  const repo = kit.sandbox.execution;
+  const repo = kit.sandbox.peer;
   const first = await awaitIssue(kit, who, n, `the collaborator's Worker to ask for consent on or shape ${repo}#${n}`, async (i) =>
     i.labels.includes('shaped') ? 'shaped' : i.labels.includes('pause') ? 'pause' : undefined,
   );
@@ -216,7 +216,7 @@ async function shapeIssue(kit: Kit, who: Collaborator, n: number, since: number)
 
 /** Waits until the collaborator's host has finished every job of the Issue; returns the status that shows it. */
 async function awaitFinished(kit: Kit, who: Collaborator, n: number): Promise<HostStatus> {
-  const repo = kit.sandbox.execution;
+  const repo = kit.sandbox.peer;
   let last: string | undefined;
   try {
     return await remoteWait(kit, `the collaborator's nibfin-host to finish the jobs of ${repo}#${n}`, DEADLINE.jobLog, INTERVAL_MS, async () => {
@@ -234,7 +234,7 @@ async function awaitFinished(kit: Kit, who: Collaborator, n: number): Promise<Ho
 async function run(ctx: RunContext, kit: Kit): Promise<ScenarioOutcome> {
   const c = new Check();
   const who = collaboratorOf(ctx, kit);
-  const repo = kit.sandbox.execution;
+  const repo = kit.sandbox.peer;
   const secrets = kit.secrets();
 
   const unrepaired = await repairInstallation(kit);

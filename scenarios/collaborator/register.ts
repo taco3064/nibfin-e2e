@@ -1,7 +1,7 @@
 // The collaborator's own `init` on a repository it does not administer (Proposal R5.87), what it
 // registered (R5.57), and both accounts' hosts side by side on one machine (R5.75). A registration
-// cannot be taken back by a command, so a run shows that the sandboxes are registered, not that they
-// were new.
+// cannot be taken back by a command, so a run shows that the private sandbox is registered, not that
+// it was new.
 import { isDeepStrictEqual } from 'node:util';
 import { readOwner, requireOwnerUnchanged } from '../../src/host/peer.ts';
 import type { ExecResult } from '../../src/host/exec.ts';
@@ -195,28 +195,28 @@ async function run(ctx: RunContext, kit: Kit): Promise<ScenarioOutcome> {
   const c = new Check();
   const who = collaboratorOf(ctx, kit);
   const gh = kit.github;
-  const { execution, peer } = kit.sandbox;
+  const { peer } = kit.sandbox;
 
-  const before = await readSettings(gh, execution);
-  const refs = await repoRefs(gh, execution);
+  const before = await readSettings(gh, peer);
+  const refs = await repoRefs(gh, peer);
   const owner = await readOwner(kit);
   const was = before.labels.find((l) => l.name === LABEL);
-  if (!was) return precondition(`${execution} has no label ${LABEL} before the collaborator's init, so whether init leaves a missing label alone cannot be seen`);
-  const restoreRequest = () => restoreLabel(gh, execution, was);
+  if (!was) return precondition(`${peer} has no label ${LABEL} before the collaborator's init, so whether init leaves a missing label alone cannot be seen`);
+  const restoreRequest = () => restoreLabel(gh, peer, was);
 
   // Only for a scenario that is cut off: the restore below reports a failure, this one cannot.
   ctx.defer(restoreRequest);
   try {
-    await gh.rest('DELETE', `/repos/${execution}/labels/${LABEL}`, undefined, [404], { repeatable: true });
-    const labels = await readLabels(gh, execution);
-    if (labels.some((l) => l.name === LABEL)) throw new Error(`${execution}: the label ${LABEL} is still listed after it was deleted`);
+    await gh.rest('DELETE', `/repos/${peer}/labels/${LABEL}`, undefined, [404], { repeatable: true });
+    const labels = await readLabels(gh, peer);
+    if (labels.some((l) => l.name === LABEL)) throw new Error(`${peer}: the label ${LABEL} is still listed after it was deleted`);
 
     const command = `gh nibfin init --yes as ${who.peer.login}`;
-    const { result, changes } = await initWrites(gh, execution, refs, () => asPeer(who, () => who.kit.ghNibfin(['init', '--yes'])));
+    const { result, changes } = await initWrites(gh, peer, refs, () => asPeer(who, () => who.kit.ghNibfin(['init', '--yes'])));
     const slug = judgeInit(c, command, result);
     await c.part('R5.87', async () => {
-      const changed = [...settingsChanges({ ...before, labels }, await readSettings(gh, execution)), ...changes];
-      c.that(!changed.length, 'R5.87', `${command} ${changed.join('; ')} on ${execution}; without admin it only registers the Repository`);
+      const changed = [...settingsChanges({ ...before, labels }, await readSettings(gh, peer)), ...changes];
+      c.that(!changed.length, 'R5.87', `${command} ${changed.join('; ')} on ${peer}; without admin it only registers the Repository`);
     });
 
     const recorded = who.facts.commands?.find((x) => x.args[0] === 'init' && x.args.includes(peer));
@@ -224,10 +224,9 @@ async function run(ctx: RunContext, kit: Kit): Promise<ScenarioOutcome> {
     else c.fail('R5.87', `the collaborator step recorded no init on ${peer}`);
 
     if (slug !== undefined) await c.part('R5.57', () => requireOwnApp(who, slug));
-    for (const repo of [execution, peer])
-      await c.part('R5.57', async () =>
-        judgeRegistration(c, repo, await asPeer(who, () => readRegistration(who.kit.ghNibfin, repo)), who.peer.id),
-      );
+    await c.part('R5.57', async () =>
+      judgeRegistration(c, peer, await asPeer(who, () => readRegistration(who.kit.ghNibfin, peer)), who.peer.id),
+    );
 
     await c.part('R5.75', async () => {
       const [login, id] = [await ctx.ownerLogin(), await ctx.ownerId()];
@@ -244,11 +243,11 @@ async function run(ctx: RunContext, kit: Kit): Promise<ScenarioOutcome> {
   } catch (error) {
     c.fail('run state', message(error));
   } finally {
-    await restore(c, `restoring the label ${LABEL} of ${execution}`, restoreRequest);
+    await restore(c, `restoring the label ${LABEL} of ${peer}`, restoreRequest);
   }
   return redactedOutcome(
     c,
     kit,
-    `the collaborator's init left every setting of ${execution} as it was, the missing label ${LABEL} included, opened no pull request and printed the install link of its own App; both sandboxes are registered with its own Worker; its nibfin-host and the Owner's are connected at the same time, each to its own account's Worker, and the Owner's is unchanged`,
+    `the collaborator's init left every setting of ${peer} as it was, the missing label ${LABEL} included, opened no pull request and printed the install link of its own App; the private sandbox is registered with its own Worker; its nibfin-host and the Owner's are connected at the same time, each to its own account's Worker, and the Owner's is unchanged`,
   );
 }

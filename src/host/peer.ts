@@ -93,7 +93,7 @@ export interface PeerHandle {
   login: string;
   id: number;
   home: string;
-  /** The collaborator's clone of the execution sandbox. */
+  /** The collaborator's clone of the private sandbox. */
   dir: string;
   /** `gh nibfin …` in the clone, logged in as the collaborator. */
   ghNibfin(args: string[]): Promise<ExecResult>;
@@ -272,7 +272,7 @@ export function peerRunnerHost(host: HostServices, home: string, run: HostRun): 
 /**
  * The caller's kit with its commands, `gh nibfin` and event streams run as the peer user, so the
  * container helpers see the collaborator's Job containers. GitHub stays the caller's: the Owner's
- * access closes the sandboxes' Issues.
+ * access closes the private sandbox's Issues.
  */
 export function peerKit(host: HostServices, home: string, kit: Kit): Kit {
   const { exec, ghNibfin } = peerRunnerHost(host, home, kit);
@@ -318,7 +318,7 @@ export interface PeerFacts {
   provider?: string;
   providerRestart?: ProviderRestart;
   nibfinHost?: { name?: string; worker?: string; image?: string; service?: string; slots: HostSlots[] };
-  /** The sandboxes the collaborator's own Worker lists. */
+  /** The private sandbox, once the collaborator's own Worker lists it. */
   registered?: string[];
 }
 
@@ -370,7 +370,7 @@ export async function requireOwnerUnchanged(
   return status;
 }
 
-/** Who the collaborator is and what it may do on both sandboxes; only reads, and a failure says what to do. */
+/** Who the collaborator is and what it may do on the private sandbox; only reads, and a failure says what to do. */
 async function preflight(host: HostServices): Promise<{ login: string; id: number }> {
   const account = accountOf(host);
   const { data: me } = await account.github.rest<{ login: string; id: number }>('GET', '/user');
@@ -379,27 +379,24 @@ async function preflight(host: HostServices): Promise<{ login: string; id: numbe
       `the collaborator's token belongs to ${me.login}, expected ${account.login}; next step: give a token of ${account.login}`,
     );
   hostUnit(me.id); // Refuses an id that cannot form a path or a unit name.
-  const problems: string[] = [];
-  for (const repo of [SANDBOX.execution, SANDBOX.peer]) {
-    const r = await host.github.rest<{ permission?: string }>(
-      'GET',
-      `/repos/${repo}/collaborators/${encodeURIComponent(me.login)}/permission`,
-      undefined,
-      [404],
+  const repo = SANDBOX.peer;
+  const r = await host.github.rest<{ permission?: string }>(
+    'GET',
+    `/repos/${repo}/collaborators/${encodeURIComponent(me.login)}/permission`,
+    undefined,
+    [404],
+  );
+  const permission = r.status === 404 ? 'none' : String(r.data.permission);
+  if (permission !== 'write')
+    throw new Error(
+      permission === 'admin'
+        ? `${me.login} is admin on ${repo}, but the collaborator must have write access, not admin; next step: change its role to Write in the settings of ${repo}`
+        : `${me.login} has ${permission} permission on ${repo}, expected write; next step: invite it to ${repo} with the role Write and accept the invitation`,
     );
-    const permission = r.status === 404 ? 'none' : String(r.data.permission);
-    if (permission !== 'write')
-      problems.push(
-        permission === 'admin'
-          ? `${me.login} is admin on ${repo}, but the collaborator must have write access, not admin; next step: change its role to Write in the settings of ${repo}`
-          : `${me.login} has ${permission} permission on ${repo}, expected write; next step: invite it to ${repo} with the role Write and accept the invitation`,
-      );
-  }
-  if (problems.length) throw new Error(problems.join('; '));
   return { login: me.login, id: me.id };
 }
 
-/** Checks what `runner add`, the provider switch and `init` left as the collaborator; returns the sandboxes its Worker lists. */
+/** Checks what `runner add`, the provider switch and `init` left as the collaborator; returns the private sandbox, which its Worker must list. */
 function readBack(status: HostStatus, id: number): string[] {
   const down = downProblem(status);
   if (down !== undefined) throw new Error(`nibfin-host does not serve its slots: ${down}; ${hostText(status)}`);
@@ -412,21 +409,20 @@ function readBack(status: HostStatus, id: number): string[] {
   if (!worker) throw new Error(`gh nibfin status --json does not list the Worker of nibfin-host (${url})`);
   if (worker.reposError)
     throw new Error(`the repositories registered with ${worker.url} could not be read: ${errorLine(worker.reposError)}`);
-  const wanted = [SANDBOX.execution, SANDBOX.peer];
-  const missing = wanted.filter((repo) => !listsRepo(worker, repo));
-  if (missing.length)
+  if (!listsRepo(worker, SANDBOX.peer))
     throw new Error(
-      `${missing.join(' and ')} not registered with ${worker.url} after init; it lists ${worker.repos.join(', ') || 'no repository'}`,
+      `${SANDBOX.peer} not registered with ${worker.url} after init; it lists ${worker.repos.join(', ') || 'no repository'}`,
     );
-  return wanted;
+  return [SANDBOX.peer];
 }
 
 /**
  * Prepares the collaborator on the Owner's Linux host the way a real one works (Proposal R5.57,
- * R5.58, R5.75): a separate OS user with gh-nibfin, a clone of the execution sandbox and a Claude
+ * R5.58, R5.75): a separate OS user with gh-nibfin, a clone of the private sandbox and a Claude
  * login volume, signed in to GitHub as the collaborator; its own nibfin-host, registered with its
- * own Worker and put on the scripted provider; and both sandboxes registered with that Worker by
- * its own `init`. It checks that the Owner's nibfin-host stayed as it was. Fills `facts` as it goes
+ * own Worker and put on the scripted provider; and the private sandbox, the only one the
+ * collaborator flow is verified on (Proposal R8.32), registered with that Worker by its own
+ * `init`. It checks that the Owner's nibfin-host stayed as it was. Fills `facts` as it goes
  * and sets `host.peer`.
  */
 export async function preparePeer(host: HostServices, kit: Kit, facts: PeerFacts): Promise<string> {
@@ -478,10 +474,13 @@ export async function preparePeer(host: HostServices, kit: Kit, facts: PeerFacts
   await peerMust(exec, ['gh', 'nibfin', '--help'], { token });
   facts.installed = true;
 
-  // The collaborator's clone; the execution sandbox is public here, so no credential.
+  // The collaborator's clone of the private sandbox, which needs the collaborator's token: for this
+  // one command git asks only gh, which answers from GH_TOKEN. Nothing is written to a git
+  // configuration, and the remote URL holds no credential.
   const dir = cloneDir(home);
   await peerMust(exec, ['rm', '-rf', '--', dir]);
-  await peerMust(exec, ['git', 'clone', '--quiet', `https://github.com/${SANDBOX.execution}.git`, dir]);
+  const askGh = ['-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential'];
+  await peerMust(exec, ['git', ...askGh, 'clone', '--quiet', `https://github.com/${SANDBOX.peer}.git`, dir], { token });
   facts.cloned = true;
 
   // The Claude login volume of the peer's rootless Podman, which `runner add claude` needs; it gets
@@ -522,7 +521,6 @@ export async function preparePeer(host: HostServices, kit: Kit, facts: PeerFacts
     setRunnerProvider(peerHost, 'scripted', PEER_RUNNER_COUNT),
   );
   facts.provider = 'scripted';
-  await nibfin(['init', '--yes']);
   await nibfin(['init', '-R', SANDBOX.peer, '--yes']);
 
   facts.registered = await inSession(exec, "reading back the collaborator's nibfin-host and Worker", async () => {
@@ -537,14 +535,15 @@ export async function preparePeer(host: HostServices, kit: Kit, facts: PeerFacts
   return `${PEER_USER} (uid ${uid}) is signed in as ${me.login} (write); its nibfin-host ${facts.nibfinHost?.name ?? ''} has ${PEER_RUNNER_COUNT} Runner on scripted; ${facts.registered.join(' and ')} registered with ${facts.nibfinHost?.worker ?? ''}; the Owner's nibfin-host is unchanged`;
 }
 
-/** How long the teardown waits for one sandbox's Job containers of the collaborator: `runner remove` waits without a limit. */
+/** How long the teardown waits for the private sandbox's Job containers of the collaborator: `runner remove` waits without a limit. */
 const TEARDOWN_QUIESCE_MS = 2 * 60_000;
 
 /**
  * Ends the collaborator's nibfin-host and its key with the collaborator's own `runner remove`, and
  * checks that the Owner's is as it was right before: an earlier scenario may have removed the
  * Owner's slots already. Every problem is returned, and the removal runs whatever failed before
- * it. The sandboxes stay registered with the collaborator's Worker, as they do with the Owner's.
+ * it. The private sandbox stays registered with the collaborator's Worker, as the sandboxes do with
+ * the Owner's.
  */
 export async function teardownPeer(host: HostServices, kit: Kit, facts: PeerFacts | undefined): Promise<string[]> {
   if (facts?.runnerAdd !== true || facts.home === undefined) return [];
@@ -570,8 +569,7 @@ export async function teardownPeer(host: HostServices, kit: Kit, facts: PeerFact
 
   const owner = await attempt(() => readOwner(kit));
   await step("putting the slots back on claude in nibfin-host's settings", () => slotsToClaude(peerHost));
-  for (const repo of [SANDBOX.execution, SANDBOX.peer])
-    await step(`ending the work left on ${repo}`, () => quiesceSandbox(asPeer, repo, TEARDOWN_QUIESCE_MS));
+  await step(`ending the work left on ${SANDBOX.peer}`, () => quiesceSandbox(asPeer, SANDBOX.peer, TEARDOWN_QUIESCE_MS));
   await step('removing the Runners', () => removeClaudeSlots(peerHost));
   await step('reading back the removal', async () => {
     const status = await readHostStatus(peerHost.ghNibfin);
