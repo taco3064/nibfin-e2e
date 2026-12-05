@@ -929,10 +929,17 @@ queued behind it. Another job of the Issue never satisfies or fails a check, and
 Repositories and of commits are ignored. Only the presence of a waiting reason is judged, as the
 Proposal fixes no wording; neither is a text layout (`status-job-checks.ts`):
 
-- **JSON.** The Worker's list is the array of its `nibfin.workers` entry, other than `hosts`, `records`
-  and `repos`, whose items have `repo` and `stage`. The subject is `issue` (or `sha`), the host `host`,
-  and the reason a non-empty value of a field whose name contains `wait` or `reason`. gh-nibfin's schema
-  did not name this list when the scenario was written; the rules stand in one place.
+- **JSON.** The Worker's list is `nibfin.workers[].jobs` of its entry; of its items, those with
+  `repo` and `stage` are read. The subject is `issue` (or `sha`), the host `host`, and the reason a
+  non-empty value of a field whose name contains `wait` or `reason`, as the Proposal names no such
+  field. A failure tells an entry without a `jobs` field (the list was not read, as from an earlier
+  Worker) from an empty list and from a list without the expected job, and quotes `jobsError`.
+- **No job list.** When the judged read has no `jobs` field, the scenario reads the commit the
+  Worker's `/live` names (no credential) and finds the nibfin-core main commit tagged with the latest
+  image's digest, once a run (Proposal R5.93). The reasons name both commits, how the Worker's stands
+  and its queued and running counts. A Worker behind that commit leaves the situation as precondition
+  not reached; a current one, or one that cannot be placed, leaves it an R5.43 failure, whose text
+  reason names the same facts when the text shows no line of the job.
 - **Text.** After the fixture titles are removed, an Issue block is a line that is about the Issue
   with the more deeply indented lines below it. A line is about the first number it writes as an
   Issue's (`#12`, `issue 12`, or after a Repository), or else its first number, so an Issue that its

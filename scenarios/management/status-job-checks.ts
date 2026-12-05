@@ -3,9 +3,11 @@
 // Issue can have two listed jobs: `pause` added while its Shape runs wakes it, and that `route` job
 // is listed as queued behind the Shape job.
 import { STAGES } from '../lib/analysis.ts';
+import { redact } from '../lib/check.ts';
 import type { Check } from '../lib/check.ts';
 import { errorLine, parseHostStatus, sameUrl, workerAt, workerRecords } from '../lib/host-status.ts';
-import type { WorkerRecord } from '../lib/host-status.ts';
+import type { WorkerRecord, WorkerStatus } from '../lib/host-status.ts';
+import { placeCommit } from '../lib/image.ts';
 import type { Read } from './status-view-checks.ts';
 
 export const JSON_COMMAND = 'gh nibfin status --json';
@@ -25,16 +27,13 @@ const literal = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 // --- JSON ------------------------------------------------------------------------------------
 
 /**
- * How the Worker's list of queued and running jobs is found in a `nibfin.workers[]` entry. Neither
- * the Proposal nor gh-nibfin's schema names the list or the waiting reason, so they are found by
- * content: the list is an array other than the entry's other lists whose items have `repo` and
- * `stage`; an item names its subject with `issue` (or `sha` for a job of a commit) and its host with
- * `host`; its waiting reason is a value in a field whose name says wait or reason.
+ * gh-nibfin prints the Worker's queued and running jobs as `nibfin.workers[].jobs`: the field is
+ * absent when the list was not read, as from an earlier Worker, and empty when there is nothing to
+ * list. The Proposal names no field for the waiting reason, so within an item it is found by content:
+ * a value in a field whose name says wait or reason. An item names its subject with `issue` (or `sha`
+ * for a job of a commit) and its host with `host`.
  */
-const LIST = {
-  otherLists: ['hosts', 'records', 'repos'],
-  reasonField: /wait|reason/i,
-};
+const REASON_FIELD = /wait|reason/i;
 
 type Json = Record<string, unknown>;
 const isObject = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -52,11 +51,20 @@ export interface ListedJob {
   raw: Json;
 }
 
+/** The Worker's counts of queued and running jobs as status prints them, or why it prints none. */
+export type QueueCounts = { queued: number; running: number } | { error: string };
+
 /** What one `status --json` shows of nibfin-host's Worker. */
 export interface WorkerJobs {
-  /** The items of the job list; empty also when the entry has no such list (`listed` tells). */
+  /** The items of the job list; empty also when the entry has no such list (`list` tells). */
   jobs: ListedJob[];
-  listed: boolean;
+  /** Whether the entry has no job list, an empty one, or one with items. */
+  list: 'absent' | 'empty' | 'items';
+  /** The JSON type of a `jobs` value that is not a list; `list` is then `absent`. */
+  notList?: string;
+  /** Why status left entries out of the list. */
+  jobsError?: string;
+  queue: QueueCounts;
   hosts: { name: string; online: boolean }[];
   /** The finished jobs the Worker keeps. */
   records: WorkerRecord[];
@@ -66,7 +74,7 @@ const filled = (v: unknown): boolean =>
   typeof v === 'string' ? v.trim() !== '' : isObject(v) || Array.isArray(v) ? Object.keys(v).length > 0 : false;
 
 function listedJob(item: Json): ListedJob {
-  const reason = Object.entries(item).find(([k, v]) => LIST.reasonField.test(k) && filled(v));
+  const reason = Object.entries(item).find(([k, v]) => REASON_FIELD.test(k) && filled(v));
   return {
     repo: item.repo as string,
     ...(typeof item.issue === 'number' ? { issue: item.issue } : {}),
@@ -92,11 +100,31 @@ export function readWorkerJobs(stdout: string, workerUrl: string): WorkerJobs {
   // Throws when the Worker could not be read with the host key (Proposal R5.90).
   const records = workerRecords(status, worker);
   const raw = (JSON.parse(stdout) as { nibfin: { workers: Json[] } }).nibfin.workers.find((w) => sameUrl(String(w.url), workerUrl)) as Json;
-  const lists = Object.entries(raw)
-    .filter(([key, v]) => !LIST.otherLists.includes(key) && Array.isArray(v))
-    .map(([, v]) => (v as unknown[]).filter((x): x is Json => isObject(x) && typeof x.repo === 'string' && typeof x.stage === 'string'))
-    .filter((items) => items.length > 0);
-  return { jobs: lists.flat().map(listedJob), listed: lists.length > 0, hosts: worker.hosts ?? [], records };
+  const value = raw.jobs ?? undefined;
+  const items = Array.isArray(value) ? (value as unknown[]) : undefined;
+  const jobs = (items ?? []).filter((x): x is Json => isObject(x) && typeof x.repo === 'string' && typeof x.stage === 'string');
+  const jobsError = errorText(raw.jobsError);
+  return {
+    jobs: jobs.map(listedJob),
+    list: items === undefined ? 'absent' : items.length ? 'items' : 'empty',
+    ...(value !== undefined && items === undefined ? { notList: typeof value } : {}),
+    ...(jobsError === undefined ? {} : { jobsError }),
+    queue: queueOf(worker),
+    hosts: worker.hosts ?? [],
+    records,
+  };
+}
+
+/** A `jobsError` value as text: `<code>: <message>`, or as printed when it has another form. */
+function errorText(v: unknown): string | undefined {
+  if (v === undefined || v === null) return undefined;
+  if (isObject(v) && typeof v.code === 'string' && typeof v.message === 'string') return errorLine({ code: v.code, message: v.message });
+  return redact(JSON.stringify(v));
+}
+
+function queueOf(w: WorkerStatus): QueueCounts {
+  if (w.queueError) return { error: errorLine(w.queueError) };
+  return w.queue ? { queued: w.queue.queued, running: w.queue.running } : { error: 'status prints no queue and no queueError' };
 }
 
 const ofIssue = (j: ListedJob, want: WantedJob) => lower(j.repo) === lower(want.repo) && j.issue === want.issue;
@@ -408,12 +436,49 @@ export function hasTextReason(part: TextPart, want: WantedJob, names: TextNames)
   });
 }
 
+// --- A Worker without a job list -------------------------------------------------------------
+
+/** What was read to explain a Worker entry that has no job list; a failed read is its error. */
+export interface UnlistedFacts {
+  /** The commit the Worker's `/live` names, or null when it names none. */
+  build: { commit: string | null } | { error: string };
+  /** The latest image, the nibfin-core commit tagged with it and the main commits read to find it. */
+  image: { digest: string; newSha: string; commits: string[] } | { digest?: string; error: string };
+  queue: QueueCounts;
+}
+
+/**
+ * Places the build of a Worker that lists no jobs against the latest image's commit, and names the
+ * facts. Only a Worker shown to be behind explains the missing list as run state (Proposal R5.93);
+ * a current one, or one that cannot be placed, does not.
+ */
+export function placeUnlisted({ build, image, queue }: UnlistedFacts): { behind: boolean; text: string } {
+  const worker =
+    'error' in build
+      ? `the Worker's commit could not be read: ${build.error}`
+      : `the Worker's /live names ${build.commit === null ? 'no commit' : `the commit ${build.commit}`}`;
+  const latest =
+    'error' in image
+      ? `the commit of the latest image${image.digest ? ` ${image.digest}` : ''} could not be found: ${image.error}`
+      : `the latest image ${image.digest} is of the commit ${image.newSha}`;
+  const place = 'error' in build || 'error' in image ? undefined : placeCommit(build.commit, image.newSha, image.commits);
+  let stands = 'unmatched: the two commits could not both be read';
+  if (place) stands = place.at === 'unmatched' ? `unmatched: ${place.reason}` : place.at;
+  const counts =
+    'error' in queue
+      ? `the Worker's queue counts in ${JSON_COMMAND} could not be read: ${queue.error}`
+      : `${JSON_COMMAND} shows ${queue.queued} queued and ${queue.running} running on the Worker`;
+  return { behind: place?.at === 'behind', text: `${worker}; ${latest}; the Worker's place: ${stands}; ${counts}` };
+}
+
 // --- Judges ----------------------------------------------------------------------------------
 
 /** What was read of one situation: the JSON view's Worker and the text output, or why not. */
 export interface Seen {
   json: Read<WorkerJobs>;
   text: Read<string>;
+  /** The facts about a Worker whose entry in the JSON view has no job list. */
+  unlisted?: string;
 }
 
 interface Expected {
@@ -437,7 +502,17 @@ export function judgeReadErrors(c: Check, when: string, seen: Seen): void {
     if ('error' in read) c.fail('R5.43', `${when}: ${command}: ${read.error}`);
 }
 
-function judgeJson(c: Check, read: WorkerJobs, want: WantedJob, e: Expected): void {
+/** Why the expected job is not in the Worker's job list. */
+function notListed(read: WorkerJobs, want: WantedJob, unlisted: string | undefined): string {
+  const stages = read.jobs.filter((j) => ofIssue(j, want)).map((j) => j.stage);
+  const why =
+    read.list === 'absent'
+      ? `the Worker's entry in nibfin.workers ${read.notList ? `has a \`jobs\` field that is no list but a ${read.notList}` : 'has no `jobs` field'}`
+      : `the Worker's job list has ${stages.length ? `only the stage(s) ${stages.join(', ')}` : 'no job'} of ${want.repo}#${want.issue}`;
+  return [why, ...(read.jobsError ? [`jobsError ${read.jobsError}`] : []), ...(read.list === 'absent' && unlisted ? [unlisted] : [])].join('; ');
+}
+
+function judgeJson(c: Check, read: WorkerJobs, want: WantedJob, e: Expected, unlisted: string | undefined): void {
   const at = `${e.when}: ${JSON_COMMAND}: expected ${expectedText(want, e)}`;
   const entries = entriesOf(read, want);
   const good = (j: ListedJob) => (e.host === null ? j.host === undefined : j.host === e.host) && (!e.waits || j.reason !== undefined);
@@ -447,14 +522,10 @@ function judgeJson(c: Check, read: WorkerJobs, want: WantedJob, e: Expected): vo
     c.fail('R5.43', `${at}; its entry in the Worker's job list is ${JSON.stringify(first.raw)}`);
     return;
   }
-  const stages = read.jobs.filter((j) => ofIssue(j, want)).map((j) => j.stage);
-  c.fail(
-    'R5.43',
-    `${at}; it is not listed: ${read.listed ? `the Worker's job list has ${stages.length ? `only the stage(s) ${stages.join(', ')}` : 'no job'} of ${want.repo}#${want.issue}` : "the Worker's entry in nibfin.workers has no list of jobs"}`,
-  );
+  c.fail('R5.43', `${at}; it is not listed: ${notListed(read, want, unlisted)}`);
 }
 
-function judgeText(c: Check, text: string, want: WantedJob, e: Expected, names: TextNames): void {
+function judgeText(c: Check, text: string, want: WantedJob, e: Expected, names: TextNames, unlisted: string | undefined): void {
   const { parts, stages } = readTextJobs(text, want, names);
   const facts = parts.map((p) => ({
     part: p,
@@ -465,7 +536,8 @@ function judgeText(c: Check, text: string, want: WantedJob, e: Expected, names: 
   const at = `${e.when}: ${TEXT_COMMAND}: the text output was expected to show ${expectedText(want, e)}`;
   const [first] = facts;
   if (!first) {
-    c.fail('R5.43', `${at}; it has no lines of that job${stages.length ? `, only job lines of the stage(s) ${stages.join(', ')} for ${want.repo}#${want.issue}` : ''}`);
+    const shown = stages.length ? `, only job lines of the stage(s) ${stages.join(', ')} for ${want.repo}#${want.issue}` : '';
+    c.fail('R5.43', `${at}; it has no lines of that job${shown}${unlisted ? `; ${unlisted}` : ''}`);
     return;
   }
   const missing = [...(first.host ? [] : [`the host ${String(e.host)}`]), ...(first.reason ? [] : ['a waiting reason'])];
@@ -478,8 +550,8 @@ function judgeText(c: Check, text: string, want: WantedJob, e: Expected, names: 
 
 function judge(c: Check, seen: Seen, want: WantedJob, e: Expected, names: TextNames): void {
   judgeReadErrors(c, e.when, seen);
-  if ('value' in seen.json) judgeJson(c, seen.json.value, want, e);
-  if ('value' in seen.text) judgeText(c, seen.text.value, want, e, names);
+  if ('value' in seen.json) judgeJson(c, seen.json.value, want, e, seen.unlisted);
+  if ('value' in seen.text) judgeText(c, seen.text.value, want, e, names, seen.unlisted);
 }
 
 export const RUNNING = 'a job running on this host';
