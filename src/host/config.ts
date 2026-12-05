@@ -78,6 +78,9 @@ export function requireEnv(env: Env, name: SecretName): string {
 /** The gate's own repository, where `request` Issues are filed (Proposal R8.20). */
 export const E2E_REPO = 'taco3064/nibfin-e2e';
 
+/** The author login of the Nibfin Plus GitHub App, which writes the `request` Issues (Proposal R13.4). */
+export const PLUS_APP_LOGIN = 'nibfin-plus[bot]';
+
 /** Repositories whose open `scope` Issues mark rules waiting: the Proposal is ahead of their implementation. */
 export const WATCHED_REPOS: readonly string[] = ['taco3064/nibfin-core', 'taco3064/gh-nibfin'];
 
@@ -87,23 +90,23 @@ export const DELIVERED_REPOS: readonly string[] = [...WATCHED_REPOS, E2E_REPO];
 /** The first line of an approved Shape comment. */
 export const SHAPE_MARKER = '<!-- nibfin:shape -->';
 
-/** The label of the Issues the gate files (Proposal R3.2, R8.20). */
+/** The label of the Issues the gate requests (Proposal R3.2, R8.20). */
 export const REQUEST_LABEL = 'request';
 
-/** Hidden marker in every body and comment the gate writes, so a redo of the same run recognizes its own write. */
+/** Hidden marker in every body and comment filed for a gate run, so filing the same run again recognizes it. */
 export function runMarker(runId: string): string {
   return `<!-- nibfin-e2e:run ${runId} -->`;
 }
 
 /**
- * A body or comment the gate wrote: it starts with a `runMarker` line (as every write does), whose
- * run id is the first group. A leg marker, whose id is followed by ` leg`, never matches.
+ * A body or comment filed for a gate run: it starts with a `runMarker` line (as every such write
+ * does), whose run id is the first group. A leg marker, whose id is followed by ` leg`, never matches.
  */
 export const RUN_MARKER_LINE = /^<!-- nibfin-e2e:run ([^\s>]+) -->(?:\r?\n|$)/;
 
 /**
- * Hidden marker for one leg's occurrences in a body or comment the gate writes, next to the run
- * marker, so a later filing in the same run (another leg or the final report) adds only the legs
+ * Hidden marker for one leg's occurrences in a body or comment filed for a gate run, next to the run
+ * marker, so a later filing for the same run (another leg or the final report) adds only the legs
  * not yet filed.
  */
 export function legMarker(runId: string, platform: string): string {

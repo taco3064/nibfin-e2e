@@ -31,7 +31,8 @@ end to end against the Proposal. All state lives in Git and GitHub.
 e2e is the release gate. Its scenarios are written only from the Nibfin Proposal and
 drive the product through its public interfaces (`gh nibfin`, GitHub, Issues and
 labels) on a real host and real repositories. When a check fails or a rule has no
-check yet, it opens a request so Nibfin fixes the gap itself.
+check yet, it asks for a request, which Nibfin Plus opens, so Nibfin fixes the gap
+itself.
 
 ## Documentation
 
@@ -41,10 +42,11 @@ are in [docs/reference.md](docs/reference.md).
 
 ## Requests file (`--requests-out`)
 
-The gate decides which `request` Issues a run opens; Nibfin Plus is to write them
-(Proposal R13.4, R8.20). So `npm run gate -- report` and `report --leg` take
-`--requests-out <file>` and write there, as JSON, every request the run would file.
-The gate still files them itself, exactly as without the flag.
+The gate decides which `request` Issues a run opens and writes none of them; Nibfin
+Plus writes them from the files in the run's `requests` and `requests-<os>` artifacts
+(Proposal R13.4, R8.20). `npm run gate -- report` and `report --leg` take
+`--requests-out <file>` and write there, as JSON, every request the run decided on.
+Without the flag they only print the verdict.
 
 ```json
 {
@@ -81,12 +83,12 @@ The gate still files them itself, exactly as without the flag.
 - `version`: the format version, `1`. It changes only when a field changes meaning or
   goes away.
 - `run`: the workflow run (`id` is `GITHUB_RUN_ID`), its attempt, its link, and
-  `marker`, the hidden line the gate puts first in every body and comment it writes, so a
-  re-run attempt recognizes its own writes.
+  `marker`, the hidden line the filer puts first in every body and comment it writes for the
+  run, so a re-run attempt is recognized.
 - `leg`: `{ "runner": "<RUNNER_NAME>" }` for `report --leg`, which lists only that leg's
   own requests; `null` for the final report, which also lists `Job failed` and
   `Coverage gap` requests.
-- `requests`: every request the run would file, in the order it files them, and nothing
+- `requests`: every request the run decided on, in the order to file them, and nothing
   else. Rows the gate only lists (waiting scenarios, scenarios listed in another
   `Scenario failed` request, work an interruption left undone, jobs a delivery's retest
   cancelled) are not in it. A run with nothing to file writes `"requests": []`.
@@ -95,19 +97,19 @@ The gate still files them itself, exactly as without the flag.
     differs from `body`; otherwise the comment is `body`.
   - `legs`: present only for a failure built from leg results (`Scenario failed`,
     `Provisioning failed`, `Teardown failed`). `platforms` are the legs it contains,
-    `markers` the hidden marker the gate adds for each of them, and `texts` the text for
+    `markers` the hidden marker the filer adds for each of them, and `texts` the text for
     every non-empty subset of `platforms`: each subset in the order of `platforms`, the
     subsets by size and then by position, so the single platforms come first and the whole
     list, equal to `body`, last. A filer that finds some legs already marked on an Issue
     with this title uses the entry for the rest.
 
-`body`, `comment` and `texts` carry no markers; the gate's own filing writes
+`body`, `comment` and `texts` carry no markers; the filer writes
 `run.marker` on the first line and, for a leg-built request, the `legs.markers` of the
-legs it contains at the end. The texts are the same public text the gate posts, with
+legs it contains at the end. The texts are public text, posted as they are, with
 untrusted reasons capped and fenced; the file holds no credential.
 
-The file is written once, whole, after the decisions and before anything is filed. A
-failed write is a `requests file` `failed` row and exits `1`, and filing still runs. No
+The file is written once, whole, after the decisions. A failed write is a
+`requests file` `failed` row and exits `1`. No
 file is written on a usage error (exit `2`, which an empty `--requests-out` also is) or
 when a GitHub read the decision needs (the run or its jobs) fails (exit `1`). A run
 interrupted while writing can leave a truncated file, which is not valid JSON; treat it as

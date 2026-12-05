@@ -61,7 +61,7 @@ test('requestsFile keeps the subjects in order with their texts and the exact ma
   deepEqual(JSON.parse(JSON.stringify(doc)), doc);
 });
 
-test('requestsFile names the leg in leg mode and writes an empty list when nothing is filed', () => {
+test('requestsFile names the leg in leg mode and writes an empty list when nothing is requested', () => {
   const doc = requestsFile(env, 1, { runner: 'host-w' }, []);
   deepEqual(doc.leg, { runner: 'host-w' });
   deepEqual(doc.requests, []);

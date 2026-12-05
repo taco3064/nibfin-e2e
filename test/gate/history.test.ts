@@ -29,7 +29,7 @@ const round = (n: number) => Math.round(n * 1000) / 1000;
 
 const IDS = ['a', 'b', 'c', 'd'];
 
-/** A `Scenario failed` request the gate filed in run `run`, `hoursAgo` hours before `NOW`. */
+/** A `Scenario failed` request filed for run `run`, `hoursAgo` hours before `NOW`. */
 function request(gh: FakeGate, id: string, run: string, hoursAgo: number, over: Partial<FakeIssue> = {}): FakeIssue {
   const time = at(hoursAgo);
   return gh.addIssue(E2E, {
@@ -42,10 +42,10 @@ function request(gh: FakeGate, id: string, run: string, hoursAgo: number, over: 
   });
 }
 
-/** A gate comment of run `run` on `issue`, `hoursAgo` hours before `NOW`. */
-function comment(issue: FakeIssue, run: string, hoursAgo: number, text = 'failed again', user = 'taco3064') {
+/** A comment filed for run `run` on `issue`, `hoursAgo` hours before `NOW`. */
+function comment(issue: FakeIssue, run: string, hoursAgo: number, text = 'failed again', user = 'taco3064', userType = 'User') {
   const time = at(hoursAgo);
-  issue.comments.push({ body: `${runMarker(run)}\n${text}`, user, created_at: time, updated_at: time, html_url: 'x' });
+  issue.comments.push({ body: `${runMarker(run)}\n${text}`, user, userType, created_at: time, updated_at: time, html_url: 'x' });
   if (time > issue.updated_at) issue.updated_at = time;
 }
 
@@ -133,6 +133,42 @@ test('coveredTitle reads back exactly the intro coverIntro writes, only at the s
   equal(coveredTitle(intro), undefined);
   equal(coveredTitle(`${runMarker('9')}\nlead\n${intro}`), undefined);
   equal(coveredTitle(`<!-- nibfin-e2e:run 9 leg linux -->\n${intro}`), undefined);
+});
+
+test('requests, comments and covering comments the Nibfin Plus App writes count, as the Owner writes do', async () => {
+  const gh = new FakeGate();
+  const plus = { user: 'nibfin-plus[bot]', userType: 'Bot' };
+  const a = request(gh, 'a', '1', 5, plus);
+  comment(a, '2', 4, 'failed again', plus.user, plus.userType);
+  comment(a, '3', 3);
+  const cover = gh.addIssue(CORE, {
+    title: 'Fix the b failure',
+    labels: ['scope'],
+    body: `Origin: https://github.com/${E2E}/issues/${a.number}`,
+    updated_at: at(24 * 30),
+  });
+  const intro = coverIntro(`https://github.com/${E2E}/issues/${a.number}`, [`${CORE}#${cover.number}`], 'Scenario failed: b');
+  comment(cover, '4', 2, `${intro}leg text`, plus.user, plus.userType);
+  const { history } = await readFailureHistory(gh, IDS, NOW);
+  deepEqual(history.scenarios, {
+    a: { failures: 3, score: round(weight(5) + weight(4) + weight(3)) },
+    b: { failures: 1, score: round(weight(2)) },
+  });
+});
+
+test('another user, another App, or a non-Bot account with the App login never counts', async () => {
+  const authors = [
+    { user: 'someone', userType: 'User' },
+    { user: 'other-app[bot]', userType: 'Bot' },
+    { user: 'nibfin-plus[bot]', userType: 'User' },
+  ];
+  for (const { user, userType } of authors) {
+    const gh = new FakeGate();
+    request(gh, 'a', '1', 2, { user, userType });
+    comment(request(gh, 'b', '2', 24 * 9), '3', 2, 'failed again', user, userType);
+    const { history } = await readFailureHistory(gh, IDS, NOW);
+    deepEqual(history.scenarios, {}, `${user} ${userType}`);
+  }
 });
 
 test('ids the registry does not know are ignored and listed', async () => {

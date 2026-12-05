@@ -4,8 +4,8 @@ import { PLATFORMS, STATUSES } from '../types.ts';
 import type { MapEntry, Platform, ProvisioningStep, RuleId, Scenario, Status } from '../types.ts';
 import { decisionTable } from './decisions.ts';
 import type { Decision } from './decisions.ts';
-import { cap, fence, fileSubject, filingContext, MAX_BODY } from './file.ts';
-import type { Filed, Subject } from './file.ts';
+import { cap, fence, MAX_BODY } from './file.ts';
+import type { Subject } from './file.ts';
 import { isRetestRun, laterRetest } from './delivery-retest.ts';
 import type { LaterRetest } from './delivery-retest.ts';
 import { NOT_IN_MAP, releaseCheck } from './plan.ts';
@@ -187,7 +187,7 @@ interface Occurrence {
   listed?: Listed[];
 }
 
-/** A failed scenario the gate files: not blocked by a step, so it ran and failed on its own. */
+/** A failed scenario the gate requests: not blocked by a step, so it ran and failed on its own. */
 const filedFailure = (s: Entry | undefined): s is Entry => s !== undefined && s.status === 'failed' && !s.blockedBy;
 
 /**
@@ -210,7 +210,7 @@ function rootOf(s: Entry, byId: Map<string, Entry>): string {
 }
 
 /**
- * Report's view of the plan: only what filing and the coverage check need, plus the selection,
+ * Report's view of the plan: only what the requests and the coverage check need, plus the selection,
  * which decides whether the whole-map coverage check can fail the run (only for `--all`, R8.16).
  */
 export interface PlanView {
@@ -295,7 +295,7 @@ export function readPlanView(text: string): PlanView | { error: string } {
 }
 
 const FOOTER =
-  'The gate files this without classifying the failure, choosing the owning repository or deciding whether it is transient; the Scope stage judges it (Proposal R3.2, R8.20).';
+  'The gate reports this without classifying the failure, choosing the owning repository or deciding whether it is transient; the Scope stage judges it (Proposal R3.2, R8.20).';
 
 function occurrencesBody(intro: string, occurrences: Occurrence[]): string {
   const parts = [intro, ''];
@@ -337,7 +337,6 @@ function occurrencesBody(intro: string, occurrences: Occurrence[]): string {
 
 export interface ReportOutput {
   decisions: Decision[];
-  filed: Filed[];
   coverage: PlanView['coverage'] | null;
   summary: string;
 }
@@ -349,21 +348,22 @@ export interface ReportInput {
   results: ResultFile[];
   registry: Registry;
   /**
-   * Leg mode: the final step of one `run` leg, on the runner `RUNNER_NAME` names. It files that
+   * Leg mode: the final step of one `run` leg, on the runner `RUNNER_NAME` names. It requests that
    * leg's own failures (or `Job failed` for its own job when it has no usable result) and leaves
    * other jobs, plan gaps and the coverage check to the final report; the plan is not read.
    */
   leg?: { runner: string };
   /**
-   * Receives every request this run decided to file, before any filing write (Proposal R13.4).
-   * When it throws, a `requests file` row says so, the run fails and filing still goes on.
+   * Receives every request this run decided to open, the only way they leave the run besides the
+   * printed output: Nibfin Plus writes them (Proposal R13.4). When it throws, a `requests file`
+   * row says so and the run fails.
    */
   requestsOut?: (doc: RequestsFile) => void;
 }
 
 /**
- * Title and body of a `Job failed` request; both modes build it here, so they file the same title.
- * `partial` says the job left an interrupted result, whose recorded failures are filed on their own.
+ * Title and body of a `Job failed` request; both modes build it here, so they request the same title.
+ * `partial` says the job left an interrupted result, whose recorded failures are requested on their own.
  */
 function jobFailed(
   job: Job,
@@ -406,7 +406,7 @@ const badSteps = (job: Job) =>
  * report reads the job's conclusion. A leg reads its own job while it still runs, so the job has
  * no conclusion yet: there any of its ended steps with conclusion `cancelled` counts. A
  * `timed_out` job is not cancelled: the harness budget is meant to end the run before the job's
- * timeout, so reaching it is a failure to file (Proposal R8.20).
+ * timeout, so reaching it is a failure to request (Proposal R8.20).
  */
 function cancelled(job: Job, leg: boolean): boolean {
   return leg ? (job.steps ?? []).some((s) => s.conclusion === 'cancelled') : job.conclusion === 'cancelled';
@@ -423,8 +423,8 @@ interface RunInfo {
  * Whether a job that left no usable result was interrupted by a later delivery's retest, which is
  * not a failure (Proposal R8.28). All three must hold: GitHub records the job as cancelled, this
  * run is a retest, and a later retest run was created after this run's current attempt started.
- * Anything short of that is filed as a failure (Proposal R8.20); a cancelled job that is filed
- * names the missing condition, and a failed read keeps its original error (Proposal R1.14).
+ * Anything short of that is requested as a failure (Proposal R8.20); a cancelled job that is
+ * requested names the missing condition, and a failed read keeps its original error (Proposal R1.14).
  */
 async function deliveryInterruption(
   run: RunInfo,
@@ -455,7 +455,10 @@ async function deliveryInterruption(
 
 const DELIVERY_INTERRUPTED = 'interrupted by a delivery, not filed';
 
-/** Turns a run's results, its jobs and its plan into `request` Issues, and reports every decision. */
+/**
+ * Turns a run's results, its jobs and its plan into the `request` Issues to open, and reports every
+ * decision. It only reads from GitHub; Nibfin Plus writes the Issues (Proposal R13.4, R8.20).
+ */
 export async function report(input: ReportInput): Promise<{ output: ReportOutput; failed: boolean }> {
   const { gh, env, registry, leg } = input;
   const decisions: Decision[] = [];
@@ -493,7 +496,7 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
   const filedAnyway = (missing?: string) => (missing ? `; cancelled but filed: ${missing}` : '');
   const allJobs = await gh.list<Job>(`/repos/${E2E_REPO}/actions/runs/${env.runId}/jobs?filter=latest`, 'jobs');
   const jobs = allJobs.filter((j) => j.status === 'completed');
-  // Any status: a leg's own job is still in progress when its final step files.
+  // Any status: a leg's own job is still in progress when its final step reports.
   const jobOf = (runner: string | null) => (runner === null ? undefined : allJobs.find((j) => j.runner_name === runner));
 
   const usable: UsableResult[] = [];
@@ -518,7 +521,7 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
         reason += `; interrupted: ${cap(r.interrupted.reason, 200)}; ${state}; ${plural(r.interrupted.notRun.scenarios.length, 'scenario')} not run`;
       }
       decisions.push({ subject: file.path, decision: 'result used', reason });
-      // Work the interruption kept from finishing is listed, never filed as a failure or a gap (Proposal R8.28).
+      // Work the interruption kept from finishing is listed, never requested as a failure or a gap (Proposal R8.28).
       const notRun = r.interrupted?.notRun;
       const listed = (kind: string, ids: string[]) => {
         for (const id of ids)
@@ -605,8 +608,8 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
 
   if (!leg) {
     // A complete result explains its job's ending. An interrupted one does so only when the job was
-    // cancelled (Proposal R8.28); otherwise the harness stopped on its own and the job is filed too.
-    // A job with no usable result is filed unless a later delivery's retest cancelled it (R8.28).
+    // cancelled (Proposal R8.28); otherwise the harness stopped on its own and the job is requested too.
+    // A job with no usable result is requested unless a later delivery's retest cancelled it (R8.28).
     const complete = new Set(usable.filter((r) => !r.interrupted).map((r) => r.runner));
     const partial = new Map(usable.filter((r) => r.interrupted).map((r) => [r.runner, r]));
     for (const job of jobs) {
@@ -645,9 +648,9 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
       });
     }
   } else {
-    // The leg's job is filed when it left no usable result, or only an interrupted one while none
+    // The leg's job is requested when it left no usable result, or only an interrupted one while none
     // of its steps ended cancelled: then the harness stopped on its own (Proposal R8.20, R8.28).
-    // A leg with no usable result is not filed when a later delivery's retest cancelled it (R8.28).
+    // A leg with no usable result is not requested when a later delivery's retest cancelled it (R8.28).
     const own = jobOf(leg.runner);
     const left = usable.some((r) => !r.interrupted) ? undefined : usable.find((r) => r.interrupted);
     if (usable.length === 0 || left) {
@@ -661,7 +664,7 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
         const subject = jobFailed(
           own,
           runLine,
-          'This job left no usable result; its leg filed this from its final step, before the job ended.',
+          'This job left no usable result; its leg reported this from its final step, before the job ended.',
           'Steps that did not succeed so far',
           badSteps(own),
         );
@@ -681,7 +684,7 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
         const subject = jobFailed(
           own,
           runLine,
-          `This job's harness did not reach its end, and none of the job's steps ended \`cancelled\` so far; its recorded failures are filed on their own, and ${plural(left.interrupted?.notRun.scenarios.length ?? 0, 'scenario')} did not run. Its leg filed this from its final step, before the job ended.`,
+          `This job's harness did not reach its end, and none of the job's steps ended \`cancelled\` so far; its recorded failures are filed on their own, and ${plural(left.interrupted?.notRun.scenarios.length ?? 0, 'scenario')} did not run. Its leg reported this from its final step, before the job ended.`,
           'Steps that did not succeed so far',
           steps,
           true,
@@ -723,8 +726,7 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
     });
   }
 
-  // The decisions leave the run as data before anything is filed, so a filer outside the gate
-  // gets them even when a filing read or write fails (Proposal R13.4, R8.20).
+  // The requests leave the run as data; Nibfin Plus writes the Issues (Proposal R13.4, R8.20).
   let requestsFailed = false;
   if (input.requestsOut) {
     try {
@@ -736,25 +738,11 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
     }
   }
 
-  const filed: Filed[] = [];
-  if (subjects.length) {
-    const ctx = await filingContext(
-      gh,
-      env.runId,
-      run.created_at,
-      subjects.map((s) => s.title),
-    );
-    for (const s of subjects) filed.push(await fileSubject(ctx, s));
-  }
-  for (const f of filed)
-    decisions.push({ subject: f.title, decision: f.decision, reason: f.url ? `${f.url}: ${f.reason}` : f.reason });
-  const filingFailed = filed.some((f) => f.decision === 'failed') || requestsFailed;
-
   if (leg) {
-    // A leg fails only for its own failures and filings; the final report judges the rest.
+    // A leg fails only for its own failures and requests file; the final report judges the rest.
     return {
-      output: { decisions, filed, coverage: null, summary: decisionTable('Gate report for this leg', decisions) },
-      failed: failureCount > 0 || filingFailed,
+      output: { decisions, coverage: null, summary: decisionTable('Gate report for this leg', decisions) },
+      failed: failureCount > 0 || requestsFailed,
     };
   }
 
@@ -769,14 +757,14 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
   });
 
   // The whole-map coverage check fails only the pre-release `--all` run (R8.16); any other run is
-  // red only for its own selection: failures, selected gaps and failed filings. Without a usable
+  // red only for its own selection: failures, selected gaps and a failed requests-file write. Without a usable
   // plan the gate cannot tell whether the run was `--all`, so it fails.
   const coverageFails = plan === null || (plan.selection.all && plan.coverage.passed !== true);
   // An `--all` run without real AI leaves the real-AI smoke rules out, so it cannot release
-  // (Proposal R8.16, R8.27); nothing is filed for that. Other runs are not failed by it.
+  // (Proposal R8.16, R8.27); nothing is requested for that. Other runs are not failed by it.
   const releaseFails = plan !== null && plan.selection.all && plan.notInMode.length > 0;
   if (releaseFails && plan) decisions.push(releaseCheck(plan.notInMode.length));
   const selectedGaps = plan?.gaps.length ?? 0;
-  const failed = failureCount > 0 || selectedGaps > 0 || filingFailed || coverageFails || releaseFails;
-  return { output: { decisions, filed, coverage, summary: decisionTable('Gate report', decisions) }, failed };
+  const failed = failureCount > 0 || selectedGaps > 0 || requestsFailed || coverageFails || releaseFails;
+  return { output: { decisions, coverage, summary: decisionTable('Gate report', decisions) }, failed };
 }

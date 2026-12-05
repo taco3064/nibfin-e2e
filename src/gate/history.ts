@@ -1,4 +1,4 @@
-import { DELIVERED_REPOS, E2E_REPO, REQUEST_LABEL, RUN_MARKER_LINE } from '../host/config.ts';
+import { DELIVERED_REPOS, E2E_REPO, PLUS_APP_LOGIN, REQUEST_LABEL, RUN_MARKER_LINE } from '../host/config.ts';
 import type { GitHub } from '../host/github.ts';
 import type { PlanHistory } from '../plan-file.ts';
 import { COVER_LABELS, coveredTitle, ORIGIN_LINE, SCENARIO_FAILED } from './file.ts';
@@ -17,6 +17,11 @@ export const HISTORY_MAX_COMMENT_READS = 200;
 const PER_PAGE = 100;
 const HOUR_MS = 3_600_000;
 
+interface Author {
+  login?: string;
+  type?: string;
+}
+
 interface ListedIssue {
   number: number;
   title?: string;
@@ -24,17 +29,17 @@ interface ListedIssue {
   body?: string | null;
   created_at?: string;
   comments?: number;
-  user?: { login?: string } | null;
+  user?: Author | null;
   pull_request?: unknown;
 }
 
 interface ListedComment {
   body?: string | null;
   created_at?: string;
-  user?: { login?: string } | null;
+  user?: Author | null;
 }
 
-/** One failure the gate wrote: the scenario id, the run that wrote it, and when. */
+/** One filed failure: the scenario id, the run it was filed for, and when it was written. */
 interface Entry {
   id: string;
   run: string;
@@ -62,18 +67,19 @@ async function pages<T>(gh: GitHub, path: string, maxPages: number, onPage?: () 
   throw new Error(`GitHub GET ${path}: more than ${maxPages} pages of ${PER_PAGE}; the failure history reads at most that many`);
 }
 
-/** The run id of a body or comment the gate wrote, or undefined. */
+/** The run id of a body or comment filed for a gate run, or undefined. */
 const runOf = (body: string | null | undefined) => RUN_MARKER_LINE.exec(body ?? '')?.[1];
 
 const timeOf = (iso: string | undefined) => (iso === undefined ? NaN : Date.parse(iso));
 
 /**
  * Reads the gate's recent `Scenario failed: <id>` filings from GitHub (Proposal R8.20, R8.28):
- * every such `request` Issue the Owner created in this repository in the last
- * `HISTORY_WINDOW_DAYS` days, and every comment the Owner added in that window on such a request,
- * or on a covering `scope` or `request` Issue in `DELIVERED_REPOS` that the gate commented on
- * instead of filing again. Only writes that start with the gate's run marker count, and each run
- * counts once per scenario. A scenario's score sums `0.5 ^ (age / HISTORY_HALF_LIFE_HOURS)` over
+ * every such `request` Issue created in this repository in the last `HISTORY_WINDOW_DAYS` days,
+ * and every comment added in that window on such a request, or on a covering `scope` or `request`
+ * Issue in `DELIVERED_REPOS` that was commented on instead of filing again. Only writes by the
+ * Owner (the token's account) or by the Nibfin Plus App (its login on a `Bot` account, which only
+ * an App has) count, since anyone can write to a public repository. They must also start with the
+ * run marker, and each run counts once per scenario. A scenario's score sums `0.5 ^ (age / HISTORY_HALF_LIFE_HOURS)` over
  * its runs. The result depends only on GitHub state and `now`; any failed or bounded read throws
  * with a message that names the call.
  */
@@ -83,7 +89,8 @@ export async function readFailureHistory(gh: GitHub, scenarioIds: readonly strin
   const { data: me } = await gh.rest<{ login?: string }>('GET', '/user');
   const owner = me?.login;
   if (!owner) throw new Error('GitHub GET /user returned no login');
-  const byOwner = (u: { login?: string } | null | undefined) => u?.login === owner;
+  const counted = (u: Author | null | undefined) =>
+    u?.login === owner || (u?.login === PLUS_APP_LOGIN && u.type === 'Bot');
   const inWindow = (iso: string | undefined) => timeOf(iso) >= startMs;
 
   // GitHub lists by update time; every Issue created or commented in the window was updated in it.
@@ -112,7 +119,7 @@ export async function readFailureHistory(gh: GitHub, scenarioIds: readonly strin
   for (const { repo, label, issue } of listed.values()) {
     const title = issue.title ?? '';
     const failedTitle = title.startsWith(SCENARIO_FAILED) ? title : undefined;
-    if (failedTitle && repo === E2E_REPO && label === REQUEST_LABEL && byOwner(issue.user) && inWindow(issue.created_at)) {
+    if (failedTitle && repo === E2E_REPO && label === REQUEST_LABEL && counted(issue.user) && inWindow(issue.created_at)) {
       const run = runOf(issue.body);
       if (run !== undefined) entries.push({ id: failedTitle, run, at: timeOf(issue.created_at) });
     }
@@ -120,7 +127,7 @@ export async function readFailureHistory(gh: GitHub, scenarioIds: readonly strin
     if (!(issue.comments ?? 0) || (!failedTitle && !mayCover)) continue;
     const path = `/repos/${repo}/issues/${issue.number}/comments?since=${encodeURIComponent(start)}`;
     for (const c of await pages<ListedComment>(gh, path, HISTORY_MAX_COMMENT_PAGES, countRead)) {
-      if (!byOwner(c.user) || !inWindow(c.created_at)) continue;
+      if (!counted(c.user) || !inWindow(c.created_at)) continue;
       const run = runOf(c.body);
       const covered = coveredTitle(c.body ?? '') ?? failedTitle;
       if (run !== undefined && covered !== undefined) entries.push({ id: covered, run, at: timeOf(c.created_at) });

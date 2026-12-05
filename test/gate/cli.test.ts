@@ -58,6 +58,19 @@ async function gate(
   return { code, json: JSON.parse(stdout), stderr, gh, tokens, written };
 }
 
+/** The titles the printed decisions mark as requests. */
+const requested = (json: { decisions: { subject: string; decision: string }[] }) =>
+  json.decisions.filter((d) => /^(failure|coverage gap): request$/.test(d.decision)).map((d) => d.subject);
+
+/** The report only reads the run and its jobs: no GitHub write, no `/user` and no Issue read. */
+function assertNoWrite(gh: FakeGate) {
+  deepEqual(gh.writes, []);
+  deepEqual(
+    gh.reads.filter((r) => r.startsWith('/user') || r.includes('/issues')),
+    [],
+  );
+}
+
 test('bad input exits 2 with one JSON document and makes no GitHub call', async () => {
   const cases: [string[], Env, Record<string, string>, RegExp][] = [
     [['bogus'], base, {}, /unknown subcommand/],
@@ -170,7 +183,7 @@ test('report exits 1 on a failure and 0 when all is well', async () => {
   equal((await gate(['report', '--plan', 'plan.json', '--results', 'r'], { files: { 'plan.json': all } })).code, 1);
 });
 
-test('report --leg files its own job when it left no result, and exits 0 when its job is not in the run', async () => {
+test('report --leg requests its own job when it left no result, and exits 0 when its job is not in the run', async () => {
   const gh = new FakeGate();
   gh.jobs.set('7', [
     {
@@ -184,14 +197,13 @@ test('report --leg files its own job when it left no result, and exits 0 when it
   ]);
   const r = await gate(['report', '--leg', '--results', 'leg'], { env: { ...base, RUNNER_NAME: 'host-l' }, gh });
   equal(r.code, 1);
-  deepEqual(
-    r.json.filed.map((f: { title: string }) => f.title),
-    ['Job failed: run (ubuntu-24.04)'],
-  );
+  deepEqual(requested(r.json), ['Job failed: run (ubuntu-24.04)']);
+  equal('filed' in r.json, false);
+  assertNoWrite(r.gh);
   match(r.json.summary, /^## Gate report for this leg/);
   const quiet = await gate(['report', '--leg', '--results', 'leg'], { env: { ...base, RUNNER_NAME: 'gone' } });
   equal(quiet.code, 0);
-  deepEqual([quiet.json.filed, quiet.gh.writes], [[], []]);
+  deepEqual([requested(quiet.json), quiet.gh.writes], [[], []]);
 });
 
 test('a GitHub read error exits 1 and names it', async () => {
@@ -242,7 +254,7 @@ test('select --real-ai is only for --all', async () => {
   equal((await gate(['select', '--all'])).json.realAi, false);
 });
 
-test('report --requests-out writes the requests file before filing, in both modes; without it nothing is written', async () => {
+test('report --requests-out writes the requests file and nothing to GitHub, in both modes; without it nothing is written', async () => {
   const plan = JSON.stringify({
     selection: { all: false, rules: ['R5.14'] },
     gaps: [{ id: 'R5.14', missing: ['macos'] }],
@@ -251,14 +263,12 @@ test('report --requests-out writes the requests file before filing, in both mode
     source: null,
   });
   const gh = new FakeGate();
-  let writesBefore = -1;
   const r = await gate(['report', '--plan', 'plan.json', '--results', 'r', '--requests-out', 'out/requests.json'], {
     files: { 'plan.json': plan },
     gh,
-    writeFile: () => (writesBefore = gh.writes.length),
   });
   equal(r.code, 1);
-  equal(writesBefore, 0);
+  assertNoWrite(gh);
   equal(r.written.length, 1);
   const [path, text] = r.written[0] as [string, string];
   equal(path, 'out/requests.json');
@@ -269,10 +279,7 @@ test('report --requests-out writes the requests file before filing, in both mode
     doc.requests.map((q: { title: string }) => q.title),
     ['Coverage gap: R5.14'],
   );
-  deepEqual(
-    r.json.filed.map((f: { title: string }) => f.title),
-    ['Coverage gap: R5.14'],
-  );
+  deepEqual(requested(r.json), ['Coverage gap: R5.14']);
   match(r.json.summary, /\| requests file \| written \| 1 request \|/);
 
   const legGh = new FakeGate();
@@ -284,6 +291,7 @@ test('report --requests-out writes the requests file before filing, in both mode
     gh: legGh,
   });
   equal(leg.code, 1);
+  assertNoWrite(legGh);
   const legDoc = JSON.parse(leg.written[0]?.[1] ?? '');
   deepEqual(legDoc.leg, { runner: 'host-l' });
   deepEqual(
@@ -296,7 +304,7 @@ test('report --requests-out writes the requests file before filing, in both mode
   equal(/requests file/.test(none.json.summary), false);
 });
 
-test('a failed requests-file write exits 1 and the requests are still filed', async () => {
+test('a failed requests-file write exits 1 with no GitHub write, in both modes', async () => {
   const plan = JSON.stringify({
     selection: { all: false, rules: [] },
     gaps: [],
@@ -319,9 +327,31 @@ test('a failed requests-file write exits 1 and the requests are still filed', as
     },
   });
   equal(r.code, 1);
-  deepEqual(
-    r.json.filed.map((f: { title: string; decision: string }) => [f.title, f.decision]),
-    [['Job failed: select', 'created']],
-  );
+  deepEqual(requested(r.json), ['Job failed: select']);
+  assertNoWrite(gh);
   match(r.json.summary, /\| requests file \| failed \| EROFS: read-only file system \|/);
+
+  // A leg with nothing to request is failed by the write alone.
+  const leg = await gate(['report', '--leg', '--results', 'leg', '--requests-out', 'leg.json'], {
+    env: { ...base, RUNNER_NAME: 'gone' },
+    writeFile: () => {
+      throw new Error('ENOSPC');
+    },
+  });
+  equal(leg.code, 1);
+  assertNoWrite(leg.gh);
+});
+
+test('report exits 1 and names a failed GitHub read, in both modes', async () => {
+  for (const [argv, env] of [
+    [['report', '--results', 'r'], base],
+    [['report', '--leg', '--results', 'r'], { ...base, RUNNER_NAME: 'host-l' }],
+  ] as [string[], Env][]) {
+    const gh = new FakeGate();
+    gh.deny.set('GET /repos/taco3064/nibfin-e2e/actions/runs/7/jobs', 503);
+    const r = await gate(argv, { env, gh });
+    equal(r.code, 1, argv.join(' '));
+    equal(r.json.error.kind, 'github');
+    assertNoWrite(gh);
+  }
 });
