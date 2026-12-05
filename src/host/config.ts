@@ -109,7 +109,3 @@ export const RUN_MARKER_LINE = /^<!-- nibfin-e2e:run ([^\s>]+) -->(?:\r?\n|$)/;
 export function legMarker(runId: string, platform: string): string {
   return `<!-- nibfin-e2e:run ${runId} leg ${platform} -->`;
 }
-
-/** Hidden markers around the gate-managed times of a "Proposal updated" request. */
-export const PROPOSAL_STATE_MARKER = '<!-- nibfin-e2e:proposal-updated ';
-export const PROPOSAL_STATE_END = '<!-- nibfin-e2e:proposal-updated-end -->';

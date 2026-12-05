@@ -8,7 +8,7 @@ export const RETEST_WORKFLOW = 'e2e.yml';
 /**
  * The start of the run name `e2e.yml` gives an `issue-delivered` dispatch (`e2e · retest <repo>#<n>`).
  * A run object does not carry the dispatch action, so this title is what tells a retest apart
- * from a `proposal-updated` run.
+ * from a manual run.
  */
 export const RETEST_TITLE_PREFIX = 'e2e · retest ';
 

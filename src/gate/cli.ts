@@ -15,7 +15,6 @@ import { walkInterrupted } from './interrupted.ts';
 import { retestHistory } from './retest.ts';
 import { makePlan } from './plan.ts';
 import type { PlanRequest } from './plan.ts';
-import { parseProposalEvent, proposalUpdated } from './proposal.ts';
 import { report } from './report.ts';
 import type { ResultFile, RunEnv } from './report.ts';
 
@@ -53,8 +52,7 @@ export const USAGE = `usage: npm run gate -- <subcommand>
   select (--delivered <owner/repo>#<n> [--since-last-retest] | --delivered-since <YYYY-MM-DDTHH:MM:SSZ>
           | --rule R<s>.<n> ... --section <n> ... | --all [--real-ai])
   report [--plan <path>] --results <dir> [--requests-out <file>]
-  report --leg --results <dir> [--requests-out <file>]
-  proposal-updated`;
+  report --leg --results <dir> [--requests-out <file>]`;
 
 /**
  * Runs one gate subcommand: 0 ok; 1 a failure, a selected gap, a failed write or read-back, a failed
@@ -86,9 +84,8 @@ export async function main(argv: string[], deps: GateDeps): Promise<number> {
       leg: { type: 'boolean' },
       'requests-out': { type: 'string' },
     },
-    'proposal-updated': {},
   } as const;
-  if (sub !== 'select' && sub !== 'report' && sub !== 'proposal-updated')
+  if (sub !== 'select' && sub !== 'report')
     return fail('usage', [`unknown subcommand ${JSON.stringify(sub ?? '')}`]);
   let values: Record<string, string | string[] | boolean | undefined>;
   try {
@@ -244,61 +241,39 @@ export async function main(argv: string[], deps: GateDeps): Promise<number> {
   }
 
   const runEnv = readRunEnv(deps.env, usage);
-  if (sub === 'report') {
-    const resultsDir = values.results as string | undefined;
-    const planPath = values.plan as string | undefined;
-    const runner = deps.env.RUNNER_NAME?.trim();
-    if (resultsDir === undefined) usage.push('report needs --results <dir>');
-    if (values.leg && planPath !== undefined)
-      usage.push('report --leg cannot take --plan: the final report files plan gaps');
-    if (values.leg && !runner) usage.push('report --leg needs RUNNER_NAME, the runner of this leg');
-    const requestsOut = values['requests-out'] as string | undefined;
-    if (requestsOut !== undefined && requestsOut.trim() === '')
-      usage.push('--requests-out needs a file path');
-    if (usage.length || !runEnv || resultsDir === undefined) return fail('usage', usage);
-    let plan: { text: string } | { error: string };
-    if (values.leg) plan = { error: 'not read in leg mode' };
-    else if (planPath === undefined) plan = { error: 'no --plan given' };
-    else {
-      try {
-        plan = { text: deps.readFile(planPath) };
-      } catch (error) {
-        plan = { error: `cannot read ${planPath}: ${(error as Error).message}` };
-      }
-    }
-    try {
-      const { output, failed } = await report({
-        gh: gh(),
-        env: runEnv,
-        plan,
-        results: deps.readResults(resultsDir),
-        registry: { entries: map.entries, scenarios: deps.scenarios, steps: deps.steps },
-        ...(values.leg && runner ? { leg: { runner } } : {}),
-        ...(requestsOut !== undefined
-          ? { requestsOut: (doc) => deps.writeFile(requestsOut, JSON.stringify(doc, null, 2) + '\n') }
-          : {}),
-      });
-      print(output);
-      return failed ? 1 : 0;
-    } catch (error) {
-      return fail('github', [(error as Error).message], 1);
-    }
-  }
-
-  const eventPath = deps.env.GITHUB_EVENT_PATH;
-  let event: ReturnType<typeof parseProposalEvent> | undefined;
-  if (!eventPath) usage.push('missing environment variable GITHUB_EVENT_PATH');
+  const resultsDir = values.results as string | undefined;
+  const planPath = values.plan as string | undefined;
+  const runner = deps.env.RUNNER_NAME?.trim();
+  if (resultsDir === undefined) usage.push('report needs --results <dir>');
+  if (values.leg && planPath !== undefined)
+    usage.push('report --leg cannot take --plan: the final report files plan gaps');
+  if (values.leg && !runner) usage.push('report --leg needs RUNNER_NAME, the runner of this leg');
+  const requestsOut = values['requests-out'] as string | undefined;
+  if (requestsOut !== undefined && requestsOut.trim() === '')
+    usage.push('--requests-out needs a file path');
+  if (usage.length || !runEnv || resultsDir === undefined) return fail('usage', usage);
+  let plan: { text: string } | { error: string };
+  if (values.leg) plan = { error: 'not read in leg mode' };
+  else if (planPath === undefined) plan = { error: 'no --plan given' };
   else {
     try {
-      event = parseProposalEvent(deps.readFile(eventPath));
+      plan = { text: deps.readFile(planPath) };
     } catch (error) {
-      event = { error: `cannot read GITHUB_EVENT_PATH: ${(error as Error).message}` };
+      plan = { error: `cannot read ${planPath}: ${(error as Error).message}` };
     }
-    if ('error' in event) usage.push(event.error);
   }
-  if (usage.length || !runEnv || !event || 'error' in event) return fail('usage', usage);
   try {
-    const { output, failed } = await proposalUpdated(gh(), runEnv, event);
+    const { output, failed } = await report({
+      gh: gh(),
+      env: runEnv,
+      plan,
+      results: deps.readResults(resultsDir),
+      registry: { entries: map.entries, scenarios: deps.scenarios, steps: deps.steps },
+      ...(values.leg && runner ? { leg: { runner } } : {}),
+      ...(requestsOut !== undefined
+        ? { requestsOut: (doc) => deps.writeFile(requestsOut, JSON.stringify(doc, null, 2) + '\n') }
+        : {}),
+    });
     print(output);
     return failed ? 1 : 0;
   } catch (error) {

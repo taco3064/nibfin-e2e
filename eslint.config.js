@@ -3,7 +3,7 @@ import stylistic from '@stylistic/eslint-plugin';
 import tseslint from 'typescript-eslint';
 
 export default tseslint.config(
-  { ignores: ['node_modules/', 'sandbox-template/', '.e2e-work/', 'relay/.wrangler/'] },
+  { ignores: ['node_modules/', 'sandbox-template/', '.e2e-work/'] },
   js.configs.recommended,
   ...tseslint.configs.strict,
   stylistic.configs.customize({

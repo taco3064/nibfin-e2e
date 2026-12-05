@@ -299,10 +299,9 @@ writes no file.
   - a run with no artifacts ran nothing and is skipped. An artifact that cannot be read,
     is invalid or expired, or a leg still running, gives the plan without interrupted
     runs plus an `interrupted retest` `fallback` row naming the run and the cause.
-- `proposal-updated`: reads the `repository_dispatch` event (`client_payload`:
-  `page_id`, `block_ids`, ISO-8601 `timestamp`) and creates or comments on the
-  open request titled `Proposal updated`, whose body keeps the earliest and latest
-  event times and the previous handled update's time.
+
+The gate does not open or update the "Proposal updated" request; Nibfin Plus does
+(Proposal R13.5, R8.13).
 
 Every request is created with `NIBFIN_GITHUB_TOKEN` (so it wakes Nibfin),
 labelled `request`, assigned to the token's account and read back. An open
@@ -315,9 +314,8 @@ the legs not yet filed. Before filing, `report` also reads this run's Issues
 in every state (updated since the run started, with its run marker in the body
 or a comment): a request a leg filed and Scope closed meanwhile counts as
 already filed, and a leg not yet filed under a closed request goes on a new one.
-`report` and `proposal-updated` need `GITHUB_RUN_ID`, `GITHUB_SERVER_URL`
-and `GITHUB_REPOSITORY` (`taco3064/nibfin-e2e`); `proposal-updated` also needs
-`GITHUB_EVENT_PATH`.
+`report` needs `GITHUB_RUN_ID`, `GITHUB_SERVER_URL` and `GITHUB_REPOSITORY`
+(`taco3064/nibfin-e2e`).
 
 Exit codes: `2` usage or input error (no write), `1` a failure was found, a
 selected rule has a coverage gap, a write or read-back failed, the plan is missing
@@ -345,7 +343,7 @@ by the Owner in a maintenance PR:
    requests` steps copy only `result.json`, never `result.json.tmp`.
 
 2. Let an `issue-delivered` run cancel a running retest, while manual `workflow_dispatch`
-   runs and `proposal-updated` runs are neither cancelled nor cancel others. This is the
+   runs are neither cancelled nor cancel others. This is the
    workflow's `concurrency` and is the part that actually interrupts retests.
 
 ## Host provisioning
@@ -1151,7 +1149,7 @@ The Owner's steps for the Secrets:
    Cloudflare account id as `E2E_CLOUDFLARE_ACCOUNT_ID`.
 3. After the workflow change, delete `E2E_SANDBOX_TOKEN`, `E2E_PEER_GITHUB_TOKEN` and
    `CLOUDFLARE_API_TOKEN_PEER`, and `E2E_COLLABORATOR_TOKEN` if it exists.
-4. Keep `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` while `relay.yml` uses them.
+4. No workflow uses `CLOUDFLARE_API_TOKEN` or `CLOUDFLARE_ACCOUNT_ID` any more.
 
 Until this is done, the gate stops with the name of the missing variable, `E2E_OWNER_TOKEN`, and
 resets nothing.
@@ -1181,46 +1179,3 @@ that count; the failure gives both totals. Both removals run with every Cloudfla
 must show no Cloudflare login, and before the last one the Worker that `status --json` reports for
 nibfin-host must be the one the owner's gist names (R5.89). This does not show which of the two places
 `runner remove` read the URL from.
-
-## Proposal relay
-
-`relay/` is a small Cloudflare Worker, Nibfin's own project setup rather than a
-product component (Proposal R8.13). It turns Notion webhook events for the
-Proposal page into a `repository_dispatch` of type `proposal-updated` on this
-repository. Its `client_payload` carries `event_id`, `type`, `timestamp`,
-`page_id`, `attempt_number`, `block_ids` (the changed block ids, which the gate
-reads) and `updated_properties` (both id
-lists are emptied and `ids_omitted: true` is set when they would exceed
-GitHub's payload limit). It carries no content and holds no Notion API token: the
-diff is read later from the page's version history using the event times.
-
-- Every event must carry a valid `X-Notion-Signature` (HMAC-SHA256 of the raw
-  body keyed with the verification token); anything else gets 401.
-- Only `page.content_updated` and `page.properties_updated` for the configured
-  page are forwarded; other signed events get 200 and are dropped.
-- A failed dispatch gets 502, so Notion redelivers on its own backoff.
-- Persistent Workers Logs are disabled. The log has fixed reason codes only, and
-  never a token, a signature or a request body, except for the bootstrap line
-  below.
-
-Its unit tests run with `npm run verify`. Deploying is manual (Owner only):
-
-1. `npx wrangler@4.168.0 deploy --config relay/wrangler.jsonc`
-2. Start `npx wrangler@4.168.0 tail --config relay/wrangler.jsonc` and keep it
-   running. The tail only streams live and keeps nothing, so it must already be
-   running when Notion sends the token.
-3. In Notion, create a webhook subscription to the `workers.dev` URL, selecting
-   the page content and page property update events. Notion sends the
-   verification token once, at creation. While `NOTION_VERIFICATION_TOKEN` is
-   unset, the Worker logs it in the running tail once, as
-   `verification_token: …`. If the tail was not running, click "Resend token"
-   in Notion while it runs and the secret is still unset.
-4. `npx wrangler@4.168.0 secret put NOTION_VERIFICATION_TOKEN --config relay/wrangler.jsonc`
-   with that token, then paste it into Notion's verification form.
-5. `npx wrangler@4.168.0 secret put GITHUB_TOKEN --config relay/wrangler.jsonc`
-   with a fine-grained token for this repository only, with Contents: write
-   (the minimum `repository_dispatch` accepts).
-
-Once the secret is set, a resent verification token is rejected and not logged.
-To verify again or recreate the subscription, first run
-`npx wrangler@4.168.0 secret delete NOTION_VERIFICATION_TOKEN --config relay/wrangler.jsonc`.
