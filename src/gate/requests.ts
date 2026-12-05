@@ -11,7 +11,7 @@ export interface LegText {
   text: string;
 }
 
-/** One request the gate decided to file, as data (Proposal R13.4). */
+/** One request the gate decided to open, as data (Proposal R13.4). */
 export interface RequestEntry {
   title: string;
   /** Body of a new request, without markers. */
@@ -19,14 +19,14 @@ export interface RequestEntry {
   /** Comment on an open request with the same title, when it differs from the body. */
   comment?: string;
   /**
-   * For a failure built from leg results: its platforms, the leg marker the gate writes for each,
+   * For a failure built from leg results: its platforms, the leg marker the filer adds for each,
    * and the text for every non-empty subset of the platforms, so a filer that has already filed
    * some legs looks up the text for the rest.
    */
   legs?: { platforms: string[]; markers: Record<string, string>; texts: LegText[] };
 }
 
-/** The requests file `report --requests-out` writes: every request this run decided to file. */
+/** The requests file `report --requests-out` writes: every request this run decided to open. */
 export interface RequestsFile {
   version: typeof REQUESTS_VERSION;
   run: { id: string; attempt: number; url: string; marker: string };
@@ -58,8 +58,8 @@ function compareIndices(a: number[], b: number[]): number {
 }
 
 /**
- * The requests file for the subjects one report run would file, in filing order. Texts carry no
- * markers; `run.marker` and each `legs.markers` entry are the exact markers the gate's own filing adds.
+ * The requests file for the subjects of one report run, in the order they are to be filed. Texts
+ * carry no markers; `run.marker` and each `legs.markers` entry are the exact markers the filer adds.
  */
 export function requestsFile(
   env: RunEnv,

@@ -55,9 +55,10 @@ export const USAGE = `usage: npm run gate -- <subcommand>
   report --leg --results <dir> [--requests-out <file>]`;
 
 /**
- * Runs one gate subcommand: 0 ok; 1 a failure, a selected gap, a failed write or read-back, a failed
- * `--requests-out` write, no usable plan, or a failed coverage or release check in an `--all` run (with
- * `--leg`: only the leg's own failures, a failed filing or a failed requests-file write); 2 usage or input error.
+ * Runs one gate subcommand: 0 ok; 1 a failure, a selected gap, a failed `--requests-out` write, no
+ * usable plan, a failed coverage or release check in an `--all` run, or a failed GitHub read (with
+ * `--leg`: only the leg's own failures, a failed requests-file write or a failed GitHub read); 2 usage
+ * or input error. No subcommand writes to GitHub.
  */
 export async function main(argv: string[], deps: GateDeps): Promise<number> {
   const print = (doc: unknown) => deps.stdout(JSON.stringify(doc, null, 2) + '\n');
@@ -246,7 +247,7 @@ export async function main(argv: string[], deps: GateDeps): Promise<number> {
   const runner = deps.env.RUNNER_NAME?.trim();
   if (resultsDir === undefined) usage.push('report needs --results <dir>');
   if (values.leg && planPath !== undefined)
-    usage.push('report --leg cannot take --plan: the final report files plan gaps');
+    usage.push('report --leg cannot take --plan: the final report requests plan gaps');
   if (values.leg && !runner) usage.push('report --leg needs RUNNER_NAME, the runner of this leg');
   const requestsOut = values['requests-out'] as string | undefined;
   if (requestsOut !== undefined && requestsOut.trim() === '')

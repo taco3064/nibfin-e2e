@@ -242,38 +242,40 @@ writes no file.
   `unselectedGaps` and only listed.
 - `report --plan <path> --results <dir>`: reads every `*.json` result under
   `<dir>` (validated against the registry and the map; anything else counts as no
-  result) and the run's jobs, then files one request per root failure
+  result) and the run's jobs, then lists, in the printed verdict and the requests
+  file, one request per root failure
   (`Scenario failed: <id>`, `Provisioning failed: <step>`,
   `Teardown failed: <step>`, merged across legs), per failed, cancelled or timed-out job without a
   result (`Job failed: <job>`) and per plan gap (`Coverage gap: <rule>`). A
   failed scenario whose `causedBy` names a scenario that also failed in the same
   leg's result is listed, with its rules and actual result, in that scenario's
-  `Scenario failed` request instead of its own (Proposal R8.20); otherwise it is
-  filed on its own. With `--requests-out <file>` it first writes every request it
-  is about to file to `<file>`; see
-  [Requests file](../README.md#requests-file---requests-out).
+  `Scenario failed` request instead of its own (Proposal R8.20); otherwise it has
+  its own. With `--requests-out <file>` it writes every request it decided on to
+  `<file>`; see [Requests file](../README.md#requests-file---requests-out). It files
+  nothing itself (see below).
 - An `interrupted` result is a usable result in both `report` and `report --leg`
-  (Proposal R8.28). Its recorded failures are filed with the same titles, grouping,
-  dedup and Origin-chain comments as any other. The steps, scenarios and teardowns it
+  (Proposal R8.28). Its recorded failures are requested with the same titles and
+  grouping as any other. The steps, scenarios and teardowns it
   did not finish are listed as `not run: interrupted, not filed`: never a failure, never
   a coverage gap. The `result used` decision gives the interruption's reason and the job's
-  state. Whether `Job failed: <job>` is also filed depends on GitHub's record of the job,
+  state. Whether `Job failed: <job>` is also requested depends on GitHub's record of the job,
   never on the result. In the final report it is left out only when the job's conclusion
   is `cancelled`. In leg mode, where the job has no conclusion yet, it is left out only
   when one of the job's ended steps is `cancelled`. A `failure` or `timed_out` job, for
-  example a crashed harness or a budget that did not hold, still files `Job failed`; its
+  example a crashed harness or a budget that did not hold, still requests `Job failed`; its
   body says the harness did not reach its end and how many scenarios did not run. A
-  cancelled leg whose interrupted result recorded no failure files nothing.
+  cancelled leg whose interrupted result recorded no failure requests nothing.
 - `report --leg --results <dir>`: the final step of one `run` leg, so that
-  leg's failures are filed when it ends instead of after the other leg. It needs
-  `RUNNER_NAME` and takes no `--plan`. It files the root failures of the leg's
+  leg's failures are collected when it ends instead of after the other leg. It needs
+  `RUNNER_NAME` and takes no `--plan`. It lists the root failures of the leg's
   results with the same titles, or, when the leg has no usable result,
   `Job failed: <job>` for its own job (found by `RUNNER_NAME`, still in
   progress) with the steps that failed so far. Other jobs, plan gaps and the
   coverage check are left to the final `report`, which still runs after both
-  legs and files whatever the legs did not (a leg whose step did not run or
-  crashed, a job that never reached it). It exits `1` only for the leg's own
-  failures, a failed filing or a failed `--requests-out` write. It takes
+  legs and lists every failure of the run, including what no leg reported (a leg
+  whose step did not run or crashed, a job that never reached it). It exits `1`
+  only for the leg's own failures, a failed `--requests-out` write or a failed
+  GitHub read. It takes
   `--requests-out <file>` like the final `report`, and writes only the leg's own
   requests there (see [Requests file](../README.md#requests-file---requests-out)).
 - `select --delivered <owner/repo>#<n> --since-last-retest` plans every Issue delivered
@@ -294,7 +296,7 @@ writes no file.
     Issues delivered since the newest interrupted run that made a plan was queued;
   - a scenario they finished, passed or failed, is not run again unless a later delivery
     affects it; `resumed.leftOut` and a `not rerun` row name the run that finished it,
-    and that run filed its failures;
+    and that run reported its failures;
   - the plan's `selection.scenarios` lists, per leg platform, exactly what runs;
   - a run with no artifacts ran nothing and is skipped. An artifact that cannot be read,
     is invalid or expired, or a leg still running, gives the plan without interrupted
@@ -303,26 +305,31 @@ writes no file.
 The gate does not open or update the "Proposal updated" request; Nibfin Plus does
 (Proposal R13.5, R8.13).
 
-Every request is created with `NIBFIN_GITHUB_TOKEN` (so it wakes Nibfin),
-labelled `request`, assigned to the token's account and read back. An open
-request with the same title is reused with one comment per run; a hidden
-`<!-- nibfin-e2e:run <id> -->` marker makes a re-run attempt skip what it already
-wrote. A failure built from leg results also carries one
-`<!-- nibfin-e2e:run <id> leg <platform> -->` marker per leg it contains, so the
-same title from a second leg (or the final report) adds one comment with only
-the legs not yet filed. Before filing, `report` also reads this run's Issues
-in every state (updated since the run started, with its run marker in the body
-or a comment): a request a leg filed and Scope closed meanwhile counts as
-already filed, and a leg not yet filed under a closed request goes on a new one.
-`report` needs `GITHUB_RUN_ID`, `GITHUB_SERVER_URL` and `GITHUB_REPOSITORY`
+`report` and `report --leg` write nothing to GitHub. Nibfin Plus creates or
+comments on the `request` Issues from the requests files (Proposal R13.4), with
+R8.20's rules: an open request with the same title is reused with one comment per
+run; a `Scenario failed` request whose `Origin:` chain leads to an open `scope`
+or `request` Issue is commented there instead; and the hidden
+`<!-- nibfin-e2e:run <id> -->` marker, with one
+`<!-- nibfin-e2e:run <id> leg <platform> -->` marker per leg of a failure built
+from leg results, keeps a re-run attempt, the other leg or the final report from
+filing the same thing twice. `select`'s failure history counts the `Scenario
+failed` requests and marked comments written by the Owner (the account of
+`NIBFIN_GITHUB_TOKEN`) or by `nibfin-plus[bot]`, and no one else's.
+
+`report` only reads the run, its jobs and later retest runs with
+`NIBFIN_GITHUB_TOKEN`, so any token that can read nibfin-e2e's Actions is enough.
+It needs `GITHUB_RUN_ID`, `GITHUB_SERVER_URL` and `GITHUB_REPOSITORY`
 (`taco3064/nibfin-e2e`).
 
-Exit codes: `2` usage or input error (no write), `1` a failure was found, a
-selected rule has a coverage gap, a write or read-back failed, the plan is missing
-or unusable, or the whole-map coverage check or the release check (real-AI smoke rules
-not run) failed in an `--all` run, `0` otherwise. Not-in-mode rules are listed only. In other runs (`--delivered`, `--rule`, `--section`) unselected gaps
-are only listed, and the coverage check row notes that it does not fail the run. The harness
-never reads `NIBFIN_GITHUB_TOKEN` and drops it from every child's environment.
+Exit codes: `2` usage or input error (no requests file), `1` a failure was found, a
+selected rule has a coverage gap, the `--requests-out` write or a GitHub read
+failed, the plan is missing or unusable, or the whole-map coverage check or the
+release check (real-AI smoke rules not run) failed in an `--all` run, `0`
+otherwise. Not-in-mode rules are listed only. In other runs (`--delivered`,
+`--rule`, `--section`) unselected gaps are only listed, and the coverage check row
+notes that it does not fail the run. The harness never reads `NIBFIN_GITHUB_TOKEN`
+and drops it from every child's environment.
 
 ### Owner maintenance change: interrupted runs
 
@@ -338,7 +345,7 @@ by the Owner in a maintenance PR:
 
    Actions sends a cancelled step's `SIGINT` and `SIGTERM` only to the step's shell, which
    does not pass them to `npm` or the harness. Until this change lands, a cancelled Linux
-   leg therefore leaves an empty `result.json` and still files `Job failed`. With it,
+   leg therefore leaves an empty `result.json` and still requests `Job failed`. With it,
    `result.json` always holds the last checkpoint. The upload and `File this leg's
    requests` steps copy only `result.json`, never `result.json.tmp`.
 
@@ -684,7 +691,7 @@ and Nibfin's automatic workflow is verified by Nibfin's own development
 (`由 Nibfin 自我開發驗證（R8.15）`). Nothing compares a `notE2e` reason with
 Proposal text. When the Proposal changes, add an entry for each new rule
 (scenarios, or a `notE2e` reason) and keep ids as they are (they are never
-reused). A selected rule with no entry is a coverage gap that files a `request`
+reused). A selected rule with no entry is a coverage gap that gets a `request`
 (Proposal R8.20).
 
 ## Adding a scenario

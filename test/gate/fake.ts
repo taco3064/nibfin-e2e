@@ -15,7 +15,9 @@ export interface FakeIssue {
   closed_at?: string;
   /** The author's login; defaults to the fake's `login`, the Owner. */
   user?: string;
-  comments: { body: string; user: string; updated_at: string; created_at?: string; html_url: string }[];
+  /** The author's account type; defaults to `User`. */
+  userType?: string;
+  comments: { body: string; user: string; userType?: string; updated_at: string; created_at?: string; html_url: string }[];
 }
 
 export interface FakeJob {
@@ -58,8 +60,9 @@ export interface FakePull {
 }
 
 /**
- * In-memory GitHub for the gate: Issues, comments, runs and jobs per repository. It records
- * every write and can throw before any call (`crash`) to simulate an interrupted run.
+ * In-memory GitHub for the gate: Issues, comments, runs and jobs per repository. The gate tests
+ * only read, so every other call is recorded in `writes` and fails with 404. It can throw before
+ * any call (`crash`) to simulate an interrupted run.
  */
 export class FakeGate implements GitHub {
   login = 'taco3064';
@@ -76,14 +79,8 @@ export class FakeGate implements GitHub {
   reads: string[] = [];
   /** Throws before the call whose "METHOD path" (without query) matches, once. */
   crash?: { at: string; after?: number };
-  /** Applied to a created Issue: simulates GitHub silently dropping labels or assignees. */
-  dropOnCreate?: { labels?: boolean; assignees?: boolean };
   /** Calls ("METHOD path", without query) that fail with the given status, for unreadable Issues. */
   deny = new Map<string, number>();
-  /** Repositories the timeline reports as private. */
-  privateRepos = new Set<string>();
-  /** Runs after a matching write succeeds, for example to close an Issue meanwhile. */
-  afterWrite?: (method: string, path: string) => void;
   clock = Date.parse('2026-11-27T10:00:00Z');
   private seen = 0;
 
@@ -133,55 +130,20 @@ export class FakeGate implements GitHub {
       assignees: i.assignees.map((login) => ({ login })),
       updated_at: i.updated_at,
       created_at: i.created_at ?? i.updated_at,
-      user: { login: i.user ?? this.login },
+      user: { login: i.user ?? this.login, type: i.userType ?? 'User' },
       comments: i.comments.length,
       ...(i.closed_at ? { closed_at: i.closed_at } : {}),
       ...(i.pull_request ? { pull_request: {} } : {}),
     };
   }
 
-  /**
-   * Cross-reference events for an Issue: one for every Issue in any fake repository whose body
-   * contains its URL (not followed by a digit), as GitHub records a mention in a body.
-   */
-  private timeline(repo: string, n: number) {
-    if (!this.repo(repo).some((i) => i.number === n)) {
-      throw new GitHubError('GET', `/repos/${repo}/issues/${n}/timeline`, 404, 'Not Found');
-    }
-    const url = `https://github.com/${repo}/issues/${n}`.toLowerCase();
-    const mentions = (body: string) => {
-      const text = body.toLowerCase();
-      for (let at = text.indexOf(url); at >= 0; at = text.indexOf(url, at + 1)) {
-        if (!/\d/.test(text[at + url.length] ?? '')) return true;
-      }
-      return false;
-    };
-    return [...this.issues].flatMap(([name, list]) =>
-      list
-        .filter((i) => mentions(i.body) && !(name === repo && i.number === n))
-        .map((i) => ({
-          event: 'cross-referenced',
-          source: {
-            type: 'issue',
-            issue: {
-              ...this.view(name, i),
-              repository: {
-                full_name: name,
-                private: this.privateRepos.has(name),
-                owner: { login: name.split('/')[0] },
-              },
-            },
-          },
-        })),
-    );
-  }
-
-  private route(method: string, full: string, body: Record<string, unknown> | undefined): unknown {
+  private route(method: string, full: string): unknown {
     const url = new URL('https://api.example' + full);
     const path = url.pathname;
     const q = url.searchParams;
     const key = `${method} ${path}`;
     if (method === 'GET') this.reads.push(full);
+    else this.writes.push(key);
     if (this.crash && this.crash.at === key) {
       if ((this.crash.after ?? 0) <= this.seen++) {
         this.crash = undefined;
@@ -252,8 +214,6 @@ export class FakeGate implements GitHub {
           base: { ref: p.base, repo: { default_branch: 'main' } },
         }));
     }
-    m = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/timeline$/.exec(path);
-    if (m && method === 'GET') return this.timeline(m[1] as string, Number(m[2]));
     m = /^\/repos\/([^/]+\/[^/]+)\/issues(?:\/(\d+))?(\/comments)?$/.exec(path);
     if (!m) throw new GitHubError(method, path, 404, 'Not Found');
     const repo = m[1] as string;
@@ -261,7 +221,6 @@ export class FakeGate implements GitHub {
     const n = m[2] ? Number(m[2]) : undefined;
     const issue = n === undefined ? undefined : list.find((i) => i.number === n);
     if (n !== undefined && !issue) throw new GitHubError(method, path, 404, 'Not Found');
-    if (method !== 'GET') this.writes.push(`${method} ${path}`);
     if (method === 'GET' && n === undefined) {
       const state = q.get('state') ?? 'open';
       const labels = (q.get('labels') ?? '').split(',').filter(Boolean);
@@ -286,38 +245,17 @@ export class FakeGate implements GitHub {
         .filter((c) => !since || c.updated_at >= since)
         .map((c) => ({
           body: c.body,
-          user: { login: c.user },
+          user: { login: c.user, type: c.userType ?? 'User' },
           html_url: c.html_url,
           updated_at: c.updated_at,
           created_at: c.created_at ?? c.updated_at,
         }));
     }
-    if (method === 'POST' && n === undefined) {
-      const created = this.addIssue(repo, {
-        title: body?.title as string,
-        body: body?.body as string,
-        labels: this.dropOnCreate?.labels ? [] : (body?.labels as string[]),
-        assignees: this.dropOnCreate?.assignees ? [] : (body?.assignees as string[]),
-      });
-      return this.view(repo, created);
-    }
-    if (method === 'POST' && issue && m[3]) {
-      const c = {
-        body: body?.body as string,
-        user: this.login,
-        updated_at: this.now(),
-        html_url: `https://github.com/${repo}/issues/${issue.number}#c${issue.comments.length + 1}`,
-      };
-      issue.comments.push(c);
-      issue.updated_at = c.updated_at;
-      return c;
-    }
     throw new GitHubError(method, path, 404, 'Not Found');
   }
 
-  async rest<T>(method: string, path: string, body?: unknown) {
-    const data = this.route(method, path, body as Record<string, unknown> | undefined);
-    if (method !== 'GET') this.afterWrite?.(method, path);
+  async rest<T>(method: string, path: string) {
+    const data = this.route(method, path);
     const url = new URL('https://api.example' + path);
     const page = Number(url.searchParams.get('page') ?? '1');
     if (Array.isArray(data) && url.searchParams.has('per_page')) {
@@ -328,7 +266,7 @@ export class FakeGate implements GitHub {
   }
 
   async list<T>(path: string, key?: string) {
-    const data = this.route('GET', path, undefined);
+    const data = this.route('GET', path);
     const items = key ? (data as Record<string, unknown>)[key] : data;
     if (!Array.isArray(items)) throw new Error(`GitHub GET ${path}: expected a list`);
     return items as T[];
