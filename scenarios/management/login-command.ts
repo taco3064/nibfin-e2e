@@ -5,16 +5,16 @@
 // never authorized) and `login codex` must be refused without starting anything.
 import { CLAUDE_VOLUME, CODEX_VOLUME } from '../../src/host/config.ts';
 import type { RunContext } from '../../src/types.ts';
-import { claudeLoggedIn, defineScenario, statusJson } from '../dashboard/support.ts';
+import { claudeLoggedIn, defineScenario } from '../dashboard/support.ts';
 import type { Secrets } from '../dashboard/support.ts';
-import { registrations } from '../lib/github.ts';
-import type { Registration } from '../lib/github.ts';
+import { downProblem, hostText, readHostStatus } from '../lib/host-status.ts';
+import type { HostStatus } from '../lib/host-status.ts';
 import {
   guideTail,
   loginGuide,
   loginRefusal,
   PASTE_PROMPT,
-  statusRunners,
+  providerSlots,
   SUCCESS_LINE,
   volumeContainers,
   volumeExists,
@@ -30,29 +30,46 @@ const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 interface Snapshot {
-  before: Registration[];
+  /** The claude slots nibfin-host reported before the attempt. */
+  claudeSlots: number;
+  /** Whether nibfin-host was serving (service active, link connected) before the attempt. */
+  serving: boolean;
   codexVolume: boolean;
   claudeContainers: Set<string>;
   codexContainers: Set<string>;
 }
 
+/** One read of `gh nibfin status --json`: the parsed nibfin-host part and the whole output for the logins. */
+async function readStatus(ctx: RunContext): Promise<{ status: HostStatus; raw: unknown }> {
+  let stdout = '';
+  const status = await readHostStatus(async (args) => {
+    const r = await ctx.ghNibfin(args);
+    stdout = r.stdout;
+    return r;
+  });
+  return { status, raw: JSON.parse(stdout) };
+}
+
 /** Every failure here is the run's state, never R5.34. */
 async function precondition(ctx: RunContext): Promise<Snapshot> {
-  const status = await statusJson(ctx);
-  if (!claudeLoggedIn(status))
+  const { status, raw } = await readStatus(ctx);
+  if (!claudeLoggedIn(raw))
     throw new Error('gh nibfin status --json does not report claude logged in; expected the provisioned claude login');
-  const claude = statusRunners(status, 'claude');
-  const codex = statusRunners(status, 'codex');
-  if (!claude || !codex)
-    throw new Error('gh nibfin status --json has no .host.runners.runners list to check for claude and codex Runners');
-  if (!claude.length)
+  const claude = providerSlots(status, 'claude');
+  const codex = providerSlots(status, 'codex');
+  if (claude === undefined || codex === undefined)
+    throw new Error(`gh nibfin status --json gives no readable nibfin-host slots; ${hostText(status)}`);
+  if (claude === 0)
     throw new Error(
-      'gh nibfin status --json lists no claude Runner on this host; expected the provisioned claude Runners',
+      `gh nibfin status --json shows no claude slot on this host's nibfin-host; expected the provisioned claude Runners; ${hostText(status)}`,
     );
-  if (codex.length)
-    throw new Error(`gh nibfin status --json lists ${codex.length} codex Runner(s) on this host; expected none`);
+  if (codex > 0)
+    throw new Error(
+      `gh nibfin status --json shows ${codex} codex slot(s) on this host's nibfin-host; expected none; ${hostText(status)}`,
+    );
   return {
-    before: await registrations(ctx.github, ctx.sandbox.execution),
+    claudeSlots: claude,
+    serving: downProblem(status) === undefined,
     codexVolume: await volumeExists(ctx, CODEX_VOLUME),
     claudeContainers: new Set(await volumeContainers(ctx, CLAUDE_VOLUME)),
     codexContainers: new Set(await volumeContainers(ctx, CODEX_VOLUME)),
@@ -179,20 +196,22 @@ async function cleanup(ctx: RunContext, snap: Snapshot, stop: () => Promise<unkn
   }
   // Run-state guard, as in dashboard-login-relay: later scenarios need claude's login and Runners.
   await step('read-back', async () => {
-    if (!claudeLoggedIn(await statusJson(ctx))) problems.push('claude is no longer logged in');
-    const online = snap.before.filter((r) => r.status === 'online');
-    if (online.length) {
-      let missing: string[] = [];
-      for (let i = 0; i < 6; i++) {
-        const now = new Map((await registrations(ctx.github, ctx.sandbox.execution)).map((r) => [r.id, r]));
-        missing = online
-          .filter((r) => now.get(r.id)?.status !== 'online')
-          .map((r) => `${r.name} (${now.get(r.id)?.status ?? 'gone'})`);
-        if (!missing.length) break;
-        await sleep(10_000);
+    let last: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const { status, raw } = await readStatus(ctx);
+      last = [];
+      if (!claudeLoggedIn(raw)) last.push('claude is no longer logged in');
+      const now = providerSlots(status, 'claude');
+      if (now === undefined || now < snap.claudeSlots)
+        last.push(`claude slots fell from ${snap.claudeSlots} to ${now ?? 'unreadable'}; ${hostText(status)}`);
+      if (snap.serving) {
+        const down = downProblem(status);
+        if (down !== undefined) last.push(`nibfin-host was serving before but ${down}; ${hostText(status)}`);
       }
-      if (missing.length) problems.push(`Runners online before are no longer online: ${missing.join(', ')}`);
+      if (!last.length) break;
+      if (i < 5) await sleep(10_000);
     }
+    problems.push(...last);
   });
   return problems;
 }
@@ -228,6 +247,6 @@ export const loginCommand = defineScenario({
     if (problems.length)
       throw new Error(`run state: after login-command: ${problems.join('; ')}${failure ? `; also ${failure}` : ''}`);
     if (failure !== undefined) throw new Error(failure);
-    return `${passed.join('; ')}; claude still logged in, claude Runners online`;
+    return `${passed.join('; ')}; claude still logged in, its ${snap.claudeSlots} claude slot(s) remain`;
   },
 });

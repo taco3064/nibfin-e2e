@@ -7,6 +7,7 @@ import type { Running } from '../../src/host/exec.ts';
 import type { RunContext } from '../../src/types.ts';
 import { redact as redactSecrets } from '../dashboard/checks.ts';
 import { redact as redactTokens, tail } from '../lib/check.ts';
+import type { HostStatus } from '../lib/host-status.ts';
 
 /** The CLI's sign-in step line; it alone counts as the login guide. */
 export const GUIDE_LINE = /^\s*open (https:\/\/\S+)\s*$/m;
@@ -147,14 +148,13 @@ function untilAborted<T>(work: Promise<T>, signal: AbortSignal | undefined): Pro
 }
 
 /**
- * Local Runners of `provider` that `status --json` lists under `.host.runners.runners`
- * (null when there are none); undefined when the status has no such list to read.
+ * How many slots of `provider` nibfin-host reports (0 when none is listed); undefined when the
+ * slots cannot be trusted: nibfin-host is absent, not installed, unreadable or reports an error.
  */
-export function statusRunners(status: unknown, provider: string): unknown[] | undefined {
-  const list = (status as { host?: { runners?: { runners?: unknown } | null } | null } | null)?.host?.runners?.runners;
-  if (list === null) return [];
-  if (!Array.isArray(list)) return undefined;
-  return list.filter((r) => (r as { provider?: unknown } | null)?.provider === provider);
+export function providerSlots(status: HostStatus, provider: string): number | undefined {
+  const h = status.nibfinHost;
+  if (!h || h.installed !== true || h.error !== undefined) return undefined;
+  return h.slots.filter((s) => s.provider === provider).reduce((n, s) => n + s.total, 0);
 }
 
 /**
