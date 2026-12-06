@@ -8,9 +8,12 @@ import type { HoldJob } from '../../scenarios/lib/hold.ts';
 import type { Outcome } from '../../src/types.ts';
 import { readHostStatus } from '../../scenarios/lib/host-status.ts';
 import {
+  busyLastCause,
+  busyLastReport,
   checkRemaining,
   confirmsRevocation,
   holdAcrossRemove,
+  hostStopOf,
   judgeBusyLast,
   judgeRevoked,
   noStartTaskReason,
@@ -19,7 +22,8 @@ import {
   runnerRemove,
   startTasksToCheck,
 } from '../../scenarios/management/runner-remove.ts';
-import type { RemoveDeps } from '../../scenarios/management/runner-remove.ts';
+import type { HostStatus } from '../../scenarios/lib/host-status.ts';
+import type { RemoveDeps, SettingsRead, StatusRead } from '../../scenarios/management/runner-remove.ts';
 import { checkWorkerOfGist } from '../../scenarios/management/runner-add-setup.ts';
 import { withFastClock } from '../host/fakes.ts';
 import { CLOUDFLARE_ENV_BLANK } from '../../scenarios/lib/worker-gist.ts';
@@ -358,6 +362,102 @@ test('judgeBusyLast: only a Job that ran when the last removal started and then 
   match(entry(judge([running, done], done)), /ended before the rerun of CMD that removed the slot: completed with success/);
 });
 
+const statusOf = (o: { slots: [string, number, number][]; jobProvider?: string | null; listed?: boolean; installed?: boolean | null }): StatusRead => ({
+  status: {
+    path: 'gh',
+    host: 'present',
+    workers: [],
+    nibfinHost: {
+      installed: o.installed === undefined ? true : o.installed,
+      slots: o.slots.map(([provider, total, busy]) => ({ provider, total, busy })),
+      jobs:
+        o.listed === false
+          ? []
+          : [{ id: HOLD.jobId, repo: HOLD.repo, issue: HOLD.issue, stage: 'shape', state: 'running', startedAt: 'T', ...(o.jobProvider === null ? {} : { provider: o.jobProvider ?? 'scripted' }) }],
+    },
+  } as HostStatus,
+});
+const settingsOf = (providers: Record<string, number>): SettingsRead => ({
+  settings: { providers: Object.fromEntries(Object.entries(providers).map(([k, slots]) => [k, { slots }])) },
+});
+const REWRITTEN = settingsOf({ scripted: 0, claude: 1 });
+
+test('busyLastCause: a busy job under another provider than the claude of settings.json is a mismatch; the rest is claude or unread', () => {
+  const cause = (status: StatusRead, settings: SettingsRead = REWRITTEN) => busyLastCause({ hold: HOLD, status, settings });
+  const kind = (c: ReturnType<typeof cause>) => Object.keys(c)[0];
+  const text = (c: ReturnType<typeof cause>) => Object.values(c)[0] as string;
+  // By the job's provider.
+  const byJob = cause(statusOf({ slots: [['claude', 1, 0], ['scripted', 0, 1]] }));
+  equal(kind(byJob), 'mismatch');
+  match(text(byJob), /busy job 0b5f7a52-3c1e-4d2a-9e41-000000000003 under scripted \(running\).*claude 1 \(0 busy\), scripted 0 \(1 busy\).*settings\.json slots scripted 0, claude 1/);
+  // By the busy counts, when the job lists no provider.
+  equal(kind(cause(statusOf({ slots: [['claude', 1, 0], ['scripted', 0, 1]], jobProvider: null }))), 'mismatch');
+  equal(kind(cause(statusOf({ slots: [['claude', 1, 0], ['scripted', 0, 1]], listed: false }))), 'mismatch');
+  // Reported as a busy claude slot, by the job or by the count.
+  equal(kind(cause(statusOf({ slots: [['claude', 1, 1]], jobProvider: 'claude' }))), 'claude');
+  equal(kind(cause(statusOf({ slots: [['claude', 1, 1]], jobProvider: null }))), 'claude');
+  // No mismatch: settings.json keeps the slots on the other provider too, or has no claude slot.
+  const same = cause(statusOf({ slots: [['claude', 0, 0], ['scripted', 1, 1]] }), settingsOf({ scripted: 1 }));
+  equal(kind(same), 'claude');
+  match(text(same), /no provider mismatch/);
+  equal(kind(cause(statusOf({ slots: [['scripted', 1, 1]] }), settingsOf({ scripted: 1, claude: 1 }))), 'claude');
+  // Unread facts.
+  const unread = (c: ReturnType<typeof cause>) => (kind(c) === 'unread' ? text(c) : `not unread: ${kind(c)}`);
+  match(unread(cause({ error: 'boom' })), /^the cause cannot be told apart: the status before the command could not be read \(boom\)/);
+  match(unread(cause(statusOf({ slots: [], installed: null }))), /shows no readable nibfin-host/);
+  match(unread(cause(statusOf({ slots: [['claude', 1, 0]], listed: false }))), /is not listed and no slot is reported busy/);
+  match(unread(cause(statusOf({ slots: [['claude', 1, 0]], jobProvider: null }))), /lists no provider and no slot is reported busy/);
+  match(unread(cause(statusOf({ slots: [['claude', 1, 1]]}), { error: 'EACCES' })), /settings\.json could not be read \(EACCES\)/);
+  match(unread(cause(statusOf({ slots: [['claude', 1, 1]] }), { settings: undefined })), /settings\.json does not exist/);
+  match(unread(cause(statusOf({ slots: [['claude', 1, 1]] }), { settings: {} })), /settings\.json has no providers object/);
+});
+
+test('hostStopOf reads the last died event of the container, none, or the error', async () => {
+  const ok = (stdout: string) => async () => ({ code: 0, stdout, stderr: '' });
+  const died = (code: number) => JSON.stringify({ ID: 'h1', Status: 'died', Time: '2026-11-28T05:18:31Z', ContainerExitCode: code });
+  const start = JSON.stringify({ ID: 'h1', Status: 'start', Time: '2026-11-28T05:00:00Z' });
+  const seen: string[][] = [];
+  const exec = async (argv: string[]) => (seen.push(argv), { code: 0, stdout: `${start}\n${died(2)}\n`, stderr: '' });
+  const r = await hostStopOf(exec, 'nibfin-host-1', '2026-11-28T05:00:00.000Z');
+  match((r as { at: string }).at, /^\d{4}-\d\d-\d\dT/);
+  equal((r as { exitCode: number }).exitCode, 2);
+  deepEqual(seen[0]?.slice(-4), ['--filter', 'type=container', '--filter', 'container=nibfin-host-1']);
+  deepEqual(await hostStopOf(ok(`${start}\n`), 'c', 'S'), { none: true });
+  match((await hostStopOf(async () => ({ code: 125, stdout: '', stderr: 'no filter' }), 'c', 'S') as { error: string }).error, /exited 125: no filter/);
+  const throws = async (): Promise<never> => Promise.reject(new Error('gone'));
+  match(((await hostStopOf(throws, 'c', 'S')) as { error: string }).error, /gone/);
+});
+
+test('busyLastReport: a mismatch is run state; a claude job and an unread fact stay R5.32, all with the facts', () => {
+  const statusBefore = statusOf({ slots: [['claude', 1, 0], ['scripted', 0, 1]] });
+  const base = {
+    problem: 'CMD stopped the busy Job instead of waiting for it: the hold job J ended with exit code 137, expected success',
+    output: 'try: removing | stderr line',
+    statusBefore,
+    settingsBefore: REWRITTEN,
+    jobEnd: { ...job('completed', '2026-11-28T05:18:30Z'), conclusion: 'exit code 137' },
+    container: 'nibfin-host-1',
+    sinceIso: 'S',
+  };
+  const facts = (t: string) => {
+    match(t, /command output: try: removing \| stderr line; before the command: nibfin-host .*claude 1 \(0 busy\), scripted 0 \(1 busy\).*; settings\.json slots scripted 0, claude 1; the hold job's end: completed with exit code 137 \(started_at .*completed_at 2026-11-28T05:18:30Z\); /);
+  };
+  const mismatch = busyLastReport({ ...base, cause: { mismatch: 'M' }, stop: { at: '2026-11-28T05:18:31.000Z', exitCode: 0 } });
+  equal(mismatch.rule, 'run state');
+  match(mismatch.text, /^CMD stopped the busy Job.*; this is not an R5\.32 verdict: .*without restarting nibfin-host .*R8\.26.*: M; /);
+  facts(mismatch.text);
+  match(mismatch.text, /nibfin-host-1 died at 2026-11-28T05:18:31\.000Z with exit code 0$/);
+  const claude = busyLastReport({ ...base, cause: { claude: 'reported claude' }, stop: { none: true } });
+  equal(claude.rule, 'R5.32');
+  match(claude.text, /^CMD stopped the busy Job.*; reported claude; /);
+  facts(claude.text);
+  match(claude.text, /has no died event since S$/);
+  const unread = busyLastReport({ ...base, cause: { unread: 'the cause cannot be told apart: X' }, stop: { error: 'podman broke' } });
+  equal(unread.rule, 'R5.32');
+  match(unread.text, /; the cause cannot be told apart: X; /);
+  match(unread.text, /when nibfin-host's container nibfin-host-1 stopped could not be read \(podman broke\)$/);
+});
+
 test('judgeRevoked: the Worker must have exactly this one host fewer; an unread or unlisted host is not reached', () => {
   const judge = (before: number, after: number, o: Partial<Parameters<typeof judgeRevoked>[0]> = {}) =>
     judgeRevoked({ name: 'desk', worker: 'https://w', listed: true, listing: 'L', before: { online: 1, total: before }, after: { online: 0, total: after }, ...o });
@@ -439,10 +539,31 @@ test('runner-remove removes the idle slots while the hold runs, then the busy on
 test('a removal that stops the busy Job, does not wait for it or does not revoke the key fails naming it', async () => {
   const stop = await run((h) => (h.nibfin.lastRemoval = 'stop'));
   equal(stop.out.status, 'failed');
-  match(stop.out.reason, /^R5\.32: runner remove claude --delete-login --yes stopped the busy Job instead of waiting for it: the hold job .* ended with exit code 137, expected success$/);
+  // The fake keeps the busy job on scripted while settings.json says claude: the harness rewrite, so run state.
+  match(stop.out.reason, /^run state: runner remove claude --delete-login --yes stopped the busy Job instead of waiting for it: the hold job .* ended with exit code 137, expected success; this is not an R5\.32 verdict: .*busy job .* under scripted .*scripted 0 \(1 busy\), claude 1 \(0 busy\).*settings\.json slots scripted 0, claude 1.*command output: .*the hold job's end: completed with exit code 137 .*has no died event since /);
+  doesNotMatch(stop.out.reason, /\bR5\.32: runner/);
 
   const ignore = await run((h) => (h.nibfin.lastRemoval = 'ignore'));
-  match(ignore.out.reason, /^R5\.32: runner remove claude --delete-login --yes returned without waiting for the busy Job: .* is still in_progress/);
+  match(ignore.out.reason, /^run state: runner remove claude --delete-login --yes returned without waiting for the busy Job: .* is still in_progress.*under scripted/);
+
+  // Reported as a busy claude slot, the stopped Job is an R5.32 failure with the facts.
+  const asClaude = await run(
+    (h) => (h.nibfin.lastRemoval = 'stop'),
+    (h, n) => {
+      if (n === 1) Object.assign(h.nibfin.jobs[0] as object, { provider: 'claude' });
+    },
+  );
+  match(asClaude.out.reason, /^R5\.32: runner remove claude --delete-login --yes stopped the busy Job instead of waiting for it: .*; the busy slot was reported as a busy claude slot; .*command output: /);
+
+  // Status unreadable right before the command: still R5.32, naming the unread fact.
+  const unread = await run(
+    (h) => (h.nibfin.lastRemoval = 'stop'),
+    (h, n) => {
+      const answer = h.nibfin.ghNibfin.bind(h.nibfin);
+      if (n === 1) h.nibfin.ghNibfin = (args) => (args[0] === 'status' ? { code: 1, stdout: '', stderr: 'boom' } : answer(args));
+    },
+  );
+  match(unread.out.reason, /R5\.32: runner remove claude --delete-login --yes stopped the busy Job instead of waiting for it: .*; the cause cannot be told apart: the status before the command could not be read \(/);
 
   const key = await run((h) => (h.nibfin.revokes = false));
   equal(

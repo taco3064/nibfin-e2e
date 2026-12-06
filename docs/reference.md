@@ -1204,3 +1204,9 @@ that count; the failure gives both totals. Both removals run with every Cloudfla
 must show no Cloudflare login, and before the last one the Worker that `status --json` reports for
 nibfin-host must be the one the owner's gist names (R5.89). This does not show which of the two places
 `runner remove` read the URL from.
+
+When the last removal stops the held Job or returns while it runs, the failure carries the command's output,
+the `status --json` and `settings.json` slots read right before it, the Job's end and when nibfin-host's
+container died. If nibfin-host reported the busy Job under another provider than the `claude` that
+`settings.json` lists, the settings rewrite hid it from `runner remove claude`, so it is reported as run state, not
+as an R5.32 failure. Otherwise it stays an R5.32 failure, and one whose deciding fact could not be read says which.

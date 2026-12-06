@@ -11,8 +11,11 @@ import { nibfinFacts, whoami } from '../lib/github.ts';
 import type { StartTaskRecord, TaskSeen } from '../lib/github.ts';
 import { describeHold, finishHold, readHoldJob, removeHold, startHold } from '../lib/hold.ts';
 import type { Hold, HoldJob } from '../lib/hold.ts';
+import { parseEvent } from '../lib/containers.ts';
 import { hostText, readHostStatus, slotTotal } from '../lib/host-status.ts';
-import { slotsToClaude } from '../lib/runner-env.ts';
+import type { HostStatus } from '../lib/host-status.ts';
+import { readSettings, slotsToClaude } from '../lib/runner-env.ts';
+import type { HostSettings } from '../lib/runner-env.ts';
 import { hostContainer, hostUnit, runnerHostOf, waitForIdleRunners, withRunnerHistory } from '../lib/runners.ts';
 import { startsMachine } from '../lib/start-task.ts';
 import { tryExec } from '../lib/vm.ts';
@@ -240,6 +243,143 @@ export function judgeBusyLast(o: {
   return { finished: true };
 }
 
+/** `gh nibfin status --json` as read right before the last removal, or that read's error. */
+export type StatusRead = { status: HostStatus } | { error: string };
+
+/** nibfin-host's `settings.json` as read right before the last removal (`undefined`: no such file), or that read's error. */
+export type SettingsRead = { settings: HostSettings | undefined } | { error: string };
+
+/** The slots per provider that `settings.json` gives, or undefined when it has no providers object. */
+export function settingsSlots(s: HostSettings): Record<string, number> | undefined {
+  const p = s.providers;
+  if (typeof p !== 'object' || p === null || Array.isArray(p)) return undefined;
+  return Object.fromEntries(
+    Object.entries(p).map(([name, v]) => {
+      const slots = (v as { slots?: unknown } | null)?.slots;
+      return [name, typeof slots === 'number' ? slots : 0];
+    }),
+  );
+}
+
+const settingsText = (r: SettingsRead): string => {
+  if ('error' in r) return `settings.json could not be read (${r.error})`;
+  if (r.settings === undefined) return 'settings.json does not exist';
+  const slots = settingsSlots(r.settings);
+  return slots === undefined
+    ? 'settings.json has no providers object'
+    : `settings.json slots ${
+      Object.entries(slots)
+        .map(([p, n]) => `${p} ${n}`)
+        .join(', ') || 'none'
+    }`;
+};
+
+const statusText = (r: StatusRead): string => ('error' in r ? `the status before the command could not be read (${r.error})` : hostText(r.status));
+
+/** Why the last removal ended the busy Job or returned early, told from what nibfin-host and settings.json said right before it. */
+export type BusyCause = { mismatch: string } | { claude: string } | { unread: string };
+
+/**
+ * The harness moves every slot to `claude` in settings.json without restarting nibfin-host (Proposal
+ * R8.26 keeps `scripted` out of every command), so the running host may still report the busy Job
+ * under `scripted`. `mismatch`: the live host had the busy Job under another provider while
+ * settings.json listed the slots under `claude`, so `runner remove claude` could not count it as busy.
+ * `claude`: it was reported as a busy `claude` slot, or no mismatch shows. `unread`: a fact needed
+ * to decide could not be read.
+ */
+export function busyLastCause(o: {
+  hold: Pick<Hold, 'repo' | 'issue' | 'jobId' | 'host'>;
+  status: StatusRead;
+  settings: SettingsRead;
+}): BusyCause {
+  const facts = `${statusText(o.status)}; ${settingsText(o.settings)}`;
+  const unread = (what: string) => ({ unread: `the cause cannot be told apart: ${what}; ${facts}` });
+  if ('error' in o.status) return unread(`the status before the command could not be read (${o.status.error})`);
+  const h = o.status.status.nibfinHost;
+  if (!h || h.installed !== true) return unread('the status before the command shows no readable nibfin-host');
+  if ('error' in o.settings) return unread(`settings.json could not be read (${o.settings.error})`);
+  if (o.settings.settings === undefined) return unread('settings.json does not exist');
+  const slots = settingsSlots(o.settings.settings);
+  if (slots === undefined) return unread('settings.json has no providers object');
+
+  const job = h.jobs.find((j) => j.id === o.hold.jobId);
+  const claudeBusy = h.slots.find((s) => s.provider === 'claude')?.busy ?? 0;
+  const otherBusy = h.slots.find((s) => s.provider !== 'claude' && s.busy > 0)?.provider;
+  let other: string | undefined;
+  if (job?.provider !== undefined) other = job.provider === 'claude' ? undefined : job.provider;
+  else if (claudeBusy > 0) other = undefined;
+  else if (otherBusy !== undefined) other = otherBusy;
+  else
+    return unread(
+      job ? `the hold job ${o.hold.jobId} lists no provider and no slot is reported busy` : `the hold job ${o.hold.jobId} is not listed and no slot is reported busy`,
+    );
+  if (other === undefined) return { claude: `the busy slot was reported as a busy claude slot; ${facts}` };
+  if ((slots.claude ?? 0) < 1 || (slots[other] ?? 0) !== 0)
+    return { claude: `no provider mismatch: the busy job is on ${other}, but settings.json does not list its slots only under claude; ${facts}` };
+  return {
+    mismatch:
+      `right before the command nibfin-host reported the busy job ${o.hold.jobId} under ${other}${job ? ` (${job.state})` : ''}, ` +
+      `while settings.json listed the slots under claude (${facts})`,
+  };
+}
+
+/** What the Podman event log says of nibfin-host's container stopping, or why that could not be read. */
+export type HostStop = { at: string; exitCode: number } | { none: true } | { error: string };
+
+/** The last `died` event of nibfin-host's container since `sinceIso`. */
+export async function hostStopOf(exec: (argv: string[]) => Promise<ExecResult>, container: string, sinceIso: string): Promise<HostStop> {
+  const argv = ['podman', 'events', '--format', 'json', '--stream=false', '--since', sinceIso, '--filter', 'type=container', '--filter', `container=${container}`];
+  try {
+    const r = await exec(argv);
+    if (r.code !== 0) return { error: `${argv.join(' ')} exited ${r.code}: ${tail(r, 300)}` };
+    let last: { at: string; exitCode: number } | undefined;
+    for (const line of r.stdout.split('\n')) {
+      const e = parseEvent(line);
+      if (e?.kind !== 'died') continue;
+      last = { at: e.at === undefined ? 'an unreadable time' : new Date(e.at).toISOString(), exitCode: e.exitCode ?? 0 };
+    }
+    return last ?? { none: true };
+  } catch (error) {
+    return { error: message(error) };
+  }
+}
+
+const stopText = (s: HostStop, container: string, sinceIso: string): string =>
+  'error' in s
+    ? `when nibfin-host's container ${container} stopped could not be read (${s.error})`
+    : 'none' in s
+      ? `nibfin-host's container ${container} has no died event since ${sinceIso}`
+      : `nibfin-host's container ${container} died at ${s.at} with exit code ${s.exitCode}`;
+
+/**
+ * The finding for a last removal that ended the busy Job or did not wait for it: a `mismatch` is run
+ * state, not an R5.32 verdict, and every other cause stays an R5.32 failure. All carry the facts.
+ */
+export function busyLastReport(o: {
+  problem: string;
+  cause: BusyCause;
+  output: string;
+  statusBefore: StatusRead;
+  settingsBefore: SettingsRead;
+  jobEnd: HoldRead;
+  stop: HostStop;
+  container: string;
+  sinceIso: string;
+}): { rule: 'R5.32' | 'run state'; text: string } {
+  const facts =
+    `command output: ${o.output || 'none'}; before the command: ${statusText(o.statusBefore)}; ${settingsText(o.settingsBefore)}; ` +
+    `the hold job's end: ${describeHoldRead(o.jobEnd)}; ${stopText(o.stop, o.container, o.sinceIso)}`;
+  if ('mismatch' in o.cause)
+    return {
+      rule: 'run state',
+      text:
+        `${o.problem}; this is not an R5.32 verdict: the harness moved the slots to claude in settings.json without restarting nibfin-host ` +
+        `(Proposal R8.26 keeps scripted out of every command), which hid the busy slot from runner remove claude: ${o.cause.mismatch}; ${facts}`,
+    };
+  const why = 'unread' in o.cause ? o.cause.unread : o.cause.claude;
+  return { rule: 'R5.32', text: `${o.problem}; ${why}; ${facts}` };
+}
+
 /** One read of the Worker's host counts, or that read's error. */
 export type LiveRead = LiveHosts | { error: string };
 
@@ -437,18 +577,25 @@ export const runnerRemove: Scenario = {
       // Removes every slot that is left, so it and its checks do not depend on the first removal.
       const allCmd = 'runner remove claude --delete-login --yes';
       await slotsToClaude(host);
+      let statusBefore: StatusRead = { error: 'not read' };
       let worker = facts.nibfinHost?.worker ?? '';
       let listing: ReturnType<typeof workerListing>;
       try {
         const status = await readHostStatus(host.ghNibfin);
+        statusBefore = { status };
         checkWorkerOfGist(c, { command: allCmd, worker: status.nibfinHost?.worker, gist });
         worker = status.nibfinHost?.worker ?? worker;
         listing = workerListing(status);
       } catch (error) {
+        statusBefore = { error: message(error) };
         const source = 'the Worker the nibfin step recorded (status could not be read before this command)';
         checkWorkerOfGist(c, { command: allCmd, worker, source, gist });
         listing = { text: `the Worker's hosts could not be read: ${message(error)}` };
       }
+      const settingsBefore: SettingsRead = await readSettings(host, id).then(
+        (settings) => ({ settings }),
+        (error: unknown) => ({ error: message(error) }),
+      );
       const readLive = async (): Promise<LiveRead> => {
         try {
           return await readWorkerLive(fetch, { workerUrl: worker, ownerId: id }, ctx.signal);
@@ -460,6 +607,7 @@ export const runnerRemove: Scenario = {
       // Safe to run again after a partial removal, so a rate-limited try is rerun once. The hold is
       // read right before each try: during the wait for the limit its Job may end by itself.
       const jobsBefore: HoldRead[] = [];
+      const allStartedAt = Date.now();
       const all = await removeStep(
         {
           ...deps,
@@ -491,7 +639,31 @@ export const runnerRemove: Scenario = {
       if (windows) await ctx.exec(['podman', 'machine', 'start']);
       const jobEnd = await readJob();
       const busy = judgeBusyLast({ hold, before: jobsBefore, after: jobEnd, command: allCmd });
-      if ('problem' in busy) c.fail('R5.32', busy.problem);
+      if ('problem' in busy) {
+        // A minute earlier, so a small difference between the host's clock and Podman's loses no event.
+        const sinceIso = new Date(allStartedAt - MINUTE_MS).toISOString();
+        const container = hostContainer(id, host.profile);
+        const stop = await hostStopOf(ctx.exec, container, sinceIso);
+        const output = [
+          all.retried ? `first try, rate-limited: ${tail(all.retried.result, 800)}` : '',
+          `${all.retried ? 'rerun' : 'try'}: ${tail(all.ok, 800)}`,
+        ]
+          .filter(Boolean)
+          .join(' || ')
+          .replace(/\s*\r?\n\s*/g, ' | ');
+        const report = busyLastReport({
+          problem: busy.problem,
+          cause: busyLastCause({ hold, status: statusBefore, settings: settingsBefore }),
+          output,
+          statusBefore,
+          settingsBefore,
+          jobEnd,
+          stop,
+          container,
+          sinceIso,
+        });
+        c.fail(report.rule, report.text);
+      }
       if ('entry' in busy) notReached.push(busy.entry);
       checkRemaining(c, all.ok.stdout, 0, allCmd);
 
