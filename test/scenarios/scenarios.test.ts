@@ -848,4 +848,3 @@ test('runFirstJob: a host log that cannot be read gives a logError naming the co
   equal(job.log, undefined);
   match(job.logError ?? '', /^podman exec nibfin-host-1 nibfin host log \S+ exited 1: nibfin host log: no log of job /);
 });
-
