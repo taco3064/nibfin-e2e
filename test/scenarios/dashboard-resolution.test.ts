@@ -43,6 +43,7 @@ import {
   notReached,
   RECORD_RESERVE_MS,
   REPLY_CONFIRM_MS,
+  openerSkipped,
   replyConfirmMissing,
   replyStep,
   RESOLUTION_LIMIT_MS,
@@ -1059,4 +1060,31 @@ test('without recorded rate-limit time, or with too little, a budget cut is stil
   equal(full.deadlineMs, 15 * MIN);
   equal(full.extendUntil, undefined);
   equal(full.cutBy, undefined);
+});
+
+test('replyStep never takes the run-record opener as its preview or send control (R9.53, R9.54, R4.59)', () => {
+  const job = '333ce742aaaa';
+  deepEqual(replyStep(['Run record · job 333ce742…', 'Submit', 'Close'], job), { kind: 'submit', name: 'Submit' });
+  deepEqual(replyStep(['Run record · job 333ce742…', 'Submit', 'Close']), { kind: 'submit', name: 'Submit' });
+  deepEqual(replyStep(['Run log', 'Confirm']), { kind: 'submit', name: 'Confirm' });
+  deepEqual(replyStep(['Run log', 'Preview reply', 'Send reply']), { kind: 'preview', name: 'Preview reply' });
+  equal(replyStep(['Run log · job 0f6a97ff…', 'Close']), undefined);
+  equal(replyStep(['Run record', 'Cancel']), undefined);
+  deepEqual(openerSkipped(['Run log · job 0f6a97ff…', 'Close']), ['Run log · job 0f6a97ff…']);
+  deepEqual(openerSkipped(['Run record', 'Submit', 'Cancel']), ['Run record']);
+  deepEqual(openerSkipped(['Submit', 'Cancel']), []);
+});
+
+test('replyConfirmMissing names the buttons skipped as run-record openers (R9.54, R1.14)', () => {
+  const base = {
+    where: 'the dialog',
+    steps: undefined,
+    heading: undefined,
+    buttons: ['Run log', 'Close'],
+    preview: undefined,
+    waitedMs: 15_000,
+    text: 'x',
+  };
+  ok(replyConfirmMissing({ ...base, skipped: ['Run log'] }).includes('skipped as run-record opener: "Run log"'));
+  ok(!replyConfirmMissing(base).includes('skipped as run-record opener'));
 });
