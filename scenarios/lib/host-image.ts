@@ -300,7 +300,9 @@ const secondsBetween = (from: string | undefined, to: string | null | undefined)
 
 /** What `upgrade` had visibly reached at `at`: how long it ran, whether and how it ended, and its hidden output tail. */
 export function describeUpgradeRun(run: UpgradeRun, at: string | null | undefined): string {
-  const elapsed = secondsBetween(run.startedAt, run.ended !== undefined ? (run.endedAt ?? at) : at);
+  // Measured to `at` (the hold's end) unless upgrade ended before it, so a later end is not counted as running time then.
+  const endedFirst = run.ended !== undefined && run.endedAt && (!at || Date.parse(run.endedAt) < Date.parse(at));
+  const elapsed = secondsBetween(run.startedAt, endedFirst ? run.endedAt : at);
   const ran = `gh nibfin upgrade --yes, started by the scenario at ${run.startedAt ?? 'an unknown time'}, had been running ${elapsed === undefined ? 'an unknown time' : `${elapsed} s`}`;
   if (run.ended === undefined) return `${ran} and was still running (its output is read only when it ends)`;
   const out = run.result ? `; its output ended with: ${tail(run.result, 400)}` : '';

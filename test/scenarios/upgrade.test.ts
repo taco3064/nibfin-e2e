@@ -354,6 +354,33 @@ test('no reason of the two scenarios names a deleted rule', async () => {
   for (const which of [upgrade, imageSwitch]) doesNotMatch((await run(which, { keepsOldImage: true })).out.reason, /R5\.(1|54)\b/);
 });
 
+test('the hold lasts 300 s in upgrade and 600 s in image-switch', async () => {
+  equal((await run(upgrade, {})).delays[0], 300);
+  equal((await run(imageSwitch, {})).delays[0], 600);
+});
+
+test('image-switch: an upgrade slower than 300 s but within the hold leaves R5.55 exercised and passing', async () => {
+  const slow = await run(imageSwitch, { settingsAfter: 400 });
+  equal(slow.out.status, 'passed', slow.out.reason);
+  await fails(upgrade, { settingsAfter: 400 }, /^R5\.40: not exercised: .* had been running \d+ s/);
+});
+
+test('a hold shorter than upgrade names the elapsed time and the hold times', async () => {
+  await fails(
+    imageSwitch,
+    { settingsAfter: 700 },
+    /^R5\.55: not exercised: .*\(started \d{4}-[^)]*\) ended \(success\) at \d{4}-\S* before settings\.json was seen to name \S+; gh nibfin upgrade --yes, started by the scenario at \d{4}-\S*, had been running \d+ s and was still running .*settings\.json names \S+, the unit has Image=/,
+  );
+});
+
+test('an upgrade that ended without naming the new image is reported with its elapsed time', async () => {
+  await fails(
+    imageSwitch,
+    { restartsDuringJob: true, settings: (s) => ({ ...s, image: OLD_REF }) },
+    /^R5\.55: not exercised: .*had been running \d+ s; it ended \(exited 0\) at [\s\S]* and settings\.json does not name /,
+  );
+});
+
 test('a missed switch reason names how long upgrade ran, how far it got and the hold times', () => {
   const hold = { repo: EXEC, issue: 5, jobId: 'job-1', container: 'c', host: 'nibfin-host-1', startedAt: '2026-12-06T02:00:00.000Z', seconds: 300 };
   const job = { status: 'completed' as const, conclusion: 'success', startedAt: hold.startedAt, completedAt: '2026-12-06T02:05:00.000Z' };
@@ -365,5 +392,7 @@ test('a missed switch reason names how long upgrade ran, how far it got and the 
   const ended = missedSwitchReason(hold, job, { startedAt: '2026-12-06T02:00:10.000Z', ended: 'exited 1', endedAt: '2026-12-06T02:04:00.000Z', result: { code: 1, stdout: 'boom', stderr: '' } }, undefined, NEW_REF, 'no file');
   match(ended, /had been running 230 s; it ended \(exited 1\) at 2026-12-06T02:04:00\.000Z; its output ended with: boom/);
   match(ended, /nibfin-host could not be read \(no file\)/);
+  const late = missedSwitchReason(hold, job, { startedAt: '2026-12-06T02:00:10.000Z', ended: 'exited 0', endedAt: '2026-12-06T02:05:03.000Z' }, install, NEW_REF);
+  match(late, /had been running 290 s; it ended \(exited 0\) at 2026-12-06T02:05:03\.000Z/);
   match(missedSwitchReason(hold, { ...job, completedAt: null }, { startedAt: '2026-12-06T02:00:10.000Z' }, install, NEW_REF, undefined, '2026-12-06T02:01:10.000Z'), /had been running 60 s/);
 });
