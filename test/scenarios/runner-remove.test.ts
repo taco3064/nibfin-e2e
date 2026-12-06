@@ -568,6 +568,17 @@ test('a hold that never ends while awaited is run state naming the timeout and t
   doesNotMatch(out.reason, /precondition not reached/);
 });
 
+test('on the scripted-counted path another not-reached cause still fails, with the not-exercised note attached', async () => {
+  const { out } = await run(
+    () => {},
+    both(endsWhileAwaited(0), (_h, n, r) => void (n === 2 && (r.code = 1))),
+  );
+  equal(out.status, 'failed');
+  match(out.reason, /precondition not reached: /);
+  match(out.reason, /; note: R5\.32's busy wait \(the busy Job finishes before its slot is removed\) was not exercised: /);
+  doesNotMatch(out.reason, /busy wait[^;]*not reached/);
+});
+
 test('a hold that nibfin-host counts under claude is not let finish: the last removal waits for it and passes', async () => {
   const { out, removes } = await run(() => {}, countedAsClaude);
   equal(out.status, 'passed', out.reason);
