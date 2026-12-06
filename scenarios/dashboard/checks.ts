@@ -403,7 +403,7 @@ export function notInNibfinMarker(texts: string[]): string | undefined {
 }
 
 /** Names quoted for a reason: whitespace-collapsed, each trimmed to 40 characters, at most 15, then "… and N more". */
-function quotedNames(names: string[]): string {
+export function quotedNames(names: string[]): string {
   const trim = (s: string) => {
     const t = s.replace(/\s+/g, ' ').trim();
     return t.length > SHOWN_NAME_MAX ? `${t.slice(0, SHOWN_NAME_MAX - 1)}…` : t;

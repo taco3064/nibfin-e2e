@@ -29,7 +29,7 @@ import { withScript } from '../lib/script.ts';
 import { runnerHostOf, withRunnerHistory } from '../lib/runners.ts';
 import { rateLimitCut, rateLimitedCause, rateLimitedNotStarted, waitFor } from '../lib/wait.ts';
 import type { WaitOptions } from '../lib/wait.ts';
-import { Checks, describeComments, markerOf, time } from '../lib/analysis.ts';
+import { Checks, describeComments, markerOf, nibfinRunOf, time } from '../lib/analysis.ts';
 import type { Comment } from '../lib/analysis.ts';
 import { redact as redactTokens } from '../lib/check.ts';
 import { DEADLINE, kitFor, message, redact } from '../lib/issue-kit.ts';
@@ -53,6 +53,7 @@ import {
   ownWordsComment,
   ownWordsIndex,
   postDecisionVerdict,
+  quotedNames,
   repairControlMissing,
   resolutionCleared,
   resolutionShown,
@@ -90,8 +91,48 @@ import {
 } from './support.ts';
 
 const MIN = 60_000;
-/** The name of a control that opens a run record or a job's log. */
-const RUN_RECORD = /\b(run|log)s?\b/i;
+/**
+ * The name of a control that opens a run record or a job's log. A Nibfin job has no page on GitHub
+ * (Proposal R4.59): its run record is marked by a job id that maps to the host's log, so a name
+ * may be run/log, 執行紀錄/紀錄/記錄/日誌, a `Job <id>` or `工作 <id>` form, or the id (or its
+ * first 8 characters) that the record's own `Run:` line names (`job`, when the record gives one).
+ */
+function runRecordName(job?: string): RegExp {
+  const parts = [
+    '\\b(?:run|log)s?\\b',
+    '紀錄|記錄|日誌',
+    '(?:\\bjob|工作)\\s*[#:]?\\s*[0-9a-f][0-9a-f-]{7,}',
+  ];
+  if (job) parts.push(job.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), job.slice(0, 8));
+  return new RegExp(parts.join('|'), 'i');
+}
+
+const readControls = inPage((el, _arg: unknown, read) => {
+  const out: { link: boolean; name: string; href: string }[] = [];
+  const nodes = (el as ReadElement).querySelectorAll('a[href], button, [role=link], [role=button]');
+  for (const n of Array.from(nodes)) {
+    const href = n.getAttribute('href') ?? '';
+    const link = n.getAttribute('role') === 'link' || (n.getAttribute('role') !== 'button' && n.tagName.toLowerCase() === 'a');
+    out.push({ link, name: read.label(n), href });
+  }
+  return out;
+});
+
+/** The links (name and href) and buttons the dialog shows, for the R9.53 opener failure (Proposal R1.14). */
+async function openerControls(d: Locator): Promise<string> {
+  const all = await boundedRead<Awaited<ReturnType<typeof readControls>> | undefined>(
+    d.first().evaluate(readControls, undefined),
+    undefined,
+  );
+  if (!all) return 'its links and buttons could not be read';
+  const links = all.filter((x) => x.link);
+  const buttons = all.filter((x) => !x.link);
+  if (!links.length && !buttons.length) return 'the dialog shows no link or button';
+  const l = links.length ? `links: ${quotedNames(links.map((x) => `${x.name} (${x.href})`))}` : 'no links';
+  const bs = buttons.length ? `buttons: ${quotedNames(buttons.map((x) => x.name))}` : 'no buttons';
+  return `the dialog shows ${l}; ${bs}`;
+}
+
 /** How long the 「排除」 dialog may take to draw its links after it opens; the page's default action timeout. */
 const DRAW_MS = 15_000;
 const SCENARIO = 'dashboard-resolution';
@@ -902,9 +943,10 @@ export async function openRepair(
   // These belong to the dialog just opened, so nothing drawn before the click ends the wait. A
   // Nibfin job has no page on GitHub (Proposal R4.59), so its run record or log may open by any link
   // or button named after it; the link to the record comment is judged on its own.
+  const opener = runRecordName(nibfinRunOf(r.body).job);
   const runLog = d
-    .getByRole('link', { name: RUN_RECORD })
-    .or(d.getByRole('button', { name: RUN_RECORD }))
+    .getByRole('link', { name: opener })
+    .or(d.getByRole('button', { name: opener }))
     .and(d.locator(':not([href*="issuecomment-"])'));
   const record = d.locator(`a[href*="issuecomment-${r.id}"]`);
   await Promise.all(
@@ -931,10 +973,12 @@ export async function openRepair(
       causeShown(text, r.cause),
       `the 「排除」 dialog of #${f.n} does not show the record's cause "${briefRecord(r.cause, 120)}"; dialog: ${quote(text)}`,
     );
+  const opened = (await runLog.count()) > 0;
   c.check(
     'R9.53',
-    (await runLog.count()) > 0,
-    `the 「排除」 dialog of #${f.n} has no link or button that opens a run record or log`,
+    opened,
+    `the 「排除」 dialog of #${f.n} has no link or button that opens a run record or log` +
+      (opened ? '' : `; ${await openerControls(d)}`),
   );
   c.check(
     'R9.53',

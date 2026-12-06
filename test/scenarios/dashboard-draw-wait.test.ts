@@ -254,6 +254,44 @@ test('the 「排除」 dialog opens the run record by any link or button named a
     match((await judged(way)).reason, /R9\.53: the 「排除」 dialog of #7 has no link or button that opens a run record or log/);
 });
 
+const JOB = '1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9';
+
+test('the 「排除」 dialog accepts an opener named by a job id or 執行紀錄, never plain text or the record comment', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const judged = async (way: string, rec: ResolutionRecord = record) => {
+    const c = new Checks();
+    await openRepair(await repairPage(0, header.replace('<button>Open log</button>', way)), c, fixture, rec, 500);
+    return c.outcome('shown');
+  };
+  for (const way of [
+    `<button>Job ${JOB}</button>`,
+    `<a href="https://example.test/jobs/1">Job ${JOB}</a>`,
+    '<a href="https://example.test/jobs/1">執行紀錄</a>',
+    '<button>紀錄</button>',
+  ])
+    equal((await judged(way)).status, 'passed', way);
+  const withJob = { ...record, body: `${record.body}\nRun: job ${JOB}` };
+  equal((await judged(`<button>${JOB}</button>`, withJob)).status, 'passed');
+  const opener = /R9\.53: the 「排除」 dialog of #7 has no link or button that opens a run record or log/;
+  for (const way of [
+    '<a href="https://github.com/o/r/issues/7#issuecomment-4242">執行紀錄</a>',
+    '<span>執行紀錄</span>',
+    `<span>Job ${JOB}</span>`,
+  ])
+    match((await judged(way)).reason, opener, way);
+});
+
+test('the R9.53 opener failure lists the links and buttons the dialog showed', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const c = new Checks();
+  await openRepair(await repairPage(0, header.replace('<button>Open log</button>', '<button>Close</button>')), c, fixture, record, 500);
+  const reason = c.outcome('shown').reason ?? '';
+  match(reason, /opens a run record or log; the dialog shows links: "Record \(https:\/\/github\.com\/o\/r\/issues\/7#issuecomment-4242\)"; buttons: "Close"/);
+  const none = new Checks();
+  await openRepair(await repairPage(undefined, header), none, fixture, record, 500);
+  match(none.outcome('shown').reason ?? '', /the dialog shows no link or button/);
+});
+
 test('a dialog that never draws its header fails R9.53 at the bound, quoting the dialog text', async (t) => {
   if (skipped) return t.skip(skipped);
   const p = await repairPage(undefined, header);
