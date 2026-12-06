@@ -402,7 +402,8 @@ test('a failure at each write stops before the next one and lists what was writt
     match(r.json.error.message, expected, at);
     const before = all.slice(0, index);
     deepEqual(w.writes.slice(0, before.length), before, at);
-    const ambiguous = at.includes('uploads.github.com') || at.includes('ghcr.io');
+    // Every injected failure is a 500 or a plain error, which may follow a write that landed.
+    const ambiguous = true;
     equal(r.json.written.length, index + (ambiguous ? 1 : 0), `${at}: ${r.json.written.join('|')}`);
     equal(r.json.written.some((line: string) => line.startsWith('possibly written')), ambiguous, at);
     ok(w.writes.length <= index + 1, `${at} stopped at once`);
@@ -471,4 +472,17 @@ test('release-check says it did not look at draft Releases, release does', async
   ok(c.json.decisions.some((d: { reason: string }) => /draft Releases are checked only by release/.test(d.reason)));
   const r = await release(new World());
   ok(!r.json.decisions.some((d: { reason: string }) => /checked only by release/.test(d.reason)));
+});
+
+test('a refusal below 500 from GitHub names no possibly written step', async () => {
+  const w = new World();
+  const real = w.rest.bind(w);
+  w.rest = (async (method: string, path: string, ...rest: unknown[]) => {
+    if (method === 'POST' && path === `/repos/${CORE}/git/refs`) throw new GitHubError(method, path, 422, 'Reference already exists');
+    return (real as (...a: unknown[]) => Promise<unknown>)(method, path, ...rest);
+  }) as typeof w.rest;
+  const r = await release(w);
+  equal(r.code, 1);
+  match(r.json.error.message, /W4/);
+  ok(!r.json.written.some((line: string) => line.startsWith('possibly written')));
 });
