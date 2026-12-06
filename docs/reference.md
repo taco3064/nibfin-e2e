@@ -1197,7 +1197,7 @@ removes what the attempt created and waits until nibfin-host serves the slots it
 `runner remove` takes only `claude` slots, as no option offers `scripted` (R8.26), so the scenario
 moves the idle slots to `claude` in the settings file, removes them, then does the same with the
 last slot. The first removal must leave one slot while the held Job runs on; slots are only counts, so
-which one of them was removed cannot be seen from outside. The second must return only after that Job
+which one of them was removed cannot be seen from outside. When nibfin-host counts the held Job under `claude`, the second removal must return only after that Job
 succeeded, with nibfin-host stopped, its container gone and one host fewer in the Worker's `GET /live`.
 Another host registered or revoked on the same Worker between the two `/live` reads would also change
 that count; the failure gives both totals. Both removals run with every Cloudflare variable empty and
@@ -1205,8 +1205,19 @@ must show no Cloudflare login, and before the last one the Worker that `status -
 nibfin-host must be the one the owner's gist names (R5.89). This does not show which of the two places
 `runner remove` read the URL from.
 
-When the last removal stops the held Job or returns while it runs, the failure carries the command's output,
+Right before the last removal the scenario reads `status --json` and `settings.json`. If the held Job still runs and
+nibfin-host counts it under another provider than the `claude` that `settings.json` lists (the hold runs on `scripted`
+and R8.26 keeps `scripted` out of every command), `runner remove claude` could not count that slot as busy and would
+stop the Job. The scenario then waits for the hold Job to end first and runs the last removal afterwards. It records
+"the last removal waits for the busy Job before removing its slot (R5.32)" as not reached, with the Job and its host,
+the provider and slot counts nibfin-host reported, the slots `settings.json` listed and the R8.26 reason, so the outcome
+is `precondition not reached` when every other check passes. A Job that does not end with `success`, or a wait that
+fails or times out, is reported as run state naming the Job's state, `started_at` and `completed_at`, not as an R5.32
+failure. The other checks of the last removal (remaining slots, nibfin-host stopped and its container gone, host key
+revoked, login volume deleted, no Cloudflare login) are judged as usual.
+
+Only when nibfin-host counts the busy Job under `claude`, or the provider could not be read, does the last removal run
+against the running Job. If it then stops the Job or returns while it runs, the failure carries the command's output,
 the `status --json` and `settings.json` slots read right before it, the Job's end and when nibfin-host's
-container died. If nibfin-host reported the busy Job under another provider than the `claude` that
-`settings.json` lists, the settings rewrite hid it from `runner remove claude`, so it is reported as run state, not
-as an R5.32 failure. Otherwise it stays an R5.32 failure, and one whose deciding fact could not be read says which.
+container died, and stays an R5.32 failure; one whose deciding fact could not be read says which. A provider mismatch
+seen only after the command is still reported as run state, not as an R5.32 failure.
