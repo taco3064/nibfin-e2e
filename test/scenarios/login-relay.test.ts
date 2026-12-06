@@ -251,3 +251,13 @@ test('without a LOGIN_URL the reason ends with the dialog text read once, nested
   if (!d) return;
   match(await reason(d), /; dialog text ends: "Open the Claude settings page Help Close"$/);
 });
+
+test('a no_runners answer without a URL is run state naming the answer, not an R6.16 verdict (Proposal R5.34)', async (t) => {
+  const d = await render(t, '<p>no_runners : no claude Runners for june-shoal on local podman; add Runners first</p><button>Close</button>');
+  if (!d) return;
+  const m = await reason(d);
+  ok(m.startsWith('run state: '), m);
+  ok(!m.startsWith('R6.16:'), m);
+  match(m, /no_runners : no claude Runners for june-shoal on local podman; add Runners first/);
+  match(m, /not an R6\.16 verdict/);
+});

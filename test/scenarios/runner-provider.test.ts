@@ -10,13 +10,14 @@ import {
   restoreOwnerSlots,
   setRunnerProvider,
   slotsToClaude,
+  withClaudeSlots,
   withLimits,
   withModel,
   withProviderSlots,
   withRestoredSettings,
   hostDir,
 } from '../../scenarios/lib/runner-env.ts';
-import { hostContainer, hostUnit, restartHost } from '../../scenarios/lib/runners.ts';
+import { hostContainer, hostUnit, recordRunnerEvent, restartHost, withRunnerHistory } from '../../scenarios/lib/runners.ts';
 import { EXEC, setup } from './kit.ts';
 
 test('withProviderSlots moves every slot to the provider and keeps the model, the limits, other fields and the order', () => {
@@ -359,4 +360,81 @@ test('slotsToClaude moves every slot by default, or keeps some on scripted, with
   rmSync(h.nibfin.file);
   await slotsToClaude(h.kit);
   await rejects(slotsToClaude(h.kit, 1), /have 0 slot\(s\)/);
+});
+
+test('withClaudeSlots runs the body on claude slots and puts scripted back after a pass and after a throw', async () => {
+  for (const end of ['pass', 'throw'] as const) {
+    const h = setup();
+    const before = h.nibfin.settings();
+    const boom = new Error('R6.16: expected one field; observed a password field');
+    const run = withClaudeSlots(h.kit, async () => {
+      deepEqual(h.nibfin.slots(), { claude: 2, scripted: 0 });
+      deepEqual(h.nibfin.loaded, { claude: 2, scripted: 0 });
+      equal(h.nibfin.restarts.length, 1, 'the dialog opens only after the restart');
+      if (end === 'throw') throw boom;
+      return 'done';
+    });
+    if (end === 'throw') await rejects(run, (e) => e === boom);
+    else equal(await run, 'done');
+    deepEqual(h.nibfin.settings(), before);
+    deepEqual(h.nibfin.loaded, { scripted: 2 });
+    equal(h.nibfin.restarts.length, 2);
+  }
+});
+
+test('withClaudeSlots reports slots that cannot be put on claude as run state and does not run the body', async () => {
+  let restarts = 0;
+  // Only the switch's restart fails; the restore's restart works.
+  const h = setup({ respond: (argv) => (argv[0] === 'systemctl' && ++restarts === 1 ? { code: 5, stderr: 'Unit not found' } : undefined) });
+  let ran = false;
+  await rejects(
+    withClaudeSlots(h.kit, async () => ((ran = true), 'x')),
+    (e: Error) => {
+      match(e.message, /^run state: no claude Runner slot could be put in place \(Proposal R5\.34\): .*Unit not found/);
+      return true;
+    },
+  );
+  equal(ran, false);
+});
+
+test('withClaudeSlots fails a failed restore as run state and keeps the body\'s failure', async () => {
+  let fail = false;
+  const h = setup({ respond: (argv) => (fail && argv[0] === 'systemctl' ? { code: 5, stderr: 'Unit not found' } : undefined) });
+  await rejects(
+    withClaudeSlots(h.kit, async () => ((fail = true), 'done')),
+    /^Error: run state: restoring nibfin-host's settings failed: .*Unit not found$/,
+  );
+  const g = setup({ respond: (argv) => (fail && argv[0] === 'systemctl' ? { code: 5, stderr: 'Unit not found' } : undefined) });
+  fail = false;
+  await rejects(
+    withClaudeSlots(g.kit, async () => {
+      fail = true;
+      throw new Error('R6.16: a password field');
+    }),
+    /^Error: run state: restoring nibfin-host's settings failed: .*; the scenario had also failed: R6\.16: a password field$/,
+  );
+});
+
+test('an R6.16 failure inside withClaudeSlots keeps its reason although an earlier scenario lost a Runner', async () => {
+  const h = setup();
+  recordRunnerEvent(h.kit.github, { kind: 'lost', text: 'claude-1 after the public runner add in collaborator-register' });
+  await rejects(
+    withClaudeSlots(h.kit, async () => {
+      throw new Error('R6.16: expected no password field; observed a password field');
+    }),
+    (e: Error) => e.message.startsWith('R6.16:') && !e.message.includes("an earlier scenario changed the Owner's Runners"),
+  );
+});
+
+test('the scripted precondition behind withRunnerHistory writes nothing and names an earlier scenario\'s loss', async () => {
+  const h = setup({ provider: 'claude' });
+  recordRunnerEvent(h.kit.github, { kind: 'lost', text: 'claude-1 after the public runner add in collaborator-register' });
+  const before = h.nibfin.settings();
+  await rejects(
+    withRunnerHistory(h.kit.github, () => requireProvider(h.kit, 'scripted')),
+    /^Error: run state: an earlier scenario changed the Owner's Runners .*collaborator-register/,
+  );
+  deepEqual(h.nibfin.settings(), before);
+  equal(h.nibfin.restarts.length, 0);
+  await rejects(requireProvider(h.kit, 'scripted'), /^Error: run state: .*expected scripted/);
 });

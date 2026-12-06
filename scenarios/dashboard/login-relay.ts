@@ -24,6 +24,8 @@ import {
   startDashboard,
   statusJson,
 } from './support.ts';
+import { requireProvider, withClaudeSlots } from '../lib/runner-env.ts';
+import { runnerHostOf, withRunnerHistory } from '../lib/runners.ts';
 import { RUNNER_LOGIN, setField } from './operations.ts';
 import { inPage, visibleText } from './visible-text.ts';
 import type { ReadElement } from './visible-text.ts';
@@ -169,11 +171,13 @@ export async function relayedLoginUrl(d: Locator, waits = RELAY_WAITS): Promise<
   const { buttons, fields } = await snapshotOf(d);
   confirm ??= { kind: 'none', waitedMs, shown: buttons };
   const text = await dialogLines(d).catch(() => '');
-  fail(
-    'R6.16',
-    'the dialog to relay the URL the CLI printed',
-    noRelayedUrlObserved({ provider, start, confirm, waitedMs, buttons, fields, text }),
-  );
+  const details = noRelayedUrlObserved({ provider, start, confirm, waitedMs, buttons, fields, text });
+  // The CLI refuses a login without a Runner of that provider (Proposal R5.34): not an R6.16 verdict.
+  if (/\bno_runners\b/.test(text))
+    throw new Error(
+      `run state: the CLI answered no_runners for claude, so the Dashboard offered no login (Proposal R5.34); not an R6.16 verdict; ${details}`,
+    );
+  fail('R6.16', 'the dialog to relay the URL the CLI printed', details);
 }
 
 /**
@@ -192,48 +196,56 @@ export const dashboardLoginRelay = defineScenario({
   // A real-AI smoke scenario (Proposal R8.27): it relays the real CLI's login URL.
   realAi: true,
   async run(ctx, secrets) {
-    const dash = await startDashboard(ctx, secrets);
-    try {
-      const { page } = await openPage(ctx);
-      await openDashboard(page, dash);
-      await gotoView(page, 'runner');
-      await (await mustButton(page, RUNNER_LOGIN, 'R6.16', 'the Runner view')).click();
-      const d = await dialog(page);
-      const href = await relayedLoginUrl(d);
-      secrets.add(href);
-      const boxes = d.getByRole('textbox');
-      await reaches(boxes.first(), 'visible', CODE_FIELD_WAIT_MS);
-      check(
-        (await boxes.count()) === 1,
-        'R6.16',
-        'exactly one field, for the pasted code',
-        `${await boxes.count()} text fields`,
-      );
-      check(
-        (await d.locator('input[type="password"]').count()) === 0,
-        'R6.16',
-        'no credential input besides the code',
-        'a password field',
-      );
-      await boxes.first().fill(BOGUS_CODE);
-      await (await mustButton(d, /^(submit|send|continue|log ?in|confirm)\b/i, 'R6.16', 'the code step')).click();
-      const text = await rejectionText(d);
-      check(
-        REJECTION.test(text),
-        'R6.16',
-        "the CLI's rejection of an invalid code shown as a failure",
-        text.slice(-300),
-      );
-      check(
-        !/\b(logged in successfully|login (succeeded|complete)|success)\b/i.test(text),
-        'R6.16',
-        'no success after an invalid code',
-        text.slice(-300),
-      );
-      await closeDialog(page);
-    } finally {
-      await dash.stop();
-    }
+    const host = runnerHostOf(ctx);
+    // Slots start on scripted (Proposal R8.27); only this precondition goes through the history,
+    // so an R6.16 failure is never blamed on an earlier scenario.
+    await withRunnerHistory(ctx.github, () => requireProvider(host, 'scripted'));
+    // The CLI offers the login only when a claude Runner exists (Proposal R5.34); the slots go back afterwards.
+    await withClaudeSlots(host, async () => {
+      const dash = await startDashboard(ctx, secrets);
+      try {
+        const { page } = await openPage(ctx);
+        await openDashboard(page, dash);
+        await gotoView(page, 'runner');
+        await (await mustButton(page, RUNNER_LOGIN, 'R6.16', 'the Runner view')).click();
+        const d = await dialog(page);
+        const href = await relayedLoginUrl(d);
+        secrets.add(href);
+        const boxes = d.getByRole('textbox');
+        await reaches(boxes.first(), 'visible', CODE_FIELD_WAIT_MS);
+        check(
+          (await boxes.count()) === 1,
+          'R6.16',
+          'exactly one field, for the pasted code',
+          `${await boxes.count()} text fields`,
+        );
+        check(
+          (await d.locator('input[type="password"]').count()) === 0,
+          'R6.16',
+          'no credential input besides the code',
+          'a password field',
+        );
+        await boxes.first().fill(BOGUS_CODE);
+        await (await mustButton(d, /^(submit|send|continue|log ?in|confirm)\b/i, 'R6.16', 'the code step')).click();
+        const text = await rejectionText(d);
+        check(
+          REJECTION.test(text),
+          'R6.16',
+          "the CLI's rejection of an invalid code shown as a failure",
+          text.slice(-300),
+        );
+        check(
+          !/\b(logged in successfully|login (succeeded|complete)|success)\b/i.test(text),
+          'R6.16',
+          'no success after an invalid code',
+          text.slice(-300),
+        );
+        await closeDialog(page);
+      } finally {
+        await dash.stop();
+      }
+      return '';
+    });
     // Run-state guard, not an R6.16 assertion: later scenarios need the login. Confirming
     // the dialog's preview starts a real claude re-login on the run's login volume, which
     // is then given an invalid code.
@@ -242,6 +254,6 @@ export const dashboardLoginRelay = defineScenario({
       throw new Error(
         "run state: claude is no longer logged in after the Dashboard's confirmed claude re-login was given an invalid code; the run's login was lost",
       );
-    return 'the login dialog relayed the CLI URL and one code field; an invalid code showed as a failure; claude is still logged in';
+    return 'the login dialog relayed the CLI URL and one code field; an invalid code showed as a failure; claude is still logged in; the slots were on claude for the dialog and are back on scripted';
   },
 });

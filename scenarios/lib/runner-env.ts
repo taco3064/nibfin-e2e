@@ -240,6 +240,31 @@ export async function setRunnerProvider(
 }
 
 /**
+ * Runs `body` with every slot of this host's nibfin-host on `claude` (Proposal R8.27: real-AI smoke
+ * scenarios such as login run on real Claude; R5.34: the CLI offers login only when the host has a
+ * Runner of that provider) and puts the `providers` and `limits` back afterwards, whether the body
+ * returned, failed or threw (see `withRestoredSettings`). The caller checks that the slots start on
+ * the provider it expects to restore. When the claude slots cannot be put in place the body does not
+ * run and the failure is run state naming what was read. The body's own error passes through
+ * unchanged; a failed restore throws as run state with the body's failure kept in its reason.
+ */
+export async function withClaudeSlots(host: RunnerHost, body: () => Promise<string>): Promise<string> {
+  const outcome = await withRestoredSettings(host, async () => {
+    try {
+      await setRunnerProvider(host, 'claude');
+    } catch (error) {
+      throw new Error(
+        `run state: no claude Runner slot could be put in place (Proposal R5.34): ${message(error).replace(/^run state: /, '')}`,
+        { cause: error },
+      );
+    }
+    return { status: 'passed', reason: await body() };
+  });
+  if (outcome.status === 'failed') throw new Error(outcome.reason);
+  return outcome.reason;
+}
+
+/**
  * Throws as run state unless all `count` slots of this host's nibfin-host are on `provider`, so no
  * fixture job runs on another provider by accident (Proposal R8.27).
  */
