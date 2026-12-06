@@ -26,6 +26,9 @@ import {
   localeProblems,
   parseSessionUrl,
   changingLightProblem,
+  drawnRead,
+  servedImageProblem,
+  servedStatus,
   expectedLights,
   LIGHT_LOADING,
   lightProblem,
@@ -505,7 +508,10 @@ const STATUS_SCHEMA = {
         lastJobError: { $ref: '#/$defs/op.Error' },
       },
     },
-    'status.LatestImage': { type: 'object', properties: { ref: { type: 'string' } } },
+    'status.LatestImage': {
+      type: 'object',
+      properties: { ref: { type: 'string' }, error: { $ref: '#/$defs/op.Error' } },
+    },
     'status.WorkerRecord': { type: 'object', properties: { stage: { type: 'string' }, result: { type: 'string' } } },
     'op.Error': { type: 'object', properties: { code: { type: 'string' }, message: { type: 'string' } } },
     'op.HostReport': { type: 'object', properties: { nibfinHost: { $ref: '#/$defs/op.NibfinHostReport' } } },
@@ -1253,4 +1259,70 @@ test('E not listed with unreadable Issues, a long header and many Issues is trim
   });
   ok(many.includes('#15 "T15" … and 2 more;'), many);
   ok(!many.includes('#16'), many);
+});
+
+const partialLine = JSON.stringify({ event: 'partial', result: { latestImage: {} }, loading: ['latestImage'] });
+const resultLine = (result: unknown) => JSON.stringify({ event: 'result', result });
+const errorLine = (result?: unknown) =>
+  JSON.stringify({ event: 'error', error: { code: 'REGISTRY_DOWN', message: 'no answer' }, result });
+
+test('servedStatus reads the final line of a status read (R9.4, R5.47)', () => {
+  const doc = { latestImage: { ref: REF } };
+  deepEqual(servedStatus([partialLine, resultLine(doc)].join('\n')), { doc });
+  const withResult = servedStatus([partialLine, errorLine(doc)].join('\n'));
+  ok('unreadable' in withResult && withResult.unreadable.includes('REGISTRY_DOWN: no answer'));
+  ok('unreadable' in servedStatus(errorLine()));
+  ok('unreadable' in servedStatus(partialLine));
+  ok('unreadable' in servedStatus(''));
+  deepEqual(servedStatus(['{"event":"res', resultLine(doc)].join('\n')), { doc });
+});
+
+test('drawnRead picks the last read that ended in a result (R9.4)', () => {
+  const [a, b] = [{ doc: { n: 1 } }, { doc: { n: 2 } }];
+  deepEqual(drawnRead([a, b]), { doc: b.doc, skipped: [] });
+  deepEqual(drawnRead([a, { unreadable: 'HTTP 500' }]), { doc: a.doc, skipped: ['HTTP 500'] });
+  const none = drawnRead([{ unreadable: 'x' }, { unreadable: 'y' }]);
+  ok('unreadable' in none && none.unreadable.includes('x') && none.unreadable.includes('y'));
+  ok('unreadable' in drawnRead([]));
+});
+
+test('servedImageProblem tells a failed latest-image read from a wrong Image light (R9.4, R5.47, R1.14)', () => {
+  const status = (latest?: string) => {
+    const e = imageLight(REF, latest);
+    return { before: e, after: e };
+  };
+  const o = { ...OPTS, hasField: (path: string[]) => schemaHasField(STATUS_SCHEMA, path) };
+  const served = (latestImage: unknown) =>
+    drawnRead([{ doc: { host: { nibfinHost: { image: REF } }, latestImage } }]);
+  const said = 'Image Latest not read';
+  const ok4 = 'Image Latest image';
+
+  equal(servedImageProblem(ok4, { unreadable: 'never needed' }, status(REF), o), undefined);
+
+  const run = servedImageProblem(said, served({ error: { code: 'REGISTRY_DOWN', message: 'no answer' } }), status(REF), o);
+  ok(run && 'runState' in run && ['REGISTRY_DOWN', 'no answer', '"Image Latest not read"'].every((t) => run.runState.includes(t)));
+
+  const wrong = servedImageProblem(said, served({ ref: REF }), status(REF), o);
+  ok(wrong && 'rule' in wrong);
+  for (const t of ['/host/nibfinHost/image=', '/latestImage/ref=', '/latestImage/error=absent', 'Latest not read'])
+    ok(wrong.rule.includes(t), t);
+
+  const unread = servedImageProblem(said, { unreadable: 'ended with REGISTRY_DOWN: no answer' }, status(REF), o);
+  ok(unread && 'rule' in unread && unread.rule.includes('served data could not be read') && unread.rule.includes('REGISTRY_DOWN'));
+
+  // the served read itself had no latest image, so a light that does not claim the latest image agrees with it
+  equal(servedImageProblem(said, served({}), status(REF), o), undefined);
+
+  const bad = servedImageProblem('Image Not the latest image', served({ error: { code: 'E', message: 'm' } }), status(REF), o);
+  ok(bad && 'rule' in bad);
+
+  const later = servedImageProblem(
+    said,
+    { doc: { host: { nibfinHost: { image: REF } }, latestImage: { error: { code: 'E', message: 'm' } } }, skipped: ['HTTP 500'] },
+    status(REF),
+    o,
+  );
+  ok(later && 'runState' in later && later.runState.includes('HTTP 500'));
+  const laterRule = servedImageProblem(said, { doc: { latestImage: { ref: REF }, host: { nibfinHost: { image: REF } } }, skipped: ['HTTP 500'] }, status(REF), o);
+  ok(laterRule && 'rule' in laterRule && laterRule.rule.includes('HTTP 500'));
 });

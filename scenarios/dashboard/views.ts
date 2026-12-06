@@ -1,5 +1,6 @@
 // Proposal R9.14–R9.17, R9.19, R9.1–R9.5, R9.7, R9.8, R5.89, R5.90: the three views and what each shows.
-import type { CDPSession, Locator, Page } from 'playwright-core';
+import type { CDPSession, Locator, Page, Request } from 'playwright-core';
+import type { ServedRead } from './checks.ts';
 import type { Outcome, RunContext } from '../../src/types.ts';
 import { Check, message } from '../lib/check.ts';
 import { READ_ONLY_REPO, whoami } from '../lib/github.ts';
@@ -13,6 +14,7 @@ import type { SettingsRead } from '../lib/worker-source.ts';
 import {
   changingLightProblem,
   check,
+  drawnRead,
   checkRunStats,
   closedBlockers,
   countNear,
@@ -38,6 +40,9 @@ import {
   repoIssueRead,
   runRowsMissing,
   sameRepo,
+  servedImageProblem,
+  servedStatus,
+  seconds,
   settledRunStats,
   shiftedBy,
   stageOf,
@@ -1143,6 +1148,107 @@ export async function checkGraph(
   );
 }
 
+/** One `status/read` request the page sent for a repository, with how it ended. */
+interface PageRead {
+  request: Request;
+  endedAt?: number;
+  failure?: string;
+}
+
+/**
+ * Records the page's own `POST /api/commands/status/read` requests for `repo` (the reads the repo
+ * view draws from) as Playwright reports them; it reads no headers. `stop` removes the listeners.
+ */
+function watchStatusReads(page: Page, repo: string): { list: PageRead[]; stop: () => void } {
+  const list: PageRead[] = [];
+  const find = (r: Request) => list.find((x) => x.request === r);
+  const onRequest = (r: Request) => {
+    if (r.method() !== 'POST' || new URL(r.url()).pathname !== '/api/commands/status/read') return;
+    let body: unknown;
+    try {
+      body = r.postDataJSON();
+    } catch {
+      return;
+    }
+    const asked = (body as { repo?: unknown } | null)?.repo;
+    if (typeof asked === 'string' && sameRepo(asked, repo)) list.push({ request: r });
+  };
+  const onFinished = (r: Request) => {
+    const x = find(r);
+    if (x) x.endedAt = Date.now();
+  };
+  const onFailed = (r: Request) => {
+    const x = find(r);
+    if (x) [x.endedAt, x.failure] = [Date.now(), r.failure()?.errorText ?? 'the request failed'];
+  };
+  page.on('request', onRequest);
+  page.on('requestfinished', onFinished);
+  page.on('requestfailed', onFailed);
+  return {
+    list,
+    stop: () => {
+      page.off('request', onRequest);
+      page.off('requestfinished', onFinished);
+      page.off('requestfailed', onFailed);
+    },
+  };
+}
+
+/** Waits until `deadline` for every read in `set` to end; false when one is still open. */
+async function readsEnded(set: PageRead[], deadline: number): Promise<boolean> {
+  while (set.some((r) => r.endedAt === undefined)) {
+    if (Date.now() >= deadline) return false;
+    await sleep(50);
+  }
+  return true;
+}
+
+/** Each page read as a `ServedRead`: its served document, or why none can be read. */
+async function servedReads(set: PageRead[], deadline: number): Promise<ServedRead[]> {
+  await readsEnded(set, deadline);
+  return Promise.all(
+    set.map(async (r): Promise<ServedRead> => {
+      if (r.endedAt === undefined)
+        return { unreadable: `the Dashboard's status read had not finished within ${seconds(DRAW_WAIT_MS)}` };
+      if (r.failure) return { unreadable: `the Dashboard's status read failed: ${r.failure}` };
+      try {
+        const response = await r.request.response();
+        if (!response) return { unreadable: "the Dashboard's status read got no response" };
+        const body = await response.text();
+        if (response.ok()) return servedStatus(body);
+        const detail = servedStatus(body);
+        return {
+          unreadable: `the Dashboard's status read answered HTTP ${response.status()}${'unreadable' in detail ? ` (${quote(body, 120)})` : ''}`,
+        };
+      } catch (e) {
+        return { unreadable: `the Dashboard's status read body could not be read: ${message(e)}` };
+      }
+    }),
+  );
+}
+
+/**
+ * The Image light's text to judge and the read the view drew it from. A read that ended after
+ * the light was read may have been a partial answer, so the light is read again once and the
+ * newer text is judged.
+ */
+async function servedImageRead(
+  light: Locator,
+  list: PageRead[],
+  shown: { text: string; at: number },
+  deadline: number,
+): Promise<[string, ReturnType<typeof drawnRead>]> {
+  let set = list.slice();
+  let text = shown.text;
+  await readsEnded(set, deadline);
+  if (set.some((r) => (r.endedAt ?? 0) > shown.at)) {
+    await lightLoaded(light, deadline);
+    text = (await lightText(light)) || text;
+    set = list.slice();
+  }
+  return [text, drawnRead(await servedReads(set, deadline))];
+}
+
 async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[]) {
   const exec = ctx.sandbox.execution;
   await gotoView(page, 'repo');
@@ -1169,75 +1275,97 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
 
   // Read before the view loads its own data and again after the lights, because jobs may end meanwhile.
   const statusBefore = await statusJson(ctx, exec);
-  await selectRepo(page, exec);
-  // R9.15: the repo view shows the image this host's nibfin-host runs (`host.nibfinHost.image` in
-  // status --json), which should be the one provisioning recorded. The view draws the image
-  // after a load, so the check waits for it within the draw budget before reading the page;
-  // a failure names what the view showed, what status reported and what provisioning recorded.
-  const digest = String(ctx.facts('nibfin')?.imageDigest ?? '');
-  const image = statusImage(statusBefore);
-  const expectedHex = (image.ref && digestHex12(image.ref)) || digestHex12(digest);
-  const shown = await repoImageRead(page, expectedHex, DRAW_WAIT_MS);
-  const imageProblems = repoImageProblems({ shown, status: image, provisioned: digest });
-  check(
-    !imageProblems.length,
-    'R9.15',
-    'the repo view to show the image status --json reports, the same one provisioning recorded',
-    () => imageProblems.join('; '),
-  );
-
-  // R9.4: three lights with icon or text, each saying the state status --json reports, derived
-  // from the fields gh-nibfin's status schema defines (R5.47); R9.15 for the Nibfin-run state.
-  // Each light is read once it no longer shows loading text; all lights share one draw budget.
-  const schemaPath = statusSchemaPath(ctx.workPath('gh-nibfin'));
-  let schema: unknown;
+  // The page's own status reads for this repository, kept for the R9.4 Image light below.
+  const reads = watchStatusReads(page, exec);
   try {
-    schema = readStatusSchema(ctx.workPath('gh-nibfin'));
-  } catch (e) {
-    fail('R9.4', `the status --json schema readable at ${schemaPath}`, (e as Error).message);
+    await selectRepo(page, exec);
+    // R9.15: the repo view shows the image this host's nibfin-host runs (`host.nibfinHost.image` in
+    // status --json), which should be the one provisioning recorded. The view draws the image
+    // after a load, so the check waits for it within the draw budget before reading the page;
+    // a failure names what the view showed, what status reported and what provisioning recorded.
+    const digest = String(ctx.facts('nibfin')?.imageDigest ?? '');
+    const image = statusImage(statusBefore);
+    const expectedHex = (image.ref && digestHex12(image.ref)) || digestHex12(digest);
+    const shown = await repoImageRead(page, expectedHex, DRAW_WAIT_MS);
+    const imageProblems = repoImageProblems({ shown, status: image, provisioned: digest });
+    check(
+      !imageProblems.length,
+      'R9.15',
+      'the repo view to show the image status --json reports, the same one provisioning recorded',
+      () => imageProblems.join('; '),
+    );
+
+    // R9.4: three lights with icon or text, each saying the state status --json reports, derived
+    // from the fields gh-nibfin's status schema defines (R5.47); R9.15 for the Nibfin-run state.
+    // Each light is read once it no longer shows loading text; all lights share one draw budget.
+    const schemaPath = statusSchemaPath(ctx.workPath('gh-nibfin'));
+    let schema: unknown;
+    try {
+      schema = readStatusSchema(ctx.workPath('gh-nibfin'));
+    } catch (e) {
+      fail('R9.4', `the status --json schema readable at ${schemaPath}`, (e as Error).message);
+    }
+    const lights: [LightKey, RegExp, RegExp][] = [
+      ['nibfinRun', /nibfin (run|flow)/i, /^nibfin runs?$/i],
+      ['image', /image/i, /^image$/i],
+      ['worker', /worker connection/i, /^worker connection$/i],
+    ];
+    const shownLights: { key: LightKey; text: string; waitedMs: number; at: number }[] = [];
+    const lightLocators: Partial<Record<LightKey, Locator>> = {};
+    const lightOf = (key: LightKey) => lightLocators[key] as Locator;
+    const started = Date.now();
+    const left = () => Math.max(1, started + DRAW_WAIT_MS - Date.now());
+    for (const [key, name, title] of lights) {
+      const label = LIGHTS[key].label;
+      // The Dashboard draws each light as a region named by its title; a light found only by the
+      // older roles or a div holding its name and an icon is the fallback.
+      const region = page.getByRole('region', { name: title });
+      const fallback = page
+        .getByRole('status', { name })
+        .or(page.getByRole('img', { name }))
+        .or(
+          page
+            .locator('li, [role="listitem"], div')
+            .filter({ hasText: name })
+            .filter({ has: page.locator('svg, [role="img"]') }),
+        );
+      await reaches(region.or(fallback).first(), 'attached', left());
+      const light = (await region.count()) ? region.last() : fallback.last();
+      lightLocators[key] = light;
+      check(await light.count(), 'R9.4', `a ${label} health light with an icon or text`, 'none');
+      await lightLoaded(light, started + DRAW_WAIT_MS);
+      const t = await lightText(light);
+      check(t.length > 0, 'R9.4', `the ${label} light to say its state in text or an icon label`, 'colour only');
+      shownLights.push({ key, text: t, waitedMs: Date.now() - started, at: Date.now() });
+    }
+    const expect = (doc: unknown) => expectedLights((path) => schemaHasField(schema, path), doc);
+    const [expectedBefore, expectedAfter] = [expect(statusBefore), expect(await statusJson(ctx, exec))];
+    const hasField = (path: string[]) => schemaHasField(schema, path);
+    const problems: string[] = [];
+    let imageRunState: string | undefined;
+    for (const { key, text, waitedMs, at } of shownLights) {
+      const expected = { before: expectedBefore[key], after: expectedAfter[key] };
+      const o = { schemaPath, waitedMs };
+      let p = changingLightProblem(key, text, expected, o);
+      if (key === 'image' && p !== undefined) {
+        // The light disagrees with both status reads: judge it against the data the Dashboard served.
+        const [text2, drawn] = await servedImageRead(lightOf('image'), reads.list, { text, at }, started + DRAW_WAIT_MS);
+        const served = servedImageProblem(text2, drawn, expected, { ...o, hasField });
+        p = served === undefined ? undefined : 'rule' in served ? served.rule : undefined;
+        if (served && 'runState' in served) imageRunState = served.runState;
+      }
+      if (p !== undefined) problems.push(p);
+    }
+    check(
+      !problems.length,
+      'R9.4',
+      'each light to agree with the state status --json reports (R9.15 for the Nibfin run)',
+      () => [...problems, ...(imageRunState ? [`run state: ${imageRunState}`] : [])].join('; '),
+    );
+    if (imageRunState) throw new Error(`run state: ${imageRunState}`);
+  } finally {
+    reads.stop();
   }
-  const lights: [LightKey, RegExp, RegExp][] = [
-    ['nibfinRun', /nibfin (run|flow)/i, /^nibfin runs?$/i],
-    ['image', /image/i, /^image$/i],
-    ['worker', /worker connection/i, /^worker connection$/i],
-  ];
-  const shownLights: { key: LightKey; text: string; waitedMs: number }[] = [];
-  const started = Date.now();
-  const left = () => Math.max(1, started + DRAW_WAIT_MS - Date.now());
-  for (const [key, name, title] of lights) {
-    const label = LIGHTS[key].label;
-    // The Dashboard draws each light as a region named by its title; a light found only by the
-    // older roles or a div holding its name and an icon is the fallback.
-    const region = page.getByRole('region', { name: title });
-    const fallback = page
-      .getByRole('status', { name })
-      .or(page.getByRole('img', { name }))
-      .or(
-        page
-          .locator('li, [role="listitem"], div')
-          .filter({ hasText: name })
-          .filter({ has: page.locator('svg, [role="img"]') }),
-      );
-    await reaches(region.or(fallback).first(), 'attached', left());
-    const light = (await region.count()) ? region.last() : fallback.last();
-    check(await light.count(), 'R9.4', `a ${label} health light with an icon or text`, 'none');
-    await lightLoaded(light, started + DRAW_WAIT_MS);
-    const t = await lightText(light);
-    check(t.length > 0, 'R9.4', `the ${label} light to say its state in text or an icon label`, 'colour only');
-    shownLights.push({ key, text: t, waitedMs: Date.now() - started });
-  }
-  const expect = (doc: unknown) => expectedLights((path) => schemaHasField(schema, path), doc);
-  const [expectedBefore, expectedAfter] = [expect(statusBefore), expect(await statusJson(ctx, exec))];
-  const lightProblems = shownLights.flatMap(({ key, text, waitedMs }) => {
-    const p = changingLightProblem(key, text, { before: expectedBefore[key], after: expectedAfter[key] }, { schemaPath, waitedMs });
-    return p === undefined ? [] : [p];
-  });
-  check(
-    !lightProblems.length,
-    'R9.4',
-    'each light to agree with the state status --json reports (R9.15 for the Nibfin run)',
-    lightProblems.join('; '),
-  );
 
   // R9.3: the graph's nodes, edges and closed blocker's marker, judged by their accessible names.
   await checkGraph(page, { fixtures: graphFixtures(f), viewed: exec });
