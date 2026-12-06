@@ -107,7 +107,12 @@ export function createGhcr(fetchFn: typeof fetch = fetch, host: string = GHCR_HO
     const reported = r.headers.get('docker-content-digest');
     if (reported !== null && reported !== digest)
       throw new GhcrError(`GHCR GET ${path}: Docker-Content-Digest ${reported} differs from the manifest's sha256 ${digest}`);
-    return { bytes: r.bytes, contentType: (r.headers.get('content-type') ?? '').split(';')[0]?.trim() ?? '', digest };
+    let contentType = (r.headers.get('content-type') ?? '').split(';')[0]?.trim() ?? '';
+    if (!contentType) {
+      const mediaType = parseJson(r.bytes, `manifest ${ref}`).mediaType;
+      contentType = typeof mediaType === 'string' ? mediaType : '';
+    }
+    return { bytes: r.bytes, contentType, digest };
   }
 
   async function blob(digest: string, token: string): Promise<Uint8Array> {
