@@ -1152,6 +1152,12 @@ latest image while the hold still runs; when that was not seen, the rule is "not
 judges the digest each names in its output, and the one `runner add` took, against GHCR `:main` read right before and after
 the command (Proposal R8.7).
 
+The gate's `gh nibfin` is built from source at the target commit without a pinned digest, so by R8.7 it takes the
+newest signed GHCR main digest; that is the part `image-digest` verifies. The part of R8.7 for a `gh nibfin`
+installed from a Release (only that Release's pinned digest, and a Worker deployed only from that image) is not
+tested by e2e: the pre-release full run must pass before that Release exists (R8.16, R8.33), so it cannot observe it.
+The coverage map has no field for partial coverage, so this is recorded here.
+
 #### Owner maintenance change: Secrets of the gate's run
 
 `.github/workflows/e2e.yml` is a protected path, so the Owner applies this in a maintenance PR. In

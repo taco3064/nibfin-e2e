@@ -33,8 +33,8 @@ export async function tagDigest(tag: string, fetchFn: typeof fetch = fetch): Pro
 
 /**
  * The digest of `ghcr.io/taco3064/nibfin:main`. nibfin-core moves `main` only after
- * attesting the image, so it is the newest signed main image (Proposal R8.7, before the
- * first release).
+ * attesting the image, so it is the newest signed main image, which a source-built `gh nibfin`
+ * without a pinned digest takes (Proposal R8.7, R5.6).
  */
 export async function mainDigest(fetchFn: typeof fetch = fetch): Promise<string> {
   const digest = await tagDigest('main', fetchFn);
@@ -80,7 +80,7 @@ function asReading(r: unknown): MainReading | undefined {
 
 /**
  * Judges the digest a command took (`setup`, `runner add` or `upgrade`) against GHCR `:main` read
- * right before and right after it ran: before the first image release, the command must take the
+ * right before and right after it ran: a source-built `gh nibfin` (as the gate installs) must take the
  * newest signed main image as of that moment (Proposal R8.7), and `:main` moves after each
  * nibfin-core merge that affects the image (R8.1). `around` can come from untyped facts, so it is
  * checked here. Equal readings decide the result. Readings that differ (`:main` moved while the

@@ -19,9 +19,11 @@ export function takenDigests(stdout: string): { item?: string; line?: string } {
 }
 
 /**
- * `runner add`, `setup` and `upgrade` take the same image (Proposal R8.7). No image release record
- * exists yet, so that is the newest signed main image at the moment each runs: each is judged against
- * GHCR `:main` read right before and right after it. `runner add` ran in the `nibfin` step, which
+ * `runner add`, `setup` and `upgrade` take the same image (Proposal R8.7). The gate installs a
+ * `gh nibfin` built from source at the target commit with no pinned digest (`installGhNibfin`), and
+ * by R8.7 (R5.6) such a build takes the newest signed GHCR main image at the moment each command
+ * runs: each is judged against GHCR `:main` read right before and right after it. The Release-pinned
+ * part of R8.7 (a Release-installed `gh nibfin`) is not tested by e2e; see docs/reference.md. `runner add` ran in the `nibfin` step, which
  * recorded its digest and readings. The other two run here, where everything is already current, and
  * name their digest only in their own output: `setup` only when there is nothing for it to repair,
  * and `upgrade` only when it would not move nibfin-host to another image.
