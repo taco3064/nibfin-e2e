@@ -261,8 +261,34 @@ test('a control that draws a nested button over itself on hover is not clicked',
     `onmouseenter="this.insertAdjacentHTML('beforeend', '<button data-press=inner style=position:absolute;inset:0;width:100%>resume</button>')">+1</div>`;
   const p = await render(t, graph(card('B', marker)));
   if (!p) return;
-  await rejects(checkGraph(p, ISSUES, WAITS), /hovered, not clicked: no point of its own once hovered/);
+  await rejects(checkGraph(p, ISSUES, WAITS), /hovered, not clicked: no point of its own once hovered; nothing was clicked or pressed because a control covers the re-found marker; hit button "resume"; covering control button "resume" inside the marker; the held node is still in the page; 1 element now named button "#1042 \+1"/);
   deepEqual(await recorded(p, 'pressed'), []);
+});
+
+/** A hidden copy of C's line, which the marker's click reveals. */
+const HIDDEN_LISTS = `<div id="lists" hidden>${LISTS}</div>`;
+const REVEAL = "document.getElementById('lists').hidden=false";
+
+test('a marker that replaces itself with a same-named button on hover is found again, expanded and lists C', async (t) => {
+  const swap =
+    "if (!window.swapped) { window.swapped = 1; const c = this.cloneNode(true); c.removeAttribute('onmouseenter'); " +
+    `c.setAttribute('onclick', "${REVEAL}"); this.replaceWith(c); }`;
+  const marker = `<button aria-label="#1042: 1 closed" data-press="marker" onmouseenter="${swap}">+1</button>${HIDDEN_LISTS}`;
+  const p = await render(t, graph(card('B', marker)));
+  if (!p) return;
+  await checkGraph(p, ISSUES, WAITS);
+  deepEqual(await recorded(p, 'pressed'), ['marker']);
+});
+
+test('a marker covered on hover by a non-interactive overlay is expanded by keyboard and lists C', async (t) => {
+  const overlay =
+    '<div role="tooltip" data-press="overlay" style="position:absolute;left:0;top:0;width:100%;height:100%;background:white">tip</div>';
+  const cover = `if (!window.covered) { window.covered = 1; this.parentElement.insertAdjacentHTML('beforeend', '${overlay}'); }`;
+  const marker = `<button aria-label="#1042: 1 closed" data-press="marker" onclick="${REVEAL}" onmouseenter="${cover.replace(/"/g, '&quot;')}">+1</button>${HIDDEN_LISTS}`;
+  const p = await render(t, graph(card('B', marker)));
+  if (!p) return;
+  await checkGraph(p, ISSUES, WAITS);
+  deepEqual(await recorded(p, 'pressed'), ['marker']);
 });
 
 test('an expanded marker below the viewport is scrolled to and the page scroll restored', async (t) => {
