@@ -273,7 +273,7 @@ test('a marker that replaces itself with a same-named button on hover is found a
   const swap =
     "if (!window.swapped) { window.swapped = 1; const c = this.cloneNode(true); c.removeAttribute('onmouseenter'); " +
     `c.setAttribute('onclick', "${REVEAL}"); this.replaceWith(c); }`;
-  const marker = `<button aria-label="#1042: 1 closed" data-press="marker" onmouseenter="${swap}">+1</button>${HIDDEN_LISTS}`;
+  const marker = `<button aria-label="#1042: 1 closed" data-press="marker" onmouseenter="${swap.replace(/"/g, '&quot;')}">+1</button>${HIDDEN_LISTS}`;
   const p = await render(t, graph(card('B', marker)));
   if (!p) return;
   await checkGraph(p, ISSUES, WAITS);
