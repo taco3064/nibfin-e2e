@@ -159,7 +159,7 @@ export async function main(argv: string[], deps: GateDeps): Promise<number> {
     try {
       const e2e = gh();
       const repos = sub === 'release' ? deps.github(() => requireEnv(deps.env, 'RELEASE_GITHUB_TOKEN')) : e2e;
-      const checked = await checkRelease({ e2e, repos, ghcr, registry, run, version });
+      const checked = await checkRelease({ e2e, repos, ghcr, seesDrafts: sub === 'release', registry, run, version });
       if (sub === 'release-check') {
         const doc = { evidence: checked.evidence, decisions: checked.decisions };
         out({ ...doc, summary: releaseSummary(title, doc) });
@@ -180,6 +180,7 @@ export async function main(argv: string[], deps: GateDeps): Promise<number> {
         e2e,
         repos,
         ghcr,
+        seesDrafts: true,
         registry,
         run,
         version,

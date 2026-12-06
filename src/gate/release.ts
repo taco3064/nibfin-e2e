@@ -1,4 +1,5 @@
 import { E2E_REPO, GHCR_USER, GH_NIBFIN_SLUG, IMAGE_NAME, NIBFIN_CORE_SLUG, VERSION_PATTERN } from '../host/config.ts';
+import { GitHubError } from '../host/github.ts';
 import type { GitHub } from '../host/github.ts';
 import { LEG_PLATFORMS, parsePlan } from '../plan-file.ts';
 import type { LegPlatform } from '../plan-file.ts';
@@ -148,7 +149,7 @@ export async function readEvidence(gh: GitHub, runId: string, registry: Registry
 const absent = async (gh: GitHub, path: string): Promise<boolean> => (await gh.rest('GET', path, undefined, [404])).status === 404;
 
 /** Fails when `repo` already has the version as a tag or as a Release (a draft included when the token can see drafts). */
-async function requireNoVersion(gh: GitHub, repo: string, version: string, decisions: Decision[]): Promise<void> {
+async function requireNoVersion(gh: GitHub, repo: string, version: string, decisions: Decision[], seesDrafts: boolean): Promise<void> {
   const fail = (reason: string): never => {
     decisions.push({ subject: repo, decision: 'failed', reason });
     throw new ReleaseError(reason, decisions);
@@ -156,7 +157,7 @@ async function requireNoVersion(gh: GitHub, repo: string, version: string, decis
   if (!(await absent(gh, `/repos/${repo}/git/ref/tags/${version}`))) fail(`${repo} already has the tag ${version}`);
   const releases = await gh.list<{ tag_name?: unknown; name?: unknown }>(`/repos/${repo}/releases`);
   if (releases.some((r) => r.tag_name === version || r.name === version)) fail(`${repo} already has a Release ${version}`);
-  decisions.push({ subject: repo, decision: 'ok', reason: `no tag or Release ${version}` });
+  decisions.push({ subject: repo, decision: 'ok', reason: seesDrafts ? `no tag or Release ${version}` : `no tag or published Release ${version}; draft Releases are checked only by release` });
 }
 
 async function requireCommit(gh: GitHub, repo: string, sha: string, decisions: Decision[]): Promise<void> {
@@ -173,6 +174,8 @@ export interface CheckInput {
   /** Reads gh-nibfin and nibfin-core; for `release` it can see draft Releases. */
   repos: GitHub;
   ghcr: Ghcr;
+  /** Whether `repos` can list draft Releases (the release App's token can; the read token cannot). */
+  seesDrafts: boolean;
   registry: Registry;
   run: string;
   version: string;
@@ -193,8 +196,8 @@ export async function checkRelease(input: CheckInput): Promise<Checked> {
       throw new ReleaseError(`${what}: ${message(error)}`, decisions);
     }
   };
-  await guard(GH_NIBFIN_SLUG, () => requireNoVersion(input.repos, GH_NIBFIN_SLUG, version, decisions));
-  await guard(NIBFIN_CORE_SLUG, () => requireNoVersion(input.repos, NIBFIN_CORE_SLUG, version, decisions));
+  await guard(GH_NIBFIN_SLUG, () => requireNoVersion(input.repos, GH_NIBFIN_SLUG, version, decisions, input.seesDrafts));
+  await guard(NIBFIN_CORE_SLUG, () => requireNoVersion(input.repos, NIBFIN_CORE_SLUG, version, decisions, input.seesDrafts));
   await guard(GH_NIBFIN_SLUG, () => requireCommit(input.repos, GH_NIBFIN_SLUG, evidence.ghNibfinCommit, decisions));
   const pull = await guard('ghcr', () => input.ghcr.token());
   const nibfinCoreCommit = await guard(`image ${evidence.imageDigest}`, () => input.ghcr.imageRevision(evidence.imageDigest, pull));
@@ -289,13 +292,15 @@ export async function publish(input: PublishInput): Promise<Published> {
   const digestRef = `ghcr.io/${IMAGE_NAME}@${evidence.imageDigest}`;
   const coreUrl = `https://github.com/${NIBFIN_CORE_SLUG}/releases/tag/${version}`;
   const ghUrl = `https://github.com/${GH_NIBFIN_SLUG}/releases/tag/${version}`;
-  const step = async <T>(name: string, work: () => Promise<T>, record: (value: T) => string): Promise<T> => {
+  const step = async <T>(name: string, work: () => Promise<T>, record: (value: T) => string, intent = name): Promise<T> => {
     let value: T;
     try {
       value = await work();
     } catch (error) {
       decisions.push({ subject: name, decision: 'failed', reason: message(error) });
-      throw new ReleaseError(`${name} failed: ${message(error)}`, decisions, written);
+      // GitHub's own error answer means the call did nothing; any other failure may follow a write that landed.
+      const maybe = error instanceof GitHubError ? [] : [`possibly written, outcome unknown: ${intent}`];
+      throw new ReleaseError(`${name} failed: ${message(error)}`, decisions, [...written, ...maybe]);
     }
     written.push(record(value));
     decisions.push({ subject: name, decision: 'written', reason: written[written.length - 1] as string });
@@ -322,6 +327,7 @@ export async function publish(input: PublishInput): Promise<Published> {
       return { id: data.id, url: typeof data.html_url === 'string' ? data.html_url : ghUrl, upload: data.upload_url };
     },
     (d) => `${GH_NIBFIN_SLUG} draft Release ${d.id} (${d.url})`,
+    `${GH_NIBFIN_SLUG} draft Release ${version}`,
   );
   for (const asset of assets)
     await step(`W3 asset ${asset.name}`, () => upload(input.fetch, input.releaseToken, draft.upload, GH_NIBFIN_SLUG, draft.id, asset), () => `asset ${asset.name} (${asset.bytes.length} bytes) on draft Release ${draft.id}`);
@@ -342,12 +348,14 @@ export async function publish(input: PublishInput): Promise<Published> {
     `W6 GHCR tag`,
     async () => {
       const token = await input.ghcr.token({ user: GHCR_USER, password: input.ghcrPassword });
+      if ((await input.ghcr.manifest(version, token)) !== null) throw new GitHubError('GET', `ghcr ${version}`, 409, `GHCR already has the tag ${version}`);
       const index = await input.ghcr.manifest(evidence.imageDigest, token);
       if (!index) throw new Error(`image ${evidence.imageDigest} no longer exists`);
       const reported = await input.ghcr.putManifest(version, index.bytes, index.contentType, token);
       if (reported !== evidence.imageDigest) throw new Error(`the registry reports ${JSON.stringify(reported)} for the tag, not ${evidence.imageDigest}`);
     },
     () => `ghcr.io/${IMAGE_NAME}:${version} -> ${evidence.imageDigest}`,
+    `ghcr.io/${IMAGE_NAME}:${version}`,
   );
   await step(
     `W7 publish the ${GH_NIBFIN_SLUG} Release`,

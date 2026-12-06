@@ -402,7 +402,9 @@ test('a failure at each write stops before the next one and lists what was writt
     match(r.json.error.message, expected, at);
     const before = all.slice(0, index);
     deepEqual(w.writes.slice(0, before.length), before, at);
-    equal(r.json.written.length, index, `${at}: ${r.json.written.join('|')}`);
+    const ambiguous = at.includes('uploads.github.com') || at.includes('ghcr.io');
+    equal(r.json.written.length, index + (ambiguous ? 1 : 0), `${at}: ${r.json.written.join('|')}`);
+    equal(r.json.written.some((line: string) => line.startsWith('possibly written')), ambiguous, at);
     ok(w.writes.length <= index + 1, `${at} stopped at once`);
     equal(w.releases.get(GH)?.[0]?.draft ?? true, true, 'the gh-nibfin Release is still a draft');
   }
@@ -448,4 +450,25 @@ test('tokens stay out of the output when a call fails', async () => {
   const r = await release(w);
   equal(r.code, 1);
   ok(!JSON.stringify(r.json).includes('ghcr-secret'));
+});
+
+test('a GHCR put that lands with another digest fails and still names the tag as possibly written', async () => {
+  const w = new World();
+  const real = w.fetch;
+  w.fetch = async (input, init) => {
+    const res = await real(input, init);
+    return (init?.method ?? 'GET') === 'PUT' ? new Response('', { status: 201, headers: { 'Docker-Content-Digest': sha('other') } }) : res;
+  };
+  const r = await release(w);
+  equal(r.code, 1);
+  match(r.json.error.message, /W6 GHCR tag failed: the registry reports/);
+  ok(r.json.written.includes('possibly written, outcome unknown: ghcr.io/taco3064/nibfin:v1.2.3'));
+  equal(w.releases.get(GH)?.[0]?.draft, true);
+});
+
+test('release-check says it did not look at draft Releases, release does', async () => {
+  const c = await check(new World());
+  ok(c.json.decisions.some((d: { reason: string }) => /draft Releases are checked only by release/.test(d.reason)));
+  const r = await release(new World());
+  ok(!r.json.decisions.some((d: { reason: string }) => /checked only by release/.test(d.reason)));
 });

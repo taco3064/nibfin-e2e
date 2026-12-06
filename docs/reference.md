@@ -346,7 +346,7 @@ from, and its image digest under one `vX.Y.Z` (Proposal R8.33–R8.37). The Owne
   every leg's `result-<os>` is a full real-AI result that is not interrupted, has `gate.passed`, and
   records a 40-hex `ghNibfinCommit` and a `sha256:` `imageDigest`. Both legs must record the same commit and the same digest. An expired artifact
   fails ("start a new full run"). It then checks that the version is `vX.Y.Z`, that neither gh-nibfin
-  nor nibfin-core has a tag or a Release (draft included) of that name, that both commits exist, that GHCR has no tag of that name, and reads the image's `org.opencontainers.image.revision`
+  nor nibfin-core has a tag or a Release (draft included) of that name, that both commits exist (it sees published Releases only; drafts are checked by `release`), that GHCR has no tag of that name, and reads the image's `org.opencontainers.image.revision`
   (the same on every platform image of the index) as the nibfin-core commit. It needs
   `NIBFIN_GITHUB_TOKEN` (Actions read on nibfin-e2e), reads GHCR anonymously, prints
   `{ evidence, decisions, summary }` and exits `0` when every check passes, `1` when a check or a read
