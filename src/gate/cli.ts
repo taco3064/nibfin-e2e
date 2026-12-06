@@ -10,8 +10,10 @@ import type { GitHub } from '../host/github.ts';
 import { select } from '../select.ts';
 import type { MapEntry, ProvisioningStep, Scenario } from '../types.ts';
 import type { SourceFile } from './changes.ts';
+import { createGhcr } from './ghcr.ts';
 import { parseIssueRef } from './impact.ts';
 import { walkInterrupted } from './interrupted.ts';
+import { ReleaseError, checkRelease, publish, redact, releaseSummary, validateAssets } from './release.ts';
 import { retestHistory } from './retest.ts';
 import { makePlan } from './plan.ts';
 import type { PlanRequest } from './plan.ts';
@@ -38,6 +40,10 @@ export interface GateDeps {
   sources(): SourceFile[];
   stdout(text: string): void;
   stderr(text: string): void;
+  /** The `--assets` directory's entries and file bytes; read only by `release`. */
+  assets?: { list(dir: string): { name: string; file: boolean }[]; read(path: string): Uint8Array };
+  /** The `fetch` for GHCR and the asset upload; defaults to the global one. */
+  fetch?: typeof fetch;
   /** The time `select` reads the failure history at, in epoch ms; defaults to `Date.now`. */
   now?: () => number;
 }
@@ -52,13 +58,17 @@ export const USAGE = `usage: npm run gate -- <subcommand>
   select (--delivered <owner/repo>#<n> [--since-last-retest] | --delivered-since <YYYY-MM-DDTHH:MM:SSZ>
           | --rule R<s>.<n> ... --section <n> ... | --all [--real-ai])
   report [--plan <path>] --results <dir> [--requests-out <file>]
-  report --leg --results <dir> [--requests-out <file>]`;
+  report --leg --results <dir> [--requests-out <file>]
+  release-check --run <run id> --version vX.Y.Z
+  release --run <run id> --version vX.Y.Z --assets <dir>`;
 
 /**
  * Runs one gate subcommand: 0 ok; 1 a failure, a selected gap, a failed `--requests-out` write, no
  * usable plan, a failed coverage or release check in an `--all` run, or a failed GitHub read (with
  * `--leg`: only the leg's own failures, a failed requests-file write or a failed GitHub read); 2 usage
- * or input error. No subcommand writes to GitHub.
+ * or input error. Only `release` writes (to gh-nibfin, nibfin-core and GHCR), and only when its job runs
+ * after the Owner's approval; `release-check` and the others write nothing to GitHub. `release-check`
+ * and `release` exit 1 when a check, a write or the read-back fails.
  */
 export async function main(argv: string[], deps: GateDeps): Promise<number> {
   const print = (doc: unknown) => deps.stdout(JSON.stringify(doc, null, 2) + '\n');
@@ -85,8 +95,10 @@ export async function main(argv: string[], deps: GateDeps): Promise<number> {
       leg: { type: 'boolean' },
       'requests-out': { type: 'string' },
     },
+    'release-check': { run: { type: 'string' }, version: { type: 'string' } },
+    release: { run: { type: 'string' }, version: { type: 'string' }, assets: { type: 'string' } },
   } as const;
-  if (sub !== 'select' && sub !== 'report')
+  if (sub !== 'select' && sub !== 'report' && sub !== 'release-check' && sub !== 'release')
     return fail('usage', [`unknown subcommand ${JSON.stringify(sub ?? '')}`]);
   let values: Record<string, string | string[] | boolean | undefined>;
   try {
@@ -115,6 +127,79 @@ export async function main(argv: string[], deps: GateDeps): Promise<number> {
   const gh = () => deps.github(() => requireEnv(deps.env, 'NIBFIN_GITHUB_TOKEN'));
   const selectGh = () =>
     deps.github(() => requireEnv(deps.env, 'NIBFIN_GITHUB_TOKEN'), { log: (line) => deps.stderr(line + '\n') });
+
+  if (sub === 'release-check' || sub === 'release') {
+    const run = values.run as string | undefined;
+    const version = values.version as string | undefined;
+    const assetsDir = values.assets as string | undefined;
+    if (run === undefined || !/^[1-9]\d*$/.test(run)) usage.push('--run needs a run id of nibfin-e2e');
+    if (version === undefined || version.trim() === '') usage.push('--version needs a version such as v1.2.3');
+    if (sub === 'release' && (assetsDir === undefined || assetsDir.trim() === '')) usage.push('release needs --assets <dir>');
+    if (sub === 'release' && !deps.assets) usage.push('release has no assets reader');
+    const secrets: string[] = token === undefined ? [] : [token];
+    let releaseToken: string | undefined;
+    let ghcrToken: string | undefined;
+    if (sub === 'release') {
+      for (const name of ['RELEASE_GITHUB_TOKEN', 'RELEASE_GHCR_TOKEN'] as const) {
+        try {
+          const value = requireEnv(deps.env, name);
+          secrets.push(value);
+          if (name === 'RELEASE_GITHUB_TOKEN') releaseToken = value;
+          else ghcrToken = value;
+        } catch (error) {
+          usage.push((error as Error).message);
+        }
+      }
+    }
+    if (usage.length || run === undefined || version === undefined || token === undefined) return fail('usage', usage);
+    const out = (doc: unknown) => deps.stdout(redact(JSON.stringify(doc, null, 2), secrets) + '\n');
+    const title = sub === 'release' ? 'Release' : 'Release check';
+    const registry = { entries: map.entries, scenarios: deps.scenarios, steps: deps.steps };
+    const ghcr = createGhcr(deps.fetch ?? fetch);
+    try {
+      const e2e = gh();
+      const repos = sub === 'release' ? deps.github(() => requireEnv(deps.env, 'RELEASE_GITHUB_TOKEN')) : e2e;
+      const checked = await checkRelease({ e2e, repos, ghcr, registry, run, version });
+      if (sub === 'release-check') {
+        const doc = { evidence: checked.evidence, decisions: checked.decisions };
+        out({ ...doc, summary: releaseSummary(title, doc) });
+        return 0;
+      }
+      const assets = validateAssets(
+        (() => {
+          try {
+            return deps.assets?.list(assetsDir as string) ?? [];
+          } catch (error) {
+            return (error as Error).message;
+          }
+        })(),
+        version,
+        (name) => (deps.assets as NonNullable<GateDeps['assets']>).read(join(assetsDir as string, name)),
+      );
+      const done = await publish({
+        e2e,
+        repos,
+        ghcr,
+        registry,
+        run,
+        version,
+        checked,
+        assets,
+        ghcrPassword: ghcrToken as string,
+        releaseToken: releaseToken as string,
+        fetch: deps.fetch ?? fetch,
+      });
+      out({ ...done, summary: releaseSummary(title, done) });
+      return 0;
+    } catch (error) {
+      const failure = error instanceof ReleaseError ? error : new ReleaseError((error as Error).message);
+      const doc = { error: { kind: 'release', message: failure.message }, written: failure.written, decisions: failure.decisions };
+      deps.stderr(redact(`release error: ${failure.message}\n`, secrets));
+      if (failure.written.length) deps.stderr(redact(`written before the failure: ${failure.written.join('; ')}\n`, secrets));
+      out({ ...doc, summary: releaseSummary(title, { decisions: failure.decisions, written: failure.written, error: failure.message }) });
+      return 1;
+    }
+  }
 
   if (sub === 'select') {
     const rules = (values.rule as string[] | undefined) ?? [];
@@ -340,6 +425,10 @@ if (import.meta.main) {
     readFile: (path) => readFileSync(path, 'utf8'),
     writeFile: (path, text) => writeFileSync(path, text, 'utf8'),
     readResults: readResultFiles,
+    assets: {
+      list: (dir) => readdirSync(dir, { withFileTypes: true }).map((e) => ({ name: e.name, file: e.isFile() })),
+      read: (path) => new Uint8Array(readFileSync(path)),
+    },
     sources: () => readScenarioSources(fileURLToPath(new URL('../..', import.meta.url))),
     stdout: (t) => process.stdout.write(t),
     stderr: (t) => process.stderr.write(t),

@@ -18,6 +18,20 @@ export const GH_NIBFIN_REPO = 'https://github.com/taco3064/gh-nibfin.git';
 /** The image nibfin-host runs, pinned by digest, as `gh nibfin status --json` reports it. */
 export const IMAGE_DIGEST = /^ghcr\.io\/taco3064\/nibfin@(sha256:[0-9a-f]{64})$/;
 
+/** The two repositories a release publishes together under one version (Proposal R8.36). */
+export const GH_NIBFIN_SLUG = 'taco3064/gh-nibfin';
+export const NIBFIN_CORE_SLUG = 'taco3064/nibfin-core';
+
+/** The registry host and the image name (repository path) of the Nibfin image. */
+export const GHCR_HOST = 'https://ghcr.io';
+export const IMAGE_NAME = 'taco3064/nibfin';
+
+/** The GHCR account whose classic token (`write:packages`) pushes the version tag. */
+export const GHCR_USER = 'taco3064';
+
+/** A release version `vX.Y.Z`; the same pattern gh-nibfin's `scripts/build-release.sh` accepts. */
+export const VERSION_PATTERN = /^v[0-9]+\.[0-9]+\.[0-9]+$/;
+
 /** Pinned Podman for Windows hosts. */
 export const PODMAN_MSI = {
   url: 'https://github.com/containers/podman/releases/download/v6.2.1/podman-installer-windows-amd64.msi',
@@ -61,6 +75,8 @@ export const PEER_PROFILE = 'e2e';
 export const PEER_RUNNER_COUNT = 1;
 
 export type SecretName =
+  | 'RELEASE_GITHUB_TOKEN'
+  | 'RELEASE_GHCR_TOKEN'
   | 'E2E_OWNER_TOKEN'
   | 'E2E_CLAUDE_TOKEN'
   | 'NIBFIN_GITHUB_TOKEN'

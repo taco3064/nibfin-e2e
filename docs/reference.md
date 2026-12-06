@@ -223,7 +223,8 @@ to open in this repository for what the Scope stage or a person must judge;
 Nibfin Plus writes them (Proposal R13.4, R8.20). No agent runs in the gate and it
 never reads the Proposal. Each subcommand prints one JSON document to stdout
 (with a Markdown `summary` for `$GITHUB_STEP_SUMMARY`); the only file it writes
-is the one `report` is given with `--requests-out`.
+is the one `report` is given with `--requests-out`, and only `release` writes to GitHub (and GHCR),
+after the Owner approves it (see Release below).
 
 - `select --delivered <owner/repo>#<n>` (nibfin-core, gh-nibfin or nibfin-e2e),
   `select --rule … --section …` or `select --all [--real-ai]`: prints the plan, with `realAi`
@@ -331,6 +332,173 @@ otherwise. Not-in-mode rules are listed only. In other runs (`--delivered`,
 `--rule`, `--section`) unselected gaps are only listed, and the coverage check row
 notes that it does not fail the run. The harness never reads `NIBFIN_GITHUB_TOKEN`
 and drops it from every child's environment.
+
+### Release (`release-check`, `release`)
+
+A release publishes one full run's gh-nibfin commit, the nibfin-core commit its image was built
+from, and its image digest under one `vX.Y.Z` (Proposal R8.33–R8.37). The Owner starts it by hand
+(R8.34, R8.6); gh-nibfin never publishes itself (R8.8).
+
+- `release-check --run <run id> --version vX.Y.Z` writes nothing. It reads the run back from
+  GitHub and checks R8.33: a `workflow_dispatch` run of `e2e.yml` on `main` that is completed with
+  conclusion `success`; its `plan` artifact selects every rule with real AI (the run API has no
+  `workflow_dispatch` inputs, so empty `rules` and `sections` are read from the run's own plan);
+  every leg's `result-<os>` is a full real-AI result that is not interrupted, has `gate.passed`, and
+  records a 40-hex `ghNibfinCommit` and a `sha256:` `imageDigest`. Both legs must record the same commit and the same digest. An expired artifact
+  fails ("start a new full run"). It then checks that the version is `vX.Y.Z`, that neither gh-nibfin
+  nor nibfin-core has a tag or a Release (draft included) of that name, that both commits exist, that GHCR has no tag of that name, and reads the image's `org.opencontainers.image.revision`
+  (the same on every platform image of the index) as the nibfin-core commit. It needs
+  `NIBFIN_GITHUB_TOKEN` (Actions read on nibfin-e2e), reads GHCR anonymously, prints
+  `{ evidence, decisions, summary }` and exits `0` when every check passes, `1` when a check or a read
+  fails, `2` for usage.
+- `release --run <run id> --version vX.Y.Z --assets <dir>` repeats those checks itself (it trusts
+  nothing from an earlier job; its checks see draft Releases through the App token), validates
+  `--assets` (only regular, non-empty files named `gh-nibfin_<version>_<platform>`, which is the output of
+  gh-nibfin's `scripts/build-release.sh <version> <digest> <dir>`), and then writes in this order, stopping at
+  the first failure:
+  1. gh-nibfin tag `<version>` on the evidence commit (`POST git/refs`);
+  2. gh-nibfin **draft** Release;
+  3. each executable as an asset of the draft;
+  4. nibfin-core tag `<version>` on the image's revision commit;
+  5. nibfin-core Release (notes: the image digest and the gh-nibfin Release);
+  6. GHCR: the index's exact bytes put under `<version>`, so the digest does not change;
+  7. the gh-nibfin Release is published (users' `gh extension install`/`upgrade` see it only now).
+
+  It reads back both tags, both Releases, the gh-nibfin assets and the GHCR tag and prints
+  `{ evidence, written, decisions, summary }`. On a failure the output names the failing step and every
+  item already written. There is no resume: a rerun fails on the existing tag (R8.37), and the next action is the
+  Owner's (remove the tag and its draft, or release a new version). It needs `NIBFIN_GITHUB_TOKEN`,
+  `RELEASE_GITHUB_TOKEN` (the release App's installation token for gh-nibfin and nibfin-core) and `RELEASE_GHCR_TOKEN` (the Owner's classic
+  token with `write:packages`, used only for the GHCR token exchange). No token, header or credential
+  appears in its output. Exit codes: `0` only when the read-back matches, `1` otherwise, `2` for usage.
+
+### Owner maintenance change: release workflow
+
+`.github/workflows/release.yml` is a protected path, so the Owner applies it. Nothing is written before
+the Owner approves on GitHub (R8.35): only the `publish` job holds write credentials, and it runs in the
+GitHub Environment `release`, whose required reviewer is the Owner. The build runs in a job
+without credentials, because gh-nibfin's build executes its `npm ci` and `go build`.
+
+```yaml
+name: release
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: The full run of e2e.yml that is the evidence (R8.33)
+        required: true
+      version:
+        description: vX.Y.Z
+        required: true
+concurrency:
+  group: release
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      commit: ${{ steps.check.outputs.commit }}
+      digest: ${{ steps.check.outputs.digest }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts
+      - id: check
+        env:
+          NIBFIN_GITHUB_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          npm run --silent gate -- release-check --run "$RUN_ID" --version "$VERSION" > check.json
+          jq -r .summary check.json >> "$GITHUB_STEP_SUMMARY"
+          echo "commit=$(jq -r .evidence.ghNibfinCommit check.json)" >> "$GITHUB_OUTPUT"
+          echo "digest=$(jq -r .evidence.imageDigest check.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: taco3064/gh-nibfin
+          ref: ${{ steps.check.outputs.commit }}
+          path: gh-nibfin
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: gh-nibfin/go.mod
+          cache: false
+      - env:
+          VERSION: ${{ inputs.version }}
+          DIGEST: ${{ steps.check.outputs.digest }}
+        working-directory: gh-nibfin
+        run: scripts/build-release.sh "$VERSION" "$DIGEST" "$GITHUB_WORKSPACE/release-assets"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: release-assets
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: release-assets
+      - id: app
+        uses: actions/create-github-app-token@<full commit SHA of the chosen release>
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: taco3064
+          repositories: gh-nibfin,nibfin-core
+      - env:
+          NIBFIN_GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_GITHUB_TOKEN: ${{ steps.app.outputs.token }}
+          RELEASE_GHCR_TOKEN: ${{ secrets.RELEASE_GHCR_TOKEN }}
+          RUN_ID: ${{ inputs.run_id }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set +e
+          npm run --silent gate -- release --run "$RUN_ID" --version "$VERSION" --assets release-assets > release.json
+          code=$?
+          jq -r .summary release.json >> "$GITHUB_STEP_SUMMARY"
+          exit "$code"
+```
+
+The inputs go through `env`, never into a script, and the gate validates them again. The `publish` job runs on
+a fresh runner, executes none of gh-nibfin's code and treats the build artifact as opaque bytes: it checks the names and
+uploads them. Pin `actions/create-github-app-token` to the full SHA of a release, like the other actions.
+
+The Owner also sets up, as manual maintenance, outside this repository's files:
+
+- the Environment `release` with the Owner as required reviewer;
+- the release GitHub App, installed only on gh-nibfin and nibfin-core with Contents write, with its client id
+  (`RELEASE_APP_CLIENT_ID`, a variable) and private key (`RELEASE_APP_PRIVATE_KEY`) in the Environment;
+- the Owner's classic token with `write:packages` as the Environment secret `RELEASE_GHCR_TOKEN`
+  (a GHCR push token is requested with HTTP Basic auth from `ghcr.io/token`; check it on the first release);
+- the `v*` tag rulesets of gh-nibfin and nibfin-core that allow only that App to create tags (R8.37).
 
 ### Owner maintenance change: interrupted runs
 

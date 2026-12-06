@@ -57,7 +57,7 @@ class Unusable extends Error {}
 /** A retest leg's job: `run`, or a matrix job such as `run (windows-2025)`. */
 const isLegJob = (job: Job) => job.name === 'run' || (typeof job.name === 'string' && job.name.startsWith('run ('));
 
-async function readArtifact(gh: GitHub, artifact: Artifact, file: string): Promise<string> {
+export async function readArtifact(gh: GitHub, artifact: Artifact, file: string): Promise<string> {
   try {
     const { bytes } = await gh.downloadBytes(`/repos/${E2E_REPO}/actions/artifacts/${artifact.id}/zip`);
     return new TextDecoder('utf-8', { fatal: true }).decode(readZipEntry(bytes, file));
