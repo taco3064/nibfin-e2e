@@ -64,7 +64,7 @@ dashboard-resolution check the provider of all slots before they file a fixture 
 no fixture Job runs on real AI by accident.
 
 Fixtures that need a known result carry a script: the hold fixture delays Shape, for 5 min in
-upgrade and image-switch so that its Job still runs while `gh nibfin upgrade` changes
+upgrade and 10 min in image-switch (the linux leg's budget bounds it) so that its Job still runs while `gh nibfin upgrade` changes
 nibfin-host's settings, dashboard-updates' fixture E holds
 Shape for 8 min, long enough to check a busy Runner, and then ends by itself, and the dashboard-resolution fixtures script the
 blocked Shape, the repair decision with its options, the Shape choice and the invalid-config
@@ -1104,9 +1104,9 @@ nibfin-core `main` image whose attestation verifies, pulls it, names it in the t
 reads the image of the running container back. The image `gh nibfin status` names comes from the
 settings file and does not show what runs. A step that fails is `precondition not reached`.
 
-`upgrade` then starts a 5-minute hold and `gh nibfin upgrade --yes` beside it. `upgrade` writes the
+`upgrade` then starts a 5-minute hold (10 minutes in `image-switch`, kept short by the linux leg's budget) and `gh nibfin upgrade --yes` beside it. `upgrade` writes the
 settings and the unit first and restarts nibfin-host once it is idle, so the scenario waits until the settings name the
-latest image while the hold still runs; when that was not seen, the rule is "not exercised" and fails.
+latest image while the hold still runs; when that was not seen, the rule is "not exercised" and fails. The reason names the hold's start and end, how long `upgrade` had run, whether and how it ended with its output tail, and what settings.json, the unit and the container named.
 
 - `upgrade` checks that the hold ended well and nibfin-host restarted only after it, that it runs
   the latest image with its settings and unit as before, that the Worker's `GET /live` reports the
