@@ -15,7 +15,7 @@ import { check, optionOfChoice, ownWordsIndex } from '../../scenarios/dashboard/
 import { choiceName, openRepair } from '../../scenarios/dashboard/resolution.ts';
 import type { Fixture } from '../../scenarios/dashboard/resolution.ts';
 import { bodyText, browserLaunchOptions, registerIssueEngine } from '../../scenarios/dashboard/support.ts';
-import { awaitText, countMatches } from '../../scenarios/dashboard/updates.ts';
+import { awaitText, countMatches, staleAfterClockMove } from '../../scenarios/dashboard/updates.ts';
 import { childEnv } from '../../src/host/exec.ts';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
@@ -41,9 +41,9 @@ let page: Page | undefined;
 let skipped = '';
 
 /** Launches Chrome as `dashboard-confirm-wait.test.ts` does, with its own short profile directory. */
-async function launch(): Promise<BrowserContext> {
+async function launch(name = 'tb-draw'): Promise<BrowserContext> {
   await registerIssueEngine();
-  const { profileDir, options } = browserLaunchOptions(join(ROOT, '.e2e-work', 'tb-draw'), childEnv(process.env), {});
+  const { profileDir, options } = browserLaunchOptions(join(ROOT, '.e2e-work', name), childEnv(process.env), {});
   try {
     return await chromium.launchPersistentContext(profileDir, { ...options, channel: 'chrome' });
   } catch (error) {
@@ -291,4 +291,37 @@ test('each 等你選擇 choice is named apart from its neighbours, so R9.54 find
   equal(optionOfChoice(names[0] ?? '', options), 1);
   equal(optionOfChoice(names[1] ?? '', options), 2);
   equal(ownWordsIndex(names.slice(0, 3).map((name) => ({ name })), { options }), 2);
+});
+
+/** A page whose script arms `ms` timer that marks a freshness element stale, as the Dashboard's indicator does. */
+const freshnessPage = (ms: number) =>
+  `<!doctype html><html><body><main><p>Data from 05:12:30</p>
+    <span data-slot="freshness" data-state="current">Current</span></main>
+    <script>setTimeout(() => {
+      const f = document.querySelector('[data-slot="freshness"]');
+      f.dataset.state = 'stale'; f.textContent = 'Stale: over 5 minutes old';
+    }, ${ms});</script></body></html>`;
+
+test('a page timer armed after a clock installed before the load fires when the clock moves, and a failure names the freshness state', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const own = await launch('tb-clock');
+  try {
+    const p = own.pages()[0] ?? (await own.newPage());
+    p.setDefaultTimeout(5000);
+    const clock = { installedAt: Date.now(), loadAt: 0 };
+    await p.clock.install();
+    clock.loadAt = Date.now();
+    await p.setContent(freshnessPage(5 * 60_000));
+    const moved = await staleAfterClockMove(p, clock, 5000);
+    equal(moved.stale, true, moved.observed);
+    match(moved.observed, /data-state="stale"/);
+
+    await p.setContent(freshnessPage(3 * 60 * 60_000));
+    const kept = await staleAfterClockMove(p, clock, 1000);
+    equal(kept.stale, false);
+    match(kept.observed, /freshness element "Current" data-state="current"/);
+    match(kept.observed, /page clock installed \d+ ms before the Dashboard load began/);
+  } finally {
+    await own.close().catch(() => {});
+  }
 });

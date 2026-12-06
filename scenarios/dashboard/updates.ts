@@ -1056,6 +1056,51 @@ export async function settleE(host: RunnerHost, E: Pick<Issue, 'number'>, since:
   host.log(`fixture E (#${E.number}) was paused and its jobs ended after the scenario stopped early`);
 }
 
+/** When the page clock was installed and when the Dashboard load began, in harness milliseconds. */
+export interface ClockOrder {
+  installedAt: number;
+  loadAt: number;
+}
+
+/** The first freshness element's visible text and `data-state`, or that there is none; never throws. */
+async function freshnessText(page: Page): Promise<string> {
+  try {
+    const el = page.locator('[data-slot="freshness"]');
+    if ((await el.count()) === 0) return 'no freshness element';
+    const first = el.first();
+    const state = await first.getAttribute('data-state', { timeout: 1000 });
+    return `freshness element "${await visibleText(first)}" data-state=${state === null ? 'none' : `"${state}"`}`;
+  } catch (error) {
+    return `freshness element unreadable: ${(error as Error).message.split('\n')[0]}`;
+  }
+}
+
+/**
+ * Moves the page clock two hours and judges whether the page then marks its data stale (a stale
+ * marker, or a two-hour age, that was not there before). The clock must have been installed before
+ * the page loaded, or timers the page armed while loading stay native and never fire. `observed`
+ * names the page text, the freshness element and the clock order (Proposal R9.34, R1.14).
+ */
+export async function staleAfterClockMove(
+  page: Page,
+  clock: ClockOrder,
+  ms = DRAW_MS,
+): Promise<{ stale: boolean; observed: string }> {
+  const STALE = /\b(stale|outdated|out of date|[2-9]\s?h(ours?)?\s+ago|1[0-9]{2}\s?m(in(utes?)?)?\s+ago)\b/i;
+  const early = await bodyText(page);
+  await page.clock.fastForward('02:00:00');
+  const late = await awaitText(page, STALE, ms, countMatches(early, STALE));
+  const lead = clock.loadAt - clock.installedAt;
+  const order =
+    lead >= 0
+      ? `page clock installed ${lead} ms before the Dashboard load began`
+      : `page clock installed ${-lead} ms after the Dashboard load began`;
+  return {
+    stale: late !== early && countMatches(late, STALE) > countMatches(early, STALE),
+    observed: `${late.slice(0, 300)}; ${await freshnessText(page)}; ${order}`,
+  };
+}
+
 async function failures(ctx: RunContext, secrets: Secrets, markers: Record<string, string>, notes: string[]) {
   const gh = ctx.github;
   const exec = ctx.sandbox.execution;
@@ -1064,6 +1109,11 @@ async function failures(ctx: RunContext, secrets: Secrets, markers: Record<strin
   let stopped = false;
   try {
     const { page } = await openPage(ctx);
+    // The clock goes in before the Dashboard loads, so every timer the Dashboard arms (such as the
+    // freshness indicator's) runs under it; it keeps real time until the stale check moves it.
+    const clock: ClockOrder = { installedAt: Date.now(), loadAt: 0 };
+    await page.clock.install();
+    clock.loadAt = Date.now();
     await openDashboard(page, dash);
     // A failed read. Only selected, not confirmed as open: the read of this repository fails
     // by design, and the check below judges the page text itself.
@@ -1161,19 +1211,12 @@ async function failures(ctx: RunContext, secrets: Secrets, markers: Record<strin
       'D unchanged on GitHub (no pause, still pending)',
       `[${D.labels.join(', ')}]`,
     );
-    const STALE = /\b(stale|outdated|out of date|[2-9]\s?h(ours?)?\s+ago|1[0-9]{2}\s?m(in(utes?)?)?\s+ago)\b/i;
-    await page.clock.install();
-    const early = await bodyText(page);
-    await page.clock.fastForward('02:00:00');
-    const late = await awaitText(page, STALE, DRAW_MS, countMatches(early, STALE));
+    const { stale, observed } = await staleAfterClockMove(page, clock);
     check(
-      late !== early &&
-        STALE.test(late) &&
-        (late.match(new RegExp(STALE.source, 'gi'))?.length ?? 0) >
-          (early.match(new RegExp(STALE.source, 'gi'))?.length ?? 0),
+      stale,
       'R9.34',
       'the data marked stale (a stale marker or a two-hour age that was not there before) after the page clock moved two hours',
-      late.slice(0, 300),
+      observed,
     );
     notes.push('a failed read and a stopped server are shown as such, never as success');
   } finally {
