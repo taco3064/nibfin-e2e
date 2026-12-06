@@ -13,6 +13,7 @@ import type { HostRun } from '../../src/host/hoststate.ts';
 import { Check, precondition, redact, tail } from '../../scenarios/lib/check.ts';
 import { leafCommands, parseHelp, parseRemaining } from '../../scenarios/lib/gh.ts';
 import { judgeCommandImage, mainDigest, readMain, requireCurrentImage } from '../../scenarios/lib/image.ts';
+import { parseHostStatus } from '../../scenarios/lib/host-status.ts';
 import { schemaHasField, schemaValidator } from '../../scenarios/lib/schema.ts';
 import { waitFor } from '../../scenarios/lib/wait.ts';
 import { deferredRunning } from '../../src/host/exec.ts';
@@ -22,7 +23,7 @@ import {
   loginGuide,
   loginRefusal,
   PASTE_PROMPT,
-  statusRunners,
+  providerSlots,
   SUCCESS_LINE,
   volumeContainers,
   volumeExists,
@@ -533,26 +534,27 @@ test("waitForOutput: the deadline counts from the child's real start, not from a
   await slow.stop();
 });
 
-test('statusRunners reads one provider from .host.runners.runners; an unreadable list is undefined', () => {
-  const s = {
-    host: {
-      host: { running: true },
-      runners: {
-        runners: [
-          { provider: 'claude', status: 'online' },
-          { provider: 'codex', status: 'offline' },
-        ],
-      },
-      providers: [{ provider: 'codex', loggedIn: false }],
-    },
-    repos: null,
-  };
-  deepEqual(statusRunners(s, 'codex'), [{ provider: 'codex', status: 'offline' }]);
-  deepEqual(statusRunners(s, 'claude')?.length, 1);
-  deepEqual(statusRunners({ host: { runners: { runners: null } } }, 'codex'), []);
-  equal(statusRunners({ runners: { runners: [{ provider: 'codex' }] } }, 'codex'), undefined);
-  equal(statusRunners({ host: {} }, 'codex'), undefined);
-  equal(statusRunners(null, 'codex'), undefined);
+test("providerSlots sums one provider's nibfin-host slots; untrusted slots are undefined", () => {
+  const status = (host: unknown) =>
+    parseHostStatus(JSON.stringify({ host: { nibfinHost: host }, nibfin: { path: '/p', host: 'present' } }));
+  const base = { installed: true, service: 'active', slots: [], jobs: [] };
+  const claude = status({ ...base, slots: [{ provider: 'claude', total: 2, busy: 0 }] });
+  equal(providerSlots(claude, 'claude'), 2);
+  equal(providerSlots(claude, 'codex'), 0);
+  const zero = status({ ...base, slots: [{ provider: 'codex', total: 0, busy: 0 }] });
+  equal(providerSlots(zero, 'codex'), 0);
+  const several = status({
+    ...base,
+    slots: [
+      { provider: 'claude', total: 1, busy: 0 },
+      { provider: 'claude', total: 2, busy: 1 },
+    ],
+  });
+  equal(providerSlots(several, 'claude'), 3);
+  equal(providerSlots(status(undefined), 'claude'), undefined);
+  equal(providerSlots(status({ ...base, installed: false }), 'claude'), undefined);
+  equal(providerSlots(status({ ...base, installed: null }), 'claude'), undefined);
+  equal(providerSlots(status({ ...base, error: { code: 'x', message: 'y' } }), 'claude'), undefined);
 });
 
 test('providerLogin: true, false and undefined; claudeLoggedIn keeps its results', () => {
