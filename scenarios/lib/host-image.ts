@@ -294,7 +294,8 @@ export async function upgradeDuringJob(
 }
 
 const secondsBetween = (from: string | undefined, to: string | null | undefined) => {
-  const [a, b] = [from, to].map((t) => (t ? Date.parse(t) : Number.NaN));
+  const a = from ? Date.parse(from) : Number.NaN;
+  const b = to ? Date.parse(to) : Number.NaN;
   return Number.isNaN(a) || Number.isNaN(b) ? undefined : Math.round((b - a) / 1000);
 };
 
