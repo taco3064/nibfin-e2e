@@ -78,6 +78,8 @@ export interface Deviations {
   mainMoves?: boolean;
   /** Lines added to the read-back, which make the command end with `not_applied`. */
   openItems?: string[];
+  /** The first `upgrade` writes its files only this many seconds after it started. */
+  settingsAfter?: number;
   /** The hold's job ends this long after its start, whatever its script says. */
   jobSeconds?: number;
   /** The running job's container is replaced on the latest image, under the same id or a new one, once the settings change. */
@@ -156,6 +158,8 @@ export function upgradeSim(d: Deviations = {}) {
 
   // Nibfin's jobs: one Shape job per fixture Issue, for as long as its script delays.
   const waiting: { issue: number; seconds: number }[] = [];
+  /** The script delay of every fixture Issue created, in order. */
+  const delays: number[] = [];
   const ends = new Map<FakeContainer, number>();
   const github = createGitHub(() => 'tok', async (input, init) => {
     const url = new URL(String(input));
@@ -166,6 +170,7 @@ export function upgradeSim(d: Deviations = {}) {
       const { number } = (await res.clone().json()) as { number: number };
       const delay = /"delay": ?(\d+)/.exec((JSON.parse(String(init.body)) as { body: string }).body)?.[1];
       waiting.push({ issue: number, seconds: Number(delay) });
+      delays.push(Number(delay));
     }
     return res;
   });
@@ -228,6 +233,7 @@ export function upgradeSim(d: Deviations = {}) {
       upgrades.push(options);
       const nth = upgrades.length;
       const first = nth === 1;
+      const startedAt = kit.now();
       if (first && d.abortsInUpgrade) return h.abort('the scenario ran out of time');
       const finish = () => {
         step = undefined;
@@ -255,6 +261,7 @@ export function upgradeSim(d: Deviations = {}) {
         step = finish;
       };
       step = () => {
+        if (first && d.settingsAfter !== undefined && kit.now() < startedAt + d.settingsAfter * 1000) return;
         if (!first) {
           if (d.secondRestarts) nibfin.restart();
           return finish();
@@ -300,5 +307,5 @@ export function upgradeSim(d: Deviations = {}) {
       return r;
     },
   });
-  return { ...h, kit, ctx, services, upgrades, sent, images, web };
+  return { ...h, kit, ctx, services, upgrades, sent, images, web, delays };
 }
