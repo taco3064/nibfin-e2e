@@ -935,7 +935,7 @@ function ownPoint(
     WIDGET.test((e.getAttribute('role') ?? '').trim().split(/\s+/)[0] ?? '');
   const describe = (e: PointElement): HitElement => ({
     tag: e.nodeName.toLowerCase(),
-    role: (e.getAttribute('role') ?? '').trim(),
+    role: (e.getAttribute('role') ?? '').trim().split(/\s+/)[0] ?? '',
     name: read.label(e),
   });
   if (only) {
@@ -1020,7 +1020,10 @@ async function focusOn(session: CDPSession, marker: NameEntry): Promise<{ focuse
   return error ? { error } : { focused: value === true };
 }
 
-const hitText = (h: HitElement) => `${h.tag}${h.role ? ` role=${h.role}` : ''} ${quote(h.name, 80)}`;
+const hitText = (h: HitElement) => {
+  const bare = (t: string) => quote(t, 40).slice(1, -1);
+  return `${bare(h.tag)}${h.role ? ` role=${bare(h.role)}` : ''} ${quote(h.name, 80)}`;
+};
 
 /**
  * The hover took the marker's own point away. Finds the marker again by its role and exact accessible
