@@ -7,11 +7,13 @@ import {
   chooseDialogProblems,
   controlsFromAriaSnapshot,
   decisionOption,
+  dialogAfterSubmit,
   decisionStopNotExercised,
   elementMissing,
   LAG_MS,
   latestPending,
   needsExpected,
+  nextStepActions,
   nextStepLines,
   nibfinPending,
   optionLabel,
@@ -24,14 +26,16 @@ import {
   repairControlMissing,
   resolutionCleared,
   resolutionShown,
+  servedIssue,
   shownResolution,
   shownState,
   stateOfRecord,
 } from '../../scenarios/dashboard/checks.ts';
-import type { ElementRead, LabelEvent } from '../../scenarios/dashboard/checks.ts';
+import type { ElementRead, LabelEvent, ServedIssue, ServerRead } from '../../scenarios/dashboard/checks.ts';
 import {
   awaitRecord,
   boundedWait,
+  decisionStateText,
   cutBy,
   failUnlessAborted,
   fixtureJobs,
@@ -779,64 +783,156 @@ test('a 等你選擇 state still shown is not cleared, nor is a missing or empty
   equal(resolutionShown({ present: false, text: '', linkTexts: [] }), 'no element drawn');
 });
 
-test('the post-decision verdict names GitHub when it still had pending, with its jobs (R1.14)', () => {
+const served = (issue: ServedIssue, trigger = "the view's Refresh control clicked at 2026-11-30T09:59:59.000Z"): ServerRead => ({
+  trigger,
+  at: READ_AT,
+  issue,
+});
+const STATE = 'decision comment: absent; pending: still on; pending label events since the submit at x: none; jobs since the submit: no job of the fixture';
+
+test('the post-decision verdict names GitHub when it still had pending, with the state after the decision (R1.14)', () => {
   const v = postDecisionVerdict({
-    github: { labels: ['pending', 'pause'], jobs: 'no job of the fixture; case: no repair Job was dispatched' },
-    server: { ...shownRead(stillWaiting, [RECORD_LINK]), at: READ_AT },
+    github: { labels: ['pending', 'pause'], state: STATE },
+    server: served({ listed: true, labels: ['pending'], pending: true }),
     late: late(shownRead(stillWaiting, [RECORD_LINK])),
   });
-  match(v, /^verdict: GitHub still had pending; GitHub labels after the window: pending, pause; jobs: no job of the fixture/);
+  match(v, /^verdict: GitHub still had pending; GitHub labels after the window: pending, pause; decision comment: absent; pending: still on/);
   match(v, /original page \(repo view, update marker live/);
-  doesNotMatch(v, /late:/);
+  doesNotMatch(v, /late:|repair Job succeeded/);
 });
 
-test('the post-decision verdict names the server data when a fresh page still shows pending (R1.14)', () => {
+test("the post-decision verdict names the server's data when it still has pending (R1.14)", () => {
   const v = postDecisionVerdict({
     github: { labels: ['pause'] },
-    server: { ...shownRead(stillWaiting, [RECORD_LINK]), at: READ_AT },
+    server: served({ listed: true, labels: ['pending'], pending: true }),
     late: late(shownRead(stillWaiting, [RECORD_LINK])),
   });
-  match(v, /^verdict: server data still shows pending; GitHub labels after the window: pause; server data \(a fresh page on the same Dashboard at 2026-11-30T10:00:00\.000Z\): state 等你選擇 and the pending marker: "/);
+  match(v, /^verdict: server data still has pending; GitHub labels after the window: pause; the Dashboard server's data, read through the page's own status read \(the view's Refresh control clicked at 2026-11-30T09:59:59\.000Z\) at 2026-11-30T10:00:00\.000Z: listed, labels pending, pending yes/);
 });
 
 test('the post-decision verdict names the original page when the server data cleared it (R1.14)', () => {
   const v = postDecisionVerdict({
     github: { labels: ['pause'] },
-    server: { ...shownRead(clearedText, [RECORD_LINK]), at: READ_AT },
+    server: served({ listed: true, labels: ['pause'], pending: false }),
     late: late(shownRead(stillWaiting, [RECORD_LINK])),
   });
   match(v, /^verdict: server data cleared it but the original page did not redraw; /);
-  match(v, /server data .*: no state and no pending marker/);
+  match(v, /listed, labels pause, pending no/);
+  match(
+    postDecisionVerdict({ github: { labels: [] }, server: served({ listed: true, labels: [] }), late: late(shownRead(clearedText)) }),
+    /server data cleared it/,
+  );
 });
 
-test('the post-decision verdict is unreadable when GitHub or the server data cannot be read (R1.14)', () => {
+test('the post-decision verdict is unreadable when GitHub or the server data cannot be read or lists no pending state (R1.14)', () => {
   const page = late(shownRead(stillWaiting, [RECORD_LINK]));
   match(
-    postDecisionVerdict({ github: { unreadable: 'HTTP 502' }, server: { ...shownRead(clearedText), at: READ_AT }, late: page }),
+    postDecisionVerdict({ github: { unreadable: 'HTTP 502' }, server: served({ listed: false }), late: page }),
     /^verdict: unreadable: GitHub read failed: HTTP 502; GitHub labels unreadable: HTTP 502/,
+  );
+  const github = { labels: ['pause'] };
+  match(
+    postDecisionVerdict({ github, server: served({ listed: false }), late: page }),
+    /^verdict: unreadable: the Dashboard server's data does not list the Issue; .*: the Issue is not listed/,
+  );
+  match(
+    postDecisionVerdict({ github, server: served({ listed: true }), late: page }),
+    /^verdict: unreadable: .*lists the Issue with neither labels nor pending; .*labels not given, pending not given/,
   );
   match(
     postDecisionVerdict({
-      github: { labels: ['pause'] },
-      server: { unreadable: 'a fresh page on http://127.0.0.1:1/ offered no repo view within 20 s: "Sign in"' },
+      github,
+      server: { unreadable: "the Dashboard's status read answered HTTP 401 with unauthorized: no session", trigger: 'x', lastPassive: 'at 2026-11-30T09:58:00.000Z: the Issue is not listed' },
       late: page,
     }),
-    /^verdict: unreadable: a fresh page on http:\/\/127\.0\.0\.1:1\/ offered no repo view within 20 s: "Sign in"; /,
+    /^verdict: unreadable: the Dashboard's status read answered HTTP 401 with unauthorized: no session; .*\(x\) unreadable: .*HTTP 401.*; newest earlier read: at 2026-11-30T09:58:00\.000Z: the Issue is not listed/,
   );
-  match(
-    postDecisionVerdict({ github: { labels: ['pause'] }, server: { present: false, text: '', linkTexts: [], at: READ_AT }, late: page }),
-    /^verdict: unreadable: the fresh page drew no element for the fixture; .*server data .*: no element drawn/,
-  );
+  const none = postDecisionVerdict({
+    github,
+    server: { unreadable: 'the page sent no status read for the repository within 15 s after the trigger (none (no Refresh control))', trigger: 'none (no Refresh control)' },
+    late: page,
+  });
+  match(none, /no status read for the repository within 15 s after the trigger \(none \(no Refresh control\)\)/);
+  doesNotMatch(none, /fresh page/);
 });
 
 test('a change the original page shows only on its extra read is still a failure, named as late (R9.54, R9.24)', () => {
   const v = postDecisionVerdict({
     github: { labels: ['pause'] },
-    server: { ...shownRead(clearedText, [RECORD_LINK]), at: READ_AT },
+    server: served({ listed: true, labels: ['pause'], pending: false }),
     late: late(shownRead(clearedText, [RECORD_LINK])),
+    dialog: 'dialog after submit: closed',
   });
   match(v, /^verdict: server data cleared it but the original page did not redraw; /);
-  match(v, /; late: the original page showed the change only at 2026-11-30T10:00:05\.000Z, after the 90 s window$/);
+  match(v, /dialog after submit: closed; late: the original page showed the change only at 2026-11-30T10:00:05\.000Z, after the 90 s window$/);
+});
+
+test('servedIssue reads the Issue as the served status lists it (R9.54)', () => {
+  const doc = {
+    issues: [
+      { number: 7, labels: ['pause', { name: 'pending' }], pending: true },
+      { number: 8, labels: [] },
+      { number: 9 },
+    ],
+  };
+  deepEqual(servedIssue(doc, 7), { listed: true, labels: ['pause', 'pending'], pending: true });
+  deepEqual(servedIssue(doc, 8), { listed: true, labels: [] });
+  deepEqual(servedIssue(doc, 9), { listed: true });
+  deepEqual(servedIssue(doc, 10), { listed: false });
+  deepEqual(servedIssue({}, 7), { listed: false });
+  deepEqual(servedIssue(undefined, 7), { listed: false });
+});
+
+const JOB = '0f6a97ff1234-abcd';
+const ACTIONS = [
+  'Re-run', 'Run again', 'Run repair', 'Run the fix for me', 'Retry', 'Apply fix', '',
+  'Re-run job 0f6a97ff', 'Re-run log 0f6a97ff', '重新執行 0f6a97ff', 'Run 0f6a97ff', 'Run job 0f6a97ff',
+  'Execute 0f6a97ff', 'Stop job 0f6a97ff', 'Resolve job 0f6a97ff', 'Approve 0f6a97ff', 'Continue 0f6a97ff',
+  'Delete log 0f6a97ff', 'Run log', 'Open log',
+];
+
+test('the run-record opener is not an R9.55 action, with or without the record naming its job id (R9.53, R9.55, R4.59)', () => {
+  const openers = ['Run log · job 0f6a97ff…', '執行紀錄 · 工作 0f6a97ff', 'Open log 0f6a97ff1234-abcd', 'View run record for job 0f6a97ff', 'job 0f6a97ff', '0f6a97ff'];
+  deepEqual(nextStepActions([...openers, 'Close', 'Cancel', 'Resume'], JOB), []);
+  deepEqual(nextStepActions(['Run log · job 0f6a97ff…', 'job 0f6a97ff', '執行紀錄 · 工作 0f6a97ff', 'View run record for job 0f6a97ff', 'Close']), []);
+});
+
+test('every other button stays an R9.55 action (R9.55)', () => {
+  deepEqual(nextStepActions(ACTIONS, JOB), ACTIONS);
+  deepEqual(nextStepActions([...ACTIONS, '0f6a97ff', 'Open log 0f6a97ff1234-abcd']), [...ACTIONS, '0f6a97ff', 'Open log 0f6a97ff1234-abcd']);
+});
+
+test('decisionStateText states the decision, pending events and jobs since the submit, never the repair case (R4.45, R9.54)', () => {
+  const submitAt = Date.parse('2026-11-30T10:00:00Z');
+  const jobs = { entries: [], omitted: 0, queued: 0 };
+  const events = [
+    { event: 'labeled', created_at: '2026-11-30T09:00:00Z', label: { name: 'pending' } },
+    { event: 'unlabeled', created_at: '2026-11-30T10:00:20Z', label: { name: 'pending' } },
+    { event: 'labeled', created_at: '2026-11-30T10:00:30Z', label: { name: 'pause' } },
+  ];
+  const absent = decisionStateText({ submitAt, labels: ['pending'], events: events.slice(0, 1), jobs });
+  match(absent, /^decision comment: absent; pending: still on; pending label events since the submit at 2026-11-30T10:00:00\.000Z: none; jobs since the submit: no job of the fixture$/);
+  const present = decisionStateText({ submitAt, decision: 'https://x/issues/1#issuecomment-5', labels: [], events, jobs });
+  match(present, /decision comment: present https:\/\/x\/issues\/1#issuecomment-5; pending: removed; .*: unlabeled at 2026-11-30T10:00:20\.000Z; jobs/);
+  doesNotMatch(present, /(?<!un)labeled at|pause/);
+  for (const t of [absent, present]) doesNotMatch(t, /repair Job succeeded|case:/);
+  match(decisionStateText({ submitAt, labels: [], events: [], jobs: { ...jobs, unreadable: 'HTTP 500' } }), /jobs unreadable: HTTP 500/);
+});
+
+test('dialogAfterSubmit names whether the dialog closed, or its step, progress and error (R9.54)', () => {
+  match(dialogAfterSubmit({ visible: false, closedAt: READ_AT, status: [] }), /^dialog after submit: closed at 2026-11-30T10:00:00\.000Z$/);
+  match(dialogAfterSubmit({ status: [] }), /could not be read/);
+  const open = dialogAfterSubmit({
+    visible: true,
+    step: 'Inputs › Preview › Progress › Read-back',
+    heading: 'Choose',
+    status: ['Reading back…', 'Error: HTTP 403'],
+    buttons: ['Close'],
+    text: 'Reading back…',
+  });
+  match(open, /^dialog after submit: still open on step "Inputs › Preview › Progress › Read-back", heading "Choose", progress\/read-back\/error texts "Reading back…", "Error: HTTP 403", /);
+  match(open, /"Close".*text "Reading back…"$/);
+  match(dialogAfterSubmit({ visible: true, status: [] }), /step none shown, heading none, progress\/read-back\/error texts none/);
 });
 
 test('a missing 「排除」 names the collapsed row, how opening it went, the buttons and the state (R9.53)', () => {
@@ -856,6 +952,12 @@ test('a missing 「排除」 names the collapsed row, how opening it went, the b
     repairControlMissing({ where: 'x', drawn: false, collapsed: false, opened: 'not tried', buttons: undefined, state: 'no element drawn' }),
     /the element was not drawn; opening it: not tried; the buttons shown could not be read; state shown: no element drawn$/,
   );
+});
+
+test('a missing 「排除」 adds the session, write access, loading and view when they were read (R9.53, R1.14)', () => {
+  const base = { where: 'x', drawn: true, collapsed: false, opened: 'not tried' as const, buttons: [] as string[], state: 'state 等你選擇' };
+  const m = repairControlMissing({ ...base, session: 'HTTP 401', writeAccess: '0 pause/resume button(s)', loading: 'header loading', view: 'repo view, update marker manual' });
+  equal(m, repairControlMissing(base) + '; session: HTTP 401; write access: 0 pause/resume button(s); loading: header loading; view: repo view, update marker manual');
 });
 
 // A window lost to the harness's GitHub rate-limit waits is run state, not an R9.52 verdict (R1.14).

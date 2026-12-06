@@ -2152,10 +2152,18 @@ export function resolutionShown(r: ElementRead): string {
 const readText = (r: ElementRead) =>
   `${resolutionShown(r)}${r.present ? `: ${quote(shownResolution(r).judged, 200)}` : ''}`;
 
-/** The labels read from GitHub after the window, with its jobs when `pending` is still there; or why they could not be read. */
-export type GithubRead = { labels: string[]; jobs?: string } | { unreadable: string };
-/** The element read on a fresh page of the same Dashboard server, with its time; or why it could not be read. */
-export type ServerRead = (ElementRead & { at: number }) | { unreadable: string };
+/** The labels read from GitHub after the window, with the decision state (see `decisionStateText`); or why they could not be read. */
+export type GithubRead = { labels: string[]; state?: string } | { unreadable: string };
+/** What the Dashboard server's served data says of one Issue (see `servedIssue`). */
+export type ServedIssue = { listed: false } | { listed: true; labels?: string[]; pending?: boolean };
+/**
+ * The Dashboard server's data for the fixture, read through the page's own status read (the page
+ * keeps its session, so the one-time proof of R9.26 is never sent again), with the trigger of that
+ * read and its time; or why it could not be read, with the newest earlier passive read.
+ */
+export type ServerRead =
+  | { trigger: string; at: number; issue: ServedIssue }
+  | { unreadable: string; trigger: string; lastPassive?: string };
 /** One more read of the original page after the window, with its update marker and time. */
 export interface LateRead {
   marker: string;
@@ -2172,27 +2180,128 @@ const isoAt = (t: number) => new Date(t).toISOString();
  * and only when both have the change is the original page named. When the original page's
  * extra read shows the change, `late` is added; the window has still failed.
  */
-export function postDecisionVerdict(x: { github: GithubRead; server: ServerRead; late: LateRead }): string {
+export function postDecisionVerdict(x: { github: GithubRead; server: ServerRead; late: LateRead; dialog?: string }): string {
   const { github, server, late } = x;
   let verdict: string;
   if ('unreadable' in github) verdict = `unreadable: GitHub read failed: ${github.unreadable}`;
   else if (github.labels.includes('pending')) verdict = 'GitHub still had pending';
   else if ('unreadable' in server) verdict = `unreadable: ${server.unreadable}`;
-  else if (!server.present) verdict = 'unreadable: the fresh page drew no element for the fixture';
-  else if (!resolutionCleared(server)) verdict = 'server data still shows pending';
+  else if (!server.issue.listed) verdict = 'unreadable: the Dashboard server\'s data does not list the Issue';
+  else if (servedPending(server.issue) === true) verdict = 'server data still has pending';
+  else if (servedPending(server.issue) === undefined)
+    verdict = 'unreadable: the Dashboard server\'s data lists the Issue with neither labels nor pending';
   else verdict = 'server data cleared it but the original page did not redraw';
+  const how = (t: string) => `the Dashboard server's data, read through the page's own status read (${t})`;
   const reads = [
     'unreadable' in github
       ? `GitHub labels unreadable: ${github.unreadable}`
-      : `GitHub labels after the window: ${github.labels.length ? github.labels.join(', ') : 'none'}${github.jobs === undefined ? '' : `; jobs: ${github.jobs}`}`,
+      : `GitHub labels after the window: ${github.labels.length ? github.labels.join(', ') : 'none'}${github.state === undefined ? '' : `; ${github.state}`}`,
     'unreadable' in server
-      ? `server data unreadable: ${server.unreadable}`
-      : `server data (a fresh page on the same Dashboard at ${isoAt(server.at)}): ${readText(server)}`,
+      ? `${how(server.trigger)} unreadable: ${server.unreadable}${server.lastPassive === undefined ? '' : `; newest earlier read: ${server.lastPassive}`}`
+      : `${how(server.trigger)} at ${isoAt(server.at)}: ${servedIssueText(server.issue)}`,
     `original page (${late.marker}) at ${isoAt(late.at)}: ${readText(late.read)}`,
   ];
+  if (x.dialog) reads.push(x.dialog);
   if (resolutionCleared(late.read))
     reads.push(`late: the original page showed the change only at ${isoAt(late.at)}, after the 90 s window`);
   return [`verdict: ${verdict}`, ...reads].join('; ');
+}
+
+/** Whether a served Issue has `pending`: its `pending` field, else its labels; undefined when it gives neither. */
+function servedPending(i: Extract<ServedIssue, { listed: true }>): boolean | undefined {
+  return i.pending ?? (i.labels ? i.labels.includes('pending') : undefined);
+}
+
+export function servedIssueText(i: ServedIssue): string {
+  if (!i.listed) return 'the Issue is not listed';
+  const p = servedPending(i);
+  return `listed, labels ${i.labels ? i.labels.join(', ') || 'none' : 'not given'}, pending ${p === undefined ? 'not given' : p ? 'yes' : 'no'}`;
+}
+
+/**
+ * Issue `number` as a `status -R --json` document lists it (`issues[]` with `number`, `labels` and
+ * `pending`): not listed, or its labels and `pending` when the document gives them.
+ */
+export function servedIssue(doc: unknown, number: number): ServedIssue {
+  const issues = fieldAt(doc, ['issues']);
+  const issue = Array.isArray(issues) ? issues.find((i) => fieldAt(i, ['number']) === number) : undefined;
+  if (!issue) return { listed: false };
+  const labels = fieldAt(issue, ['labels']);
+  const pending = fieldAt(issue, ['pending']);
+  return {
+    listed: true,
+    ...(Array.isArray(labels)
+      ? {
+          labels: labels.flatMap((l) => {
+            const name = typeof l === 'string' ? l : fieldAt(l, ['name']);
+            return typeof name === 'string' ? [name] : [];
+          }),
+        }
+      : {}),
+    ...(typeof pending === 'boolean' ? { pending } : {}),
+  };
+}
+
+/** The buttons a next-steps dialog may offer (R9.55): closing it, or resume. */
+export const HANDLE_BUTTONS = /^\s*(close|cancel|done|dismiss|resume|關閉|取消|完成)\b/i;
+
+const RECORD_WORDS_EN =
+  /(?<![\p{L}\d])(?:run records?|run logs?|execution logs?|logs?|records?|job|view|open|show|see|for|of|the)(?![\p{L}\d])/giu;
+const RECORD_WORDS_CJK = /執行紀錄|執行記錄|紀錄|記錄|日誌|工作|查看|檢視|開啟|打開/g;
+const RECORD_SEPARATORS = /[\s·•|:#\-–—…/()[\],.、：（）「」]/g;
+
+/**
+ * Whether a dialog button is the run-record opener R9.53 requires (R4.59 labels the run record by
+ * its job id): the name carries the record's job id (its first 8 characters will do), or, when the
+ * record names none, an explicit `job <hex>`/`工作 <hex>` form; and nothing but record wording
+ * (log, record, job, view, open, ...) and separators is left once the id is removed. Any other word
+ * (run, re-, execute, stop, retry, ...) makes it an action, which R9.55 forbids.
+ */
+export function isRunRecordOpener(name: string, job?: string): boolean {
+  let rest = name;
+  if (job) {
+    const ids = [job, job.slice(0, 8)];
+    if (!ids.some((id) => name.toLowerCase().includes(id.toLowerCase()))) return false;
+    for (const id of ids) rest = rest.replace(new RegExp(escapeRe(id), 'gi'), ' ');
+  } else {
+    if (!/(?:\bjob|工作)\s*[#:]?\s*[0-9a-f][0-9a-f-]{7,}/i.test(name)) return false;
+    rest = rest.replace(/(?<![\p{L}\d])[0-9a-f][0-9a-f-]{7,}/giu, ' ');
+  }
+  return !rest.replace(RECORD_WORDS_EN, ' ').replace(RECORD_WORDS_CJK, ' ').replace(RECORD_SEPARATORS, '');
+}
+
+/** The dialog's button names that are actions rather than closing, resuming or opening the run record (R9.55). */
+export function nextStepActions(buttonNames: string[], job?: string): string[] {
+  return buttonNames.filter((x) => !HANDLE_BUTTONS.test(x) && !isRunRecordOpener(x, job));
+}
+
+/** What the 「排除」 dialog showed after the decision was submitted, as read once before it was closed. */
+export interface DialogAfter {
+  /** When the dialog was first seen closed. */
+  closedAt?: number;
+  /** Whether the dialog was visible at the last read; undefined when that could not be read. */
+  visible?: boolean;
+  step?: string;
+  heading?: string;
+  /** The texts of its status, alert and progressbar elements. */
+  status: string[];
+  buttons?: string[];
+  text?: string;
+}
+
+/** The dialog's state after the submit click, for the R9.54 failures (Proposal R1.14). */
+export function dialogAfterSubmit(x: DialogAfter): string {
+  const closed = x.closedAt === undefined ? '' : `closed at ${isoAt(x.closedAt)}`;
+  if (x.visible === false || (x.visible === undefined && closed))
+    return `dialog after submit: ${closed || 'closed'}`;
+  if (x.visible === undefined) return 'dialog after submit: its state could not be read';
+  return [
+    `dialog after submit: still open on step ${x.step === undefined ? 'none shown' : quote(x.step, 120)}`,
+    `heading ${x.heading === undefined ? 'none' : quote(x.heading, 120)}`,
+    `progress/read-back/error texts ${x.status.length ? x.status.map((t) => quote(t, 160)).join(', ') : 'none'}`,
+    shownButtons(x.buttons),
+    `text ${x.text === undefined ? 'unreadable' : quote(x.text, 300)}`,
+  ].join(', ');
 }
 
 /** How opening a collapsed Issue row went: not tried (none was collapsed), opened, or the click failed. */
@@ -2210,6 +2319,11 @@ export function repairControlMissing(x: {
   opened: RowOpening;
   buttons: string[] | undefined;
   state: string;
+  /** The page's session outcome, the write access it shows, whether it was loading and its view. */
+  session?: string;
+  writeAccess?: string;
+  loading?: string;
+  view?: string;
 }): string {
   const el = !x.drawn ? 'the element was not drawn' : x.collapsed ? 'the element was a collapsed row' : 'the element was not a collapsed row';
   return [
@@ -2218,6 +2332,10 @@ export function repairControlMissing(x: {
     `opening it: ${x.opened}`,
     shownButtons(x.buttons),
     `state shown: ${x.state}`,
+    ...(x.session === undefined ? [] : [`session: ${x.session}`]),
+    ...(x.writeAccess === undefined ? [] : [`write access: ${x.writeAccess}`]),
+    ...(x.loading === undefined ? [] : [`loading: ${x.loading}`]),
+    ...(x.view === undefined ? [] : [`view: ${x.view}`]),
   ].join('; ');
 }
 

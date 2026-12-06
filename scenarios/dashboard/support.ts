@@ -5,15 +5,17 @@ import { request } from 'node:http';
 import { connect, createServer } from 'node:net';
 import { join } from 'node:path';
 import { chromium, selectors } from 'playwright-core';
-import type { BrowserContext, ElementHandle, Locator, Page } from 'playwright-core';
+import type { BrowserContext, ElementHandle, Locator, Page, Request } from 'playwright-core';
 import type { Env, Running } from '../../src/host/exec.ts';
 import type { GitHub } from '../../src/host/github.ts';
 import type { Outcome, RunContext, RuleId, Scenario } from '../../src/types.ts';
 import type { Comment } from '../lib/analysis.ts';
+import { message } from '../lib/check.ts';
 import {
   autoProblem,
   buttonNamesFromAriaSnapshot,
   buttonsFromAriaSnapshot,
+  failedAnswer,
   fieldsFromAriaSnapshot,
   missingButtonMessage,
   notInNibfinMarker,
@@ -21,11 +23,14 @@ import {
   parseSessionUrl,
   redact,
   sameRepo,
+  seconds,
+  servedStatus,
   shownState,
   updateMarkerState,
 } from './checks.ts';
 import type {
   ElementRead,
+  ServedRead,
   FormField,
   IssueRead,
   LabelEvent,
@@ -35,7 +40,7 @@ import type {
   ResolutionState,
   SessionUrl,
 } from './checks.ts';
-import { until } from './github.ts';
+import { sleep, until } from './github.ts';
 import { guideSteps, guideText, RUNNER_ROW } from './runner-checks.ts';
 import type { RunnerRow, RunnerViewRead } from './runner-checks.ts';
 import { inPage, visibleText, visibleTexts } from './visible-text.ts';
@@ -789,7 +794,7 @@ const MARKER_POLL_MS = 500;
  * that holds a non-empty text node of its own, and the scope's whole visible text.
  * Containers without their own text are skipped, so a badge and the Refresh button never merge.
  */
-async function headerTexts(page: Page): Promise<{ texts: string[]; text: string }> {
+export async function headerTexts(page: Page): Promise<{ texts: string[]; text: string }> {
   const header = page.locator('header, [role="banner"]');
   const scope = (await header.count()) ? header : page.locator('main');
   return scope.evaluateAll(
@@ -1862,4 +1867,82 @@ export async function readAutoShown<T extends { repo: string; number: number; ti
     out.push({ issue, readAt, problem: autoProblem({ labels: h.labels }, h.events, h.comments, readAt) });
   }
   return out;
+}
+
+// ---- The page's own status reads ----------------------------------------------
+
+/** One `status/read` request the page sent for a repository, with how it ended. */
+export interface PageRead {
+  request: Request;
+  endedAt?: number;
+  failure?: string;
+}
+
+/**
+ * Records the page's own `POST /api/commands/status/read` requests for `repo` (the reads the repo
+ * view draws from) as Playwright reports them; it reads no headers. `stop` removes the listeners.
+ */
+export function watchStatusReads(page: Page, repo: string): { list: PageRead[]; stop: () => void } {
+  const list: PageRead[] = [];
+  const find = (r: Request) => list.find((x) => x.request === r);
+  const onRequest = (r: Request) => {
+    if (r.method() !== 'POST' || new URL(r.url()).pathname !== '/api/commands/status/read') return;
+    let body: unknown;
+    try {
+      body = r.postDataJSON();
+    } catch {
+      return;
+    }
+    const asked = (body as { repo?: unknown } | null)?.repo;
+    if (typeof asked === 'string' && sameRepo(asked, repo)) list.push({ request: r });
+  };
+  const onFinished = (r: Request) => {
+    const x = find(r);
+    if (x) x.endedAt = Date.now();
+  };
+  const onFailed = (r: Request) => {
+    const x = find(r);
+    if (x) [x.endedAt, x.failure] = [Date.now(), r.failure()?.errorText ?? 'the request failed'];
+  };
+  page.on('request', onRequest);
+  page.on('requestfinished', onFinished);
+  page.on('requestfailed', onFailed);
+  return {
+    list,
+    stop: () => {
+      page.off('request', onRequest);
+      page.off('requestfinished', onFinished);
+      page.off('requestfailed', onFailed);
+    },
+  };
+}
+
+/** Waits until `deadline` for every read in `set` to end; false when one is still open. */
+export async function readsEnded(set: PageRead[], deadline: number): Promise<boolean> {
+  while (set.some((r) => r.endedAt === undefined)) {
+    if (Date.now() >= deadline) return false;
+    await sleep(50);
+  }
+  return true;
+}
+
+/** Each page read as a `ServedRead`: its served document, or why none can be read. */
+export async function servedReads(set: PageRead[], deadline: number, waitMs: number): Promise<ServedRead[]> {
+  await readsEnded(set, deadline);
+  return Promise.all(
+    set.map(async (r): Promise<ServedRead> => {
+      if (r.endedAt === undefined)
+        return { unreadable: `the Dashboard's status read had not finished within ${seconds(waitMs)}` };
+      if (r.failure) return { unreadable: `the Dashboard's status read failed: ${r.failure}` };
+      try {
+        const response = await r.request.response();
+        if (!response) return { unreadable: "the Dashboard's status read got no response" };
+        const body = await response.text();
+        if (response.ok()) return servedStatus(body);
+        return { unreadable: failedAnswer(response.status(), body) };
+      } catch (e) {
+        return { unreadable: `the Dashboard's status read body could not be read: ${message(e)}` };
+      }
+    }),
+  );
 }

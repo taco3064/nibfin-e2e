@@ -1,6 +1,5 @@
 // Proposal R9.14–R9.17, R9.19, R9.1–R9.5, R9.7, R9.8, R5.89, R5.90: the three views and what each shows.
-import type { CDPSession, Locator, Page, Request } from 'playwright-core';
-import type { ServedRead } from './checks.ts';
+import type { CDPSession, Locator, Page } from 'playwright-core';
 import type { Outcome, RunContext } from '../../src/types.ts';
 import { Check, message } from '../lib/check.ts';
 import { READ_ONLY_REPO, whoami } from '../lib/github.ts';
@@ -15,7 +14,6 @@ import {
   changingLightProblem,
   check,
   drawnRead,
-  failedAnswer,
   checkRunStats,
   closedBlockers,
   countNear,
@@ -42,8 +40,6 @@ import {
   runRowsMissing,
   sameRepo,
   servedImageProblem,
-  servedStatus,
-  seconds,
   settledRunStats,
   shiftedBy,
   stageOf,
@@ -84,14 +80,17 @@ import {
   readAutoShown,
   readRepoShown,
   readRunnerView,
+  readsEnded,
   readUpdateMarker,
   repoImageRead,
   repoOptions,
   selectRepo,
+  servedReads,
   startDashboard,
   statusJson,
+  watchStatusReads,
 } from './support.ts';
-import type { AutoShown, Dashboard, Secrets, View } from './support.ts';
+import type { AutoShown, Dashboard, PageRead, Secrets, View } from './support.ts';
 import { repoOperation, RUNNER_ADD, RUNNER_LOGIN, RUNNER_REMOVE, RUNNER_SETUP, RUNNER_UPGRADE } from './operations.ts';
 import { judgeDashboardLogin, judgeViewWorker, runnerStatusOf, runnerViewProblems, slotRows } from './runner-checks.ts';
 import type { RunnerStatus, RunnerViewRead } from './runner-checks.ts';
@@ -1295,82 +1294,6 @@ export async function checkGraph(
   );
 }
 
-/** One `status/read` request the page sent for a repository, with how it ended. */
-interface PageRead {
-  request: Request;
-  endedAt?: number;
-  failure?: string;
-}
-
-/**
- * Records the page's own `POST /api/commands/status/read` requests for `repo` (the reads the repo
- * view draws from) as Playwright reports them; it reads no headers. `stop` removes the listeners.
- */
-function watchStatusReads(page: Page, repo: string): { list: PageRead[]; stop: () => void } {
-  const list: PageRead[] = [];
-  const find = (r: Request) => list.find((x) => x.request === r);
-  const onRequest = (r: Request) => {
-    if (r.method() !== 'POST' || new URL(r.url()).pathname !== '/api/commands/status/read') return;
-    let body: unknown;
-    try {
-      body = r.postDataJSON();
-    } catch {
-      return;
-    }
-    const asked = (body as { repo?: unknown } | null)?.repo;
-    if (typeof asked === 'string' && sameRepo(asked, repo)) list.push({ request: r });
-  };
-  const onFinished = (r: Request) => {
-    const x = find(r);
-    if (x) x.endedAt = Date.now();
-  };
-  const onFailed = (r: Request) => {
-    const x = find(r);
-    if (x) [x.endedAt, x.failure] = [Date.now(), r.failure()?.errorText ?? 'the request failed'];
-  };
-  page.on('request', onRequest);
-  page.on('requestfinished', onFinished);
-  page.on('requestfailed', onFailed);
-  return {
-    list,
-    stop: () => {
-      page.off('request', onRequest);
-      page.off('requestfinished', onFinished);
-      page.off('requestfailed', onFailed);
-    },
-  };
-}
-
-/** Waits until `deadline` for every read in `set` to end; false when one is still open. */
-async function readsEnded(set: PageRead[], deadline: number): Promise<boolean> {
-  while (set.some((r) => r.endedAt === undefined)) {
-    if (Date.now() >= deadline) return false;
-    await sleep(50);
-  }
-  return true;
-}
-
-/** Each page read as a `ServedRead`: its served document, or why none can be read. */
-async function servedReads(set: PageRead[], deadline: number): Promise<ServedRead[]> {
-  await readsEnded(set, deadline);
-  return Promise.all(
-    set.map(async (r): Promise<ServedRead> => {
-      if (r.endedAt === undefined)
-        return { unreadable: `the Dashboard's status read had not finished within ${seconds(DRAW_WAIT_MS)}` };
-      if (r.failure) return { unreadable: `the Dashboard's status read failed: ${r.failure}` };
-      try {
-        const response = await r.request.response();
-        if (!response) return { unreadable: "the Dashboard's status read got no response" };
-        const body = await response.text();
-        if (response.ok()) return servedStatus(body);
-        return { unreadable: failedAnswer(response.status(), body) };
-      } catch (e) {
-        return { unreadable: `the Dashboard's status read body could not be read: ${message(e)}` };
-      }
-    }),
-  );
-}
-
 /**
  * The Image light's text to judge and the read the view drew it from. A read that ended after
  * the light was read may have been a partial answer, so the light is read again once and the
@@ -1391,7 +1314,7 @@ async function servedImageRead(
     text = (await lightText(light)) || text;
     set = list.slice();
   }
-  return [text, drawnRead(await servedReads(set, deadline), repo)];
+  return [text, drawnRead(await servedReads(set, deadline, DRAW_WAIT_MS), repo)];
 }
 
 async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[]) {

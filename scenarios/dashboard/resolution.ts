@@ -48,7 +48,10 @@ import {
   controlsFromAriaSnapshot,
   decisionOption,
   decisionStopNotExercised,
+  dialogAfterSubmit,
   elementMissing,
+  LIGHT_LOADING,
+  nextStepActions,
   nextStepLines,
   ownWordsComment,
   ownWordsIndex,
@@ -57,18 +60,20 @@ import {
   repairControlMissing,
   resolutionCleared,
   resolutionShown,
+  servedIssue,
+  servedIssueText,
   shownButtons,
   shownResolution,
   stateOfRecord,
+  updateMarkerState,
 } from './checks.ts';
-import type { GithubRead, ResolutionState, ServerRead } from './checks.ts';
+import type { DialogAfter, GithubRead, LabelEvent, ResolutionState, ServerRead } from './checks.ts';
 import { sleep, until } from './github.ts';
 import { PREVIEW } from './operations.ts';
-import type { Dashboard, Secrets } from './support.ts';
+import type { Secrets } from './support.ts';
 import { inPage, visibleText, visibleTexts } from './visible-text.ts';
 import type { ReadElement } from './visible-text.ts';
 import {
-  anyViewControl,
   bodyText,
   button,
   closeDialog,
@@ -78,17 +83,23 @@ import {
   elementState,
   findButton,
   gotoView,
+  headerTexts,
   issueElement,
   issueHistory,
   mustButton,
   openDashboard,
   openIssue,
   openPage,
+  PAUSE_RESUME,
   readAutoShown,
   readUpdateMarker,
+  readsEnded,
   selectRepo,
+  servedReads,
   startDashboard,
+  watchStatusReads,
 } from './support.ts';
+import type { PageRead } from './support.ts';
 
 const MIN = 60_000;
 /**
@@ -216,8 +227,6 @@ export function replyConfirmMissing(s: ReplyConfirmState): string {
     `dialog: ${quote(s.text, 400)}`,
   ].join('; ');
 }
-/** The only buttons a next-steps dialog may offer (R9.55): closing it, or resume. */
-const HANDLE_BUTTONS = /^\s*(close|cancel|done|dismiss|resume|關閉|取消|完成)\b/i;
 /** A control that would handle several Issues at once (R9.54 forbids it). */
 const BULK = /\b(all|selected|bulk)\b|全部|批次|多選/i;
 const WATCH_MS = 3000;
@@ -272,14 +281,30 @@ class ViewRefresh {
     if (this.marker === 'live' || Date.now() < this.next) return;
     // Set before awaiting, so watchers reading at the same time share one click.
     this.next = Date.now() + REFRESH_MS;
+    await this.click();
+  }
+
+  /**
+   * Clicks the Refresh control now, whatever the interval, so the page sends a fresh status read.
+   * Counts as a refresh and restarts the interval. Says what was done: the click, or why none.
+   */
+  async now(): Promise<string> {
+    if (this.marker === 'live') return 'none (Live view)';
+    this.next = Date.now() + REFRESH_MS;
+    if (await this.click()) return `the view's Refresh control clicked at ${iso(this.lastAt)}`;
+    return this.noControl ? 'none (no Refresh control)' : "the view's Refresh control could not be clicked";
+  }
+
+  private async click(): Promise<boolean> {
     const control = await button(this.page, /refresh/i).catch(() => undefined);
     this.noControl = !control;
-    if (!control) return;
+    if (!control) return false;
     // A failed click is not a refresh; the next attempt comes after the interval, as after a click.
-    if (!(await control.click().then(() => true, () => false))) return;
+    if (!(await control.click().then(() => true, () => false))) return false;
     this.count++;
     // No pause after the click: every caller re-reads the view in its own loop until its deadline.
     this.lastAt = Date.now();
+    return true;
   }
 
   /** The view, its update marker and how it was refreshed, for messages. */
@@ -641,13 +666,8 @@ function jobText(j: JobEntry): string {
   return `${describeJob(j.job)}${log}`;
 }
 
-/**
- * The text of the jobs after pending: each with its stage, id, state, host, times and result, then
- * the repair case. When the record carries a reason code, the case is known and no repair job
- * succeeded, it adds the next step: R4.40 has the repair stage judge by that code, so the unfinished
- * record is a defect of Core's repair stage.
- */
-export function repairJobsText(r: JobsAfterPending & { recordCodes: string[] }): string {
+/** The jobs after pending, each with its stage, id, state, host, times and result, joined by " | ". */
+export function jobsListText(r: JobsAfterPending): string {
   const jobs =
     r.unreadable !== undefined
       ? [`jobs unreadable: ${r.unreadable}`]
@@ -655,7 +675,41 @@ export function repairJobsText(r: JobsAfterPending & { recordCodes: string[] }):
         ? ['no job of the fixture']
         : r.entries.map(jobText);
   if (r.omitted > 0) jobs.push(`${r.omitted} older jobs left out`);
-  const parts = [jobs.join(' | '), `case: ${CASE_TEXT[repairCase(r)]}`];
+  return jobs.join(' | ');
+}
+
+/**
+ * The state after a submitted decision (R4.45 keeps `pending` until the decision; R9.54): whether the
+ * decision comment is there, whether `pending` is, each `pending` label event since the submit, and
+ * the jobs since the submit. It carries no repair-stage case: the record was finished before the dialog opened.
+ */
+export function decisionStateText(x: {
+  submitAt: number;
+  /** The decision comment's URL, when it exists. */
+  decision?: string;
+  labels: string[];
+  events: LabelEvent[];
+  jobs: JobsAfterPending;
+}): string {
+  const since = x.events
+    .filter((e) => (e.event === 'labeled' || e.event === 'unlabeled') && e.label?.name === 'pending' && time(e.created_at) >= x.submitAt - 10_000)
+    .map((e) => `${e.event} at ${iso(time(e.created_at))}`);
+  return [
+    `decision comment: ${x.decision === undefined ? 'absent' : `present ${x.decision}`}`,
+    `pending: ${x.labels.includes('pending') ? 'still on' : 'removed'}`,
+    `pending label events since the submit at ${iso(x.submitAt)}: ${since.length ? since.join(', ') : 'none'}`,
+    `jobs since the submit: ${jobsListText(x.jobs)}`,
+  ].join('; ');
+}
+
+/**
+ * The text of the jobs after pending: each with its stage, id, state, host, times and result, then
+ * the repair case. When the record carries a reason code, the case is known and no repair job
+ * succeeded, it adds the next step: R4.40 has the repair stage judge by that code, so the unfinished
+ * record is a defect of Core's repair stage.
+ */
+export function repairJobsText(r: JobsAfterPending & { recordCodes: string[] }): string {
+  const parts = [jobsListText(r), `case: ${CASE_TEXT[repairCase(r)]}`];
   const succeeded = r.entries.some((e) => e.job.stage === 'repair' && e.job.result === 'success');
   if (r.recordCodes.length > 0 && !succeeded && repairCase(r) !== 'unknown')
     parts.push(
@@ -900,6 +954,64 @@ async function checkShown(
     );
 }
 
+/** What the dialog checks need of the shared page: its view refresh and a read of the server's data through the page. */
+export interface Diag {
+  refresh: ViewRefresh;
+  read: (n: number) => Promise<ServerRead>;
+}
+
+/** Bound on each read of the page for a missing-control failure. */
+const DIAG_MS = 3_000;
+
+/** The page's session outcome, the write access it shows, whether it was loading and its view, for the R9.53 failure. Never throws. */
+async function missingControlDiag(
+  page: Page,
+  f: Fixture,
+  diag: Diag,
+): Promise<{ session: string; writeAccess: string; loading: string; view: string }> {
+  const read = (p: Promise<string>, what: string) =>
+    Promise.race([
+      p.catch((e: unknown) => `unreadable (${briefRecord(message(e), 120)})`),
+      sleep(DIAG_MS * 2).then(() => `unreadable (${what} did not finish)`),
+    ]);
+  const server = await diag.read(f.n).catch((e: unknown) => ({ unreadable: briefRecord(message(e), 200), trigger: 'unknown' }));
+  const session =
+    'unreadable' in server
+      ? `the page's own status read (${server.trigger}) gave nothing usable: ${server.unreadable}`
+      : `the page's own status read (${server.trigger}) was served at ${iso(server.at)}: ${servedIssueText(server.issue)}`;
+  const writeAccess = await read(
+    (async () => {
+      const toggles = page.getByRole('button', { name: PAUSE_RESUME });
+      const total = await toggles.count();
+      let enabled = 0;
+      for (let i = 0; i < total; i++) if (await toggles.nth(i).isEnabled({ timeout: DIAG_MS })) enabled++;
+      const body = await bodyText(page);
+      const why = /[^.\n]{0,80}(?:triage|permission)[^.\n]{0,80}/i.exec(body)?.[0];
+      return `${total} pause/resume button(s) in the repo view, ${enabled} enabled; ${why ? `an explanation shows: ${quote(why, 160)}` : 'no triage/permission explanation shows'}`;
+    })(),
+    'the write-access read',
+  );
+  const loading = await read(
+    (async () => {
+      const el = issueElement(page, f.title);
+      const busy = (await el.count()) ? await el.first().evaluate((n) => n.matches('[aria-busy=true]') || !!n.querySelector('[aria-busy=true]')) : false;
+      const bar = (await el.count()) ? await el.getByRole('progressbar').count() : 0;
+      const text = (await el.count()) ? await visibleText(el.first()) : '';
+      const words = LIGHT_LOADING.test(text);
+      const marker = await headerState(page);
+      return `element ${(await el.count()) ? `aria-busy ${busy ? 'yes' : 'no'}, ${bar} progressbar(s), loading wording ${words ? 'yes' : 'no'}` : 'not drawn'}; header ${marker}`;
+    })(),
+    'the loading read',
+  );
+  return { session, writeAccess, loading, view: diag.refresh.describe() };
+}
+
+/** The repo view's header: its update marker, or `loading` while the view has not finished its first read. */
+async function headerState(page: Page): Promise<string> {
+  const header = await headerTexts(page);
+  return updateMarkerState(header.texts, await bodyText(page));
+}
+
 /**
  * Opens the fixture's 「排除」 dialog and checks its header (R9.53) and that the control is
  * enabled where pause/resume are (R9.56). The fixture's element is first opened when it is in a
@@ -915,6 +1027,7 @@ export async function openRepair(
   f: Fixture,
   r: ResolutionRecord,
   drawMs = DRAW_MS,
+  diag?: Diag,
 ): Promise<{ d: Locator; text: string }> {
   const opening = await openIssue(page, f.title, OPEN_ISSUE_MS);
   const el = issueElement(page, f.title);
@@ -926,6 +1039,7 @@ export async function openRepair(
         ...opening,
         buttons: lookup.shown,
         state: resolutionShown(await elementRead(page, f.title)),
+        ...(diag ? await missingControlDiag(page, f, diag) : {}),
       })}`,
     );
   const control = lookup.found;
@@ -998,9 +1112,9 @@ async function bulkControls(scope: Locator): Promise<string[]> {
 }
 
 /** 需要你處理 (R9.53, R9.55): next steps only, nothing written, then resume removes `pending`. */
-async function handleDialog(page: Page, k: Kit, c: Checks, f: Fixture, r: ResolutionRecord): Promise<void> {
+async function handleDialog(page: Page, k: Kit, c: Checks, f: Fixture, r: ResolutionRecord, diag: Diag): Promise<void> {
   const before = await githubState(k, f.n);
-  const { d, text } = await openRepair(page, c, f, r);
+  const { d, text } = await openRepair(page, c, f, r, DRAW_MS, diag);
   const steps = nextStepLines(r.body);
   if (!steps.length)
     c.fail('R9.55', `the record ${r.url} of #${f.n} has no next-step lines to list: ${briefRecord(r.body)}`);
@@ -1017,7 +1131,8 @@ async function handleDialog(page: Page, k: Kit, c: Checks, f: Fixture, r: Resolu
     const n = await d.getByRole(role).count();
     c.check('R9.55', n === 0, `the next-steps dialog of #${f.n} offers ${n} ${role} control(s)`);
   }
-  const extra = buttonNamesFromAriaSnapshot(await d.ariaSnapshot()).filter((x) => !HANDLE_BUTTONS.test(x));
+  // The run-record opener R9.53 requires opens a log and performs nothing; any other button is an action.
+  const extra = nextStepActions(buttonNamesFromAriaSnapshot(await d.ariaSnapshot()), nibfinRunOf(r.body).job);
   c.check(
     'R9.55',
     !extra.length,
@@ -1090,10 +1205,10 @@ async function chooseDialog(
   r: ResolutionRecord,
   me: string,
   mode: ChooseMode,
-  refresh: ViewRefresh,
-  dash: Pick<Dashboard, 'origin'>,
+  diag: Diag,
 ): Promise<void> {
-  const { d, text } = await openRepair(page, c, f, r);
+  const { refresh } = diag;
+  const { d, text } = await openRepair(page, c, f, r, DRAW_MS, diag);
   const radios = d.getByRole('radio');
   const choices = (await radios.count()) ? radios : d.getByRole('option');
   const count = await choices.count();
@@ -1142,11 +1257,14 @@ async function chooseDialog(
     (mode.kind === 'words'
       ? ownWordsComment(x.body ?? '', mode.reply)
       : markerOf(x.body) !== undefined && !PENDING_MARKER.test(markerOf(x.body) ?? ''));
+  let closedAt: number | undefined;
   const read = async () => {
+    if (closedAt === undefined && !(await boundedRead(d.isVisible(), true))) closedAt = Date.now();
     const h = await issueHistory(k.gh, k.exec, f.n);
     const records = resolutionRecords(h.comments, 0);
     return {
       labels: h.labels,
+      events: h.events,
       comments: h.comments,
       decision: h.comments.find((x) => isDecision(x, records)),
     };
@@ -1154,12 +1272,19 @@ async function chooseDialog(
   const got = await until(read, (s) => s.decision !== undefined && !s.labels.includes('pending'), 120_000, 3000);
   // Paused once pending is gone, so the next Shape (R4.51) does not carry the fixture further.
   if (!got.labels.includes('pending')) await k.addLabels(k.exec, f.n, ['pause']);
+  // What the dialog showed after the submit, read before it is closed; and, when the decision was
+  // lost, the state after the decision (not the repair stage's case: the record was finished).
+  const dialogText = dialogAfterSubmit(await readDialogAfter(d, closedAt));
+  const lost = !got.decision || got.labels.includes('pending');
+  const lostState = lost
+    ? `; ${decisionStateText({ submitAt, decision: got.decision?.html_url, labels: got.labels, events: got.events, jobs: await decisionJobs(k, f.n, submitAt) })}; ${dialogText}`
+    : '';
   if (!got.decision)
     c.fail(
       'R9.54',
-      mode.kind === 'words'
+      (mode.kind === 'words'
         ? `no new comment by ${me} on #${f.n} holding the own-words reply verbatim within 120 s after submitting at ${iso(submitAt)}; comments since: ${describeComments(got.comments.filter((x) => time(x.created_at) >= submitAt - 10_000))}`
-        : `no new marked decision comment by ${me} on #${f.n} within 120 s after submitting at ${iso(submitAt)}`,
+        : `no new marked decision comment by ${me} on #${f.n} within 120 s after submitting at ${iso(submitAt)}`) + lostState,
     );
   else if (mode.kind === 'option') {
     const n = decisionOption(got.decision.body ?? '');
@@ -1172,7 +1297,7 @@ async function chooseDialog(
   c.check(
     'R9.54',
     !got.labels.includes('pending'),
-    `#${f.n} still has pending 120 s after submitting the decision at ${iso(submitAt)}`,
+    `#${f.n} still has pending 120 s after submitting the decision at ${iso(submitAt)}${got.decision ? lostState : ''}`,
   );
   const final = await visibleText(d).catch(() => '');
   c.check(
@@ -1197,81 +1322,101 @@ async function chooseDialog(
   );
   if (resolutionCleared(after)) return;
   // The window has failed; these reads only name where the change was lost (R1.14).
-  const github = await githubAfter(k, f, r);
+  const github = await githubAfter(k, f, submitAt, got.decision?.html_url);
   const lateRead = await shownNow();
   const late = { marker: refresh.describe(), read: lateRead, at: Date.now() };
-  const server = await serverRead(page, dash, k.exec, f.title);
+  const server = await diag.read(f.n);
   c.fail(
     'R9.54',
-    `the Dashboard still shows #${f.n} with ${resolutionShown(after)} 90 s after the decision: ${quote(shownResolution(after).judged)}; ${postDecisionVerdict({ github, server, late })}`,
+    `the Dashboard still shows #${f.n} with ${resolutionShown(after)} 90 s after the decision: ${quote(shownResolution(after).judged)}; ${postDecisionVerdict({ github, server, late, dialog: dialogText })}`,
   );
 }
 
-/**
- * The fixture's labels on GitHub, with its jobs since pending was added when `pending` is still
- * there, or why they could not be read. Never throws.
- */
-async function githubAfter(k: Kit, f: Fixture, r: ResolutionRecord): Promise<GithubRead> {
+/** The fixture's jobs since the submit, or why they could not be read. Never throws. */
+async function decisionJobs(k: Kit, n: number, submitAt: number): Promise<JobsAfterPending> {
   try {
-    const { labels } = await issueHistory(k.gh, k.exec, f.n);
-    if (!labels.includes('pending')) return { labels };
-    const jobs = await jobsAfterPending(jobReader(k), f.n, f.pendingAt);
-    return { labels, jobs: repairJobsText({ ...jobs, recordCodes: causeCodes(r.body) }) };
+    return await jobsAfterPending(jobReader(k), n, submitAt);
+  } catch (error) {
+    return { entries: [], omitted: 0, queued: 0, unreadable: briefRecord(message(error), 200) };
+  }
+}
+
+/**
+ * The fixture's labels on GitHub, with the state after the decision (see `decisionStateText`), or
+ * why they could not be read. Never throws.
+ */
+async function githubAfter(k: Kit, f: Fixture, submitAt: number, decision: string | undefined): Promise<GithubRead> {
+  try {
+    const h = await issueHistory(k.gh, k.exec, f.n);
+    const jobs = await decisionJobs(k, f.n, submitAt);
+    return { labels: h.labels, state: decisionStateText({ submitAt, decision, labels: h.labels, events: h.events, jobs }) };
   } catch (error) {
     return { unreadable: briefRecord(message(error), 200) };
   }
 }
 
-/** Overall bound on reading the server's data on a fresh page. */
-const SERVER_READ_MS = 60_000;
-/** How long the fresh page may take to offer the repo view. */
-const SERVER_VIEW_MS = 20_000;
+/** Overall bound on reading the server's data through the page. */
+const SERVER_READ_MS = 30_000;
+/** How long a status read may take to start after the trigger. */
+const SERVER_START_MS = 15_000;
 /** How long `openIssue` waits for an Issue's element after opening its groups. */
 const OPEN_ISSUE_MS = 3_000;
 
+/** How the page's newest status read ended, for the unreadable text. */
+async function describeRead(r: PageRead | undefined, n: number, deadline: number): Promise<string | undefined> {
+  if (!r) return undefined;
+  const [read] = await servedReads([r], deadline, SERVER_READ_MS);
+  const at = r.endedAt === undefined ? 'not ended' : iso(r.endedAt);
+  if (!read) return undefined;
+  return `at ${at}: ${'doc' in read ? servedIssueText(servedIssue(read.doc, n)) : read.unreadable}`;
+}
+
 /**
- * The fixture's element as the Dashboard server's data shows it now: a fresh page in the same
- * browser opens the server's root (no fragment, so the one-time session proof of R9.26 is never
- * sent again), the repo view and the fixture repository, then reads the element. Bounded at
- * 60 s; anything that fails reads as unreadable with its reason. The page is always closed.
+ * The Dashboard server's data for Issue `n` as the page's own status read gets it. The page holds
+ * the session (the one-time proof of R9.26 is never sent again, and the page is never reloaded), so
+ * its read is a session-holding read: the view's Refresh control makes it send a fresh one, which is
+ * read from its answer. Bounded at 30 s; never throws; opens no page. When it cannot read it says
+ * why, with the newest read the page made before.
  */
-async function serverRead(page: Page, dash: Pick<Dashboard, 'origin'>, repo: string, title: string): Promise<ServerRead> {
-  let fresh: Page | undefined;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const reason = (error: unknown) => ({ unreadable: briefRecord(message(error), 200) });
+async function pageServerRead(reads: PageRead[], refresh: ViewRefresh, n: number): Promise<ServerRead> {
+  const deadline = Date.now() + SERVER_READ_MS;
+  let trigger = 'not triggered';
   try {
-    fresh = await page.context().newPage();
-    const p = fresh;
-    const work = async (): Promise<ServerRead> => {
-      await p.goto(`${dash.origin}/`, { waitUntil: 'domcontentloaded', timeout: SERVER_VIEW_MS });
-      const offered = await anyViewControl(p, 'repo')
-        .waitFor({ state: 'attached', timeout: SERVER_VIEW_MS })
-        .then(
-          () => true,
-          () => false,
-        );
-      if (!offered)
-        return {
-          unreadable: `a fresh page on ${dash.origin}/ offered no repo view within ${SERVER_VIEW_MS / 1000} s: ${quote(await bodyText(p), 200)}`,
-        };
-      await gotoView(p, 'repo');
-      await selectRepo(p, repo);
-      await openIssue(p, title, OPEN_ISSUE_MS);
-      return { ...(await elementRead(p, title)), at: Date.now() };
-    };
-    const timeout = new Promise<ServerRead>((resolve) => {
-      timer = setTimeout(
-        () => resolve({ unreadable: `the fresh page's read did not finish within ${SERVER_READ_MS / 1000} s` }),
-        SERVER_READ_MS,
-      );
-    });
-    return await Promise.race([work().catch(reason), timeout]);
+    const before = reads.length;
+    trigger = await refresh.now();
+    const start = Date.now() + SERVER_START_MS;
+    while (reads.length === before && Date.now() < start) await sleep(100);
+    const earlier = () => describeRead(reads[before - 1], n, Date.now() + 2_000).catch(() => undefined);
+    if (reads.length === before)
+      return {
+        unreadable: `the page sent no status read for the repository within ${SERVER_START_MS / 1000} s after the trigger (${trigger})`,
+        trigger,
+        lastPassive: await earlier(),
+      };
+    const fresh = reads.slice(before);
+    await readsEnded(fresh, deadline);
+    const got = (await servedReads(fresh, deadline, SERVER_READ_MS)).at(-1);
+    if (got && 'doc' in got) return { trigger, at: fresh.at(-1)?.endedAt ?? Date.now(), issue: servedIssue(got.doc, n) };
+    return { unreadable: got?.unreadable ?? 'the status read gave nothing', trigger, lastPassive: await earlier() };
   } catch (error) {
-    return reason(error);
-  } finally {
-    clearTimeout(timer);
-    await fresh?.close().catch(() => {});
+    return { unreadable: briefRecord(message(error), 200), trigger };
   }
+}
+
+/** The 「排除」 dialog as it is now, for the R9.54 failures: closed (and when), or its step, progress, errors and buttons. Never throws. */
+async function readDialogAfter(d: Locator, closedAt: number | undefined): Promise<DialogAfter> {
+  const visible = await boundedRead<boolean | undefined>(d.isVisible(), undefined);
+  if (!visible) return { closedAt, visible, status: [] };
+  const texts = await boundedRead(visibleTexts(d), [] as string[]);
+  return {
+    closedAt,
+    visible,
+    step: stepsLine(texts),
+    heading: await replyHeading(d),
+    status: await boundedRead(visibleTexts(d.locator('[role=status], [role=alert], [role=progressbar]')), [] as string[]),
+    buttons: await replyButtons(d),
+    text: await boundedRead<string | undefined>(visibleText(d), undefined),
+  };
 }
 
 /** The dialog's button names, or undefined when they cannot be read within `STATE_READ_MS`. */
@@ -1497,6 +1642,7 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
     }
   };
   const dash = await startDashboard(ctx, secrets);
+  let reads: ReturnType<typeof watchStatusReads> | undefined;
   try {
     const { page } = await openPage(ctx);
     await openDashboard(page, dash);
@@ -1504,6 +1650,9 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
     await gotoView(page, 'repo');
     await selectRepo(page, exec);
     const refresh = await ViewRefresh.of(page, 'repo');
+    // The page's own status reads carry its session: the post-decision server read judges them (R9.26).
+    const watched = (reads = watchStatusReads(page, exec));
+    const diag: Diag = { refresh, read: (n) => pageServerRead(watched.list, refresh, n) };
 
     // 等你選擇: the product-decision fixture.
     const issueD = await k.file(exec, await decisionFixture(k, SCENARIO));
@@ -1620,7 +1769,7 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
       if (config.record) {
         throwIfAborted(ctx.signal);
         try {
-          await handleDialog(page, k, c, config, config.record);
+          await handleDialog(page, k, c, config, config.record, diag);
         } catch (error) {
           failUnlessAborted(ctx.signal, c, 'R9.55', message(error));
         }
@@ -1662,7 +1811,7 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
       );
       throwIfAborted(ctx.signal);
       try {
-        await chooseDialog(page, k, c, f, f.record, me, mode, refresh, dash);
+        await chooseDialog(page, k, c, f, f.record, me, mode, diag);
       } catch (error) {
         failUnlessAborted(ctx.signal, c, 'R9.54', message(error));
       }
@@ -1682,6 +1831,7 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
     );
   } finally {
     for (const { w } of watchers) await w.stop();
+    reads?.stop();
     await k.pauseOpen(exec, [decision?.n, words?.n, config?.n]);
     if (filePut) {
       try {
