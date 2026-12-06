@@ -10,7 +10,7 @@ import { message, precondition, tail } from './check.ts';
 import type { Check } from './check.ts';
 import { inspect, runningJobContainers } from './containers.ts';
 import { whoami } from './github.ts';
-import { describeHold, finishHold, readHoldJob, removeHold, startHold } from './hold.ts';
+import { describeHold, earlyEnd, finishHold, readHoldJob, removeHold, secondsBetween, startHold } from './hold.ts';
 import type { Hold, HoldJob } from './hold.ts';
 import { jobText, readHostStatus } from './host-status.ts';
 import { oldCandidates, tagDigest } from './image.ts';
@@ -293,12 +293,6 @@ export async function upgradeDuringJob(
   return { before, hold, run };
 }
 
-const secondsBetween = (from: string | undefined, to: string | null | undefined) => {
-  const a = from ? Date.parse(from) : Number.NaN;
-  const b = to ? Date.parse(to) : Number.NaN;
-  return Number.isNaN(a) || Number.isNaN(b) ? undefined : Math.round((b - a) / 1000);
-};
-
 /** What `upgrade` had visibly reached at `at`: how long it ran, whether and how it ended, and its hidden output tail. */
 export function describeUpgradeRun(run: UpgradeRun, at: string | null | undefined): string {
   // Measured to `at` (the hold's end) unless upgrade ended before it, so a later end is not counted as running time then.
@@ -335,11 +329,40 @@ export function missedSwitchReason(
 }
 
 /**
+ * The reason when the hold's own job ended before its scripted delay, so the fixture did not keep
+ * its slot busy. This is run state and no verdict on the rule under test; it keeps the hold's early
+ * end, how far upgrade got and what was read after the hold's end (Proposal R1.14).
+ */
+export function earlyHoldReason(
+  hold: Hold,
+  job: HoldJob,
+  early: string,
+  run: UpgradeRun,
+  install: HostInstall | undefined,
+  readFailure?: string,
+  readAt?: string,
+): string {
+  return [
+    `the hold fixture did not keep its slot busy: ${describeHold(hold)} ended before its scripted delay of ${hold.seconds} s, so no running job was left to judge (this is no verdict on the rule under test)`,
+    early,
+    describeUpgradeRun(run, job.completedAt ?? readAt),
+    `when read after the hold's end, ${describeInstall(install, readFailure)}`,
+  ].join('; ');
+}
+
+/** What `settingsDuringJob` found when the hold's job did not run while settings named the image. */
+export interface MissedSwitch {
+  /** True when the hold fixture itself ended early: run state, no verdict. */
+  runState: boolean;
+  why: string;
+}
+
+/**
  * Waits until nibfin-host's settings name `ref` while the hold's job still runs: from then on
  * `upgrade` has written its files and has to wait for the job. Returns undefined once seen, or why
  * that situation did not happen.
  */
-export async function settingsDuringJob(kit: Kit, { before, hold, run }: UpgradeDuringJob, ref: string): Promise<string | undefined> {
+export async function settingsDuringJob(kit: Kit, { before, hold, run }: UpgradeDuringJob, ref: string): Promise<MissedSwitch | undefined> {
   const what = `settings.json of ${hostContainer(before.userId)} to name ${ref} while ${describeHold(hold)} runs`;
   const seen = await remoteWait(kit, what, hold.seconds * 1000 + 10 * MIN, 5000, async () => {
     const { ended } = run;
@@ -353,14 +376,17 @@ export async function settingsDuringJob(kit: Kit, { before, hold, run }: Upgrade
         failure = message(error);
         return undefined;
       });
-      return { why: missedSwitchReason(hold, job, run, install, ref, failure, new Date(kit.now()).toISOString()) };
+      const readAt = new Date(kit.now()).toISOString();
+      const early = earlyEnd(hold, job);
+      if (early !== undefined) return { missed: { runState: true, why: earlyHoldReason(hold, job, early, run, install, failure, readAt) } };
+      return { missed: { runState: false, why: missedSwitchReason(hold, job, run, install, ref, failure, readAt) } };
     }
     if (job && named) return {};
     if (!named && ended !== undefined)
-      return { why: `${describeUpgradeRun(run, undefined)} and settings.json does not name ${ref}` };
+      return { missed: { runState: false, why: `${describeUpgradeRun(run, undefined)} and settings.json does not name ${ref}` } };
     return undefined;
   });
-  return 'why' in seen ? seen.why : undefined;
+  return 'missed' in seen ? seen.missed : undefined;
 }
 
 /**

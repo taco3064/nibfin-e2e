@@ -1,7 +1,7 @@
 import { deepEqual, equal, match, ok, rejects } from 'node:assert/strict';
 import { test } from 'node:test';
 import { createGitHub } from '../../src/host/github.ts';
-import { finishHold, readHoldJob, removeHold, startHold } from '../../scenarios/lib/hold.ts';
+import { earlyEnd, finishHold, readHoldJob, removeHold, startHold } from '../../scenarios/lib/hold.ts';
 import type { Hold } from '../../scenarios/lib/hold.ts';
 import { EXEC, setup } from './kit.ts';
 import { eventLine, jobId } from './nibfin-host.ts';
@@ -73,7 +73,7 @@ test('a hold is a fixture Issue whose scripted Shape delays, paused once its Sha
   const issue = issues(h)[0];
   deepEqual(hold, {
     repo: EXEC, issue: issue?.number, jobId: jobId(2), container: 'shape1', host: 'desk-1a2b3c4d',
-    startedAt: '1970-01-01T00:00:10.000Z', seconds: 120,
+    startedAt: '1970-01-01T00:00:10.000Z', seconds: 120, pausedAt: '1970-01-01T00:00:10.000Z',
   });
   equal(pausedEarly, false);
   ok(issue?.labels?.includes('pause'));
@@ -150,4 +150,18 @@ test('removing a hold closes its Issue, and repeating it changes nothing', async
   const before = structuredClone(issues(h));
   await removeHold(h.kit, hold);
   deepEqual(issues(h), before);
+});
+
+test('a hold that ended before its scripted delay is described with its durations and pause time', () => {
+  const hold: Hold = {
+    repo: EXEC, issue: 5, jobId: 'job-1', container: 'c', host: 'nibfin-host-1',
+    startedAt: '2026-12-06T02:00:00.000Z', seconds: 300, pausedAt: '2026-12-06T02:00:01.000Z',
+  };
+  const job = { status: 'completed' as const, conclusion: 'success', startedAt: hold.startedAt, completedAt: '2026-12-06T02:00:03.000Z' };
+  const early = earlyEnd(hold, job);
+  match(String(early), /started at 2026-12-06T02:00:00\.000Z and ended \(success\) at 2026-12-06T02:00:03\.000Z, so it ran 3 s of its scripted 300 s; pause was added at 2026-12-06T02:00:01\.000Z/);
+  equal(earlyEnd(hold, { ...job, completedAt: '2026-12-06T02:05:00.000Z' }), undefined);
+  equal(earlyEnd(hold, { ...job, completedAt: '2026-12-06T02:05:30.000Z' }), undefined);
+  equal(earlyEnd(hold, { ...job, completedAt: null }), undefined);
+  equal(earlyEnd(hold, { status: 'in_progress', conclusion: null, startedAt: hold.startedAt, completedAt: null }), undefined);
 });

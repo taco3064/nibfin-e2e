@@ -280,9 +280,12 @@ test('upgrade: missing App permissions alone are accepted with their link; any o
   match(other.problems.join(), /^R5\.38: gh nibfin upgrade --yes exited 1: .*worker_missing/);
 });
 
-test('a job that ended before upgrade changed the settings is not exercised and fails', async () => {
-  await fails(upgrade, { jobSeconds: 1 }, /^R5\.40: not exercised: .* before settings\.json was seen to name/);
-  await fails(imageSwitch, { jobSeconds: 1 }, /^R5\.55: not exercised: .* before settings\.json was seen to name/);
+test('a hold that ended before its scripted delay is run state, not an R5.40 or R5.55 verdict', async () => {
+  const early = (seconds: number) =>
+    new RegExp(`^run state: the hold fixture did not keep its slot busy: .* ended before its scripted delay of ${seconds} s.* ran \\d+ s of its scripted ${seconds} s; pause was added at .*had been running \\d+ s.*settings\\.json names .*the unit has Image=.*the running container uses `);
+  const a = await fails(upgrade, { jobSeconds: 1 }, early(300));
+  const b = await fails(imageSwitch, { jobSeconds: 1 }, early(600));
+  for (const r of [a, b]) doesNotMatch(r.out.reason, /R5\.(40|55): not exercised/);
 });
 
 test('a starting state that is not reached is a precondition, not a product failure', async () => {
@@ -382,7 +385,7 @@ test('an upgrade that ended without naming the new image is reported with its el
 });
 
 test('a missed switch reason names how long upgrade ran, how far it got and the hold times', () => {
-  const hold = { repo: EXEC, issue: 5, jobId: 'job-1', container: 'c', host: 'nibfin-host-1', startedAt: '2026-12-06T02:00:00.000Z', seconds: 300 };
+  const hold = { repo: EXEC, issue: 5, jobId: 'job-1', container: 'c', host: 'nibfin-host-1', startedAt: '2026-12-06T02:00:00.000Z', seconds: 300, pausedAt: '2026-12-06T02:00:01.000Z' };
   const job = { status: 'completed' as const, conclusion: 'success', startedAt: hold.startedAt, completedAt: '2026-12-06T02:05:00.000Z' };
   const install = { userId: 1, settings: { image: OLD_REF }, unit: `[Container]\nImage=${OLD_REF}\n`, container: { image: OLD_REF } };
   const running = missedSwitchReason(hold, job, { startedAt: '2026-12-06T02:00:10.000Z' }, install, NEW_REF);
