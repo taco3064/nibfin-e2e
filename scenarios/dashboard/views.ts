@@ -95,7 +95,7 @@ import type { AutoShown, Dashboard, Secrets, View } from './support.ts';
 import { repoOperation, RUNNER_ADD, RUNNER_LOGIN, RUNNER_REMOVE, RUNNER_SETUP, RUNNER_UPGRADE } from './operations.ts';
 import { judgeDashboardLogin, judgeViewWorker, runnerStatusOf, runnerViewProblems, slotRows } from './runner-checks.ts';
 import type { RunnerStatus, RunnerViewRead } from './runner-checks.ts';
-import { inPage, visibleText, visibleTexts } from './visible-text.ts';
+import { inPage, pageReader, visibleText, visibleTexts } from './visible-text.ts';
 import type { ReadElement } from './visible-text.ts';
 
 const num = (i: Issue) => `#${i.number}`;
@@ -878,23 +878,51 @@ export async function readNames(page: Page): Promise<NameEntry[]> {
 /** The part of a DOM element the point search uses in the page; the project has no DOM typings. */
 interface PointElement {
   nodeName: string;
+  isConnected: boolean;
   parentElement: PointElement | null;
+  contains(other: PointElement): boolean;
+  focus(): void;
   hasAttribute(n: string): boolean;
   getAttribute(n: string): string | null;
   getBoundingClientRect(): { x: number; y: number; width: number; height: number };
   scrollIntoView(o: { block: 'center'; inline: 'center'; behavior: 'instant' }): void;
 }
 
+/** An element hit at a point, as the failure text names it. */
+interface HitElement {
+  tag: string;
+  role: string;
+  name: string;
+}
+
+/** What `ownPoint` reports for one point of a node: whether the node owns it, and what is there. */
+export interface PointReport {
+  /** The element at the point is the node or inside it, with no control in between or over it. */
+  own: boolean;
+  /** The element at the point, or null when nothing is there. */
+  hit: HitElement | null;
+  /** The first acting element from the hit element upward that is not the node and does not contain it. */
+  cover: (HitElement & { inside: boolean }) | null;
+  /** Whether the node is still part of the page. */
+  connected: boolean;
+}
+
 /**
- * Runs in the page on a marker candidate: a viewport point that belongs to the candidate itself,
- * where the element hit is the candidate or inside it with no link and no other control between
- * them, so pointing there never acts on something nested in it, such as a pause button. Without
- * `only` it scrolls the candidate into view, which also reveals one clipped by a scrolling container
- * inside the window, and tries its centre and the points at 25% and 75% of its width and height;
- * with `only` it checks that point alone. It must stay self-contained, because its source text is
- * sent into the page.
+ * Runs in the page on a marker candidate. Without `only` it returns a viewport point that belongs
+ * to the candidate itself, where the element hit is the candidate or inside it with no link and no
+ * other control between them, so pointing there never acts on something nested in it, such as a
+ * pause button: it scrolls the candidate into view, which also reveals one clipped by a scrolling
+ * container inside the window, and tries its centre and the points at 25% and 75% of its width and
+ * height. With `only` it reports on that point alone (see `PointReport`): who owns it, the element
+ * hit there, a control covering the candidate there, and whether the candidate is still in the
+ * page. Both use one rule for what acts. `read` is the page reader (see `pageReader`). It must stay
+ * self-contained, because its source text is sent into the page.
  */
-function ownPoint(this: PointElement, only: [number, number] | null): [number, number] | null {
+function ownPoint(
+  this: PointElement,
+  only: [number, number] | null,
+  read: { label(e: unknown): string },
+): [number, number] | PointReport | null {
   const win = globalThis as unknown as {
     document: { elementFromPoint(x: number, y: number): PointElement | null };
   };
@@ -905,13 +933,29 @@ function ownPoint(this: PointElement, only: [number, number] | null): [number, n
     /^(button|summary|input|select|textarea|label|option)$/i.test(e.nodeName) ||
     ['tabindex', 'contenteditable', 'aria-expanded', 'aria-haspopup'].some((a) => e.hasAttribute(a)) ||
     WIDGET.test((e.getAttribute('role') ?? '').trim().split(/\s+/)[0] ?? '');
+  const describe = (e: PointElement): HitElement => ({
+    tag: e.nodeName.toLowerCase(),
+    role: (e.getAttribute('role') ?? '').trim(),
+    name: read.label(e),
+  });
+  if (only) {
+    const hit = win.document.elementFromPoint(only[0], only[1]);
+    let cover: PointReport['cover'] = null;
+    for (let at = hit; at && !cover; at = at.parentElement)
+      if (at !== this && !at.contains(this) && acts(at)) cover = { ...describe(at), inside: this.contains(at) };
+    return {
+      own: !!hit && this.contains(hit) && !cover,
+      hit: hit ? describe(hit) : null,
+      cover,
+      connected: this.isConnected,
+    };
+  }
   // Arrow functions keep `this`, the candidate.
   const own = ([x, y]: [number, number]) => {
     let at = win.document.elementFromPoint(x, y);
     for (; at && at !== this; at = at.parentElement) if (acts(at)) return false;
     return at === this;
   };
-  if (only) return own(only) ? only : null;
   this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
   const r = this.getBoundingClientRect();
   const at: [number, number][] = [
@@ -924,27 +968,124 @@ function ownPoint(this: PointElement, only: [number, number] | null): [number, n
   return at.map(([fx, fy]): [number, number] => [r.x + r.width * fx, r.y + r.height * fy]).find(own) ?? null;
 }
 
-/** `ownPoint` run on a candidate's DOM node, or why the node could not be reached. */
-async function pointOn(
+/** `ownPoint` with the page reader it needs, as one function declaration to call on a node. */
+const OWN_POINT_DECLARATION = `function (only) { return (${ownPoint.toString()}).call(this, only, (${pageReader.toString()})()); }`;
+
+/** Calls `fn` (a function declaration's source) on a DOM node, or says why that failed. */
+async function callOn(
   session: CDPSession,
-  marker: NameEntry,
-  only: [number, number] | null,
-): Promise<{ point?: [number, number]; error?: string }> {
-  if (marker.node === undefined) return {};
+  node: number,
+  fn: string,
+  args: unknown[],
+): Promise<{ value?: unknown; error?: string }> {
   try {
-    const { object } = await session.send('DOM.resolveNode', { backendNodeId: marker.node });
+    const { object } = await session.send('DOM.resolveNode', { backendNodeId: node });
     const got = await session.send('Runtime.callFunctionOn', {
       objectId: object.objectId as string,
-      functionDeclaration: ownPoint.toString(),
-      arguments: [{ value: only }],
+      functionDeclaration: fn,
+      arguments: args.map((value) => ({ value })),
       returnByValue: true,
     });
     if (got.exceptionDetails) return { error: got.exceptionDetails.exception?.description ?? got.exceptionDetails.text };
-    const point = got.result.value as [number, number] | null;
-    return point ? { point } : {};
+    return { value: got.result.value };
   } catch (e) {
     return { error: message(e) };
   }
+}
+
+/** `ownPoint`'s point search run on a candidate's DOM node, or why the node could not be reached. */
+async function pointOn(session: CDPSession, marker: NameEntry): Promise<{ point?: [number, number]; error?: string }> {
+  if (marker.node === undefined) return {};
+  const { value, error } = await callOn(session, marker.node, OWN_POINT_DECLARATION, [null]);
+  if (error) return { error };
+  return value ? { point: value as [number, number] } : {};
+}
+
+/** `ownPoint`'s report on one point of a candidate's DOM node, or why the node could not be read. */
+async function reportOn(
+  session: CDPSession,
+  marker: NameEntry,
+  point: [number, number],
+): Promise<{ report?: PointReport; error?: string }> {
+  if (marker.node === undefined) return { error: 'the marker has no DOM node' };
+  const { value, error } = await callOn(session, marker.node, OWN_POINT_DECLARATION, [point]);
+  return error ? { error } : { report: value as PointReport };
+}
+
+/** Focuses a candidate's DOM node in the page and tells whether it then is the document's active element. */
+async function focusOn(session: CDPSession, marker: NameEntry): Promise<{ focused?: boolean; error?: string }> {
+  if (marker.node === undefined) return { error: 'the marker has no DOM node' };
+  const fn = 'function () { this.focus(); return globalThis.document.activeElement === this; }';
+  const { value, error } = await callOn(session, marker.node, fn, []);
+  return error ? { error } : { focused: value === true };
+}
+
+const hitText = (h: HitElement) => `${h.tag}${h.role ? ` role=${h.role}` : ''} ${quote(h.name, 80)}`;
+
+/**
+ * The hover took the marker's own point away. Finds the marker again by its role and exact accessible
+ * name, as recorded before the hover, and operates it unless a control covers it: a re-checked click
+ * where it owns the point, else Enter on it once it has focus, since a mouse click there would land
+ * on whatever is drawn over it. Returns what was done or why nothing was, with what was hit, whether
+ * the held node is still in the page and how many elements now carry the name.
+ */
+async function reachAgain(
+  page: Page,
+  session: CDPSession,
+  marker: NameEntry,
+  point: [number, number],
+  held: { report?: PointReport; error?: string },
+): Promise<string> {
+  let now: NameEntry[] | undefined;
+  let readError = '';
+  try {
+    now = await readNames(page);
+  } catch (e) {
+    readError = message(e);
+  }
+  const same = (now ?? []).filter((e) => e.role === marker.role && e.name === marker.name);
+  const found = same.length === 1 ? (same[0] as NameEntry) : undefined;
+  let report = held.report;
+  let route: string;
+  if (!found) {
+    route = now
+      ? 'nothing was clicked or pressed because the marker cannot be found again unambiguously'
+      : `nothing was clicked or pressed because the names could not be read again (${quote(readError, 200)})`;
+  } else {
+    const again = await reportOn(session, found, point);
+    report = again.report ?? report;
+    if (!again.report)
+      route = `nothing was clicked or pressed because the re-found marker could not be read (${quote(again.error ?? '', 200)})`;
+    else if (again.report.cover) route = 'nothing was clicked or pressed because a control covers the re-found marker';
+    else if (!again.report.hit) route = 'nothing was clicked or pressed because nothing is at the point';
+    else if (again.report.own) {
+      await page.mouse.click(...point);
+      route = 'clicked the re-found marker';
+    } else {
+      const focus = await focusOn(session, found);
+      if (focus.focused) {
+        await page.keyboard.press('Enter');
+        route = 'pressed Enter on the re-found marker';
+      } else
+        route = `nothing was pressed because the re-found marker could not take focus${focus.error ? ` (${quote(focus.error, 200)})` : ''}`;
+    }
+  }
+  const parts = [route];
+  if (report?.hit) parts.push(`hit ${hitText(report.hit)}`);
+  else if (report) parts.push('hit nothing');
+  if (report?.cover)
+    parts.push(`covering control ${hitText(report.cover)} ${report.cover.inside ? 'inside the marker' : 'over it'}`);
+  parts.push(
+    held.report
+      ? `the held node is ${held.report.connected ? 'still' : 'no longer'} in the page`
+      : `the held node could not be read (${quote(held.error ?? '', 200)})`,
+  );
+  parts.push(
+    now
+      ? `${same.length} element${same.length === 1 ? '' : 's'} now named ${marker.role} ${quote(marker.name, 80)}`
+      : `the number of elements named ${marker.role} ${quote(marker.name, 80)} is unknown`,
+  );
+  return parts.join('; ');
 }
 
 /**
@@ -1024,7 +1165,7 @@ async function expandMarker(
     for (const marker of candidates) {
       // Off every candidate, so what a resting pointer already shows is counted as new by none.
       await page.mouse.move(0, 0);
-      const { point, error } = await pointOn(session, marker, null);
+      const { point, error } = await pointOn(session, marker);
       if (!point) {
         tried.push(`${entryText(marker)}: left alone, ${error ? `it could not be reached (${quote(error, 200)})` : 'no point of its own'}`);
         continue;
@@ -1034,10 +1175,12 @@ async function expandMarker(
       await page.mouse.move(...point);
       let did = 'hovered';
       if (marker.control) {
-        if ((await pointOn(session, marker, point)).point) {
+        const held = await reportOn(session, marker, point);
+        if (held.report?.own) {
           await page.mouse.click(...point);
           did = 'clicked';
-        } else did = 'hovered, not clicked: no point of its own once hovered';
+        } else
+          did = `hovered, not clicked: no point of its own once hovered; ${await reachAgain(page, session, marker, point, held)}`;
       }
       let unread = '';
       const listed = await until(
