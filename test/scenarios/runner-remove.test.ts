@@ -11,7 +11,7 @@ import {
   busyLastCause,
   busyLastPrecheck,
   busyLastReport,
-  busyLastSkipped,
+  busyLastNotExercised,
   checkRemaining,
   confirmsRevocation,
   holdAcrossRemove,
@@ -536,11 +536,12 @@ const countedAsClaude = (h: Harness, n: number) => {
 /** Runs each hook in turn after a removal. */
 const both = (...hooks: ((h: Harness, n: number, r: ExecResult) => void)[]) => (h: Harness, n: number, r: ExecResult) => hooks.forEach((f) => f(h, n, r));
 
-test('runner-remove lets a hold that nibfin-host counts under scripted finish first, and records the busy wait as not reached', async () => {
+test('runner-remove lets a hold that nibfin-host counts under scripted finish first, and records the busy wait as not exercised, passing', async () => {
   const { h, out, removes, removeOptions } = await run(() => {}, endsWhileAwaited(0));
-  equal(out.status, 'failed');
-  match(out.reason, /^precondition not reached: the hold job .* was let finish before runner remove claude --delete-login --yes \(completed with success \(started_at .*completed_at .*\)\) because right before the command nibfin-host reported the busy job .* under scripted .*scripted 0 \(1 busy\).*settings\.json slots scripted 0, claude 1.*; Proposal R8\.26 keeps scripted out of every gh nibfin command, so runner remove claude cannot count that slot as busy; so this check was not reached: the busy Job finishes before its slot is removed \(R5\.32\)$/);
-  doesNotMatch(out.reason, /\bR5\.32:|run state/);
+  equal(out.status, 'passed', out.reason);
+  match(out.reason, /let the busy hold Job finish before the last removal/);
+  match(out.reason, /; note: R5\.32's busy wait \(the busy Job finishes before its slot is removed\) was not exercised: the hold job .* was let finish before runner remove claude --delete-login --yes \(completed with success \(started_at .*completed_at .*\)\) because right before the command nibfin-host reported the busy job .* under scripted .*scripted 0 \(1 busy\).*settings\.json slots scripted 0, claude 1.*; Proposal R8\.26 .*Proposal R8\.27 .*cannot name that slot or count it as busy$/);
+  doesNotMatch(out.reason, /precondition not reached|\bR5\.32:|run state|waited for the busy one/);
   const env = Object.fromEntries(CLOUDFLARE_ENV_BLANK.map((k) => [k, '']));
   deepEqual(removeOptions, [{ limitWaited: true, env }, { limitWaited: true, env }]);
   deepEqual(removes, [
@@ -555,14 +556,16 @@ test('runner-remove lets a hold that nibfin-host counts under scripted finish fi
 test('a hold that ends badly while awaited is run state naming its end, never an R5.32 verdict; the last removal still runs', async () => {
   const { out, removes } = await run(() => {}, endsWhileAwaited(137));
   equal(removes.length, 2);
-  match(out.reason, /^run state: the hold job .* did not end with success while the scenario waited for it before the last removal: completed with exit code 137 \(started_at .*completed_at .*\); this is not an R5\.32 verdict; precondition not reached: .* was let finish before /);
+  match(out.reason, /^run state: the hold job .* did not end with success while the scenario waited for it before the last removal: completed with exit code 137 \(started_at .*completed_at .*\); this is not an R5\.32 verdict; note: R5\.32's busy wait .* was let finish before /);
+  doesNotMatch(out.reason, /precondition not reached/);
   doesNotMatch(out.reason, /\bR5\.32: /);
 });
 
 test('a hold that never ends while awaited is run state naming the timeout and the job state', async () => {
   const { out, removes } = await run();
   equal(removes.length, 2);
-  match(out.reason, /^run state: the hold job .* did not end with success while the scenario waited for it before the last removal: in_progress \(started_at .*completed_at none\); the wait failed: .*timed out.*; this is not an R5\.32 verdict; precondition not reached: /);
+  match(out.reason, /^run state: the hold job .* did not end with success while the scenario waited for it before the last removal: in_progress \(started_at .*completed_at none\); the wait failed: .*timed out.*; this is not an R5\.32 verdict; note: R5\.32's busy wait /);
+  doesNotMatch(out.reason, /precondition not reached/);
 });
 
 test('a hold that nibfin-host counts under claude is not let finish: the last removal waits for it and passes', async () => {
@@ -594,7 +597,7 @@ test('a removal that stops the busy Job, does not wait for it or does not revoke
   const key = await run((h) => (h.nibfin.revokes = false), endsWhileAwaited(0));
   match(
     key.out.reason,
-    new RegExp(`^R6\\.33: the Worker ${WORKER.replace(/\./g, '\\.')} had 2 registered host\\(s\\) before the last removal and has 2 after it, expected 1 without the revoked host desk-1a2b3c4d; precondition not reached: `),
+    new RegExp(`^R6\\.33: the Worker ${WORKER.replace(/\./g, '\\.')} had 2 registered host\\(s\\) before the last removal and has 2 after it, expected 1 without the revoked host desk-1a2b3c4d; note: R5\\.32's busy wait `),
   );
 });
 
@@ -612,11 +615,11 @@ test('busyLastPrecheck: only a running Job counted under another provider is let
   deepEqual(pre({ error: 'podman broke' }, scripted), { run: true });
 });
 
-test('busyLastSkipped names the job and host, the counts, the settings, R8.26 and the unreached R5.32 check', () => {
-  const t = busyLastSkipped({ hold: HOLD, mismatch: 'M: scripted 0 (1 busy), settings.json slots scripted 0, claude 1', command: 'CMD', end: { ...job('completed', '2026-11-28T08:40:00Z'), conclusion: 'success' } });
-  match(t, /^the hold job .* was let finish before CMD \(completed with success \(started_at .*completed_at 2026-11-28T08:40:00Z\)\) because M: scripted 0 \(1 busy\), settings\.json slots scripted 0, claude 1; /);
-  match(t, /Proposal R8\.26 keeps scripted out of every gh nibfin command, so runner remove claude cannot count that slot as busy; /);
-  match(t, /so this check was not reached: the busy Job finishes before its slot is removed \(R5\.32\)$/);
+test('busyLastNotExercised names the job and host, the counts, the settings, R8.26 and R8.27 as a not-exercised note', () => {
+  const t = busyLastNotExercised({ hold: HOLD, mismatch: 'M: scripted 0 (1 busy), settings.json slots scripted 0, claude 1', command: 'CMD', end: { ...job('completed', '2026-11-28T08:40:00Z'), conclusion: 'success' } });
+  match(t, /^R5\.32's busy wait \(the busy Job finishes before its slot is removed\) was not exercised: the hold job .* was let finish before CMD \(completed with success \(started_at .*completed_at 2026-11-28T08:40:00Z\)\) because M: scripted 0 \(1 busy\), settings\.json slots scripted 0, claude 1; /);
+  match(t, /Proposal R8\.26 keeps scripted out of every gh nibfin command and Proposal R8\.27 runs the e2e sandbox Runners on scripted, so runner remove claude cannot name that slot or count it as busy$/);
+  doesNotMatch(t, /not reached/);
   match(t, new RegExp(HOLD.host));
 });
 

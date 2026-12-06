@@ -1209,9 +1209,10 @@ Right before the last removal the scenario reads `status --json` and `settings.j
 nibfin-host counts it under another provider than the `claude` that `settings.json` lists (the hold runs on `scripted`
 and R8.26 keeps `scripted` out of every command), `runner remove claude` could not count that slot as busy and would
 stop the Job. The scenario then waits for the hold Job to end first and runs the last removal afterwards. It records
-"the last removal waits for the busy Job before removing its slot (R5.32)" as not reached, with the Job and its host,
-the provider and slot counts nibfin-host reported, the slots `settings.json` listed and the R8.26 reason, so the outcome
-is `precondition not reached` when every other check passes. A Job that does not end with `success`, or a wait that
+R5.32's busy wait ("the busy Job finishes before its slot is removed") as not exercised in a note at the end of the
+outcome's reason, with the Job and its host, the provider and slot counts nibfin-host reported, the slots `settings.json`
+listed and the R8.26 and R8.27 reason. The outcome passes when every other check passes; it is not a
+`precondition not reached`. A Job that does not end with `success`, or a wait that
 fails or times out, is reported as run state naming the Job's state, `started_at` and `completed_at`, not as an R5.32
 failure. The other checks of the last removal (remaining slots, nibfin-host stopped and its container gone, host key
 revoked, login volume deleted, no Cloudflare login) are judged as usual.

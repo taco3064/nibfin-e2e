@@ -4,8 +4,8 @@ import { readHostState, readTask } from '../../src/host/hoststate.ts';
 import type { HostRun } from '../../src/host/hoststate.ts';
 import { describeLimit, readCoreLimit, waitForCoreLimit } from '../../src/host/ratelimit.ts';
 import type { CoreLimit, CoreLimitWaited } from '../../src/host/ratelimit.ts';
-import type { Scenario } from '../../src/types.ts';
-import { Check, message, outcomeOf, tail } from '../lib/check.ts';
+import type { Outcome, Scenario } from '../../src/types.ts';
+import { Check, message, outcomeOf, redact, tail } from '../lib/check.ts';
 import { parseRemaining } from '../lib/gh.ts';
 import { nibfinFacts, whoami } from '../lib/github.ts';
 import type { StartTaskRecord, TaskSeen } from '../lib/github.ts';
@@ -399,18 +399,29 @@ export function busyLastPrecheck(o: {
   return 'mismatch' in cause ? { drain: cause.mismatch } : { run: true };
 }
 
-/** The not-reached entry for the busy wait of the last removal, when the hold's Job was let finish before it. */
-export function busyLastSkipped(o: {
+/**
+ * The note that the busy wait of the last removal was not exercised, when the hold's Job was let
+ * finish before it: nibfin-host counts that Job under `scripted`, which `runner remove claude`
+ * cannot name (Proposal R8.26, R8.27). It is a note, not a not-reached entry, so it does not turn a
+ * passing outcome into a failed precondition. Redacted like every other reason text.
+ */
+export function busyLastNotExercised(o: {
   hold: Pick<Hold, 'repo' | 'issue' | 'jobId' | 'host'>;
   mismatch: string;
   command: string;
   end: HoldRead;
 }): string {
-  return (
-    `${describeHold(o.hold)} was let finish before ${o.command} (${describeHoldRead(o.end)}) because ${o.mismatch}; ` +
-    'Proposal R8.26 keeps scripted out of every gh nibfin command, so runner remove claude cannot count that slot as busy; ' +
-    'so this check was not reached: the busy Job finishes before its slot is removed (R5.32)'
+  return redact(
+    "R5.32's busy wait (the busy Job finishes before its slot is removed) was not exercised: " +
+      `${describeHold(o.hold)} was let finish before ${o.command} (${describeHoldRead(o.end)}) because ${o.mismatch}; ` +
+      'Proposal R8.26 keeps scripted out of every gh nibfin command and Proposal R8.27 runs the e2e sandbox Runners on scripted, ' +
+      'so runner remove claude cannot name that slot or count it as busy',
   );
+}
+
+/** `outcome` with the part this run did not exercise named at the end of its reason, without a rule verdict. */
+function withNote(outcome: Outcome, note: string | undefined): Outcome {
+  return note === undefined ? outcome : { ...outcome, reason: `${outcome.reason}; note: ${note}` };
 }
 
 /** Whether the hold's Job ended with success while the scenario waited for it; any other end is run state, not an R5.32 verdict. */
@@ -505,7 +516,7 @@ export function holdAcrossRemove(o: {
  * nibfin-host keeps the slots it loaded until the command restarts it, and the Job runs on. It
  * then still counts the Job under `scripted`, which `runner remove claude` cannot see as busy; so
  * when the host reports that mismatch, the Job is let finish before the last removal and the busy
- * wait is recorded as not reached (R5.32). When the host counts the Job under `claude`, the last
+ * wait is recorded as not exercised in a note of the outcome (R5.32, R8.26, R8.27). When the host counts the Job under `claude`, the last
  * removal runs against the running Job and its wait is judged.
  */
 
@@ -543,6 +554,7 @@ export const runnerRemove: Scenario = {
         : [];
 
     const notReached: string[] = [];
+    let notExercised: string | undefined;
     let retriedNote = '';
     const deps: RemoveDeps = {
       // Every try runs with no Cloudflare credential and is judged, also one that fails (R5.89).
@@ -668,7 +680,7 @@ export const runnerRemove: Scenario = {
         const end = await readJob();
         const drain = judgeDrain({ hold, end, waitError });
         if ('problem' in drain) c.fail('run state', drain.problem);
-        notReached.push(busyLastSkipped({ hold, mismatch: pre.drain, command: allCmd, end }));
+        notExercised = busyLastNotExercised({ hold, mismatch: pre.drain, command: allCmd, end });
       }
       const liveBefore = await readLive();
       // Safe to run again after a partial removal, so a rate-limited try is rerun once. The hold is
@@ -699,7 +711,7 @@ export const runnerRemove: Scenario = {
             ...(windows ? ['the start task removed and .wslconfig kept (R5.16)'] : []),
           ]),
         );
-        return outcomeOf(c, notReached, '');
+        return withNote(outcomeOf(c, notReached, ''), notExercised);
       }
       if (all.retried) retriedNote = `; ${allCmd} passed on its rerun after one rate-limited try`;
       // The last removal may stop the podman machine, and the reads below need it.
@@ -808,10 +820,14 @@ export const runnerRemove: Scenario = {
       await removeHold(host, hold);
     }
     const extra = windows ? ', removed the podman machine start scheduled task and kept .wslconfig unchanged' : '';
-    return outcomeOf(
-      c,
-      notReached,
-      `runner remove took the ${facts.runnerCount - 1} idle slot(s) first, waited for the busy one, read back 1 then 0, stopped nibfin-host, revoked its host key at the Worker the owner's gist names and deleted the login volume, with no Cloudflare login${extra}${retriedNote}`,
+    const waited = notExercised === undefined ? 'waited for the busy one' : 'let the busy hold Job finish before the last removal';
+    return withNote(
+      outcomeOf(
+        c,
+        notReached,
+        `runner remove took the ${facts.runnerCount - 1} idle slot(s) first, ${waited}, read back 1 then 0, stopped nibfin-host, revoked its host key at the Worker the owner's gist names and deleted the login volume, with no Cloudflare login${extra}${retriedNote}`,
+      ),
+      notExercised,
     );
   },
 };
