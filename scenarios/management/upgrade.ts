@@ -333,7 +333,8 @@ async function checks(
   const first = await upgradeDuringJob(kit, started, before.host, imageRef(old.digest), (o) => upgradeWithToken(ctx, token, hide, o));
   const { hold } = first;
   const unseen = await settingsDuringJob(kit, first, ref);
-  if (unseen !== undefined) c.fail('R5.40', `not exercised: upgrade was not seen waiting for a running job: ${unseen}`);
+  if (unseen?.runState) c.fail('run state', unseen.why);
+  else if (unseen) c.fail('R5.40', `not exercised: upgrade was not seen waiting for a running job: ${unseen.why}`);
   const conclusion = await finishHold(kit, hold);
   c.that(conclusion === 'success', 'R5.40', `${describeHold(hold)} ended ${conclusion}; upgrade must not disturb a running job`);
   const ended = (await readHoldJob(kit, hold)).completedAt;

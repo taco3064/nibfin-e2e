@@ -134,7 +134,8 @@ async function checks(
   const oldImage = (await inspect(kit.exec, hold.container))?.imageName ?? 'an image that could not be read';
   if (oldImage !== oldRef) throw new NotReached(`${describeHold(hold)} runs ${oldImage}, expected ${oldRef}`);
   const unseen = await settingsDuringJob(kit, during, newRef);
-  if (unseen !== undefined) c.fail(RULE, `not exercised: no job was seen running while upgrade changed the image: ${unseen}`);
+  if (unseen?.runState) c.fail('run state', unseen.why);
+  else if (unseen) c.fail(RULE, `not exercised: no job was seen running while upgrade changed the image: ${unseen.why}`);
   const reads = await watchRunningJob(kit, c, hold, oldRef);
   if (unseen === undefined && reads === 0)
     c.fail(RULE, `not exercised: ${describeHold(hold)} ended before its container was read after upgrade had changed the image`);

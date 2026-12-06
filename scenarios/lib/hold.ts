@@ -24,6 +24,11 @@ export interface Hold {
   host: string;
   startedAt: string;
   seconds: number;
+  /**
+   * When `pause` was added, right after the container started. It is on the harness clock, while
+   * `startedAt` and a job's `completedAt` are on Podman's.
+   */
+  pausedAt: string;
 }
 
 /** The hold's job as one read saw it. */
@@ -50,6 +55,26 @@ export const holdTitle = (seconds: number) => `e2e hold: keep one Runner slot bu
 export const describeHold = (h: Pick<Hold, 'repo' | 'issue' | 'jobId' | 'host'>) =>
   `the hold job ${h.jobId} of ${h.repo}#${h.issue} on ${h.host}`;
 
+/** Whole seconds from `from` to `to`, or undefined when either is missing or not a time. */
+export const secondsBetween = (from: string | undefined, to: string | null | undefined) => {
+  const a = from ? Date.parse(from) : Number.NaN;
+  const b = to ? Date.parse(to) : Number.NaN;
+  return Number.isNaN(a) || Number.isNaN(b) ? undefined : Math.round((b - a) / 1000);
+};
+
+/**
+ * Describes how a completed hold ended before its scripted delay (its container ran for less than
+ * `seconds`), or returns undefined when it did not: still running, no known end, or ended after
+ * its delay.
+ */
+export function earlyEnd(hold: Hold, job: HoldJob): string | undefined {
+  if (job.status !== 'completed' || !job.completedAt) return undefined;
+  const start = Date.parse(hold.startedAt);
+  const end = Date.parse(job.completedAt);
+  if (Number.isNaN(start) || Number.isNaN(end) || end - start >= hold.seconds * 1000) return undefined;
+  return `its container started at ${hold.startedAt} and ended (${job.conclusion}) at ${job.completedAt}, so it ran ${secondsBetween(hold.startedAt, job.completedAt)} s of its scripted ${hold.seconds} s; pause was added at ${hold.pausedAt} (harness clock)`;
+}
+
 /** Why a hold cannot start: it must never run on a real AI, so every slot has to be on `scripted`. */
 function slotProblem(status: HostStatus): string | undefined {
   const slots = (status.nibfinHost?.slots ?? []).filter((s) => s.total > 0);
@@ -72,7 +97,7 @@ export async function startHold(host: RunnerHost, repo: string, seconds: number)
   const issue = await openFixture(host, repo, holdTitle(seconds), body);
   let last = 'nothing was read';
   try {
-    const hold = await remoteWait(host, `the Shape job of the hold ${repo}#${issue} to start`, START_DEADLINE, 5000, async () => {
+    const started = await remoteWait(host, `the Shape job of the hold ${repo}#${issue} to start`, START_DEADLINE, 5000, async () => {
       const status = await readHostStatus(host.ghNibfin);
       last = hostText(status);
       const job = status.nibfinHost?.jobs.find((j) => j.repo === repo && j.issue === issue && j.stage === 'shape');
@@ -89,9 +114,10 @@ export async function startHold(host: RunnerHost, repo: string, seconds: number)
         startedAt: isoOf(c.startedAt),
         seconds,
       };
+      // pausedAt is added below, once the label exists.
     });
     await addLabel(host, repo, issue, 'pause');
-    return hold;
+    return { ...started, pausedAt: isoOf(host.now()) };
   } catch (error) {
     const closed = await close(host, repo, issue).then(
       () => '',
