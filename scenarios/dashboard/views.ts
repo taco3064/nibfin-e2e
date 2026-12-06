@@ -15,6 +15,7 @@ import {
   changingLightProblem,
   check,
   drawnRead,
+  failedAnswer,
   checkRunStats,
   closedBlockers,
   countNear,
@@ -1216,10 +1217,7 @@ async function servedReads(set: PageRead[], deadline: number): Promise<ServedRea
         if (!response) return { unreadable: "the Dashboard's status read got no response" };
         const body = await response.text();
         if (response.ok()) return servedStatus(body);
-        const detail = servedStatus(body);
-        return {
-          unreadable: `the Dashboard's status read answered HTTP ${response.status()}${'unreadable' in detail ? ` (${quote(body, 120)})` : ''}`,
-        };
+        return { unreadable: failedAnswer(response.status(), body) };
       } catch (e) {
         return { unreadable: `the Dashboard's status read body could not be read: ${message(e)}` };
       }
@@ -1237,6 +1235,7 @@ async function servedImageRead(
   list: PageRead[],
   shown: { text: string; at: number },
   deadline: number,
+  repo: string,
 ): Promise<[string, ReturnType<typeof drawnRead>]> {
   let set = list.slice();
   let text = shown.text;
@@ -1246,7 +1245,7 @@ async function servedImageRead(
     text = (await lightText(light)) || text;
     set = list.slice();
   }
-  return [text, drawnRead(await servedReads(set, deadline))];
+  return [text, drawnRead(await servedReads(set, deadline), repo)];
 }
 
 async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[]) {
@@ -1349,7 +1348,7 @@ async function repoView(page: Page, ctx: RunContext, f: Fixtures, notes: string[
       let p = changingLightProblem(key, text, expected, o);
       if (key === 'image' && p !== undefined) {
         // The light disagrees with both status reads: judge it against the data the Dashboard served.
-        const [text2, drawn] = await servedImageRead(lightOf('image'), reads.list, { text, at }, started + DRAW_WAIT_MS);
+        const [text2, drawn] = await servedImageRead(lightOf('image'), reads.list, { text, at }, started + DRAW_WAIT_MS, exec);
         const served = servedImageProblem(text2, drawn, expected, { ...o, hasField });
         p = served === undefined ? undefined : 'rule' in served ? served.rule : undefined;
         if (served && 'runState' in served) imageRunState = served.runState;

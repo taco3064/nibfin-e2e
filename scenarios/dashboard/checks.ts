@@ -1686,16 +1686,40 @@ export function servedStatus(ndjson: string): ServedRead {
  * reasons of the later failed reads are returned as `skipped`. Without any document the data is
  * unreadable, naming every read's reason.
  */
-export function drawnRead(reads: ServedRead[]): { doc: unknown; skipped: string[] } | { unreadable: string } {
+export function drawnRead(
+  reads: ServedRead[],
+  repo = 'the repository',
+): { doc: unknown; skipped: string[] } | { unreadable: string } {
   const reason = (r: ServedRead) => ('unreadable' in r ? r.unreadable : '');
   for (let i = reads.length - 1; i >= 0; i--) {
     const r = reads[i];
     if (r && 'doc' in r) return { doc: r.doc, skipped: reads.slice(i + 1).map(reason) };
   }
-  if (!reads.length) return { unreadable: 'the page sent no status read for the repository before the light was read' };
+  if (!reads.length)
+    return { unreadable: `the page sent no status read for ${repo} before the light was read` };
   return {
     unreadable: `${reads.map((r, i) => `read ${i + 1}: ${reason(r)}`).join('; ')}; the view may show no data`,
   };
+}
+
+/**
+ * Why a non-2xx `status/read` answer is unreadable: its HTTP status, plus the `code: message` of an
+ * error object the body carries (a whole JSON body or its last JSON line). The raw body is never quoted.
+ */
+export function failedAnswer(status: number, body: string): string {
+  let error: unknown;
+  for (const t of [body, ...body.split('\n').reverse()]) {
+    try {
+      const v = fieldAt(JSON.parse(t), ['error']);
+      if (given(v)) {
+        error = v;
+        break;
+      }
+    } catch {
+      // not JSON
+    }
+  }
+  return `the Dashboard's status read answered HTTP ${status}${given(error) ? ` with ${errorText(error)}` : ''}`;
 }
 
 const expectationFields = (e: LightExpectation) => ('fields' in e ? e.fields.join(', ') : 'no fields');
