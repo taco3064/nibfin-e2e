@@ -27,6 +27,7 @@ import {
   parseSessionUrl,
   changingLightProblem,
   drawnRead,
+  failedAnswer,
   servedImageProblem,
   servedStatus,
   expectedLights,
@@ -1325,4 +1326,16 @@ test('servedImageProblem tells a failed latest-image read from a wrong Image lig
   ok(later && 'runState' in later && later.runState.includes('HTTP 500'));
   const laterRule = servedImageProblem(said, { doc: { latestImage: { ref: REF }, host: { nibfinHost: { image: REF } } }, skipped: ['HTTP 500'] }, status(REF), o);
   ok(laterRule && 'rule' in laterRule && laterRule.rule.includes('HTTP 500'));
+});
+
+test('failedAnswer names the status and the error code and message, never the raw body (R9.4, R1.14)', () => {
+  const got = failedAnswer(502, '{"error":{"code":"upstream","message":"gone"}}');
+  ok(got.includes('HTTP 502') && got.includes('upstream') && got.includes('gone'));
+  const raw = failedAnswer(500, '<html>secret body</html>');
+  ok(raw.includes('HTTP 500') && !raw.includes('secret'));
+});
+
+test('drawnRead names the repository when the page sent no read (R9.4, R1.14)', () => {
+  const none = drawnRead([], 'o/r');
+  ok('unreadable' in none && none.unreadable.includes('o/r'));
 });
