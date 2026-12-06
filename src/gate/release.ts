@@ -298,8 +298,8 @@ export async function publish(input: PublishInput): Promise<Published> {
       value = await work();
     } catch (error) {
       decisions.push({ subject: name, decision: 'failed', reason: message(error) });
-      // GitHub's own error answer means the call did nothing; any other failure may follow a write that landed.
-      const maybe = error instanceof GitHubError ? [] : [`possibly written, outcome unknown: ${intent}`];
+      // A GitHub answer below 500 means the call did nothing; a server error or any other failure may follow a write that landed.
+      const maybe = error instanceof GitHubError && error.status < 500 ? [] : [`possibly written, outcome unknown: ${intent}`];
       throw new ReleaseError(`${name} failed: ${message(error)}`, decisions, [...written, ...maybe]);
     }
     written.push(record(value));
