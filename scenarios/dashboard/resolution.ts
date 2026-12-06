@@ -128,7 +128,7 @@ async function openerControls(d: Locator): Promise<string> {
   const links = all.filter((x) => x.link);
   const buttons = all.filter((x) => !x.link);
   if (!links.length && !buttons.length) return 'the dialog shows no link or button';
-  const l = links.length ? `links: ${quotedNames(links.map((x) => `${x.name} (${x.href})`))}` : 'no links';
+  const l = links.length ? `links: ${quotedNames(links.map((x) => `${x.name} (${x.href})`), 300)}` : 'no links';
   const bs = buttons.length ? `buttons: ${quotedNames(buttons.map((x) => x.name))}` : 'no buttons';
   return `the dialog shows ${l}; ${bs}`;
 }

@@ -334,7 +334,7 @@ const SHOWN_NAME_MAX = 40;
 /**
  * The failure when no button matching `name` appears in `where`: the fixed
  * `<rule>: expected a <name> button in <where>; observed none` prefix, then the buttons
- * shown (whitespace-collapsed, each trimmed to 40 characters, at most 15), "no buttons
+ * shown (whitespace-collapsed, each trimmed to `nameMax` (default 40) characters, at most 15), "no buttons
  * shown" for an empty list, or "the buttons shown could not be read" when `shown` is undefined.
  * With `view` (a repo-view lookup), the repository the view shows as open and whether it is
  * marked as not using Nibfin come before the buttons, so a view still on another repository
@@ -403,10 +403,10 @@ export function notInNibfinMarker(texts: string[]): string | undefined {
 }
 
 /** Names quoted for a reason: whitespace-collapsed, each trimmed to 40 characters, at most 15, then "… and N more". */
-export function quotedNames(names: string[]): string {
+export function quotedNames(names: string[], nameMax = SHOWN_NAME_MAX): string {
   const trim = (s: string) => {
     const t = s.replace(/\s+/g, ' ').trim();
-    return t.length > SHOWN_NAME_MAX ? `${t.slice(0, SHOWN_NAME_MAX - 1)}…` : t;
+    return t.length > nameMax ? `${t.slice(0, nameMax - 1)}…` : t;
   };
   const listed = names
     .slice(0, SHOWN_MAX)
