@@ -1656,6 +1656,89 @@ export function changingLightProblem(
   return first === second ? first : `status before the view: ${first}; status after it: ${second}`;
 }
 
+/** One status read the Dashboard page made: the document it received, or why there is none. */
+export type ServedRead = { doc: unknown } | { unreadable: string };
+
+/**
+ * One body of the Dashboard's `status/read` answer (NDJSON: `partial` lines, then one final
+ * `result` or `error` line) as a `ServedRead`. Blank and non-JSON lines are skipped. Only a final
+ * `result` line is data the view draws; a final `error` line is unreadable even when it carries a
+ * `result`, because the view ignores that one.
+ */
+export function servedStatus(ndjson: string): ServedRead {
+  let last: Record<string, unknown> | undefined;
+  for (const line of ndjson.split('\n')) {
+    try {
+      const v: unknown = JSON.parse(line);
+      if (v && typeof v === 'object' && !Array.isArray(v)) last = v as Record<string, unknown>;
+    } catch {
+      // a blank or broken line carries nothing
+    }
+  }
+  if (last?.event === 'result') return { doc: last.result };
+  if (last?.event === 'error') return { unreadable: `the Dashboard's status read ended with ${errorText(last.error)}` };
+  return { unreadable: "the Dashboard's status read ended without a result" };
+}
+
+/**
+ * The read the repo view drew from, given the page's reads in start order: a failed refresh keeps
+ * the earlier complete read, so the last read that has a document is the one drawn, and the
+ * reasons of the later failed reads are returned as `skipped`. Without any document the data is
+ * unreadable, naming every read's reason.
+ */
+export function drawnRead(reads: ServedRead[]): { doc: unknown; skipped: string[] } | { unreadable: string } {
+  const reason = (r: ServedRead) => ('unreadable' in r ? r.unreadable : '');
+  for (let i = reads.length - 1; i >= 0; i--) {
+    const r = reads[i];
+    if (r && 'doc' in r) return { doc: r.doc, skipped: reads.slice(i + 1).map(reason) };
+  }
+  if (!reads.length) return { unreadable: 'the page sent no status read for the repository before the light was read' };
+  return {
+    unreadable: `${reads.map((r, i) => `read ${i + 1}: ${reason(r)}`).join('; ')}; the view may show no data`,
+  };
+}
+
+const expectationFields = (e: LightExpectation) => ('fields' in e ? e.fields.join(', ') : 'no fields');
+
+/**
+ * The Image light judged against the data the Dashboard served for its view, when it disagrees
+ * with both status reads. `undefined` passes (the light agrees with status, or with the served
+ * data's own read); `runState` is a latest-image read error the light honestly shows; `rule` is an
+ * R9.4 problem, including served data that could not be read.
+ */
+export function servedImageProblem(
+  text: string,
+  drawn: ReturnType<typeof drawnRead>,
+  status: { before: LightExpectation; after: LightExpectation },
+  o: { schemaPath: string; waitedMs: number; hasField: (path: string[]) => boolean },
+): { runState: string } | { rule: string } | undefined {
+  const statusProblem = changingLightProblem('image', text, status, o);
+  if (statusProblem === undefined) return undefined;
+  if ('unreadable' in drawn)
+    return { rule: `${statusProblem}; the Dashboard's served data could not be read: ${drawn.unreadable}` };
+  const error = fieldAt(drawn.doc, ['latestImage', 'error']);
+  // A failed latest-image read leaves nothing to compare, so the light must not claim a verdict on it.
+  const servedProblem =
+    lightProblem('image', text, expectedLights(o.hasField, drawn.doc).image, o) ??
+    (given(error) && LIGHTS.image.bad.test(text)
+      ? `Image: the served latest-image read failed with ${errorText(error)}, not a comparison; the light says ${quote(text, 160)}`
+      : undefined);
+  const later = drawn.skipped.length
+    ? `; later reads ended with ${drawn.skipped.join(' | ')}; the view keeps the earlier complete read`
+    : '';
+  if (given(error) && servedProblem === undefined)
+    return {
+      runState: `the Dashboard's own latest-image read failed with ${errorText(error)}; the light says ${quote(text, 160)}; status before the view read ${expectationFields(status.before)}, after it ${expectationFields(status.after)}${later}`,
+    };
+  if (servedProblem === undefined) return undefined;
+  const fields = [
+    fieldRead(['host', 'nibfinHost', 'image'], fieldAt(drawn.doc, ['host', 'nibfinHost', 'image'])),
+    fieldRead(['latestImage', 'ref'], fieldAt(drawn.doc, ['latestImage', 'ref'])),
+    fieldRead(['latestImage', 'error'], error),
+  ];
+  return { rule: `${statusProblem}; the Dashboard's served data read ${fields.join(', ')} → ${servedProblem}${later}` };
+}
+
 /** A finished job as `gh nibfin status -R <repo> --json` lists it for an Issue. */
 export interface ListedJob {
   stage: string;
