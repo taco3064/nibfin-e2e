@@ -27,7 +27,8 @@ import { checkNoCloudflareLogin, checkWorkerOfGist, hostRun, newTasks, workerLis
 
 /**
  * How long the hold's Job runs. It must still run when the second removal starts, so it spans the
- * first removal with its restart of nibfin-host and the reads between the two.
+ * first removal with its restart of nibfin-host and the reads between the two. In the scripted
+ * gate the last removal runs only after the Job has ended, so the wait adds at most the rest of it.
  */
 const HOLD_SECONDS = 300;
 
@@ -380,6 +381,53 @@ export function busyLastReport(o: {
   return { rule: 'R5.32', text: `${o.problem}; ${why}; ${facts}` };
 }
 
+/**
+ * What to do before the last removal. `drain`: the hold's Job still runs and nibfin-host counts it
+ * under another provider than `claude` (the text names that mismatch), so `runner remove claude`
+ * cannot count it as busy and would stop it; the Job is let finish first. `run`: the removal runs
+ * against the hold as it is (the Job is not running or unreadable, it is counted under `claude`, or
+ * the cause cannot be read).
+ */
+export function busyLastPrecheck(o: {
+  hold: Pick<Hold, 'repo' | 'issue' | 'jobId' | 'host'>;
+  job: HoldRead;
+  status: StatusRead;
+  settings: SettingsRead;
+}): { drain: string } | { run: true } {
+  if (!inProgress(o.job)) return { run: true };
+  const cause = busyLastCause({ hold: o.hold, status: o.status, settings: o.settings });
+  return 'mismatch' in cause ? { drain: cause.mismatch } : { run: true };
+}
+
+/** The not-reached entry for the busy wait of the last removal, when the hold's Job was let finish before it. */
+export function busyLastSkipped(o: {
+  hold: Pick<Hold, 'repo' | 'issue' | 'jobId' | 'host'>;
+  mismatch: string;
+  command: string;
+  end: HoldRead;
+}): string {
+  return (
+    `${describeHold(o.hold)} was let finish before ${o.command} (${describeHoldRead(o.end)}) because ${o.mismatch}; ` +
+    'Proposal R8.26 keeps scripted out of every gh nibfin command, so runner remove claude cannot count that slot as busy; ' +
+    'so this check was not reached: the busy Job finishes before its slot is removed (R5.32)'
+  );
+}
+
+/** Whether the hold's Job ended with success while the scenario waited for it; any other end is run state, not an R5.32 verdict. */
+export function judgeDrain(o: {
+  hold: Pick<Hold, 'repo' | 'issue' | 'jobId' | 'host'>;
+  end: HoldRead;
+  waitError?: string;
+}): { finished: true } | { problem: string } {
+  const ok = !o.waitError && !('error' in o.end) && o.end.status === 'completed' && o.end.conclusion === 'success';
+  if (ok) return { finished: true };
+  return {
+    problem:
+      `${describeHold(o.hold)} did not end with success while the scenario waited for it before the last removal: ${describeHoldRead(o.end)}` +
+      `${o.waitError ? `; the wait failed: ${o.waitError}` : ''}; this is not an R5.32 verdict`,
+  };
+}
+
 /** One read of the Worker's host counts, or that read's error. */
 export type LiveRead = LiveHosts | { error: string };
 
@@ -454,7 +502,11 @@ export function holdAcrossRemove(o: {
  * The hold needs every slot on `scripted`, and `runner remove` takes only `claude` slots, because no
  * option offers `scripted` (Proposal R8.26). So once the hold runs, the idle slots are moved to
  * `claude` in nibfin-host's settings, and after their removal the last one too. The running
- * nibfin-host keeps the slots it loaded until the command restarts it, and the Job runs on.
+ * nibfin-host keeps the slots it loaded until the command restarts it, and the Job runs on. It
+ * then still counts the Job under `scripted`, which `runner remove claude` cannot see as busy; so
+ * when the host reports that mismatch, the Job is let finish before the last removal and the busy
+ * wait is recorded as not reached (R5.32). When the host counts the Job under `claude`, the last
+ * removal runs against the running Job and its wait is judged.
  */
 
 export const runnerRemove: Scenario = {
@@ -603,6 +655,21 @@ export const runnerRemove: Scenario = {
           return { error: message(error) };
         }
       };
+      let drained = false;
+      const pre = busyLastPrecheck({ hold, job: await readJob(), status: statusBefore, settings: settingsBefore });
+      if ('drain' in pre) {
+        drained = true;
+        let waitError: string | undefined;
+        try {
+          await finishHold(host, hold);
+        } catch (error) {
+          waitError = message(error);
+        }
+        const end = await readJob();
+        const drain = judgeDrain({ hold, end, waitError });
+        if ('problem' in drain) c.fail('run state', drain.problem);
+        notReached.push(busyLastSkipped({ hold, mismatch: pre.drain, command: allCmd, end }));
+      }
       const liveBefore = await readLive();
       // Safe to run again after a partial removal, so a rate-limited try is rerun once. The hold is
       // read right before each try: during the wait for the limit its Job may end by itself.
@@ -638,7 +705,7 @@ export const runnerRemove: Scenario = {
       // The last removal may stop the podman machine, and the reads below need it.
       if (windows) await ctx.exec(['podman', 'machine', 'start']);
       const jobEnd = await readJob();
-      const busy = judgeBusyLast({ hold, before: jobsBefore, after: jobEnd, command: allCmd });
+      const busy = drained ? ({ finished: true } as const) : judgeBusyLast({ hold, before: jobsBefore, after: jobEnd, command: allCmd });
       if ('problem' in busy) {
         // A minute earlier, so a small difference between the host's clock and Podman's loses no event.
         const sinceIso = new Date(allStartedAt - MINUTE_MS).toISOString();
@@ -736,7 +803,7 @@ export const runnerRemove: Scenario = {
         }
       }
       // Already a failure above; waited for only so that no Job is left running.
-      if (inProgress(jobEnd)) await c.part('R5.32', async () => void (await finishHold(host, hold)));
+      if (!drained && inProgress(jobEnd)) await c.part('R5.32', async () => void (await finishHold(host, hold)));
     } finally {
       await removeHold(host, hold);
     }

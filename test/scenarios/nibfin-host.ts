@@ -158,6 +158,8 @@ export class FakeNibfinHost {
   readonly restarts: ReturnType<FakeNibfinHost['settings']>[] = [];
   /** What the removal of the last slot does to a running Job: waits for its end, stops it, or neither. */
   lastRemoval: 'wait' | 'stop' | 'ignore' = 'wait';
+  /** When set, the next read of the Podman event log ends every running Job container with this exit code, as a Job that finishes while it is awaited. */
+  endJobsOnEvents?: number;
   /** Which providers are logged in on this machine. */
   logins: Record<string, boolean> = { claude: true, codex: false };
   /** Why a provider's login could not be read; status prints it beside the login. */
@@ -529,6 +531,8 @@ export class FakeNibfinHost {
     if (argv[1] === 'events') {
       const since = Date.parse(argv[argv.indexOf('--since') + 1] as string);
       const lines: string[] = [];
+      if (this.endJobsOnEvents !== undefined)
+        for (const c of mine.filter((x) => x.endedAt === undefined)) Object.assign(c, { endedAt: Date.now(), exitCode: this.endJobsOnEvents });
       for (const c of mine) {
         if (c.startedAt >= since) lines.push(eventLine('start', c));
         if (c.endedAt !== undefined && c.endedAt >= since) lines.push(eventLine('died', c));
