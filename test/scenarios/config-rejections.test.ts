@@ -7,7 +7,10 @@ import { ctxFor, simulate, until } from './sim.ts';
 import type { JobPlan } from './sim.ts';
 
 const ALL_NAMES = [...new Set(['.nibfin.json', ...CASES.flatMap((k) => k.names)])].join(', ');
-const REJECTED: JobPlan = { labels: ['pending'], comments: [`CONFIG_INVALID: .nibfin.json ${ALL_NAMES}`], log: '' };
+/** Nibfin's marked pending comment, naming the Job that wrote it (`{job}` becomes the Job's id) and, in `text`, what the diagnostic says. */
+const pendingText = (text: string, code = 'CONFIG_INVALID') =>
+  `<!-- nibfin:pending -->\n- Code: ${code}\n- Run: job {job}\n\n${text}`;
+const REJECTED: JobPlan = { labels: ['pending'], comments: [pendingText(`.nibfin.json ${ALL_NAMES}`)], log: '' };
 const tick = () => new Promise((r) => setImmediate(r));
 
 /** Every check of a passing run, in CASES order, as a one-case-after-another run lists them. */
@@ -22,7 +25,7 @@ const listed = (reason: string) => SEQUENTIAL.filter((w) => reason.includes(w));
 const of = (timeline: string[], kind: string) =>
   timeline.filter((e) => e.startsWith(`${kind} `)).map((e) => e.slice(kind.length + 1));
 
-test('config-rejections: with two Runners, two cases are in flight together and never more', async () => {
+test('config-rejections: with two Runners, no more than two attempts are in flight, and the next case is written only after the previous rejection was attributed', async () => {
   const releases: (() => void)[] = [];
   const sim = simulate(
     () => ({ ...REJECTED, hold: new Promise<void>((r) => releases.push(r)) }),
@@ -30,24 +33,22 @@ test('config-rejections: with two Runners, two cases are in flight together and 
   );
   const run = configRejections(() => sim.kit).run(ctxFor());
   for (let i = 0; i < CASES.length; i++) {
-    const expected = Math.min(i + 2, CASES.length);
-    await until(() => of(sim.timeline, 'start').length === expected, `${expected} started Jobs`);
-    // While both Jobs are held, no further case is written or opened.
+    await until(() => of(sim.timeline, 'start').length === i + 1, `${i + 1} started Jobs`);
+    // While the Job is held its rejection cannot be attributed, so no further case is written or opened, Runner free or not.
     for (let t = 0; t < 200; t++) await tick();
-    equal(of(sim.timeline, 'open').length, expected);
-    equal(of(sim.timeline, 'start').length - of(sim.timeline, 'died').length, Math.min(2, CASES.length - i));
+    equal(of(sim.timeline, 'open').length, i + 1);
+    equal(of(sim.timeline, 'main').length, i + 1);
     releases[i]?.();
   }
   const out = await run;
   equal(out.status, 'passed', out.reason);
-  equal(Math.max(...sim.openAtStart), 2);
+  ok(Math.max(...sim.openAtStart) <= 2);
   deepEqual(listed(out.reason), SEQUENTIAL);
   deepEqual(
     sim.repo(EXEC).issues.map((i) => i.state),
     CASES.map(() => 'closed'),
   );
 });
-
 test('config-rejections: with one Runner, the cases run one at a time', async () => {
   const sim = simulate(() => REJECTED, { runners: 1 });
   const out = await configRejections(() => sim.kit).run(ctxFor());
@@ -61,7 +62,7 @@ test('config-rejections: with one Runner, the cases run one at a time', async ()
     );
 });
 
-test("config-rejections: each case is written in CASES order, after the previous attempt's commit was read, and its Job runs on it", async () => {
+test("config-rejections: each case is written in CASES order, after the previous attempt's rejection was attributed, and its Job runs on it", async () => {
   const sim = simulate(() => REJECTED, { runners: 4 });
   const out = await configRejections(() => sim.kit).run(ctxFor());
   equal(out.status, 'passed', out.reason);
@@ -85,37 +86,25 @@ test("config-rejections: each case is written in CASES order, after the previous
   });
 });
 
-test('config-rejections: one case failing among concurrent cases fails only that case, and every Issue is closed', async () => {
+test('config-rejections: one case failing among the cases fails only that case, naming the pending comment judged, and every Issue is closed', async () => {
   const target = CASES.findIndex((k) => k.name === 'missing file');
   let n = 0;
-  // Each Job is held until the next case's Job started, so the cases overlap.
-  const next = (i: number) =>
-    i === CASES.length - 1
-      ? undefined
-      : until(() => of(sim.timeline, 'start').length > i + 1, `case ${i + 1}'s Job to start`);
   const sim = simulate(
-    () => {
-      const i = n++;
-      const plan =
-        i === target ? { labels: ['pending'], comments: ['CONFIG_INVALID: .nibfin.json has a bad path'], log: '' } : REJECTED;
-      return { ...plan, hold: next(i) };
-    },
+    () => (n++ === target ? { labels: ['pending'], comments: [pendingText('.nibfin.json has a bad path')], log: '' } : REJECTED),
     { runners: 3 },
   );
   const out = await configRejections(() => sim.kit).run(ctxFor());
   equal(out.status, 'failed');
-  // The comment never names the path, so the check waited the full bound and names its last read.
-  equal(
+  // The pending comment never names the path; it is the rejection, so the check did not wait for another.
+  match(
     out.reason,
-    'R7.7: missing file: the comment names .nibfin/skills/missing.md (observed: missing .nibfin/skills/missing.md; read 1 comment: #1 no marker "CONFIG_INVALID: .nibfin.json has a bad path"; read 300 s after the stage Job was seen completed (waited up to 300 s))',
+    /^R7\.7: missing file: the comment names \.nibfin\/skills\/missing\.md \(observed: missing \.nibfin\/skills\/missing\.md; judged the pending comment of job [0-9a-f-]{36}: read 1 comment: #1 marker pending "\.nibfin\.json has a bad path"; read 0 s after the stage Job was seen completed \(waited up to 300 s\)\)$/,
   );
-  ok(Math.max(...sim.openAtStart) > 1, 'the cases did not overlap');
   deepEqual(
     sim.repo(EXEC).issues.map((i) => i.state),
     CASES.map(() => 'closed'),
   );
 });
-
 type Sim = ReturnType<typeof simulate>;
 
 /** The case a fixture Issue was opened for, read from its title. */
@@ -151,7 +140,7 @@ const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /** One attempt entry of a run-out report: its Issue, its job and its commit, then why it was not paired. */
 const entry = (a: number, issue: number, commit: string, why: string) =>
-  `attempt ${a}: o/exec#${issue} \\(job [0-9a-f-]{36}, commit ${commit}\\): ${why}`;
+  `attempt ${a}: o/exec#${issue} \\(job [0-9a-f-]{36}, commit ${commit}\\): (?:the pending comment \\(code CONFIG_INVALID\\) names this job; )?${why}`;
 
 /** The unattributed detail of a Job whose container ended before its commit was read. */
 const GONE = 'the commit of the Job could not be read: podman exec \\d+ git -C /workspace rev-parse HEAD exited 125: .*no such container';
@@ -189,21 +178,18 @@ test("config-rejections: Jobs that ran on an already judged case's commit on eve
   ok(sim.repo(EXEC).issues.every((i) => i.state === 'closed'));
 });
 
-test("config-rejections: a Job on an earlier, not yet judged case's commit judges that case on its own Issue, and its case is retried on its own commit", async () => {
+test("config-rejections: a rejection from a Job on an earlier, not yet judged case's commit judges that case on its own Issue, and its case is retried on its own commit", async () => {
   const [a, b] = ['symlink escape', 'missing file'];
-  const own = (sim: Sim, name: string) => attempts.find((x) => x.name === name && x.attempt === 1)?.issue as number;
-  const closed = (sim: Sim, issue: number) => sim.repo(EXEC).issues.find((i) => i.number === issue)?.state === 'closed';
   const { sim, attempts } = byAttempt((name, attempt, sim) => {
-    // A's own Job is held until B's first attempt ended, and its comment names nothing, so A passes only if judged on B's Issue.
-    if (name === a)
-      return { labels: ['pending'], comments: ['CONFIG_INVALID'], log: '', hold: until(() => closed(sim, own(sim, b)), "B's first attempt to end") };
-    // B's first Job ran on A's commit, so it read A's .nibfin.json; its comment names A's items only.
+    // A's first rejection cannot be attributed (its Job's container is gone), which releases the next case's write.
+    if (name === a && attempt === 1) return { ...REJECTED, commitGone: true };
+    // B's first Job ran on A's commit, so it read A's .nibfin.json; its pending comment names A's items only.
     if (name === b && attempt === 1)
       return {
         labels: ['pending'],
-        comments: ['CONFIG_INVALID: .nibfin/skills/escape.md'],
+        comments: [pendingText('.nibfin/skills/escape.md')],
         log: '',
-        commit: commitOf(sim, own(sim, a)),
+        commit: commitOf(sim, attempts.find((x) => x.name === a)?.issue as number),
       };
     return undefined;
   }, 2);
@@ -214,17 +200,15 @@ test("config-rejections: a Job on an earlier, not yet judged case's commit judge
   equal(attempts.filter((x) => x.name === a).length, 1);
   const mine = attempts.filter((x) => x.name === b);
   equal(mine.length, 2);
-  // B's retry needed no new write: main still held B's files, and its Job ran on B's own commit.
+  // B's retry ran on its own commit: the one main held when the retry was opened.
   const retry = mine[1]?.issue as number;
-  equal(commitOf(sim, retry), commitOf(sim, mine[0]?.issue as number));
   equal([...sim.jobs.values()].find((r) => r.issue === retry)?.commit, commitOf(sim, retry));
   ok(sim.repo(EXEC).issues.every((i) => i.state === 'closed'));
 });
-
 test("config-rejections: a case's attempt that judged another case is listed as such when the case runs out of attempts", async () => {
   const [a, b] = ['symlink escape', 'missing file'];
   const { sim, attempts } = byAttempt((name, attempt, sim) => {
-    if (name === a) return { ...REJECTED, hold: until(() => attempts.some((x) => x.name === b && x.attempt === 2), "B's retry") };
+    if (name === a) return { ...REJECTED, commitGone: true };
     if (name !== b) return undefined;
     if (attempt === 1) return { ...REJECTED, commit: commitOf(sim, attempts.find((x) => x.name === a)?.issue as number) };
     return { ...REJECTED, commitGone: true };
@@ -244,16 +228,9 @@ test("config-rejections: a case's attempt that judged another case is listed as 
         `it ran on the commit of case '${a}' and was judged as that case`,
     ),
   );
-  for (const a2 of [2, 3])
-    match(
-      f,
-      new RegExp(
-        entry(a2, mine[a2 - 1]?.issue as number, 'unknown', GONE),
-      ),
-    );
+  for (const a2 of [2, 3]) match(f, new RegExp(entry(a2, mine[a2 - 1]?.issue as number, 'unknown', GONE)));
   ok(!/R7\.\d+: missing file: the (Issue gets pending|comment names|no agent ran)/.test(out.reason), out.reason);
 });
-
 test('config-rejections: a Job whose container was gone before inspection is judged on its first attempt', async () => {
   const { sim, attempts } = byAttempt((name) =>
     name === 'removed allowedDomains' ? { ...REJECTED, gone: true } : undefined,
@@ -278,15 +255,15 @@ test('config-rejections: a Job on a commit no case wrote, or whose commit cannot
   equal(attempts.filter((x) => x.name === 'removed writerBackend').length, MAX_ATTEMPTS);
   match(
     fs[0] ?? '',
-    /^R7\.2: JSON syntax error: the case ran \(observed: run state: .*attempt 1: o\/exec#\d+ \(job \S+, commit f{40}\): no case wrote its commit \(this case's commit is \S+\), .*attempt 3: .*3 attempts were made\)$/,
+    /^R7\.2: JSON syntax error: the case ran \(observed: run state: .*attempt 1: o\/exec#\d+ \(job \S+, commit f{40}\): the pending comment \(code CONFIG_INVALID\) names this job; no case wrote its commit \(this case's commit is \S+\), .*attempt 3: .*3 attempts were made\)$/,
   );
   match(
     fs[1] ?? '',
-    /^R7\.10: removed writerBackend: the case ran \(observed: run state: .*attempt 1: o\/exec#\d+ \(job \S+, commit unknown\): the commit of the Job could not be read: podman exec \d+ git -C \/workspace rev-parse HEAD did not print a 40-digit commit id \(this case's commit is \S+\), .*attempt 3: .*3 attempts were made\)$/,
+    /^R7\.10: removed writerBackend: the case ran \(observed: run state: .*attempt 1: o\/exec#\d+ \(job \S+, commit unknown\): the pending comment \(code CONFIG_INVALID\) names this job; the commit of the Job could not be read: podman exec \d+ git -C \/workspace rev-parse HEAD did not print a 40-digit commit id \(this case's commit is \S+\), .*attempt 3: .*3 attempts were made\)$/,
   );
 });
 
-test("config-rejections: the next case is written only after the previous Job's commit was read, not at its container's start", async () => {
+test("config-rejections: the next case is written only after the previous rejection's Job commit was read, not at its container's start", async () => {
   let release = () => {};
   const held = new Promise<void>((r) => (release = r));
   const { sim, attempts } = byAttempt((_name, attempt) =>
@@ -308,34 +285,17 @@ test("config-rejections: the next case is written only after the previous Job's 
   );
   ok(sim.timeline.indexOf(`main ${of(sim.timeline, 'main')[1]}`) < sim.timeline.indexOf(`open ${second}`));
 });
-
-test('config-rejections: with retries, no more attempts than Runners are in flight and each write follows the previous Job start', async () => {
+test('config-rejections: with retries, no more attempts than Runners are in flight and every retried case passes', async () => {
   const retried = ['path outside the workspace', 'removed allowedDomains', 'dispatch, provider, credential, workflow and script keys'];
   const total = CASES.length + retried.length;
-  const { sim, attempts } = byAttempt((name, attempt, sim) => {
-    // Each Job is held until the next attempt's Job started (the last one is not), so attempts overlap.
-    // The plan is asked for before its own start is recorded, so the next start makes the count exceed started + 1.
-    const started = sim.openAtStart.length;
-    const hold = until(() => sim.openAtStart.length > started + 1 || attempts.length >= total, 'the next Job to start');
-    return { ...REJECTED, hold, ...(retried.includes(name) && attempt === 1 ? { commitGone: true } : {}) };
-  }, 2);
+  // The first Job of a retried case cannot be attributed (its container is gone), so the case is attempted again.
+  const { sim, attempts } = byAttempt((name, attempt) => (retried.includes(name) && attempt === 1 ? { ...REJECTED, commitGone: true } : undefined), 2);
   const out = await configRejections(() => sim.kit).run(ctxFor());
   equal(out.status, 'passed', out.reason);
   equal(attempts.length, total);
   ok(Math.max(...sim.openAtStart) <= 2, String(sim.openAtStart));
-  ok(Math.max(...sim.openAtStart) > 1, 'the attempts did not overlap');
-  const opens = of(sim.timeline, 'open');
-  for (let j = 1; j < opens.length; j++) {
-    const write = sim.timeline.slice(0, sim.timeline.indexOf(`open ${opens[j]}`)).findLastIndex((e) => e.startsWith('main '));
-    // An attempt whose files main already holds makes no write.
-    if (write > sim.timeline.indexOf(`open ${opens[j - 1]}`))
-      ok(
-        write > sim.timeline.indexOf(`start ${opens[j - 1]}`),
-        `attempt ${j} was written before attempt ${j - 1}'s Job started: ${sim.timeline.join(', ')}`,
-      );
-  }
+  deepEqual(listed(out.reason), SEQUENTIAL);
 });
-
 test("config-rejections: an unattributed case gets no further attempt that could not end before the scenario's work limit", async () => {
   const { sim, attempts } = byAttempt((name) => (name === 'missing file' ? { ...REJECTED, commitGone: true } : undefined));
   // There is room for one more Job and its log wait, but not also the rejection wait: an attempt's bound is the Job
@@ -355,7 +315,7 @@ test("config-rejections: an unattributed case gets no further attempt that could
 test('config-rejections: after an abort no further case is written or opened, and every case fails with the reason', async () => {
   const sim = simulate(() => ({ ...REJECTED, hold: new Promise<void>(() => {}) }), { runners: 2 });
   const run = configRejections(() => sim.kit).run(ctxFor());
-  await until(() => of(sim.timeline, 'start').length === 2, 'two started Jobs');
+  await until(() => of(sim.timeline, 'start').length === 1, 'a started Job');
   const at = sim.timeline.length;
   sim.abort();
   const out = await run;
@@ -371,7 +331,7 @@ test('config-rejections: after an abort no further case is written or opened, an
   );
   deepEqual(
     sim.repo(EXEC).issues.map((i) => i.state),
-    ['closed', 'closed'],
+    ['closed'],
   );
 });
 
@@ -395,7 +355,7 @@ test('config-rejections: pending that never shows fails the R7 pending check, no
   equal(out.status, 'failed');
   deepEqual(failures(out.reason), [
     'R7.7: symlink escape: the Issue gets pending (observed: labels: scope; read 300 s after the stage Job was seen completed (waited up to 300 s))',
-    'R7.7: symlink escape: the comment names .nibfin/skills/escape.md (observed: missing .nibfin/skills/escape.md; read 0 comments; read 300 s after the stage Job was seen completed (waited up to 300 s))',
+    'R7.7: symlink escape: the comment names .nibfin/skills/escape.md (observed: missing .nibfin/skills/escape.md; no pending comment; read 0 comments; read 300 s after the stage Job was seen completed (waited up to 300 s))',
   ]);
 });
 
@@ -408,6 +368,68 @@ test("config-rejections: a rejection wait cut by the scenario's work limit says 
   const cut = "read 120 s after the stage Job was seen completed (wait cut at the scenario's work limit after 120 s of 300 s)";
   deepEqual(failures(out.reason), [
     `R7.2: JSON syntax error: the Issue gets pending (observed: labels: scope; ${cut})`,
-    `R7.2: JSON syntax error: the comment names .nibfin.json (observed: missing .nibfin.json; read 0 comments; ${cut})`,
+    `R7.2: JSON syntax error: the comment names .nibfin.json (observed: missing .nibfin.json; no pending comment; read 0 comments; ${cut})`,
   ]);
+});
+
+/** A rejection from a Job whose container the Issue's first Job did not use: a later light Job writes the pending comment. */
+test('config-rejections: a rejection written by a later Job of the Issue is judged on the commit that Job read, for an R7.7 case too', async () => {
+  const targets = ['path outside the workspace', 'symlink escape', 'missing file'];
+  const { sim, attempts } = byAttempt((name) =>
+    targets.includes(name) ? { labels: [], comments: [], log: '', later: [{ stage: 'finish', ...REJECTED }] } : undefined,
+  );
+  const out = await configRejections(() => sim.kit).run(ctxFor());
+  equal(out.status, 'passed', out.reason);
+  deepEqual(listed(out.reason), SEQUENTIAL);
+  equal(attempts.length, CASES.length);
+});
+
+test("config-rejections: a pending comment written by a Job on another case's commit is run state naming the code, the job, the commit and the case, not an R7.7 failure", async () => {
+  const target = 'missing file';
+  const other = CASES[0]?.name as string;
+  const { sim, attempts } = byAttempt((name, _a, sim) =>
+    name === target
+      ? {
+          labels: [],
+          comments: [],
+          log: '',
+          later: [{ stage: 'finish', labels: ['pending'], comments: [pendingText('.nibfin.json is not valid JSON')], commit: of(sim.timeline, 'main')[0] }],
+        }
+      : undefined,
+  );
+  const out = await configRejections(() => sim.kit).run(ctxFor());
+  equal(out.status, 'failed');
+  const fs = failures(out.reason);
+  equal(fs.length, 1, out.reason);
+  const f = fs[0] ?? '';
+  ok(f.startsWith(`R7.7: ${target}: the case ran (observed: run state: `), f);
+  equal(attempts.filter((x) => x.name === target).length, MAX_ATTEMPTS);
+  const src = of(sim.timeline, 'main')[0] as string;
+  match(
+    f,
+    new RegExp(
+      `attempt 1: o/exec#\\d+ \\(job [0-9a-f-]{36}, commit ${src}\\): the pending comment \\(code CONFIG_INVALID\\) names this job; its commit holds the \\.nibfin\\.json of case '${other}', which was already judged`,
+    ),
+  );
+  ok(!/R7\.\d+: missing file: the (Issue gets pending|comment names|no agent ran)/.test(out.reason), out.reason);
+});
+
+test('config-rejections: a pending comment that names no job, or a job never seen, is run state, not an R7 failure', async () => {
+  const lacking = new Map([
+    ['missing file', '- Run: https://example.test/run/1'],
+    ['symlink escape', '- Run: job 11111111-2222-3333-4444-555555555555'],
+  ]);
+  const { sim } = byAttempt((name) => {
+    const run = lacking.get(name);
+    return run
+      ? { labels: ['pending'], comments: [`<!-- nibfin:pending -->\n- Code: CONFIG_INVALID\n${run}\n\n.nibfin/skills/escape.md`], log: '' }
+      : undefined;
+  });
+  const out = await configRejections(() => sim.kit).run(ctxFor());
+  equal(out.status, 'failed');
+  const fs = failures(out.reason);
+  equal(fs.length, 2, out.reason);
+  match(fs[0] ?? '', /^R7\.7: symlink escape: the case ran \(observed: run state: .*the pending comment \(code CONFIG_INVALID\) names this job; the job was not seen among the repository's Job containers/);
+  match(fs[1] ?? '', /^R7\.7: missing file: the case ran \(observed: run state: .*\(job unknown, commit unknown\): the pending comment \(code CONFIG_INVALID\) names no job/);
+  ok(!/R7\.\d+: (symlink escape|missing file): the (Issue gets pending|comment names|no agent ran)/.test(out.reason), out.reason);
 });

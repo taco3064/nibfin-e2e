@@ -9,7 +9,6 @@ import { hostMemoryCheck } from '../../scenarios/host-memory-check.ts';
 import { imageProvenance } from '../../scenarios/image-provenance.ts';
 import { OVERRIDE_MARKER } from '../../scenarios/lib/files.ts';
 import { runFirstJob } from '../../scenarios/lib/single.ts';
-import type { JobPin } from '../../scenarios/lib/single.ts';
 import { firstSession, modelChoice, shapeProbeLine } from '../../scenarios/model-choice.ts';
 import { createGitHub } from '../../src/host/github.ts';
 import { EXEC, PEER, mainFiles } from './kit.ts';
@@ -20,12 +19,14 @@ import type { JobPlan } from './sim.ts';
 
 const init = (model: string) =>
   `2026-11-26T00:00:01Z {"type":"system","subtype":"init","model":"${model}","mcp_servers":[]}`;
+/** Nibfin's marked pending comment naming the Job that wrote it (`{job}` is replaced by the simulator). */
+const pend = (text: string) => `<!-- nibfin:pending -->\n- Code: CONFIG_INVALID\n- Run: job {job}\n\n${text}`;
 const ALL_NAMES = [...new Set(['.nibfin.json', ...CASES.flatMap((k) => k.names)])].join(', ');
 
 test('config-rejections: every case passes when Nibfin rejects it with pending and a comment naming the item', async () => {
   const sim = simulate(() => ({
     labels: ['pending'],
-    comments: [`CONFIG_INVALID: .nibfin.json is not valid: ${ALL_NAMES}. Fix it, then remove pending.`],
+    comments: [pend(`CONFIG_INVALID: .nibfin.json is not valid: ${ALL_NAMES}. Fix it, then remove pending.`)],
     log: '2026-11-26T00:00:00Z CONFIG_INVALID\n',
   }));
   const out = await configRejections(() => sim.kit).run(ctxFor());
@@ -49,27 +50,27 @@ test('config-rejections: a comment listing only the valid role names does not na
   let n = 0;
   const sim = simulate(() =>
     n++ === 1
-      ? { labels: ['pending'], comments: ['.nibfin.json: valid skills are accept, deliver, scope, shape'] }
-      : { labels: ['pending'], comments: [`.nibfin.json ${ALL_NAMES}`] },
+      ? { labels: ['pending'], comments: [pend('.nibfin.json: valid skills are accept, deliver, scope, shape')] }
+      : { labels: ['pending'], comments: [pend(`.nibfin.json ${ALL_NAMES}`)] },
   );
   const out = await configRejections(() => sim.kit).run(ctxFor());
-  match(out.reason, /R7\.5: wrong role name: the comment names .* \(observed: missing shap; read 1 comment: .*; read 300 s after the stage Job was seen completed \(waited up to 300 s\)\)/);
+  match(out.reason, /R7\.5: wrong role name: the comment names .* \(observed: missing shap; judged the pending comment of job [0-9a-f-]{36}: read 1 comment: .*; read 0 s after the stage Job was seen completed \(waited up to 300 s\)\)/);
 });
 
 test('config-rejections: a case whose comment misses an item, or where an agent ran, fails naming the case', async () => {
   let n = 0;
   const sim = simulate(() => {
     const i = n++;
-    if (i === 1) return { labels: ['pending'], comments: ['.nibfin.json: unknown skill shap'], log: '' };
-    if (i === 5) return { labels: ['shaped'], comments: [`.nibfin.json ${ALL_NAMES}`], log: init('claude-opus-4-5') };
+    if (i === 1) return { labels: ['pending'], comments: [pend('.nibfin.json: unknown skill shap')], log: '' };
+    if (i === 5) return { labels: ['shaped'], comments: [pend(`.nibfin.json ${ALL_NAMES}`)], log: init('claude-opus-4-5') };
     // A scripted agent prints no CLI init event; its Shape comment still shows it ran (R8.26).
     if (i === 6)
       return { labels: ['pending'], comments: [`<!-- nibfin:shape-blocked -->\n.nibfin.json ${ALL_NAMES}`], log: '' };
-    return { labels: ['pending'], comments: [`.nibfin.json ${ALL_NAMES}`], log: '' };
+    return { labels: ['pending'], comments: [pend(`.nibfin.json ${ALL_NAMES}`)], log: '' };
   });
   const out = await configRejections(() => sim.kit).run(ctxFor());
   equal(out.status, 'failed');
-  match(out.reason, /R7\.5: wrong role name: the comment names .* \(observed: missing accept, deliver, scope, shape; read 1 comment: /);
+  match(out.reason, /R7\.5: wrong role name: the comment names .* \(observed: missing accept, deliver, scope, shape; judged the pending comment of job [0-9a-f-]{36}: read 1 comment: /);
   match(out.reason, /R7\.4: removed allowedDomains: the Issue gets pending \(observed: labels: scope, shaped; read 0 s after the stage Job was seen completed \(waited up to 300 s\)\)/);
   match(out.reason, /R7\.4: removed allowedDomains: no agent ran \(observed: an agent ran: the Issue got shaped\)/);
   match(
@@ -90,10 +91,10 @@ test('config-rejections: an R7.7 case passes when its comment names only the rej
     if (R77.includes(i))
       return {
         labels: ['pending'],
-        comments: [`CONFIG_INVALID: skill path ${CASES[i]?.names.join(', ')} was rejected.`],
+        comments: [pend(`CONFIG_INVALID: skill path ${CASES[i]?.names.join(', ')} was rejected.`)],
         log: '2026-11-26T00:00:00Z CONFIG_INVALID\n',
       };
-    return { labels: ['pending'], comments: [`.nibfin.json ${ALL_NAMES}`], log: '' };
+    return { labels: ['pending'], comments: [pend(`.nibfin.json ${ALL_NAMES}`)], log: '' };
   });
   const out = await configRejections(() => sim.kit).run(ctxFor());
   equal(out.status, 'passed', out.reason);
@@ -105,14 +106,14 @@ test('config-rejections: an R7.7 case whose comment names .nibfin.json but not i
   const sim = simulate(() => {
     const i = n++;
     if (i === target)
-      return { labels: ['pending'], comments: ['CONFIG_INVALID: .nibfin.json has an invalid skill path'], log: '' };
-    return { labels: ['pending'], comments: [`.nibfin.json ${ALL_NAMES}`], log: '' };
+      return { labels: ['pending'], comments: [pend('CONFIG_INVALID: .nibfin.json has an invalid skill path')], log: '' };
+    return { labels: ['pending'], comments: [pend(`.nibfin.json ${ALL_NAMES}`)], log: '' };
   });
   const out = await configRejections(() => sim.kit).run(ctxFor());
   equal(out.status, 'failed');
   match(
     out.reason,
-    /R7\.7: path outside the workspace: the comment names \.\.\/outside\.md \(observed: missing \.\.\/outside\.md; read 1 comment: /,
+    /R7\.7: path outside the workspace: the comment names \.\.\/outside\.md \(observed: missing \.\.\/outside\.md; judged the pending comment of job [0-9a-f-]{36}: read 1 comment: /,
   );
   equal(/R7\.7: (symlink escape|missing file)/.test(out.reason), false);
 });
@@ -124,17 +125,17 @@ test('config-rejections: a non-R7.7 case whose comment lacks .nibfin.json still 
   const sim = simulate(() => {
     const i = n++;
     if (i === syntax)
-      return { labels: ['pending'], comments: ['CONFIG_INVALID: unexpected end of JSON input'], log: '' };
+      return { labels: ['pending'], comments: [pend('CONFIG_INVALID: unexpected end of JSON input')], log: '' };
     if (i === domains)
-      return { labels: ['pending'], comments: ['CONFIG_INVALID: allowedDomains was removed'], log: '' };
-    return { labels: ['pending'], comments: [`.nibfin.json ${ALL_NAMES}`], log: '' };
+      return { labels: ['pending'], comments: [pend('CONFIG_INVALID: allowedDomains was removed')], log: '' };
+    return { labels: ['pending'], comments: [pend(`.nibfin.json ${ALL_NAMES}`)], log: '' };
   });
   const out = await configRejections(() => sim.kit).run(ctxFor());
   equal(out.status, 'failed');
-  match(out.reason, /R7\.2: JSON syntax error: the comment names \.nibfin\.json \(observed: missing \.nibfin\.json; read 1 comment: /);
+  match(out.reason, /R7\.2: JSON syntax error: the comment names \.nibfin\.json \(observed: missing \.nibfin\.json; judged the pending comment of job [0-9a-f-]{36}: read 1 comment: /);
   match(
     out.reason,
-    /R7\.4: removed allowedDomains: the comment names \.nibfin\.json, allowedDomains \(observed: missing \.nibfin\.json; read 1 comment: /,
+    /R7\.4: removed allowedDomains: the comment names \.nibfin\.json, allowedDomains \(observed: missing \.nibfin\.json; judged the pending comment of job [0-9a-f-]{36}: read 1 comment: /,
   );
 });
 
@@ -150,7 +151,7 @@ async function withModelsComments(comment: (m: (typeof MODELS)[number]) => strin
   const sim = simulate(() => {
     const i = n++;
     const m = MODELS.find((x) => caseIndex(x.name) === i);
-    return { labels: ['pending'], comments: [m ? comment(m) : `.nibfin.json ${ALL_NAMES}`], log: '' };
+    return { labels: ['pending'], comments: [pend(m ? comment(m) : `.nibfin.json ${ALL_NAMES}`)], log: '' };
   });
   return configRejections(() => sim.kit).run(ctxFor());
 }
@@ -172,12 +173,15 @@ for (const [what, comment] of [
   test(`config-rejections: an R7.13 case whose comment names ${what} fails naming the missing name and the comment`, async () => {
     const out = await withModelsComments(() => comment);
     equal(out.status, 'failed');
+    const esc = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     for (const m of MODELS)
-      ok(
-        out.reason.includes(
-          `R7.13: ${m.name}: the comment names .nibfin.json, ${m.wrong} (observed: missing ${m.wrong}; read 1 comment: #1 no marker "${comment}"; read 300 s after`,
-        ),
+      match(
         out.reason,
+        new RegExp(
+          esc(`R7.13: ${m.name}: the comment names .nibfin.json, ${m.wrong} (observed: missing ${m.wrong}; judged the pending comment of job `) +
+            '[0-9a-f-]{36}' +
+            esc(`: read 1 comment: #1 marker pending "${comment}"; read 0 s after`),
+        ),
       );
   });
 
@@ -845,21 +849,3 @@ test('runFirstJob: a host log that cannot be read gives a logError naming the co
   match(job.logError ?? '', /^podman exec nibfin-host-1 nibfin host log \S+ exited 1: nibfin host log: no log of job /);
 });
 
-test('runFirstJob: onRun is called once with the commit of the checkout, or with why it could not be read', async () => {
-  const pin = async (plan: JobPlan) => {
-    const sim = simulate(() => plan);
-    const pins: JobPin[] = [];
-    const job = await runFirstJob(sim.kit, EXEC, { title: 't', file: 'f', deadlineMs: 60_000, stage: 'Shape', onRun: (p) => pins.push(p) });
-    equal(pins.length, 1);
-    equal(pins[0]?.job?.id, [...sim.jobs.values()][0]?.id);
-    equal(job.commit, pins[0]?.commit);
-    return pins[0] as JobPin;
-  };
-  equal((await pin({ commit: 'a'.repeat(40) })).commit, 'a'.repeat(40));
-  const gone = await pin({ commitGone: true });
-  equal(gone.commit, undefined);
-  match(gone.error ?? '', /^the commit of the Job could not be read: podman exec 101 git -C \/workspace rev-parse HEAD exited 125: .*no such container/);
-  const malformed = await pin({ commit: `${'a'.repeat(40)}\nghs_secret` });
-  equal(malformed.commit, undefined);
-  equal(malformed.error, 'the commit of the Job could not be read: podman exec 101 git -C /workspace rev-parse HEAD did not print a 40-digit commit id');
-});

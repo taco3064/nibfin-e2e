@@ -59,6 +59,20 @@ const MARKER = /<!--\s*nibfin:([\w.:-]+)/;
 /** The hidden marker key of a Nibfin comment (`<!-- nibfin:pending -->` gives `pending`). */
 export const markerOf = (body: string | undefined) => (body ? MARKER.exec(body)?.[1] : undefined);
 
+/** What a Nibfin comment says about the run that wrote it: its `Code:` line and its `Run:` line (a job id or a URL). */
+export interface NibfinRun {
+  code?: string;
+  job?: string;
+  url?: string;
+}
+
+/** The code and the run a Nibfin comment names (`Code: <CODE>`, `Run: job <id>` or `Run: <URL>`); only what is present. */
+export function nibfinRunOf(text: string): NibfinRun {
+  const code = /\bCode:\s*`?([A-Z][A-Z0-9_]*)`?/.exec(text)?.[1];
+  const run = /\bRun:\s*(?:<?(https?:\/\/[^\s>)]+)|`?job\s+`?([0-9a-f-]{36})\b)/.exec(text);
+  return { ...(code ? { code } : {}), ...(run?.[2] ? { job: run[2] } : {}), ...(run?.[1] ? { url: run[1] } : {}) };
+}
+
 /**
  * What a wait read from an Issue's comments, for a failure message (Proposal R1.14):
  * the count, then per comment its marker key (or `no marker`) and the start of its text
