@@ -6,7 +6,7 @@ import { dirname } from 'node:path';
 import { test } from 'node:test';
 import { Check } from '../../scenarios/lib/check.ts';
 import { placeCommit } from '../../scenarios/lib/image.ts';
-import { unitFile, withUnitImage } from '../../scenarios/lib/host-image.ts';
+import { missedSwitchReason, unitFile, withUnitImage } from '../../scenarios/lib/host-image.ts';
 import { imageSwitch } from '../../scenarios/management/image-switch.ts';
 import { judgeNoSignIn, judgeRedeployDecision, judgeUpgradeEnd, upgrade } from '../../scenarios/management/upgrade.ts';
 import type { WorkerState } from '../../scenarios/management/upgrade.ts';
@@ -352,4 +352,18 @@ test('image-switch: a hot swap, an old next job and a built image each fail R5.5
 
 test('no reason of the two scenarios names a deleted rule', async () => {
   for (const which of [upgrade, imageSwitch]) doesNotMatch((await run(which, { keepsOldImage: true })).out.reason, /R5\.(1|54)\b/);
+});
+
+test('a missed switch reason names how long upgrade ran, how far it got and the hold times', () => {
+  const hold = { repo: EXEC, issue: 5, jobId: 'job-1', container: 'c', host: 'nibfin-host-1', startedAt: '2026-12-06T02:00:00.000Z', seconds: 300 };
+  const job = { status: 'completed' as const, conclusion: 'success', startedAt: hold.startedAt, completedAt: '2026-12-06T02:05:00.000Z' };
+  const install = { userId: 1, settings: { image: OLD_REF }, unit: `[Container]\nImage=${OLD_REF}\n`, container: { image: OLD_REF } };
+  const running = missedSwitchReason(hold, job, { startedAt: '2026-12-06T02:00:10.000Z' }, install, NEW_REF);
+  match(running, /started 2026-12-06T02:00:00\.000Z\) ended \(success\) at 2026-12-06T02:05:00\.000Z before settings\.json was seen to name /);
+  match(running, /had been running 290 s and was still running/);
+  match(running, new RegExp(`settings\\.json names ${OLD_REF}, the unit has Image=${OLD_REF}, the running container uses ${OLD_REF}`));
+  const ended = missedSwitchReason(hold, job, { startedAt: '2026-12-06T02:00:10.000Z', ended: 'exited 1', endedAt: '2026-12-06T02:04:00.000Z', result: { code: 1, stdout: 'boom', stderr: '' } }, undefined, NEW_REF, 'no file');
+  match(ended, /had been running 230 s; it ended \(exited 1\) at 2026-12-06T02:04:00\.000Z; its output ended with: boom/);
+  match(ended, /nibfin-host could not be read \(no file\)/);
+  match(missedSwitchReason(hold, { ...job, completedAt: null }, { startedAt: '2026-12-06T02:00:10.000Z' }, install, NEW_REF, undefined, '2026-12-06T02:01:10.000Z'), /had been running 60 s/);
 });

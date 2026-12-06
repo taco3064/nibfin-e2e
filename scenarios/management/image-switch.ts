@@ -34,6 +34,13 @@ import { judgeUpgradeEnd } from './upgrade.ts';
 
 const RULE = 'R5.55';
 const MIN = 60_000;
+/**
+ * How long the running job's hold lasts: twice the 5 minutes that `upgrade` once outlasted before it wrote
+ * the settings. The hold cannot end early, and a longer one adds up to about 5 minutes to the linux leg, whose
+ * recorded runs use up to 187 of the 190 minutes of work time, so it is kept short. A miss names how long
+ * `upgrade` ran, so that the length can be tuned from data.
+ */
+const SWITCH_HOLD_SECONDS = 600;
 /** How long the next job runs: long enough to read its container and the host while it does. */
 const NEXT_SECONDS = 60;
 
@@ -122,7 +129,7 @@ async function checks(
     hostBefore = await readHostState(hostRun(ctx), 'linux');
     imagesBefore = await imagesNamed(kit);
     return upgrade(options);
-  });
+  }, SWITCH_HOLD_SECONDS);
   const { hold } = during;
   const oldImage = (await inspect(kit.exec, hold.container))?.imageName ?? 'an image that could not be read';
   if (oldImage !== oldRef) throw new NotReached(`${describeHold(hold)} runs ${oldImage}, expected ${oldRef}`);

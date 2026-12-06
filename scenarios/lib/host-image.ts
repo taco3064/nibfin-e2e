@@ -223,7 +223,11 @@ export function upgradeWithoutCloudflare(ctx: Pick<RunContext, 'ghNibfin'>, hide
 }
 
 /** An `upgrade` that runs beside the scenario. */
-interface UpgradeRun {
+export interface UpgradeRun {
+  /** When the scenario started it (ISO time of the harness clock). */
+  startedAt?: string;
+  /** When it ended, set together with `ended`. */
+  endedAt?: string;
   /** Set once it ended: `exited <code>`, or why it could not run. */
   ended?: string;
   result?: ExecResult;
@@ -260,30 +264,71 @@ export async function upgradeDuringJob(
   original: HostInstall,
   oldRef: string,
   upgrade: (options: { limitWaited: boolean }) => Promise<ExecResult>,
+  holdSeconds = HOLD_SECONDS,
 ): Promise<UpgradeDuringJob> {
   let before: HostInstall;
   let hold: Hold;
   try {
     before = await putHostOnImage(kit, original, oldRef);
     await waitForCoreLimit(kit.github, { log: kit.log, what: 'a hold and gh nibfin upgrade', sleep: kit.sleep });
-    hold = await startHold(kit, kit.sandbox.execution, HOLD_SECONDS);
+    hold = await startHold(kit, kit.sandbox.execution, holdSeconds);
   } catch (error) {
     if (kit.signal.aborted) throw error;
     throw new NotReached(`${hostContainer(original.userId)} with a job on the earlier image ${oldRef}: ${message(error)}`, { cause: error });
   }
   started.holds.push(hold);
-  const run: UpgradeRun = {};
+  const run: UpgradeRun = { startedAt: new Date(kit.now()).toISOString() };
   started.upgrade = run;
   upgrade({ limitWaited: true }).then(
     (r) => {
       run.result = r;
+      run.endedAt = new Date(kit.now()).toISOString();
       run.ended = `exited ${r.code}`;
     },
     (error: unknown) => {
+      run.endedAt = new Date(kit.now()).toISOString();
       run.ended = `could not run: ${message(error)}`;
     },
   );
   return { before, hold, run };
+}
+
+const secondsBetween = (from: string | undefined, to: string | null | undefined) => {
+  const [a, b] = [from, to].map((t) => (t ? Date.parse(t) : Number.NaN));
+  return Number.isNaN(a) || Number.isNaN(b) ? undefined : Math.round((b - a) / 1000);
+};
+
+/** What `upgrade` had visibly reached at `at`: how long it ran, whether and how it ended, and its hidden output tail. */
+export function describeUpgradeRun(run: UpgradeRun, at: string | null | undefined): string {
+  const elapsed = secondsBetween(run.startedAt, run.ended !== undefined ? (run.endedAt ?? at) : at);
+  const ran = `gh nibfin upgrade --yes, started by the scenario at ${run.startedAt ?? 'an unknown time'}, had been running ${elapsed === undefined ? 'an unknown time' : `${elapsed} s`}`;
+  if (run.ended === undefined) return `${ran} and was still running (its output is read only when it ends)`;
+  const out = run.result ? `; its output ended with: ${tail(run.result, 400)}` : '';
+  return `${ran}; it ended (${run.ended}) at ${run.endedAt ?? 'an unknown time'}${out}`;
+}
+
+/** What `install` shows of nibfin-host, or that it could not be read. */
+function describeInstall(install: HostInstall | undefined, why?: string): string {
+  if (!install) return `nibfin-host could not be read (${why ?? 'no reason'})`;
+  const unitImage = install.unit.split('\n').find((l) => l.startsWith('Image='))?.trim() ?? 'no Image= line';
+  return `settings.json names ${String(install.settings.image ?? 'no image')}, the unit has ${unitImage}, the running container uses ${runningImage(install)}`;
+}
+
+/** The reason when the hold ended before settings.json was seen to name `ref`, with what was observed (Proposal R1.14). */
+export function missedSwitchReason(
+  hold: Hold,
+  job: HoldJob,
+  run: UpgradeRun,
+  install: HostInstall | undefined,
+  ref: string,
+  readFailure?: string,
+  readAt?: string,
+): string {
+  return [
+    `${describeHold(hold)} (started ${hold.startedAt}) ended (${job.conclusion}) at ${job.completedAt} before settings.json was seen to name ${ref}`,
+    describeUpgradeRun(run, job.completedAt ?? readAt),
+    `when read after the hold's end, ${describeInstall(install, readFailure)}`,
+  ].join('; ');
 }
 
 /**
@@ -299,10 +344,17 @@ export async function settingsDuringJob(kit: Kit, { before, hold, run }: Upgrade
     const named = (await readSettings(kit, before.userId))?.image === ref;
     // Podman stops listing a container moments before it logs the end; the next read has it.
     const job = await readHoldJob(kit, hold).catch((): HoldJob | undefined => undefined);
-    if (job?.status === 'completed')
-      return { why: `${describeHold(hold)} ended (${job.conclusion}) at ${job.completedAt} before settings.json was seen to name ${ref}` };
+    if (job?.status === 'completed') {
+      let failure: string | undefined;
+      const install = await readHostInstall(kit, before.userId).catch((error: unknown) => {
+        failure = message(error);
+        return undefined;
+      });
+      return { why: missedSwitchReason(hold, job, run, install, ref, failure, new Date(kit.now()).toISOString()) };
+    }
     if (job && named) return {};
-    if (!named && ended !== undefined) return { why: `gh nibfin upgrade --yes ${ended} and settings.json does not name ${ref}` };
+    if (!named && ended !== undefined)
+      return { why: `${describeUpgradeRun(run, undefined)} and settings.json does not name ${ref}` };
     return undefined;
   });
   return 'why' in seen ? seen.why : undefined;
