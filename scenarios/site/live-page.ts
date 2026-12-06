@@ -11,7 +11,20 @@ import {
 } from '../dashboard/checks.ts';
 import { openIssues, sleep, until } from '../dashboard/github.ts';
 import { bodyText, defineScenario, openPage, readRunnerRows } from '../dashboard/support.ts';
-import { dataProblems, pageJobs, pageProblems, pageStep, runnerSummary, watchJobs } from './live-runners.ts';
+import { message, precondition, redact } from '../lib/check.ts';
+import { latestImageCommit, mainDigest, placeBuild } from '../lib/image.ts';
+import type { BuildFact, ImageFact } from '../lib/image.ts';
+import { readLiveBuild } from '../lib/worker-live.ts';
+import {
+  dataProblems,
+  judgeUnlisted,
+  pageJobs,
+  pageProblems,
+  pageStep,
+  runnerSummary,
+  watchJobs,
+  workerUrlOf,
+} from './live-runners.ts';
 import type { PageWatch } from './live-runners.ts';
 
 export const LIVE_URL = 'https://taco3064.github.io/gh-nibfin/live/';
@@ -45,6 +58,75 @@ export function withoutWork(text: string, messages: unknown[]): string {
   const names = [...new Set(messages.flatMap(liveWorkNames).map(spaced))].filter(Boolean);
   // The longest first, so a title that holds another one is taken out whole.
   return names.sort((a, b) => b.length - a.length).reduce((out, n) => out.split(n).join(' '), spaced(text));
+}
+
+export interface PlaceReads {
+  github: Pick<GitHub, 'rest'>;
+  fetch: typeof fetch;
+  signal: AbortSignal;
+}
+
+/**
+ * Where the build of the Owner's Nibfin Worker stands against the latest image, GHCR `:main`. Only
+ * public facts are read, and the Worker gets no credential. A failed read is a fact of the placement;
+ * only an abort of the run is thrown.
+ */
+export async function placeOwnerWorker(
+  socketUrl: string | undefined,
+  { github, fetch: fetchFn, signal }: PlaceReads,
+): Promise<{ behind: boolean; text: string }> {
+  const fact = async <T>(read: () => Promise<T>): Promise<T | { error: string }> => {
+    try {
+      return await read();
+    } catch (error) {
+      if (signal.aborted) throw error;
+      return { error: message(error) };
+    }
+  };
+  const build: BuildFact = await fact(async () => {
+    const { data } = await github.rest<{ id?: unknown }>('GET', `/users/${OWNER}`);
+    const ownerId = data.id;
+    if (typeof ownerId !== 'number') throw new Error(`GET /users/${OWNER} gave no account id`);
+    const workerUrl = socketUrl === undefined ? undefined : workerUrlOf(socketUrl, ownerId);
+    if (workerUrl === undefined) {
+      const host = socketUrl === undefined ? 'no socket' : `the socket host ${new URL(socketUrl).host}`;
+      throw new Error(`no Worker URL can be derived from the Live page: ${host}`);
+    }
+    return { commit: await readLiveBuild(fetchFn, { workerUrl, ownerId }, signal) };
+  });
+  const readImage = async (): Promise<ImageFact> => {
+    const digest = await fact(() => mainDigest(fetchFn));
+    if (typeof digest !== 'string') return digest;
+    return { digest, ...(await fact(() => latestImageCommit(github, digest, fetchFn))) };
+  };
+  return placeBuild({ build, image: await readImage() });
+}
+
+/**
+ * The R9.57 verdict on the data of every snapshot: what fails it, and what was not judged because the
+ * Owner's Worker is behind. The Worker is placed once, and only when busy slots came without a job list.
+ */
+export async function judgeData(
+  snapshots: unknown[],
+  socketUrl: string | undefined,
+  reads: PlaceReads,
+): Promise<{ problems: string[]; notReached: string[] }> {
+  const found = snapshots.map((data) => dataProblems(data, NIBFIN_REPOS));
+  const problems = found.flatMap((f) => f.problems);
+  const unlisted = found.flatMap((f) => f.unlisted);
+  if (!unlisted.length) return { problems, notReached: [] };
+  const judged = judgeUnlisted(unlisted, await placeOwnerWorker(socketUrl, reads));
+  return { problems: [...problems, ...judged.problems], notReached: judged.notReached };
+}
+
+/**
+ * Why the run did not pass: the rule failures, then what was not judged as a precondition not reached;
+ * undefined when there is neither.
+ */
+export function failureReason(failures: string[], notReached: string[]): string | undefined {
+  if (!notReached.length) return failures.length ? failures.join(' | ') : undefined;
+  if (!failures.length) return precondition(notReached.join('; ')).reason;
+  return `${failures.join(' | ')}; precondition not reached: ${redact(notReached.join('; '))}`;
 }
 
 export const livePage = defineScenario({
@@ -198,10 +280,11 @@ export const livePage = defineScenario({
       if (observed.length) failures.push(`${rule}: expected ${expected}; observed ${[...new Set(observed)].join('; ')}`);
     };
     const received = frames.filter((f) => messageKind(f.data) === 'snapshot').map((f) => f.data);
+    const runnerData = await judgeData(received, sockets[0], { github: ctx.github, fetch, signal: ctx.signal });
     failed(
       'R9.57',
       'busy or idle for each Runner slot, the queued and running counts, and the Repository, Issue number, Issue title and stage of a busy Runner in the Live data',
-      received.flatMap((data) => dataProblems(data, NIBFIN_REPOS)),
+      runnerData.problems,
     );
     failed(
       'R9.11',
@@ -214,7 +297,8 @@ export const livePage = defineScenario({
     const shownText = withoutWork(text, messages);
     for (const n of runnerNames) if (shownText.includes(n)) leaks.push(`Runner name ${n} on the page`);
     failed('R9.11', 'no Runner name or host name in Live data', leaks);
-    if (failures.length) throw new Error(failures.join(' | '));
+    const reason = failureReason(failures, runnerData.notReached);
+    if (reason !== undefined) throw new Error(reason);
     return `Live page: ${frames.length} messages (${checked.length} checked) from ${new URL(sockets[0] as string).host}; three read-only repo views; open Issues match; no token, Runner or host names (${runnerNames.length} self-hosted names checked); ${runnerSummary(received, Boolean(judged))}`;
   },
 });

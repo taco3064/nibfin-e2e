@@ -165,6 +165,31 @@ export function placeCommit(commit: string | null, newSha: string, commits: stri
   return at > latest ? { at: 'behind' } : unmatched(`${commit} is newer than ${newSha}, the commit of the latest image`);
 }
 
+/** The commit a Worker's `/live` names, or null when it names none; a failed read is its error. */
+export type BuildFact = { commit: string | null } | { error: string };
+
+/** The latest image, the nibfin-core commit tagged with it and the main commits read to find it. */
+export type ImageFact = { digest: string; newSha: string; commits: string[] } | { digest?: string; error: string };
+
+/**
+ * Places a Worker's build against the latest image's commit, and names the facts. Only a Worker shown
+ * to be behind is `behind`; a current one, one that cannot be placed or a failed read is not.
+ */
+export function placeBuild({ build, image }: { build: BuildFact; image: ImageFact }): { behind: boolean; text: string } {
+  const worker =
+    'error' in build
+      ? `the Worker's commit could not be read: ${build.error}`
+      : `the Worker's /live names ${build.commit === null ? 'no commit' : `the commit ${build.commit}`}`;
+  const latest =
+    'error' in image
+      ? `the commit of the latest image${image.digest ? ` ${image.digest}` : ''} could not be found: ${image.error}`
+      : `the latest image ${image.digest} is of the commit ${image.newSha}`;
+  const place = 'error' in build || 'error' in image ? undefined : placeCommit(build.commit, image.newSha, image.commits);
+  let stands = 'unmatched: the two commits could not both be read';
+  if (place) stands = place.at === 'unmatched' ? `unmatched: ${place.reason}` : place.at;
+  return { behind: place?.at === 'behind', text: `${worker}; ${latest}; the Worker's place: ${stands}` };
+}
+
 /**
  * The nibfin-core main commit whose image tag points at `digest`, the latest image, with the main
  * commits that were listed, newest first. Tags are read newest first until one points at it; when
