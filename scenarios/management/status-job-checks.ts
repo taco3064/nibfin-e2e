@@ -7,7 +7,8 @@ import { redact } from '../lib/check.ts';
 import type { Check } from '../lib/check.ts';
 import { errorLine, parseHostStatus, sameUrl, workerAt, workerRecords } from '../lib/host-status.ts';
 import type { WorkerRecord, WorkerStatus } from '../lib/host-status.ts';
-import { placeCommit } from '../lib/image.ts';
+import { placeBuild } from '../lib/image.ts';
+import type { BuildFact, ImageFact } from '../lib/image.ts';
 import type { Read } from './status-view-checks.ts';
 
 export const JSON_COMMAND = 'gh nibfin status --json';
@@ -440,35 +441,23 @@ export function hasTextReason(part: TextPart, want: WantedJob, names: TextNames)
 
 /** What was read to explain a Worker entry that has no job list; a failed read is its error. */
 export interface UnlistedFacts {
-  /** The commit the Worker's `/live` names, or null when it names none. */
-  build: { commit: string | null } | { error: string };
-  /** The latest image, the nibfin-core commit tagged with it and the main commits read to find it. */
-  image: { digest: string; newSha: string; commits: string[] } | { digest?: string; error: string };
+  build: BuildFact;
+  image: ImageFact;
   queue: QueueCounts;
 }
 
 /**
  * Places the build of a Worker that lists no jobs against the latest image's commit, and names the
- * facts. Only a Worker shown to be behind explains the missing list as run state (Proposal R5.93);
- * a current one, or one that cannot be placed, does not.
+ * facts with the Worker's queue counts. Only a Worker shown to be behind explains the missing list as
+ * run state (Proposal R5.93); a current one, or one that cannot be placed, does not.
  */
 export function placeUnlisted({ build, image, queue }: UnlistedFacts): { behind: boolean; text: string } {
-  const worker =
-    'error' in build
-      ? `the Worker's commit could not be read: ${build.error}`
-      : `the Worker's /live names ${build.commit === null ? 'no commit' : `the commit ${build.commit}`}`;
-  const latest =
-    'error' in image
-      ? `the commit of the latest image${image.digest ? ` ${image.digest}` : ''} could not be found: ${image.error}`
-      : `the latest image ${image.digest} is of the commit ${image.newSha}`;
-  const place = 'error' in build || 'error' in image ? undefined : placeCommit(build.commit, image.newSha, image.commits);
-  let stands = 'unmatched: the two commits could not both be read';
-  if (place) stands = place.at === 'unmatched' ? `unmatched: ${place.reason}` : place.at;
+  const { behind, text } = placeBuild({ build, image });
   const counts =
     'error' in queue
       ? `the Worker's queue counts in ${JSON_COMMAND} could not be read: ${queue.error}`
       : `${JSON_COMMAND} shows ${queue.queued} queued and ${queue.running} running on the Worker`;
-  return { behind: place?.at === 'behind', text: `${worker}; ${latest}; the Worker's place: ${stands}; ${counts}` };
+  return { behind, text: `${text}; ${counts}` };
 }
 
 // --- Judges ----------------------------------------------------------------------------------

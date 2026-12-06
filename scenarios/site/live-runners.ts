@@ -29,8 +29,8 @@ export interface LiveRunners {
   slots?: LiveSlot[];
   /** Empty when `jobs` is absent or not a list. */
   jobs: LiveJob[];
-  /** Whether `jobs` is given as something other than a list. */
-  jobsMalformed: boolean;
+  /** Whether `jobs` is missing or null, given as something other than a list, or a list. */
+  jobsList: 'absent' | 'malformed' | 'list';
   queued?: number;
   running?: number;
 }
@@ -65,7 +65,7 @@ export function liveRunners(snapshot: unknown): LiveRunners | undefined {
         })
       : undefined,
     jobs: Array.isArray(jobs) ? jobs.map(liveJob) : [],
-    jobsMalformed: jobs !== undefined && jobs !== null && !Array.isArray(jobs),
+    jobsList: Array.isArray(jobs) ? 'list' : jobs === undefined || jobs === null ? 'absent' : 'malformed',
     queued: count(runners.queued),
     running: count(runners.running),
   };
@@ -126,15 +126,34 @@ function providers(r: LiveRunners): Provider[] {
   return [...out.values()];
 }
 
+/** What a busy slot without its job has, by the state of `runners.jobs`. */
+function listed(r: LiveRunners, jobsOfProvider: number): string {
+  if (r.jobsList === 'absent') return 'no job list (runners.jobs is absent)';
+  if (r.jobsList === 'malformed') return 'no job list (runners.jobs is not a list)';
+  return r.jobs.length ? `${jobsOfProvider} jobs entry(s)` : 'an empty job list';
+}
+
+/** What the Runner data of one snapshot lacks. */
+export interface DataProblems {
+  /** What is a failure of the data by itself. */
+  problems: string[];
+  /**
+   * The busy slots of a snapshot that has no job list at all. An older build of the Worker may send
+   * none, so these are judged only after the Worker's build is placed against the latest image.
+   */
+  unlisted: string[];
+}
+
 /**
  * What the Runner data of one snapshot lacks (Proposal R9.57). A slot entry gives `busy` of its
  * `total` slots as busy and the others as idle. More `jobs` entries than busy slots, or `busy` above
  * `total`, is no problem by itself: a host may stop declaring a provider while a job of it still runs.
  */
-export function dataProblems(snapshot: unknown, allowed: string[]): string[] {
+export function dataProblems(snapshot: unknown, allowed: string[]): DataProblems {
   const r = liveRunners(snapshot);
-  if (!r) return ['the Runner data (result.runners) is missing'];
+  if (!r) return { problems: ['the Runner data (result.runners) is missing'], unlisted: [] };
   const out: string[] = [];
+  const unlisted: string[] = [];
   if (!r.slots) out.push('the list of Runner slots (runners.slots) is missing');
   for (const s of r.slots ?? [])
     for (const key of ['total', 'busy'] as const)
@@ -142,17 +161,47 @@ export function dataProblems(snapshot: unknown, allowed: string[]): string[] {
         out.push(`a slot entry of ${providerName(s.provider)} has no ${key} that is a non-negative integer`);
   for (const key of ['queued', 'running'] as const)
     if (r[key] === undefined) out.push(`the number of ${key} jobs (runners.${key}) is missing or no non-negative integer`);
-  if (r.jobsMalformed) out.push('runners.jobs is not a list');
+  if (r.jobsList === 'malformed') out.push('runners.jobs is not a list');
   for (const p of providers(r))
     if (p.jobs < p.busy)
-      out.push(
-        `${providerName(p.name)} has ${p.busy} busy slot(s) and ${p.jobs} jobs entry(s), so the Repository, Issue number, Issue title and stage of a busy Runner are missing`,
+      (r.jobsList === 'absent' ? unlisted : out).push(
+        `${providerName(p.name)} has ${p.busy} busy slot(s) and ${listed(r, p.jobs)}, so the Repository, Issue number, Issue title and stage of a busy Runner are missing`,
       );
   for (const job of r.jobs) {
     const missing = lacking(job);
     if (missing.length) out.push(`${jobName(job, allowed)} lacks its ${missing.join(', ')}`);
   }
-  return out;
+  return { problems: out, unlisted };
+}
+
+/**
+ * Judges the busy slots that came without a job list, given where the Owner's Worker stands against
+ * the latest image. A Worker shown to be behind is run state, so R9.57 is not judged for them
+ * (Proposal R5.93); otherwise each is a failure. Both name the facts of the placement.
+ */
+export function judgeUnlisted(
+  unlisted: string[],
+  place: { behind: boolean; text: string },
+): { problems: string[]; notReached: string[] } {
+  const seen = [...new Set(unlisted)];
+  if (!seen.length) return { problems: [], notReached: [] };
+  if (!place.behind) return { problems: seen.map((s) => `${s}; ${place.text}`), notReached: [] };
+  return {
+    problems: [],
+    notReached: [
+      `R9.57 not judged: the Owner's Worker runs a build behind the latest image, so its Live data has no job list (run state, Proposal R5.93): ${place.text}; observed ${seen.join('; ')}`,
+    ],
+  };
+}
+
+/**
+ * The URL of the Owner's Nibfin Worker, taken to share the workers.dev subdomain of the Worker the
+ * Live page's socket goes to; undefined when the socket host is no `<name>.<subdomain>.workers.dev`.
+ */
+export function workerUrlOf(socketUrl: string, ownerId: number): string | undefined {
+  if (!URL.canParse(socketUrl)) return undefined;
+  const subdomain = /^[a-z0-9-]+\.([a-z0-9-]+)\.workers\.dev$/.exec(new URL(socketUrl).hostname)?.[1];
+  return subdomain === undefined ? undefined : `https://nibfin-${ownerId}.${subdomain}.workers.dev`;
 }
 
 /**

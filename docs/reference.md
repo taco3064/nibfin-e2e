@@ -664,7 +664,17 @@ text only, and the Dashboard's responses are never mocked or intercepted.
   has and how many are busy (the others are idle), give the numbers of queued and running jobs, and
   give for each busy slot a job with its Repository, Issue number, Issue title and stage. A job of a
   commit has no Issue, so it is judged for Repository and stage only. Only the content of the data is
-  tested, not that it comes from the Owner's Worker.
+  tested, not that it comes from the Owner's Worker. A failure says whether the job list was missing
+  or null, empty, not a list (always a failure) or how many entries it had.
+- **No job list.** The Worker is redeployed only when it is behind the latest image (R5.93), so an
+  older build may send busy slots with a missing or null job list. Then, and only then, the Owner's
+  Worker URL is derived from the workers.dev subdomain of the Live socket's host and the Owner's
+  public account id, and the commit on that Worker's public `/live` (read without a credential) is
+  compared with the nibfin-core commit of GHCR `:main`. A Worker shown to be behind is reported as
+  `precondition not reached` instead of an R9.57 verdict on those slots; other failures of the run are
+  still reported before it. A current Worker, or one that cannot be placed (no commit, an unknown or
+  newer commit, a failed read, no URL derivable from the socket host), stays an R9.57 failure. Both
+  reasons name the `/live` commit, the latest image and its commit, the placement and the busy slots.
 - **The page (R9.11).** When the latest data has a job, the page has 10 seconds to show those facts in
   one busy Runner row. A Runner that becomes idle or takes another Issue meanwhile is no failure. The
   page draws one card per slot, so the jobs of a provider with more jobs than busy slots, with more
