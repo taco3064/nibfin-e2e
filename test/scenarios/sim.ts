@@ -9,7 +9,16 @@ import type { FakeContainer } from './nibfin-host.ts';
 export const DIGEST = 'sha256:' + 'd'.repeat(64);
 export const IMAGE = `ghcr.io/taco3064/nibfin@${DIGEST}`;
 
-/** What simulated Nibfin does with one fixture Issue's first Job. */
+/** A later Job of a fixture Issue; `{job}` in a comment is replaced by the Job's own id. */
+export interface LaterJob {
+  stage?: string;
+  labels?: string[];
+  comments?: string[];
+  commit?: string;
+  commitGone?: boolean;
+}
+
+/** What simulated Nibfin does with one fixture Issue's first Job. `{job}` in a comment is replaced by the Job's own id. */
 export interface JobPlan {
   /** The Job's host log. */
   log?: string;
@@ -30,6 +39,12 @@ export interface JobPlan {
   gone?: boolean;
   /** The container's events carry no job id. */
   unlabelled?: boolean;
+  /**
+   * Jobs of the same Issue that run after this one ended, each a container of its own with its own
+   * commit (main's head when it starts, unless given), labels and comments; a container whose
+   * stage is `route` or `finish` is a light Job.
+   */
+  later?: LaterJob[];
   /** `labels` and `comments` show on the Issue only this long (fake-clock ms) after the container died; Infinity for never. */
   resultsAfterMs?: number;
 }
@@ -145,7 +160,7 @@ export function simulate(
       const issue = h.repo(repo).issues.find((i) => i.number === number);
       if (!issue) return;
       issue.labels = [...new Set([...(issue.labels ?? []), ...(p.labels ?? [])])];
-      issue.comments = [...(issue.comments ?? []), ...(p.comments ?? [])];
+      issue.comments = [...(issue.comments ?? []), ...(p.comments ?? []).map((x) => x.replaceAll('{job}', job))];
     };
     if (p.resultsAfterMs === undefined) show();
     else later.push({ at: h.kit.now() + p.resultsAfterMs, show });
@@ -161,6 +176,21 @@ export function simulate(
       result: 'success',
     });
     end(c);
+    for (const l of p.later ?? []) {
+      const lid = String(100 + ++next);
+      const ljob = jobId(100 + next);
+      const lp: JobPlan = { ...(l.commitGone ? { commitGone: true } : {}) };
+      jobs.set(lid, { repo, issue: number, plan: lp, commit: l.commit ?? h.repo(repo).branches.get('main') ?? '', id: ljob });
+      const lc: FakeContainer = { id: lid, repo, issue: number, job: ljob, stage: l.stage ?? 'finish', startedAt: h.kit.now() };
+      start(lc);
+      await tick();
+      const issue = h.repo(repo).issues.find((i) => i.number === number);
+      if (issue) {
+        issue.labels = [...new Set([...(issue.labels ?? []), ...(l.labels ?? [])])];
+        issue.comments = [...(issue.comments ?? []), ...(l.comments ?? []).map((x) => x.replaceAll('{job}', ljob))];
+      }
+      end(lc);
+    }
   }
   // A re-reading wait advances the fake clock without yielding to setImmediate; one tick per
   // sleep lets the simulated Job go on, as real time would.

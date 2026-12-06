@@ -5,13 +5,14 @@ import { Checks } from './lib/checks.ts';
 import { json } from './lib/files.ts';
 import type { Comment, FixtureFile } from './lib/fixture.ts';
 import { close, comments, labels, prepareFixture, writeFixtureContent } from './lib/fixture.ts';
-import { agentRan, describeComments } from './lib/analysis.ts';
+import { agentRan, describeComments, markerOf, nibfinRunOf } from './lib/analysis.ts';
+import { watchJobContainers } from './lib/containers.ts';
+import { PENDING_MARKER } from './lib/marks.ts';
 import { runnerCount } from './lib/github.ts';
 import { message } from './lib/kit.ts';
 import type { Kit } from './lib/kit.ts';
-import { runFirstJob } from './lib/single.ts';
-import type { JobPin } from './lib/single.ts';
-import type { JobRef } from './lib/joblog.ts';
+import { readCommit, runFirstJob } from './lib/single.ts';
+import type { CommitRead } from './lib/single.ts';
 import { DEADLINE } from './lib/waits.ts';
 
 const SKILL = (path: string) => json({ skills: { shape: { mode: 'extend', path } } });
@@ -129,14 +130,15 @@ const REJECTION_INTERVAL = 10_000;
 const ATTEMPT_BOUND = DEADLINE.rejected + 2 * DEADLINE.jobLog;
 
 /**
- * What one attempt found. A Job reads the `.nibfin.json` of the commit it checked out, so it is
- * judged as the case that wrote that commit (`caseIndex`), which need not be the case the
- * attempt was opened for:
+ * What one attempt found. A Job reads the `.nibfin.json` of the commit it checked out, so the
+ * rejection it writes is judged as the case that wrote that commit (`caseIndex`), which need not be
+ * the case the attempt was opened for:
  * - `judged`: `holds` are case `caseIndex`'s checks, read on the attempt's Issue (`at` names
  *   that Issue, the job and the commit);
- * - `unattributed`: the Job cannot be paired with a case not yet judged (its commit could not be
- *   read, as when its container ended first, no case wrote that commit, or that case already has a
- *   verdict or another attempt is judging it), so it says nothing about any case and the attempt may be repeated;
+ * - `unattributed`: the Issue's Nibfin comment cannot be paired with a case not yet judged (it
+ *   names no job, or a job whose commit is unknown or was not read, no case wrote that commit, or
+ *   that case already has a verdict or another attempt is judging it), so it says nothing about
+ *   any case and the attempt may be repeated;
  * - `failed`: the attempt itself failed (a timeout, an abort, a failed read), with the reason;
  *   `caseIndex` and `at` are set when it failed while judging the case it had claimed.
  */
@@ -151,25 +153,63 @@ type Attempt =
  */
 type Claim = (sha: string) => number | string;
 
+/** A Job container seen start in the repository, with the commit read from it. */
+interface SeenJob {
+  /** The read of the container's commit; never rejects. */
+  read: Promise<CommitRead>;
+  /** The settled read, once it has. */
+  done?: CommitRead;
+}
+
+/** Every Job container of the repository by job id, light stages included, as the scenario's watch saw it start. */
+type Registry = Map<string, SeenJob>;
+
+/** Nibfin's marked pending comment of an Issue, as far as it names its run. */
+export interface PendingComment {
+  body: string;
+  /** The `Code:` line. */
+  code?: string;
+  /** The job the `Run:` line names; undefined when it names a URL or nothing. */
+  job?: string;
+}
+
+/** The latest comment with the pending marker (`<!-- nibfin:pending -->`), with the code and the job it names. */
+export function pendingOf(cs: { body?: string }[]): PendingComment | undefined {
+  for (let i = cs.length - 1; i >= 0; i--) {
+    const body = cs[i]?.body ?? '';
+    const marker = markerOf(body);
+    if (marker === undefined || !PENDING_MARKER.test(marker)) continue;
+    const { code, job } = nibfinRunOf(body);
+    return { body, ...(code ? { code } : {}), ...(job ? { job } : {}) };
+  }
+  return undefined;
+}
+
 /** An attempt's Issue, its job and its commit, as its reports name them. */
-const where = (repo: string, n: number, job: JobRef | undefined, sha: string | undefined) =>
-  `${repo}#${n} (job ${job?.id ?? 'unknown'}, commit ${sha ?? 'unknown'})`;
+const where = (repo: string, n: number, job: string | undefined, sha: string | undefined) =>
+  `${repo}#${n} (job ${job ?? 'unknown'}, commit ${sha ?? 'unknown'})`;
+
+/** What the pending comment is, for a report. */
+const commentOf = (p: PendingComment) => `the pending comment (code ${p.code ?? 'unknown'})`;
 
 /**
  * Makes one attempt for case `k` on the commit already written for it (`commit`): opens its
- * fixture Issue, reads the commit its first Job checked out from the Job's container as it starts,
- * and judges the attempt on that commit only. The Job
- * read the `.nibfin.json` of that commit, so `claim` pairs it with the case that wrote it,
- * whichever case that is, and that case's checks are made on this attempt's Issue. Which commit
- * Nibfin's Job uses is Nibfin's automatic workflow, which e2e does not judge, so a Job that
- * cannot be paired with a case not yet judged is returned as `unattributed`, never as a
- * failure. Once paired, the Issue's labels and comments are re-read until it shows `pending` and
- * a comment naming the case's items, or an agent is seen to have run, up to REJECTION_WAIT after
- * the stage Job was seen completed and never past `workEndsAt`; the checks are made on the last
- * read, and a failing one names that read and when it was made. It never rejects, and always
- * closes the Issue it opened. `onPinned` is called once, when the Job's commit
- * was read or could not be, so the caller may then write the next case: the repository was cloned
- * before the container started, so no later write can change what this attempt is judged on.
+ * fixture Issue, waits for its first Job, and then for the rejection Nibfin writes. The rejection
+ * is the Issue's marked pending comment, which names the job that wrote it; that job is looked up
+ * among the Job containers the scenario saw start (`jobs`, the first Job's and any later Job's,
+ * light stages included), and the commit its container checked out is paired by `claim` with the
+ * case that wrote it, whichever case that is. Only that comment is judged, as that case. Which commit
+ * Nibfin's Job uses is Nibfin's automatic workflow, which e2e does not judge, so a comment that
+ * names no job, a job whose commit is unknown or on which no case not yet judged can be judged, is
+ * returned as `unattributed`, never as a failure. With no pending comment by the bound, or when an
+ * agent ran, there is no rejection to attribute, and the first agent Job's commit pairs the attempt as
+ * usual, so a missing rejection is still the failure of the case that Job read. The Issue's labels
+ * and comments are re-read until they show `pending` with a pending comment that can be
+ * attributed, or an agent is seen to have run, up to REJECTION_WAIT after the stage Job was seen
+ * completed and never past `workEndsAt`; a failing check names that read and when it was made.
+ * It never rejects, and always closes the Issue it opened. `onPinned` is called once, when the
+ * rejection was attributed, the wait ended or the attempt ended: until then every Job of the Issue
+ * may still check out main, so the caller writes the next case only after it.
  */
 async function runAttempt(
   kit: Kit,
@@ -177,6 +217,7 @@ async function runAttempt(
   k: RejectionCase,
   commit: string,
   claim: Claim,
+  jobs: Registry,
   onPinned: () => void,
   workEndsAt: number | undefined,
 ): Promise<Attempt> {
@@ -185,34 +226,50 @@ async function runAttempt(
   try {
     // After an abort no further Issue is opened, so no Nibfin Job is started for nothing.
     throwIfAborted(kit.signal);
-    let pin: JobPin = {};
     const job = await runFirstJob(kit, repo, {
       title: `e2e config rejection: ${k.name}`,
       file: 'config-rejections',
       deadlineMs: DEADLINE.rejected,
       stage: 'rejected',
       onOpen: (i) => (n = i),
-      onRun: (p) => {
-        pin = p;
-        onPinned();
-      },
     });
     // A Job with a log was read as completed: the rejection wait counts from here.
     const completedAt = kit.now();
     n = job.issue;
-    const sha = job.commit;
-    const at = where(repo, n, job.job, sha);
-    if (!sha)
-      return { kind: 'unattributed', detail: `${at}: ${pin.error ?? 'its commit was not read'} (this case's commit is ${commit})` };
-    // Claimed before any await, so two attempts whose Jobs ran on one commit never both judge its case.
+    const first = job.job?.id;
+    const read = await rejection(kit, repo, n, jobs, first, completedAt, workEndsAt);
+    const { labels: l, comments: cs } = read;
+    const ran = agentRan(l, cs);
+    const pc = ran === undefined ? read.pending : undefined;
+    // The job whose commit pairs the attempt: the one the pending comment names, else the first agent Job.
+    const named = pc ? pc.job : first;
+    const seen = named === undefined ? undefined : jobs.get(named);
+    const own = `(this case's commit is ${commit})`;
+    const got = await seen?.read;
+    const sha = got?.commit;
+    const at = where(repo, n, named, sha);
+    // What the comment says, then why no case can be judged on it.
+    const cause = (why: string) => [pc && `${commentOf(pc)} ${named === undefined ? 'names no job' : 'names this job'}`, why].filter(Boolean).join('; ');
+    if (sha === undefined) {
+      onPinned();
+      const why =
+        named === undefined
+          ? pc ? '' : 'the first Job container names no job id'
+          : seen
+            ? (got?.error ?? 'its commit was not read')
+            : "the job was not seen among the repository's Job containers";
+      return { kind: 'unattributed', detail: `${at}: ${cause(why)} ${own}` };
+    }
+    // Claimed before any await after the commit read, so two attempts whose Jobs ran on one commit never both judge its case.
     const c = claim(sha);
-    if (typeof c === 'string') return { kind: 'unattributed', detail: `${at}: ${c} (this case's commit is ${commit})` };
+    onPinned();
+    if (typeof c === 'string') return { kind: 'unattributed', detail: `${at}: ${cause(c)} ${own}` };
     owner = { caseIndex: c, at };
     const o = CASES[c] as RejectionCase;
-    const read = await rejection(kit, repo, n, o, completedAt, workEndsAt);
-    const { labels: l, comments: cs, missing } = read;
     const when = readTime(read, completedAt);
     const pending = l.includes('pending');
+    const rej = read.pending;
+    const missing = o.names.filter((s) => !names(rej?.body ?? '', s));
     const holds: Hold[] = [
       [
         o.rule,
@@ -221,18 +278,21 @@ async function runAttempt(
         pending ? l.join(', ') : `labels: ${l.join(', ') || 'none'}; ${when}`,
       ],
     ];
+    const judged = rej
+      ? `judged the pending comment of job ${rej.job ?? 'unknown'}: ${describeComments([{ body: rej.body.replace(/^[ \t]*[-*]?[ \t]*(?:Code|Run):.*\n?/gm, '') }])}`
+      : `no pending comment; ${describeComments(cs)}`;
     holds.push([
       o.rule,
       `${o.name}: the comment names ${o.names.join(', ')}`,
       missing.length === 0,
-      missing.length ? `missing ${missing.join(', ')}; ${describeComments(cs)}; ${when}` : 'all named',
+      missing.length ? `missing ${missing.join(', ')}; ${judged}; ${when}` : 'all named',
     ]);
-    const ran = agentRan(l, cs);
     holds.push([o.rule, `${o.name}: no agent ran`, ran === undefined, ran ?? 'no shaped label, no Shape comment']);
     return { kind: 'judged', caseIndex: c, holds, at };
   } catch (error) {
     return { kind: 'failed', error: message(error), ...owner };
   } finally {
+    onPinned();
     if (n !== undefined) await close(kit, repo, n).catch(() => {});
   }
 }
@@ -241,44 +301,51 @@ async function runAttempt(
 interface RejectionRead {
   labels: string[];
   comments: Comment[];
-  /** The case's items no comment names. */
-  missing: string[];
+  /** The Issue's pending comment, when it has one. */
+  pending?: PendingComment;
   /** kit.now() of the read. */
   at: number;
   /** When the wait would have ended at the latest. */
   waitEnd: number;
   /** Whether the scenario's work limit, not REJECTION_WAIT, set waitEnd. */
   cutByWorkLimit: boolean;
-  /** Whether the wait ended before waitEnd: the rejection showed, or an agent ran. */
+  /** Whether the wait ended before waitEnd: the rejection could be attributed, or an agent ran. */
   early: boolean;
 }
 
 /**
- * Re-reads case `o`'s Issue every REJECTION_INTERVAL until it shows `pending` and a comment naming
- * every one of `o.names`, or an agent is seen to have run (no rejection follows then), up to
- * REJECTION_WAIT after `completedAt` and never past `workEndsAt`; at that bound it returns the
- * last read instead of failing. It reads at least once. An abort or a failed read rejects.
+ * Re-reads the Issue's labels and comments every REJECTION_INTERVAL until it shows `pending` with
+ * a pending comment that names no job or a job whose commit read has settled, or an agent is
+ * seen to have run (no rejection follows then; `first`, the first agent Job, must have its commit
+ * read settled too), up to REJECTION_WAIT after `completedAt` and never past `workEndsAt`; at
+ * that bound it returns the last read instead of failing. It reads at least once. An abort or a
+ * failed read rejects.
  */
 async function rejection(
   kit: Kit,
   repo: string,
   n: number,
-  o: RejectionCase,
+  jobs: Registry,
+  first: string | undefined,
   completedAt: number,
   workEndsAt: number | undefined,
 ): Promise<RejectionRead> {
   const full = completedAt + REJECTION_WAIT;
   const cutByWorkLimit = workEndsAt !== undefined && workEndsAt < full;
   const waitEnd = cutByWorkLimit ? (workEndsAt as number) : full;
+  const settled = (id: string | undefined) => id === undefined || jobs.get(id)?.done !== undefined;
   for (;;) {
     throwIfAborted(kit.signal);
     const l = await labels(kit, repo, n);
     const cs = await comments(kit, repo, n);
     const at = kit.now();
-    const text = cs.map((x) => x.body).join('\n');
-    const missing = o.names.filter((s) => !names(text, s));
-    const early = (l.includes('pending') && missing.length === 0) || agentRan(l, cs) !== undefined;
-    if (early || at >= waitEnd) return { labels: l, comments: cs, missing, at, waitEnd, cutByWorkLimit, early };
+    const pending = pendingOf(cs);
+    const early =
+      (l.includes('pending') && pending !== undefined && settled(pending.job)) ||
+      (agentRan(l, cs) !== undefined && settled(first));
+    const out: RejectionRead = { labels: l, comments: cs, at, waitEnd, cutByWorkLimit, early };
+    if (pending) out.pending = pending;
+    if (early || at >= waitEnd) return out;
     await kit.sleep(Math.min(REJECTION_INTERVAL, waitEnd - at));
   }
 }
@@ -296,19 +363,21 @@ function readTime(r: RejectionRead, completedAt: number): string {
 /**
  * Runs every case with at most `limit` attempts in flight. The sandbox is quiesced once; then,
  * from a queue that starts in CASES order, each attempt writes its case's files to main and
- * opens its Issue. The next attempt is written only after the previous attempt read
- * its Job's commit (or could not) or after that attempt ended before its Job started. So no write
- * for a later case can change the commit an earlier attempt is judged on.
+ * opens its Issue. The next attempt is written only after the previous attempt attributed
+ * its rejection, ended its wait for it or ended: every Job of an Issue up to its rejection (a later
+ * agent Job or a light `route`/`finish` Job too) checks out main, so no write for a later case
+ * may come before. One watch of the repository's Job containers, light stages included, reads each
+ * container's commit as it starts.
  *
- * Main's HEAD may not be what a Job checks out, so a Job is attributed by the commit it
- * actually ran on: every written commit is recorded with its case, and a Job on the commit of
- * a case without a verdict judges that case, on that Job's Issue, whichever case's attempt it
- * was. A case gets one verdict; a case judged by another case's attempt leaves the queue, and
+ * Main's HEAD may not be what a Job checks out, so the rejection is attributed by the commit of the
+ * Job that wrote it (the job the Issue's pending comment names): every written commit is recorded
+ * with its case, and a rejection from a Job on the commit of a case without a verdict judges that
+ * case, on that Issue, whichever case's attempt it was. A case gets one verdict; a case judged by another case's attempt leaves the queue, and
  * its own attempt's result is then discarded. An attempt that judged no case of its own puts
  * its case back in the queue, until it had MAX_ATTEMPTS attempts, another attempt
  * (ATTEMPT_BOUND) would pass `workEndsAt` (the scenario's work limit, in kit.now() time), or
  * `kit.signal` aborted. Such a case then fails with one `run state:` check listing every
- * attempt (its Issue, job, commit and why it was not paired) and why no further one was
+ * attempt (its Issue, the job the comment names, that job's commit and why it was not paired) and why no further one was
  * made, never with an R7 check. A retry prefers the case whose files main already holds, as it
  * then needs no new commit. Once `kit.signal` aborts, nothing more is written or opened and the
  * cases not yet attempted fail with the abort reason. Returns each case's holds, by case index.
@@ -346,89 +415,103 @@ async function runCases(kit: Kit, repo: string, limit: number, workEndsAt?: numb
     CASES.forEach((_, i) => failed(i, error));
     return holds;
   }
-  /** Each commit an attempt wrote, with its case's index. */
-  const written = new Map<string, number>();
-  /** The case whose files main holds: the one written last. */
-  let onMain: number | undefined;
-  const claim: Claim = (sha) => {
-    const j = written.get(sha);
-    if (j === undefined) return 'no case wrote its commit';
-    const held = `its commit holds the .nibfin.json of case '${(CASES[j] as RejectionCase).name}'`;
-    if (done.has(j)) return `${held}, which was already judged`;
-    if (claimed.has(j)) return `${held}, which another attempt is judging`;
-    claimed.add(j);
-    return j;
-  };
-  const queue = CASES.map((_, i) => i);
-  /** Records an attempt of case `i` that judged no case of its own, and queues another unless a limit applies. */
-  const retry = (i: number, detail: string) => {
-    // A case judged, or being judged, by another case's attempt needs no further attempt.
-    if (done.has(i) || claimed.has(i)) return;
-    tries[i]?.push(detail);
-    if ((tries[i]?.length ?? 0) >= MAX_ATTEMPTS) unjudged(i, `${MAX_ATTEMPTS} attempts were made`);
-    else if (kit.signal.aborted) unjudged(i, message(kit.signal.reason));
-    else if (workEndsAt !== undefined && kit.now() + ATTEMPT_BOUND > workEndsAt)
-      unjudged(i, `another attempt could not end before the scenario's work limit (${new Date(workEndsAt).toISOString()})`);
-    else queue.push(i);
-  };
-  const settle = (i: number, result: Attempt) => {
-    if (result.kind === 'unattributed') return retry(i, result.detail);
-    const j = result.caseIndex;
-    if (j === undefined) {
-      // A case another attempt is judging gets its verdict from that attempt.
-      if (!claimed.has(i)) failed(i, result.kind === 'failed' ? result.error : '');
-      return;
+  /** Every Job container of the repository seen start, by job id. */
+  const jobs: Registry = new Map();
+  const watch = watchJobContainers(kit, repo, undefined, (e) => {
+    const id = e.labels.job;
+    if (id === undefined) return;
+    const seen: SeenJob = { read: readCommit(kit, e.id) };
+    // Not awaited, so the next event is not held back; the read never rejects.
+    seen.read.then((r) => (seen.done = r));
+    jobs.set(id, seen);
+  });
+  try {
+    /** Each commit an attempt wrote, with its case's index. */
+    const written = new Map<string, number>();
+    /** The case whose files main holds: the one written last. */
+    let onMain: number | undefined;
+    const claim: Claim = (sha) => {
+      const j = written.get(sha);
+      if (j === undefined) return 'no case wrote its commit';
+      const held = `its commit holds the .nibfin.json of case '${(CASES[j] as RejectionCase).name}'`;
+      if (done.has(j)) return `${held}, which was already judged`;
+      if (claimed.has(j)) return `${held}, which another attempt is judging`;
+      claimed.add(j);
+      return j;
+    };
+    const queue = CASES.map((_, i) => i);
+    /** Records an attempt of case `i` that judged no case of its own, and queues another unless a limit applies. */
+    const retry = (i: number, detail: string) => {
+      // A case judged, or being judged, by another case's attempt needs no further attempt.
+      if (done.has(i) || claimed.has(i)) return;
+      tries[i]?.push(detail);
+      if ((tries[i]?.length ?? 0) >= MAX_ATTEMPTS) unjudged(i, `${MAX_ATTEMPTS} attempts were made`);
+      else if (kit.signal.aborted) unjudged(i, message(kit.signal.reason));
+      else if (workEndsAt !== undefined && kit.now() + ATTEMPT_BOUND > workEndsAt)
+        unjudged(i, `another attempt could not end before the scenario's work limit (${new Date(workEndsAt).toISOString()})`);
+      else queue.push(i);
+    };
+    const settle = (i: number, result: Attempt) => {
+      if (result.kind === 'unattributed') return retry(i, result.detail);
+      const j = result.caseIndex;
+      if (j === undefined) {
+        // A case another attempt is judging gets its verdict from that attempt.
+        if (!claimed.has(i)) failed(i, result.kind === 'failed' ? result.error : '');
+        return;
+      }
+      claimed.delete(j);
+      const name = (CASES[j] as RejectionCase).name;
+      if (result.kind === 'judged') {
+        holds[j]?.push(...result.holds);
+        done.add(j);
+        if (j !== i) retry(i, `${result.at}: it ran on the commit of case '${name}' and was judged as that case`);
+      } else {
+        failed(j, result.error);
+        if (j !== i) retry(i, `${result.at ?? 'its Job'}: it ran on the commit of case '${name}', whose judging failed: ${result.error}`);
+      }
+    };
+    /** The next queued case to attempt: the one whose files main holds when it is queued, else the first. */
+    const next = (): number | undefined => {
+      for (let q = queue.length - 1; q >= 0; q--) if (done.has(queue[q] as number) || claimed.has(queue[q] as number)) queue.splice(q, 1);
+      const tail = onMain === undefined ? -1 : queue.indexOf(onMain);
+      return queue.splice(Math.max(tail, 0), 1)[0];
+    };
+    const inFlight = new Set<Promise<void>>();
+    for (;;) {
+      if (inFlight.size >= limit) {
+        await Promise.race(inFlight);
+        continue;
+      }
+      const i = next();
+      if (i === undefined) {
+        if (!inFlight.size) break;
+        await Promise.race(inFlight);
+        continue;
+      }
+      const k = CASES[i] as RejectionCase;
+      let commit: string;
+      try {
+        // After an abort the remaining attempts fail with its reason and main is not written again.
+        throwIfAborted(kit.signal);
+        commit = first ? first.commit : (await writeFixtureContent(kit, repo, k.files)).commit;
+        first = undefined;
+      } catch (error) {
+        if (tries[i]?.length) unjudged(i, message(error));
+        else failed(i, error);
+        continue;
+      }
+      written.set(commit, i);
+      onMain = i;
+      let pinned = () => {};
+      const pin = new Promise<void>((resolve) => (pinned = resolve));
+      const task: Promise<void> = runAttempt(kit, repo, k, commit, claim, jobs, () => pinned(), workEndsAt)
+        .then((result) => settle(i, result))
+        .finally(() => inFlight.delete(task));
+      inFlight.add(task);
+      await Promise.race([pin, task]);
     }
-    claimed.delete(j);
-    const name = (CASES[j] as RejectionCase).name;
-    if (result.kind === 'judged') {
-      holds[j]?.push(...result.holds);
-      done.add(j);
-      if (j !== i) retry(i, `${result.at}: it ran on the commit of case '${name}' and was judged as that case`);
-    } else {
-      failed(j, result.error);
-      if (j !== i) retry(i, `${result.at ?? 'its Job'}: it ran on the commit of case '${name}', whose judging failed: ${result.error}`);
-    }
-  };
-  /** The next queued case to attempt: the one whose files main holds when it is queued, else the first. */
-  const next = (): number | undefined => {
-    for (let q = queue.length - 1; q >= 0; q--) if (done.has(queue[q] as number) || claimed.has(queue[q] as number)) queue.splice(q, 1);
-    const tail = onMain === undefined ? -1 : queue.indexOf(onMain);
-    return queue.splice(Math.max(tail, 0), 1)[0];
-  };
-  const inFlight = new Set<Promise<void>>();
-  for (;;) {
-    if (inFlight.size >= limit) {
-      await Promise.race(inFlight);
-      continue;
-    }
-    const i = next();
-    if (i === undefined) {
-      if (!inFlight.size) break;
-      await Promise.race(inFlight);
-      continue;
-    }
-    const k = CASES[i] as RejectionCase;
-    let commit: string;
-    try {
-      // After an abort the remaining attempts fail with its reason and main is not written again.
-      throwIfAborted(kit.signal);
-      commit = first ? first.commit : (await writeFixtureContent(kit, repo, k.files)).commit;
-      first = undefined;
-    } catch (error) {
-      if (tries[i]?.length) unjudged(i, message(error));
-      else failed(i, error);
-      continue;
-    }
-    written.set(commit, i);
-    onMain = i;
-    let pinned = () => {};
-    const pin = new Promise<void>((resolve) => (pinned = resolve));
-    const task: Promise<void> = runAttempt(kit, repo, k, commit, claim, () => pinned(), workEndsAt)
-      .then((result) => settle(i, result))
-      .finally(() => inFlight.delete(task));
-    inFlight.add(task);
-    await Promise.race([pin, task]);
+  } finally {
+    watch.stop();
   }
   return holds;
 }
@@ -436,11 +519,11 @@ async function runCases(kit: Kit, repo: string, limit: number, workEndsAt?: numb
 /**
  * Proposal R7.1, R7.2, R7.4, R7.5, R7.7, R7.10, R7.13: an invalid `.nibfin.json` rejects the Job
  * with a readable diagnostic. The cases' Jobs run together, never more than the Owner Runner count at
- * once; the next case is written only once the previous attempt read its Job's commit or could not.
- * Each case is judged on a Job whose commit that case wrote, so on the
- * `.nibfin.json` that Job read, whichever case's Issue started it; a Job that cannot be paired
- * so is retried, then reported as run state, since which commit Nibfin's Job uses is not what
- * these rules judge.
+ * once; the next case is written only once the previous attempt attributed its rejection, stopped
+ * waiting for it or ended. Each case is judged only on the rejection written by a Job whose commit
+ * that case wrote, so on the `.nibfin.json` that Job read, whichever case's Issue started it; a
+ * rejection from another case's commit, or from a Job whose commit cannot be tied to a case, is
+ * retried, then reported as run state, since which commit Nibfin's Job uses is not what these rules judge.
  */
 export function configRejections(kitFor: KitFor): Scenario {
   return {

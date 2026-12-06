@@ -4,7 +4,7 @@
 import { randomBytes } from 'node:crypto';
 import type { GitHub } from '../../src/host/github.ts';
 import type { RunContext } from '../../src/types.ts';
-import { AGENT_STAGES, STAGES, markerOf, time } from './analysis.ts';
+import { AGENT_STAGES, STAGES, markerOf, nibfinRunOf, time } from './analysis.ts';
 import type { Issue, Stage } from './analysis.ts';
 import { describeJob, readIssueJobs } from './issue-jobs.ts';
 import type { IssueJob } from './issue-jobs.ts';
@@ -345,9 +345,8 @@ function fullQuote(c: LastComment | undefined): string {
 /** `; last Nibfin comment: Code: <CODE>, Run: <job <id> or URL>` with the parts present, else the comment URL, else nothing. */
 function shortQuote(c: LastComment | undefined): string {
   if (!c) return '';
-  const code = /\bCode:\s*`?([A-Z][A-Z0-9_]*)`?/.exec(c.text)?.[1];
-  const run = /\bRun:\s*(?:<?(https?:\/\/[^\s>)]+)|`?job\s+`?([0-9a-f-]{36})\b)/.exec(c.text);
-  const where = run?.[1] ?? (run ? `job ${run[2]}` : undefined);
+  const { code, job, url } = nibfinRunOf(c.text);
+  const where = url ?? (job ? `job ${job}` : undefined);
   const parts = [code && `Code: ${code}`, where && `Run: ${where}`].filter(Boolean);
   if (parts.length) return `; last Nibfin comment: ${parts.join(', ')}`;
   return c.url ? `; last Nibfin comment: ${c.url}` : '';

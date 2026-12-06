@@ -34,19 +34,12 @@ export interface FirstJob {
   logError?: string;
   /** Set only with pauseWhenShaped: what the wait saw when the Issue showed `shaped`. */
   shaped?: ShapedSeen;
-  /** Set only with `onRun`: the commit checked out in the Job's container, when it could be read. */
-  commit?: string;
 }
 
 /** The commit of a Job's checkout, or why it could not be read. */
 export interface CommitRead {
   commit?: string;
   error?: string;
-}
-
-/** The first Job as `onRun` reports it, while it may still run. */
-export interface JobPin extends CommitRead {
-  job?: JobRef;
 }
 
 /** How long after the Shape Job container ended `shaped` may still appear: the bound for a Job's results showing on GitHub. */
@@ -66,10 +59,6 @@ const SHAPED_INTERVAL = 10_000;
  * returned as `shaped`, so checks can judge the Issue as published, not as it is later. That
  * wait fails early when the Issue gets `pending`, or when the container
  * ended and no `shaped` followed within SHAPED_GRACE. The two options cannot be combined.
- *
- * With `onRun` the commit the Job works on is read once from its container as soon as it started
- * (no record, label or log names it), and `onRun` is then called once with the Job and that commit,
- * or with why the commit could not be read. The commit is also returned as `commit`.
  */
 export async function runFirstJob(
   kit: Kit,
@@ -84,18 +73,13 @@ export async function runFirstJob(
     onOpen?: (issue: number) => void;
     /** Called once when the first Job container started (after `pause` was added, with `pause`). */
     onStarted?: () => void;
-    /** Called once, while the container's end is awaited, with the first Job and its commit or why that could not be read. */
-    onRun?: (pin: JobPin) => void;
   },
 ): Promise<FirstJob> {
   if (opts.pause && opts.pauseWhenShaped) throw new Error('runFirstJob: pause and pauseWhenShaped cannot be combined');
   const issue = await openFixture(kit, repo, opts.title, TASK_BODY);
   opts.onOpen?.(issue);
-  let commit: Promise<CommitRead> | undefined;
-  const watch = watchJobContainers(kit, repo, issue, async (e, index) => {
+  const watch = watchJobContainers(kit, repo, issue, async (_e, index) => {
     if (index !== 0) return;
-    // Started before anything else: a Job that is refused ends within moments, and its container with it.
-    if (opts.onRun) commit = readCommit(kit, e.id);
     if (opts.pause) await addLabel(kit, repo, issue, 'pause');
     opts.onStarted?.();
   });
@@ -114,21 +98,12 @@ export async function runFirstJob(
     shaped?.catch(() => {});
     const projection = await watch.projection(start.id);
     const job = jobRefOf(start, repo, issue);
-    const { onRun } = opts;
-    // With onRun the Job is pinned while it may still run; the container's end is awaited alongside.
-    const pinned = onRun
-      ? (commit as Promise<CommitRead>).then((read) => (onRun({ ...(job ? { job } : {}), ...read }), read))
-      : undefined;
-    // Marked handled at once, as `shaped` is; Promise.all below still sees a rejection.
-    pinned?.catch(() => {});
-    const [, seen, read] = await Promise.all([
+    const [, seen] = await Promise.all([
       watch.died(1, opts.deadlineMs, `the ${opts.stage} Job container of ${repo}#${issue} to end`),
       shaped,
-      pinned,
     ]);
     const out: FirstJob = { issue, projection };
     if (seen) out.shaped = seen;
-    if (read?.commit) out.commit = read.commit;
     if (!job) out.logError = `the labels of the Job container ${start.id} name no job id, so its host log is not reachable`;
     else {
       out.job = job;
