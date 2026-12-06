@@ -172,12 +172,23 @@ const sendsReply = (name: string) => SUBMIT.test(name) || CONFIRM.test(name.trim
  * is previewed before it is sent (Proposal R9.21), else the first submit or confirm control,
  * else undefined. Unnamed buttons and names such as Cancel or Close never match.
  */
-export function replyStep(buttons: string[]): ReplyStep | undefined {
-  const named = buttons.filter((b) => b !== '(unnamed)');
+export function replyStep(buttons: string[], job?: string): ReplyStep | undefined {
+  const opener = runRecordName(job);
+  const named = buttons.filter((b) => b !== '(unnamed)' && !opener.test(b));
   const preview = named.find((b) => PREVIEW.test(b.trim()));
   if (preview !== undefined) return { kind: 'preview', name: preview };
   const submit = named.find((b) => sendsReply(b));
   return submit === undefined ? undefined : { kind: 'submit', name: submit };
+}
+
+/**
+ * The button names that a preview or send control would have been taken from but that the
+ * run-record opener pattern matched, so the failure can name them (Proposal R1.14). The opener
+ * only opens a log (Proposal R9.53, R4.59); it is never the reply's preview or send control.
+ */
+export function openerSkipped(buttons: string[], job?: string): string[] {
+  const opener = runRecordName(job);
+  return buttons.filter((b) => b !== '(unnamed)' && opener.test(b) && (PREVIEW.test(b.trim()) || sendsReply(b)));
 }
 
 /**
@@ -205,6 +216,8 @@ export interface ReplyConfirmState {
   buttons: string[] | undefined;
   /** The preview control clicked and how long ago, or undefined when none was clicked. */
   preview: { name: string; elapsedMs: number } | undefined;
+  /** The buttons skipped because they open a run record, when any. */
+  skipped?: string[];
   waitedMs: number;
   text: string;
 }
@@ -224,6 +237,7 @@ export function replyConfirmMissing(s: ReplyConfirmState): string {
     s.steps === undefined ? 'no step list shown' : `step list ${quote(s.steps, 120)}`,
     s.heading === undefined ? 'heading none' : `heading ${quote(s.heading, 120)}`,
     shownButtons(s.buttons),
+    ...(s.skipped?.length ? [`skipped as run-record opener: ${quotedNames(s.skipped)}`] : []),
     `dialog: ${quote(s.text, 400)}`,
   ].join('; ');
 }
@@ -1208,7 +1222,9 @@ async function chooseDialog(
   diag: Diag,
 ): Promise<void> {
   const { refresh } = diag;
-  const { d, text } = await openRepair(page, c, f, r, DRAW_MS, diag);
+  const { d: opened, text } = await openRepair(page, c, f, r, DRAW_MS, diag);
+  const d = await pinDialog(page, opened, f.n);
+  const job = nibfinRunOf(r.body).job;
   const radios = d.getByRole('radio');
   const choices = (await radios.count()) ? radios : d.getByRole('option');
   const count = await choices.count();
@@ -1240,13 +1256,13 @@ async function chooseDialog(
         'R9.54',
         `the 「排除」 dialog of #${f.n} shows no editable field for an own-words reply after choosing ${own === undefined ? 'nothing' : `"${briefRecord(shown[own]?.name ?? '', 60)}"`}; controls: ${(await dialogControls(d)).join(', ') || 'none'}; dialog: ${quote(await visibleText(d).catch(() => text))}`,
       );
-      await closeDialog(page);
+      await closeRepair(page, d);
       return;
     }
     await fields.nth(at).fill(mode.reply);
   }
 
-  const send = await replyControl(page, d, c, `the 「排除」 dialog of #${f.n}`);
+  const send = await replyControl(page, d, c, `the 「排除」 dialog of #${f.n}`, job);
   if (!send) return;
   const submitAt = Date.now();
   await send.click();
@@ -1305,7 +1321,7 @@ async function chooseDialog(
     !/not confirmed|unconfirmed/i.test(final),
     `the 「排除」 dialog of #${f.n} reports the decision unconfirmed: ${quote(final)}`,
   );
-  await closeDialog(page);
+  await closeRepair(page, d);
   // Judged on the shown state and pending marker, never on link wording such as the record link.
   const shownNow = async () => {
     await openIssue(page, f.title, OPEN_ISSUE_MS);
@@ -1445,11 +1461,18 @@ async function replyHeading(d: Locator): Promise<string | undefined> {
  * that sends the reply; when none appears, records an R9.54 failure naming the dialog's
  * state, closes the dialog so the later steps start clean, and returns undefined.
  */
-async function replyControl(page: Page, d: Locator, c: Checks, where: string): Promise<Locator | undefined> {
+async function replyControl(
+  page: Page,
+  d: Locator,
+  c: Checks,
+  where: string,
+  job?: string,
+): Promise<Locator | undefined> {
+  const opener = runRecordName(job);
   const named = (name: string) => d.getByRole('button', { name, exact: true }).first();
   const startedAt = Date.now();
   let step = await until(
-    async () => replyStep((await replyButtons(d)) ?? []),
+    async () => replyStep((await replyButtons(d)) ?? [], job),
     (x) => x !== undefined,
     REPLY_STEP_MS,
     REPLY_POLL_MS,
@@ -1467,7 +1490,7 @@ async function replyControl(page: Page, d: Locator, c: Checks, where: string): P
     if (clicked) preview = { name: step.name, at };
     const sendName = async () => {
       for (const name of (await replyButtons(d)) ?? []) {
-        if (name === '(unnamed)' || !sendsReply(name)) continue;
+        if (name === '(unnamed)' || opener.test(name) || !sendsReply(name)) continue;
         if (await boundedRead(named(name).isVisible(), false)) return name;
       }
       return undefined;
@@ -1488,13 +1511,54 @@ async function replyControl(page: Page, d: Locator, c: Checks, where: string): P
       steps: stepsLine(texts),
       heading,
       buttons,
+      skipped: openerSkipped(buttons ?? [], job),
       preview: preview && { name: preview.name, elapsedMs: Date.now() - preview.at },
       waitedMs: Date.now() - (preview?.at ?? startedAt),
       text,
     }),
   );
-  await closeDialog(page);
+  await closeRepair(page, d);
   return undefined;
+}
+
+let pinCount = 0;
+
+/**
+ * Names the just-opened 「排除」 dialog by a harness-only attribute on its element, so later
+ * reads and the close address that element, not whichever dialog is last on the page (a Job log
+ * opened on top would otherwise take its place). An attribute locator keeps matching the element
+ * after it hides, so a closed 「排除」 dialog reads as closed.
+ */
+async function pinDialog(page: Page, opened: Locator, n: number): Promise<Locator> {
+  const token = `${n}-${++pinCount}`;
+  await opened.evaluate(
+    (el, t) => (el as unknown as { setAttribute(k: string, v: string): void }).setAttribute('data-e2e-repair', t),
+    token,
+  );
+  return page.locator(`[data-e2e-repair="${token}"]`);
+}
+
+/** Closes every dialog stacked on the pinned 「排除」 dialog, then the dialog itself, so the next fixture starts clean. */
+async function closeRepair(page: Page, pin: Locator): Promise<void> {
+  const all = page.getByRole('dialog').or(page.getByRole('alertdialog'));
+  const visibleCount = async () => {
+    let n = 0;
+    for (let i = 0; i < (await all.count()); i++) if (await all.nth(i).isVisible().catch(() => false)) n++;
+    return n;
+  };
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const total = await visibleCount();
+    if (total === 0) return;
+    const pinned = await pin.isVisible().catch(() => false);
+    if (total > (pinned ? 1 : 0)) {
+      await closeDialog(page);
+      continue;
+    }
+    const close = pin.getByRole('button', { name: /^(close|cancel|done|dismiss)$/i });
+    if (await close.count()) await close.first().click().catch(() => {});
+    else await page.keyboard.press('Escape');
+    await pin.waitFor({ state: 'hidden', timeout: 10_000 }).catch(() => {});
+  }
 }
 
 /** Bound on each read of the dialog state, so a vanished page yields nothing instead of hanging. */
