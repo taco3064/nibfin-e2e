@@ -1,14 +1,18 @@
 // Proposal R5.34: `login [claude|codex]` logs in again through the CLI's own login (§6); the
 // first login is guided by `runner add` (checked by runner-add-login); `login` is not offered
-// when the host has no Runner of that provider. Claude is logged in and has Runners on the gate
-// host, codex has neither: `login claude` must reach the CLI's login guide (abandoned there,
-// never authorized) and `login codex` must be refused without starting anything.
+// when the host has no Runner of that provider. Claude is logged in on the gate host; the scenario
+// puts the Runner slots on claude itself for the checks and restores them afterwards (they
+// normally run on scripted, Proposal R8.27). Codex has no Runners: `login claude` must reach the
+// CLI's login guide (abandoned there, never authorized) and `login codex` must be refused without
+// starting anything.
 import { CLAUDE_VOLUME, CODEX_VOLUME } from '../../src/host/config.ts';
 import type { RunContext } from '../../src/types.ts';
 import { claudeLoggedIn, defineScenario } from '../dashboard/support.ts';
 import type { Secrets } from '../dashboard/support.ts';
 import { downProblem, hostText, readHostStatus } from '../lib/host-status.ts';
 import type { HostStatus } from '../lib/host-status.ts';
+import { requireProvider, withClaudeSlots } from '../lib/runner-env.ts';
+import { runnerHostOf, withRunnerHistory } from '../lib/runners.ts';
 import {
   guideTail,
   loginGuide,
@@ -30,10 +34,8 @@ const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 interface Snapshot {
-  /** The claude slots nibfin-host reported before the attempt. */
+  /** The claude slots nibfin-host reported inside the claude window, before the attempt. */
   claudeSlots: number;
-  /** Whether nibfin-host was serving (service active, link connected) before the attempt. */
-  serving: boolean;
   codexVolume: boolean;
   claudeContainers: Set<string>;
   codexContainers: Set<string>;
@@ -50,30 +52,37 @@ async function readStatus(ctx: RunContext): Promise<{ status: HostStatus; raw: u
   return { status, raw: JSON.parse(stdout) };
 }
 
-/** Every failure here is the run's state, never R5.34. */
-async function precondition(ctx: RunContext): Promise<Snapshot> {
-  const { status, raw } = await readStatus(ctx);
+/** Why the run cannot start: claude not logged in or nibfin-host's slots unreadable. Run state, never R5.34. */
+export function startProblem(status: HostStatus, raw: unknown): string | undefined {
   if (!claudeLoggedIn(raw))
-    throw new Error('gh nibfin status --json does not report claude logged in; expected the provisioned claude login');
+    return 'gh nibfin status --json does not report claude logged in; expected the provisioned claude login';
+  if (providerSlots(status, 'claude') === undefined || providerSlots(status, 'codex') === undefined)
+    return `gh nibfin status --json gives no readable nibfin-host slots; ${hostText(status)}`;
+  return undefined;
+}
+
+/** Why the claude window is wrong: it needs at least one claude slot and no codex slot. */
+export function windowProblem(status: HostStatus): string | undefined {
   const claude = providerSlots(status, 'claude');
   const codex = providerSlots(status, 'codex');
   if (claude === undefined || codex === undefined)
-    throw new Error(`gh nibfin status --json gives no readable nibfin-host slots; ${hostText(status)}`);
+    return `gh nibfin status --json gives no readable nibfin-host slots; ${hostText(status)}`;
   if (claude === 0)
-    throw new Error(
-      `gh nibfin status --json shows no claude slot on this host's nibfin-host; expected the provisioned claude Runners; ${hostText(status)}`,
-    );
+    return `gh nibfin status --json shows no claude slot on this host's nibfin-host inside the claude window; ${hostText(status)}`;
   if (codex > 0)
-    throw new Error(
-      `gh nibfin status --json shows ${codex} codex slot(s) on this host's nibfin-host; expected none; ${hostText(status)}`,
-    );
-  return {
-    claudeSlots: claude,
-    serving: downProblem(status) === undefined,
-    codexVolume: await volumeExists(ctx, CODEX_VOLUME),
-    claudeContainers: new Set(await volumeContainers(ctx, CLAUDE_VOLUME)),
-    codexContainers: new Set(await volumeContainers(ctx, CODEX_VOLUME)),
-  };
+    return `gh nibfin status --json shows ${codex} codex slot(s) on this host's nibfin-host; expected none; ${hostText(status)}`;
+  return undefined;
+}
+
+/** What is wrong after the slots were restored; `serving` says whether nibfin-host served before. */
+export function readBackProblems(status: HostStatus, raw: unknown, serving: boolean): string[] {
+  const problems: string[] = [];
+  if (!claudeLoggedIn(raw)) problems.push('claude is no longer logged in');
+  if (serving) {
+    const down = downProblem(status);
+    if (down !== undefined) problems.push(`nibfin-host was serving before but ${down}; ${hostText(status)}`);
+  }
+  return problems;
 }
 
 const fresh = async (ctx: RunContext, volume: string, known: Set<string>) =>
@@ -172,7 +181,7 @@ async function refusal(ctx: RunContext, snap: Snapshot, secrets: Secrets): Promi
   return `gh nibfin login codex was refused (exit ${r.code}, names the missing Runner) and started no login, container or volume`;
 }
 
-/** Removes containers the attempt left and checks the run can go on; returns the problems. */
+/** Stops the login and removes containers the attempt left; returns the problems. */
 async function cleanup(ctx: RunContext, snap: Snapshot, stop: () => Promise<unknown>): Promise<string[]> {
   const problems: string[] = [];
   const step = async (what: string, fn: () => Promise<void>) => {
@@ -194,26 +203,19 @@ async function cleanup(ctx: RunContext, snap: Snapshot, stop: () => Promise<unkn
       if (left.length) problems.push(`${left.length} new container(s) still mount ${volume}`);
     });
   }
-  // Run-state guard, as in dashboard-login-relay: later scenarios need claude's login and Runners.
-  await step('read-back', async () => {
-    let last: string[] = [];
-    for (let i = 0; i < 6; i++) {
-      const { status, raw } = await readStatus(ctx);
-      last = [];
-      if (!claudeLoggedIn(raw)) last.push('claude is no longer logged in');
-      const now = providerSlots(status, 'claude');
-      if (now === undefined || now < snap.claudeSlots)
-        last.push(`claude slots fell from ${snap.claudeSlots} to ${now ?? 'unreadable'}; ${hostText(status)}`);
-      if (snap.serving) {
-        const down = downProblem(status);
-        if (down !== undefined) last.push(`nibfin-host was serving before but ${down}; ${hostText(status)}`);
-      }
-      if (!last.length) break;
-      if (i < 5) await sleep(10_000);
-    }
-    problems.push(...last);
-  });
   return problems;
+}
+
+/** Run-state guard after the restore: later scenarios need claude's login and a serving nibfin-host. */
+async function readBack(ctx: RunContext, serving: boolean): Promise<string[]> {
+  let last: string[] = [];
+  for (let i = 0; i < 6; i++) {
+    const { status, raw } = await readStatus(ctx);
+    last = readBackProblems(status, raw, serving);
+    if (!last.length) break;
+    if (i < 5) await sleep(10_000);
+  }
+  return last;
 }
 
 export const loginCommand = defineScenario({
@@ -223,30 +225,62 @@ export const loginCommand = defineScenario({
   // A real-AI smoke scenario (Proposal R8.27): it drives the real CLI's login guide.
   realAi: true,
   async run(ctx, secrets) {
-    let snap: Snapshot;
+    const host = runnerHostOf(ctx);
+    // Slots start on scripted (Proposal R8.27); a failure here is run state and names an earlier
+    // scenario's Runner loss, so an R5.34 failure is never blamed on it.
+    await withRunnerHistory(ctx.github, () => requireProvider(host, 'scripted'));
+    let serving: boolean;
     try {
-      snap = await precondition(ctx);
+      const { status, raw } = await readStatus(ctx);
+      const bad = startProblem(status, raw);
+      if (bad !== undefined) throw new Error(bad);
+      serving = downProblem(status) === undefined;
     } catch (e) {
       throw new Error(`run state: ${errorText(e)}`, { cause: e });
     }
-    const child = ctx.startGhNibfin(['login', 'claude']);
     const passed: string[] = [];
+    const problems: string[] = [];
     let failure: string | undefined;
+    let claudeSlots = 0;
+    // `login` is not offered without a Runner of that provider (Proposal R5.34), so the slots are
+    // put on claude for the checks; withClaudeSlots restores them afterwards.
     try {
-      passed.push(await relogin(ctx, snap, secrets, child));
-      passed.push(await refusal(ctx, snap, secrets));
+      await withClaudeSlots(host, async () => {
+        const { status } = await readStatus(ctx);
+        const bad = windowProblem(status);
+        if (bad !== undefined) throw new Error(`run state: ${bad}`);
+        claudeSlots = providerSlots(status, 'claude') ?? 0;
+        const snap: Snapshot = {
+          claudeSlots,
+          codexVolume: await volumeExists(ctx, CODEX_VOLUME),
+          claudeContainers: new Set(await volumeContainers(ctx, CLAUDE_VOLUME)),
+          codexContainers: new Set(await volumeContainers(ctx, CODEX_VOLUME)),
+        };
+        const child = ctx.startGhNibfin(['login', 'claude']);
+        try {
+          passed.push(await relogin(ctx, snap, secrets, child));
+          passed.push(await refusal(ctx, snap, secrets));
+        } catch (e) {
+          failure = errorText(e);
+          if (!/^R5\.34: /.test(failure)) failure = `R5.34: the attempt failed: ${failure}`;
+        } finally {
+          loginGuide(child.output()).secrets.forEach((s) => secrets.add(s));
+          problems.push(...(await cleanup(ctx, snap, () => child.stop())));
+          loginGuide(child.output()).secrets.forEach((s) => secrets.add(s));
+        }
+        return '';
+      });
     } catch (e) {
-      failure = errorText(e);
-      if (!/^R5\.34: /.test(failure)) failure = `R5.34: the attempt failed: ${failure}`;
-    } finally {
-      loginGuide(child.output()).secrets.forEach((s) => secrets.add(s));
+      problems.push(errorText(e).replace(/^run state: /, ''));
     }
-    // Cleanup runs whatever the attempt did (a finally that merges its problems into the result).
-    const problems = await cleanup(ctx, snap, () => child.stop());
-    loginGuide(child.output()).secrets.forEach((s) => secrets.add(s));
+    try {
+      problems.push(...(await readBack(ctx, serving)));
+    } catch (e) {
+      problems.push(`read-back: ${errorText(e)}`);
+    }
     if (problems.length)
       throw new Error(`run state: after login-command: ${problems.join('; ')}${failure ? `; also ${failure}` : ''}`);
     if (failure !== undefined) throw new Error(failure);
-    return `${passed.join('; ')}; claude still logged in, its ${snap.claudeSlots} claude slot(s) remain`;
+    return `${passed.join('; ')}; claude still logged in; the ${claudeSlots} Runner slot(s) were put on claude for the checks and restored`;
   },
 });

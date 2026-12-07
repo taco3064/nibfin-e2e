@@ -41,6 +41,7 @@ import {
 } from '../../scenarios/management/login-container.ts';
 import type { LoginContainer } from '../../scenarios/management/login-container.ts';
 import { LABEL_REPO } from '../../scenarios/lib/containers.ts';
+import { readBackProblems, startProblem, windowProblem } from '../../scenarios/management/login-command.ts';
 import { claudeLoggedIn, providerLogin } from '../../scenarios/dashboard/support.ts';
 
 const D1 = 'sha256:' + '1'.repeat(64);
@@ -854,4 +855,42 @@ test('parseIds reads podman ps --no-trunc --format {{.ID}} output', () => {
   deepEqual(parseIds(`${'a'.repeat(64)}\n\n  ${'b'.repeat(64)}  \n`), ['a'.repeat(64), 'b'.repeat(64)]);
   deepEqual(parseIds(''), []);
   deepEqual(parseIds('\n'), []);
+});
+
+test('login-command: start, window and read-back checks (Proposal R5.34, R8.27)', () => {
+  const status = (slots: { provider: string; total: number; busy: number }[], link = 'connected') =>
+    parseHostStatus(
+      JSON.stringify({
+        host: { nibfinHost: { installed: true, service: 'active', link: { state: link }, slots, jobs: [] } },
+        nibfin: { path: '/p', host: 'present' },
+      }),
+    );
+  const scripted = status([{ provider: 'scripted', total: 4, busy: 0 }]);
+  const onClaude = status([{ provider: 'claude', total: 4, busy: 0 }]);
+  const unreadable = parseHostStatus(JSON.stringify({ host: {}, nibfin: { path: '/p', host: 'present' } }));
+  const loggedIn = { providers: [{ provider: 'claude', loggedIn: true }] };
+  const loggedOut = { providers: [{ provider: 'claude', loggedIn: false }] };
+
+  // 0 claude slots on a scripted host is the gate state, no longer a run-state failure.
+  equal(startProblem(scripted, loggedIn), undefined);
+  match(startProblem(scripted, loggedOut) ?? '', /not report claude logged in/);
+  match(startProblem(unreadable, loggedIn) ?? '', /no readable nibfin-host slots/);
+
+  equal(windowProblem(onClaude), undefined);
+  match(windowProblem(scripted) ?? '', /no claude slot/);
+  match(
+    windowProblem(
+      status([
+        { provider: 'claude', total: 2, busy: 0 },
+        { provider: 'codex', total: 1, busy: 0 },
+      ]),
+    ) ?? '',
+    /1 codex slot/,
+  );
+
+  deepEqual(readBackProblems(scripted, loggedIn, true), []);
+  deepEqual(readBackProblems(scripted, loggedOut, true), ['claude is no longer logged in']);
+  const down = status([{ provider: 'scripted', total: 4, busy: 0 }], 'disconnected');
+  match(readBackProblems(down, loggedIn, true)[0] ?? '', /was serving before but/);
+  deepEqual(readBackProblems(down, loggedIn, false), []);
 });
