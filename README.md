@@ -114,3 +114,9 @@ file is written on a usage error (exit `2`, which an empty `--requests-out` also
 when a GitHub read the decision needs (the run or its jobs) fails (exit `1`). A run
 interrupted while writing can leave a truncated file, which is not valid JSON; treat it as
 no file. A re-run attempt rewrites the file with its own `attempt`.
+
+## License
+
+[FSL-1.1-ALv2](LICENSE.md): free to use, change and share for any purpose except
+offering a competing commercial product or service. Each version becomes Apache 2.0
+two years after its release.
