@@ -6,7 +6,7 @@ FSL-1.1-ALv2
 
 ## Notice
 
-Copyright 2026 Yu Cheng, Chang 張育誠 (taco3064)
+Copyright 2026 Yu Cheng, Chang 張育誠 (taco3064) <tabacotaco@gmail.com>
 
 ## Terms and Conditions
 
