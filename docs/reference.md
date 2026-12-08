@@ -582,7 +582,9 @@ App and Worker cover the sandboxes. The harness needs these environment variable
     and the rerun over a seeded ruleset must add no required check. The scenario then writes
     `.nibfin.json` with `{"waitForCi": true}` to the execution sandbox's `main`, where `init` must
     require the CI job, and, in that mode, also removes `ci.yml`, where `init` must require none
-    (R5.77). After each of these steps `main` goes back to the baseline and `init`'s default-mode
+    (R5.77). Before each of these two steps it closes the execution sandbox's open Issues and ends
+    the runs and Job containers earlier scenarios left, and the step does not start if an Issue is
+    open after that. After each of these steps `main` goes back to the baseline and `init`'s default-mode
     ruleset is re-created.
 
   A classic token reaches every Repository its account can access, which is accepted for a dedicated
