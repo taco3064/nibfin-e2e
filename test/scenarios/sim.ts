@@ -1,4 +1,4 @@
-import type { ExecOptions, ExecResult } from '../../src/host/exec.ts';
+import type { ExecOptions, ExecResult, Running } from '../../src/host/exec.ts';
 import { createGitHub } from '../../src/host/github.ts';
 import type { RunContext } from '../../src/types.ts';
 import { fakeHostContext } from '../host/fakes.ts';
@@ -99,14 +99,40 @@ export function simulate(
     },
   });
   const run = h.kit.exec;
-  h.kit.exec = async (argv, o) => {
-    const job = argv[1] === 'exec' ? jobs.get(argv[2] ?? '') : undefined;
-    if (!job) return run(argv, o);
+  /** What the commit read of a Job's container ends with. */
+  const readOf = async (job: SimJob, container: string): Promise<ExecResult> => {
     await job.plan.commitHold;
     timeline.push(`commit ${job.issue}`);
     return job.plan.commitGone
-      ? { code: 125, stdout: '', stderr: `Error: no container with name or ID "${argv[2]}" found: no such container` }
+      ? { code: 125, stdout: '', stderr: `Error: no container with name or ID "${container}" found: no such container` }
       : { code: 0, stdout: `${job.commit}\n`, stderr: '' };
+  };
+  const jobOf = (argv: string[]) => (argv[1] === 'exec' ? jobs.get(argv[2] ?? '') : undefined);
+  h.kit.exec = async (argv, o) => {
+    const job = jobOf(argv);
+    return job ? readOf(job, argv[2] ?? '') : run(argv, o);
+  };
+  /** The commit reads started as stoppable children, with how often each was stopped. */
+  const reads: { argv: string[]; stops: number }[] = [];
+  /** The same commit read as a stoppable child; its wait ends once the child ends, as no pattern is waited for. */
+  const startRead = (argv: string[]): Running => {
+    const job = jobOf(argv);
+    if (!job) throw new Error(`the simulation starts no child for ${argv.join(' ')}`);
+    const read = { argv, stops: 0 };
+    reads.push(read);
+    let result: ExecResult | undefined;
+    const ended = readOf(job, argv[2] ?? '').then((r) => (result = r));
+    return {
+      output: () => (result ? result.stdout + result.stderr : ''),
+      waitFor: async (pattern) => {
+        await ended;
+        throw new Error(`exited before printing ${pattern}`);
+      },
+      stop: async () => {
+        read.stops++;
+        return result ?? { code: 137, stdout: '', stderr: '' };
+      },
+    };
   };
   const original = h.fake.fetch;
   const started: Promise<void>[] = [];
@@ -201,7 +227,7 @@ export function simulate(
   };
   h.kit.github = createGitHub(() => 'tok', fetchFn);
   h.kit.fetch = fetchFn;
-  return { ...h, jobs, timeline, openAtStart };
+  return { ...h, jobs, timeline, openAtStart, start: startRead, reads };
 }
 
 export function ctxFor(facts: Record<string, Record<string, unknown>> = {}): RunContext {
