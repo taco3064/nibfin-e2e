@@ -33,6 +33,11 @@ const [C, A, B, P] = [1, 2, 3, 4];
 
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
+/** What GitHub's search returns: these Issues of the execution sandbox. */
+const found = (...numbers: number[]) => ({
+  data: { items: numbers.map((number) => ({ number, repository_url: `https://api.github.com/repos/${EXEC}` })) },
+});
+
 /** A host and a Worker that agree with GitHub; each hook changes one thing before the scenario reads it. */
 function harness() {
   const h = setup();
@@ -91,6 +96,7 @@ function harness() {
       { full_name: FREE, private: false, open_issues_count: 1 },
     ],
   };
+  table['GET /search/issues'] = found(A);
   const { github, calls } = routes(table);
 
   const issue = (repo: string, number: number) => ({
@@ -371,6 +377,79 @@ test('the precondition names the job that failed, the one without an exit code, 
   match(await failure((t) => (t.n.containers = [])), /^precondition not reached: timed out after 600 s .*; last seen: route job \(id not known\) of o\/exec#2/);
   match(await failure((t) => (t.n.records = [])), /^precondition not reached: timed out after 600 s .*; it had none$/);
   match(await failure((t) => (t.n.statusError = { code: 'worker_unreachable', message: 'x' })), /the last read failed: the job records of .* worker_unreachable: x$/);
+});
+
+const QUERY = 'is:issue is:open label:scope assignee:owner';
+const searches = (calls: string[]) => calls.filter((c) => c.startsWith('GET /search/issues'));
+const WAITED = `precondition not reached: timed out after 300 s waiting for GitHub search "${QUERY}" (login searched: owner) to return o/exec#${A} and not #${P}; `;
+
+test('search that returns fixture A at once is read once, with the query of the person view', async () => {
+  const t = harness();
+  const out = await t.run();
+  equal(out.status, 'passed', out.reason);
+  const [read, ...more] = searches(t.calls);
+  deepEqual(more, []);
+  equal(new URL(read?.split(' ')[1] ?? '', 'https://api.github.com').searchParams.get('q'), QUERY);
+});
+
+test('the person view is measured only after search returns fixture A and no longer P', async () => {
+  const t = harness();
+  let reads = 0;
+  t.table['GET /search/issues'] = () => [found(), { status: 500, data: { message: 'boom' } }, found(A, P), found(A)][reads++];
+  const readsAtStatus: number[] = [];
+  const start = t.h.kit.now();
+  t.hooks.view = (_, repo) => {
+    if (repo !== undefined) return;
+    readsAtStatus.push(reads);
+  };
+  const out = await t.run();
+  equal(out.status, 'passed', out.reason);
+  equal(searches(t.calls).length, 4);
+  // The wait for the job reads the person view before the first search; every later read follows the last one.
+  deepEqual([...new Set(readsAtStatus)], [0, 4]);
+  ok(t.h.kit.now() - start >= 45_000);
+});
+
+test('search that never returns fixture A is run state that names the query, login, last result and wait', async () => {
+  const t = harness();
+  const other = { number: A, repository_url: `https://api.github.com/repos/${SECRET}` };
+  t.table['GET /search/issues'] = { data: { items: [...found(C).data.items, other] } };
+  const start = t.h.kit.now();
+  const out = await t.run();
+  equal(out.status, 'failed');
+  equal(out.reason, `${WAITED}search last returned o/exec Issues [${C}] and 1 result(s) of other repositories`);
+  ok(t.h.kit.now() - start >= 300_000);
+  equal(t.envs.some((e) => e.XDG_DATA_HOME !== undefined), false);
+
+  const none = await failure((x) => (x.table['GET /search/issues'] = found()));
+  equal(none, `${WAITED}search last returned o/exec Issues [none] and 0 result(s) of other repositories`);
+  const unscoped = await failure((x) => (x.table['GET /search/issues'] = found(A, P)));
+  equal(unscoped, `${WAITED}search last returned o/exec Issues [${A}, ${P}] and 0 result(s) of other repositories, listing #${P}, which has no scope label`);
+  deepEqual(rulesOf(unscoped), []);
+});
+
+test('a failing search read is named in the reason, after what an earlier read returned', async () => {
+  const refused = { status: 422, data: { message: 'Validation Failed' } };
+  const always = await failure((t) => (t.table['GET /search/issues'] = refused));
+  ok(always.startsWith(`${WAITED}search returned no result; the last read failed: GitHub GET /search/issues`), always);
+  match(always, /returned 422: Validation Failed$/);
+  deepEqual(rulesOf(always), []);
+  const later = await failure((t) => {
+    let reads = 0;
+    t.table['GET /search/issues'] = () => (reads++ ? refused : found(C));
+  });
+  match(later, /; search last returned o\/exec Issues \[1\] and 0 result\(s\) of other repositories; the last read failed: .* returned 422: Validation Failed$/);
+});
+
+test('an abort during the search wait ends the scenario with its own reason', async () => {
+  const t = harness();
+  t.table['GET /search/issues'] = () => {
+    t.abort('the work limit passed');
+    return found();
+  };
+  let error: unknown;
+  await t.run().catch((e: unknown) => (error = e));
+  match(String(error), /the work limit passed/);
 });
 
 test('R5.46: an unregistered entry, a missing or wrong public one, a failed read and a sandbox that is gone', async () => {

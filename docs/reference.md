@@ -1074,6 +1074,13 @@ and as text, and compares them with what else shows the same facts:
 | R5.89 | The Worker URL in the owner's gist, read from GitHub: with nibfin-host it is `host.nibfinHost.worker`, without one `nibfin.workers` lists it |
 | R5.90 | With nibfin-host, the Worker URL in `settings.json`, whose job records must be read. Without one, only data that needs no host key, and the guide to `runner add`. No output shows a Cloudflare login |
 
+The person view lists what GitHub's issue search returns, and the search index lags behind new
+Issues. So before it measures, the scenario reads `is:issue is:open label:scope assignee:<login>`
+with the owner token every 15 s, for up to 5 minutes, until the result has the assigned `scope`
+fixture and not the assigned one without `scope`. Otherwise it ends as `precondition not reached`,
+without rule verdicts, naming the query, the login, the execution sandbox's Issue numbers returned
+last, any error of the last read and the time waited.
+
 Every `status` of the scenario runs with each Cloudflare variable empty. The search for a Cloudflare
 login leaves out Issue titles, because a title may mention one and may be private.
 
