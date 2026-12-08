@@ -99,11 +99,31 @@ export interface StatusOutput {
 /** Whether a text says that there is no host and names `runner add`, whatever the sentence is. */
 const guides = (text: string) => /\b(no|none)\b/i.test(text) && /\bhost\b/i.test(text) && /\brunner add\b/i.test(text);
 
+/** The Issues the person view's JSON lists for `repo`. */
+const issuesOf = (data: PersonView, repo: string) =>
+  (data.repos ?? []).find((r) => r.repo.toLowerCase() === repo.toLowerCase())?.issues ?? [];
+
+/**
+ * The Issue numbers the JSON without nibfin-host lists for `repo`, or undefined when the output is not
+ * one whose list is judged: a failed command, no JSON, or a context that does not show an absent host.
+ */
+export function noHostIssueNumbers(json: StatusOutput, repo: string): number[] | undefined {
+  if (json.shown.code !== 0) return undefined;
+  try {
+    if (parseHostStatus(json.shown.stdout).host !== 'absent') return undefined;
+    return issuesOf(JSON.parse(json.shown.stdout) as PersonView, repo).map((i) => i.number);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Judges the JSON and text output of `status` on a machine without nibfin-host (Proposal R5.89, R5.90):
  * the gist's Worker with what needs no host key, none of what needs it, and the guide to `runner add`.
  * `issue` has a finished job in the Worker's records, so that it has none here shows they were not read.
- * A context in which status still sees a host, or cannot tell, is not exercised.
+ * A context in which status still sees a host, or cannot tell, is not exercised. When the JSON does
+ * not list `issue`, nothing is recorded for it and the Issue numbers listed for its repository are
+ * returned: the view is built from GitHub's search, so the caller decides what its absence means.
  */
 export function judgeNoHost(
   c: Check,
@@ -116,12 +136,12 @@ export function judgeNoHost(
     sandboxes: string[];
     issue: { repo: string; number: number };
   },
-): void {
+): { unlisted: number[] } | undefined {
   const { json, text } = o;
   const that = (ok: boolean, problem: string, rule = 'R5.90') => c.that(ok, rule, `${json.command}: ${problem}`);
   if (!that(json.shown.code === 0, `exited ${json.shown.code}: ${commandOutput(json.shown)}`)) {
     judgeNoLogin(c, json.command, json.shown);
-    return;
+    return undefined;
   }
   let status: HostStatus;
   let data: PersonView;
@@ -130,7 +150,7 @@ export function judgeNoHost(
     data = JSON.parse(json.shown.stdout) as PersonView;
   } catch (error) {
     that(false, message(error));
-    return;
+    return undefined;
   }
   const because = (...errors: (HostStatus['error'] | undefined)[]) => {
     const said = errors.filter((e) => e !== undefined).map(errorLine);
@@ -138,7 +158,7 @@ export function judgeNoHost(
   };
   if (status.host !== 'absent') {
     that(false, `not exercised: nibfin.host is ${status.host}, expected absent with an empty XDG_DATA_HOME${because(status.hostError, status.nibfinHost?.error)}`);
-    return;
+    return undefined;
   }
 
   const errors = o.validate(JSON.parse(json.stdout));
@@ -169,11 +189,10 @@ export function judgeNoHost(
     that(w.statusError !== undefined, `nibfin.workers[] of ${w.url} has no statusError that says why its hosts and records were not read`);
   }
   const at = `${o.issue.repo}#${o.issue.number}`;
-  const listed = (data.repos ?? [])
-    .find((r) => r.repo.toLowerCase() === o.issue.repo.toLowerCase())
-    ?.issues?.find((i) => i.number === o.issue.number);
-  if (!listed) that(false, `${at} is not listed, so whether its job records were read is not known`);
-  else {
+  const issues = issuesOf(data, o.issue.repo);
+  const listed = issues.find((i) => i.number === o.issue.number);
+  const unlisted = listed ? undefined : { unlisted: issues.map((i) => i.number) };
+  if (listed) {
     const done = (listed.jobs ?? []).filter((j) => j.state === 'done');
     that(!done.length, `${at} has in jobs the finished ${done.map((j) => `${j.stage} job started ${j.startedAt}`).join(', ')}, which needs the host key`);
     that(listed.jobsError !== undefined, `${at} has no jobsError that says why its finished jobs were not read`);
@@ -195,4 +214,5 @@ export function judgeNoHost(
       c.that(lines.some((l) => l.includes(url)), 'R5.89', `${text.command}: the text output does not show ${url}, the workerUrl in the owner's gist`);
   }
   judgeNoLogin(c, text.command, text.shown);
+  return unlisted;
 }

@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { parseHostStatus } from '../../scenarios/lib/host-status.ts';
-import { HIDDEN_REPO, changedFields, hideOutput, hideRepos, overlappingJobs, sandboxJobs, unregisteredRepo } from '../../scenarios/management/status-view-checks.ts';
+import { HIDDEN_REPO, changedFields, hideOutput, hideRepos, overlappingJobs, repoSection, sandboxJobs, textIssueNumbers, unregisteredRepo } from '../../scenarios/management/status-view-checks.ts';
 import type { RepoNames } from '../../scenarios/management/status-view-checks.ts';
 import { podmanScript, statusLogin } from '../../scenarios/management/status-no-host.ts';
 import { r542Decision, runStatusViews, snapshotDiff } from '../../scenarios/management/status-views.ts';
@@ -46,7 +46,8 @@ function harness() {
   /** Changes a view's JSON; `view` is the repository of `-R`, or undefined for the person view. */
   const hooks: {
     view: (v: Json, view: string | undefined) => void;
-    text: (t: string) => string;
+    /** Changes a text output; `view` is as for `view`. */
+    text: (t: string, view?: string) => string;
     /** Replaces a whole command; `at` counts the status commands from 1. */
     status: (args: string[], at: number) => Partial<ExecResult> | undefined;
     exec: (argv: string[]) => Partial<ExecResult> | undefined;
@@ -128,13 +129,13 @@ function harness() {
     hooks.view(v, repo);
     return v;
   };
-  const text = () => {
+  const text = (repo: string | undefined) => {
     const slots = Object.entries(n.slots()).map(([p, t]) => `  slots ${p}: ${t} (${n.busyOf(p)} busy)`);
     return hooks.text([
       `nibfin-host: ${n.name}, service ${n.service}, image ${n.image}`, ...slots,
       `Worker ${n.worker}`, `  queue: ${n.queued} queued, ${n.running} running`,
       EXEC, `  #${C} e2e status: open blocker`, `  #${A} e2e status: blocked Issue`, `    blocked by: ${EXEC}#${C} open`, `    job route: success on ${n.name}`, `  #${P} other`,
-    ].join('\n'));
+    ].join('\n'), repo);
   };
   /** The person view as gh-nibfin prints it when nibfin-host's files are not there. */
   const noHostView = (): Json => {
@@ -183,7 +184,7 @@ function harness() {
       if (r) return { code: 0, stdout: '', stderr: '', ...r };
       if (o.env?.XDG_DATA_HOME !== undefined) return printed(args.includes('--json') ? JSON.stringify(noHostView()) : noHostText());
       const repo = args.includes('-R') ? args[args.indexOf('-R') + 1] : undefined;
-      return printed(args.includes('--json') ? JSON.stringify(view(repo)) : text());
+      return printed(args.includes('--json') ? JSON.stringify(view(repo)) : text(repo));
     },
   };
   const work = mkdtempSync(join(testDataHome(), 'work-'));
@@ -368,7 +369,7 @@ test('R5.44: blockers, a missing or different job, jobsError and a result agains
   match(await inA((i) => (i.jobsError = { code: 'worker_unreachable', message: 'timed out' })), /has jobsError \(worker_unreachable: timed out\)/);
   match(await inA((i) => (i.jobs[0].result = 'JOB_FAILED')), /result JOB_FAILED for route job \S+, but its container exited 0/);
   match(await inA((i) => i.blockedBy.pop()), /has blockedBy \["o\/exec#1 OPEN"\], expected o\/exec#1 open and o\/peer#3 closed/);
-  match(await failure((t) => (t.hooks.text = (x) => x.replace('job route', 'ran route'))), /text output has no job line of the route stage under #2/);
+  match(await failure((t) => (t.hooks.text = (x) => x.replace('job route', 'ran route'))), /R5\.44: gh nibfin status: #2 is listed, but no line under it is a job line of the route stage; the lines under it are: blocked by: o\/exec#1 open \| ran route: success on desk/);
 });
 
 test('the precondition names the job that failed, the one without an exit code, or that there was none', async () => {
@@ -450,6 +451,137 @@ test('an abort during the search wait ends the scenario with its own reason', as
   let error: unknown;
   await t.run().catch((e: unknown) => (error = e));
   match(String(error), /the work limit passed/);
+});
+
+/** The person text without fixture A's lines, as when GitHub's search leaves it out. */
+const withoutA = (text: string) => {
+  const lines = text.split('\n');
+  lines.splice(lines.findIndex((l) => l.startsWith(`  #${A} `)), 3);
+  return lines.join('\n');
+};
+/** Changes the person text only; `read` counts its reads from 1. Returns how many there were. */
+function personText(t: ReturnType<typeof harness>, change: (text: string, read: number) => string): () => number {
+  let reads = 0;
+  t.hooks.text = (x, repo) => (repo === undefined ? change(x, ++reads) : x);
+  return () => reads;
+}
+const stayedOut = (command: string, listed: string) =>
+  `${command} did not list ${EXEC}#${A} in 3 reads although GitHub search last returned ${EXEC} Issues [${A}] and 0 result(s) of other repositories; it listed ${EXEC} Issues [${listed}]`;
+
+test('a person text without fixture A is read again after search is confirmed again, and judged once it lists A', async () => {
+  const t = harness();
+  const reads = personText(t, (x, n) => (n === 1 ? withoutA(x) : x));
+  const out = await t.run();
+  equal(out.status, 'passed', out.reason);
+  equal(reads(), 2);
+  equal(searches(t.calls).length, 2);
+
+  const later = await failure((x) => void personText(x, (text, n) => (n === 1 ? withoutA(text) : text.replace('job route', 'ran route'))));
+  match(later, /^R5\.44: gh nibfin status: #2 is listed, but no line under it is a job line/);
+
+  const healthy = harness();
+  const once = personText(healthy, (x) => x);
+  equal((await healthy.run()).status, 'passed');
+  equal(once(), 1);
+});
+
+test('a person text that never lists fixture A is run state with the lists of search and of the view', async () => {
+  const t = harness();
+  const reads = personText(t, withoutA);
+  const out = await t.run();
+  equal(out.status, 'failed');
+  equal(out.reason, `precondition not reached: ${stayedOut('gh nibfin status', `${C}, ${P}`)}`);
+  equal(reads(), 3);
+  equal(searches(t.calls).length, 3);
+});
+
+test('an Issue of another repository with the number of fixture A is not taken for it', async () => {
+  for (const line of ['    job route: success on elsewhere', '    ran elsewhere']) {
+    const reason = await failure((t) => void personText(t, (x) => [withoutA(x), SECRET, `  #${A} theirs`, line, '  #77 theirs too'].join('\n')));
+    equal(reason, `precondition not reached: ${stayedOut('gh nibfin status', `${C}, ${P}`)}`);
+  }
+});
+
+test('a person text without a section for the execution sandbox listed none of its Issues', async () => {
+  const reason = await failure((t) => void personText(t, (x) => x.replace(`\n${EXEC}\n`, '\nrepository\n')));
+  equal(reason, `precondition not reached: ${stayedOut('gh nibfin status', 'none')}`);
+});
+
+test('fixture A listed without any line under it is an R5.44 failure that says so', async () => {
+  const reason = await failure((t) => void personText(t, (x) => x.split('\n').filter((l) => !l.startsWith('    ')).join('\n')));
+  equal(reason, `R5.44: gh nibfin status: #${A} is listed, but no line under it is a job line of the route stage; there are no lines under it`);
+});
+
+test('the repository text without fixture A is an R5.44 failure that gives the listed numbers', async () => {
+  const t = harness();
+  t.hooks.text = (x, repo) => (repo === EXEC ? withoutA(x) : x);
+  const out = await t.run();
+  equal(out.reason, `R5.44: gh nibfin status -R ${EXEC}: #${A} is not listed in the text output; it lists [${C}, ${P}]`);
+  equal(searches(t.calls).length, 1);
+});
+
+test('a search that stops returning fixture A during the re-check is run state, after the other problems', async () => {
+  const t = harness();
+  let reads = 0;
+  t.table['GET /search/issues'] = () => (reads++ ? found(C) : found(A));
+  const count = personText(t, withoutA);
+  t.hooks.view = (v, r) => void (r === EXEC && delete v.lastJob);
+  const out = await t.run();
+  equal(out.status, 'failed');
+  equal(count(), 1);
+  deepEqual(rulesOf(out.reason), ['R5.49']);
+  match(out.reason, /^R5\.49: .*; precondition not reached: gh nibfin status did not list o\/exec#2, and timed out after 300 s waiting for GitHub search .*; search last returned o\/exec Issues \[1\] and 0 result\(s\) of other repositories$/);
+});
+
+test('a failed re-read of the person text is reported as a text output that was not judged', async () => {
+  const t = harness();
+  personText(t, withoutA);
+  let texts = 0;
+  t.hooks.status = (args) => (args.length === 1 && ++texts === 2 ? { code: 1, stderr: 'boom' } : undefined);
+  const out = await t.run();
+  equal(out.reason, 'R5.43: the text output was not judged: gh nibfin status exited 1: stderr: boom; stdout: no output');
+});
+
+test('without nibfin-host: a JSON view without fixture A is read again, and run state when it stays out', async () => {
+  const t = harness();
+  let reads = 0;
+  t.hooks.noHostView = (v) => {
+    reads++;
+    v.repos[0].issues[0].number = 77;
+  };
+  const out = await t.run();
+  equal(out.status, 'failed');
+  equal(out.reason, `precondition not reached: ${stayedOut(`${NO_HOST.slice(0, -2)}`, '77')}`);
+  equal(reads, 3);
+  equal(searches(t.calls).length, 3);
+  const data = join(t.work, 'no-host', 'data');
+  // Three JSON reads and one text read.
+  deepEqual(t.envs.slice(-4).map((e) => e.XDG_DATA_HOME), [data, data, data, data]);
+  equal(t.ghCalls.length, 1);
+  match(await failure((x) => (x.hooks.noHostView = (v) => (v.repos = []))), /^precondition not reached: .*it listed o\/exec Issues \[none\]$/);
+});
+
+test('without nibfin-host: fixture A that appears on a re-read gets the R5.90 judgment', async () => {
+  const appears = (change: (a: Json) => void) => {
+    const t = harness();
+    let reads = 0;
+    t.hooks.noHostView = (v) => {
+      if (reads++) change(v.repos[0].issues[0]);
+      else v.repos = [];
+    };
+    return t.run();
+  };
+  const passed = await appears(() => {});
+  equal(passed.status, 'passed', passed.reason);
+  equal((await appears((a) => delete a.jobsError)).reason, `R5.90: ${NO_HOST}${EXEC}#${A} has no jobsError that says why its finished jobs were not read`);
+});
+
+test('repoSection gives the lines under the repository\'s own header, and only those', () => {
+  const text = ['o/exec-two', '  #2 theirs', 'x/o/exec', '  #3 theirs', '  blocked by: o/exec#1', 'github.com/O/Exec (ADMIN)', '  #1 mine', '', '    job route: ok', 'o/peer', '  #9 theirs'].join('\n');
+  deepEqual(repoSection(text, EXEC), ['  #1 mine', '', '    job route: ok']);
+  deepEqual(textIssueNumbers(repoSection(text, EXEC)), [1]);
+  deepEqual(repoSection(`${EXEC}\n  #1 a\n  #2 b`, EXEC), ['  #1 a', '  #2 b']);
+  deepEqual(repoSection('o/peer\n  #1 o/exec in a title', EXEC), []);
 });
 
 test('R5.46: an unregistered entry, a missing or wrong public one, a failed read and a sandbox that is gone', async () => {
@@ -838,7 +970,6 @@ test('without nibfin-host: host-key data, a missing queue, sandbox or guide, and
     [w((x) => delete x.statusError), `nibfin.workers[] of ${WORKER} has no statusError`],
     [a((i) => (i.jobs = [{ stage: 'route', state: 'done', startedAt: iso(10) }])), `${EXEC}#${A} has in jobs the finished route job started ${iso(10)}, which needs the host key`],
     [a((i) => delete i.jobsError), `${EXEC}#${A} has no jobsError`],
-    [json((v) => (v.repos = [])), `${EXEC}#${A} is not listed`],
     [w((x) => {
       delete x.queue;
       x.queueError = { code: 'worker_unreachable', message: 'HTTP 502' };
