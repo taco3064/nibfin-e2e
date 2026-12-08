@@ -2,7 +2,9 @@ name: e2e
 
 run-name: >-
   ${{ github.event_name == 'repository_dispatch'
-  && format('e2e · retest {0}#{1}', github.event.client_payload.repository, github.event.client_payload.issue)
+  && (github.event.client_payload.sha
+    && format('e2e · retest {0}@{1}', github.event.client_payload.repository, github.event.client_payload.sha)
+    || format('e2e · retest {0}#{1}', github.event.client_payload.repository, github.event.client_payload.issue))
   || 'e2e · manual' }}
 
 on:
@@ -26,7 +28,8 @@ on:
         required: false
         default: true
   # issue-delivered: sent by Nibfin Plus when an Issue of nibfin-core, gh-nibfin or this repository is delivered (R13.3)
-  # (client_payload: repository, issue).
+  # (client_payload: repository, issue), or by the same sender after a source repository's
+  # Nibfin · verify status passed (client_payload: repository, sha; nibfin-plugin #34).
   repository_dispatch:
     types: [issue-delivered]
 
@@ -96,13 +99,20 @@ jobs:
           REAL_AI: ${{ inputs.real_ai }}
           DELIVERED_REPO: ${{ github.event.client_payload.repository }}
           DELIVERED_ISSUE: ${{ github.event.client_payload.issue }}
+          VERIFIED_SHA: ${{ github.event.client_payload.sha }}
         run: |
           set -uo pipefail
           args=()
           if [[ "$EVENT" == repository_dispatch ]]; then
-            [[ "$DELIVERED_REPO" =~ ^taco3064/(nibfin-core|gh-nibfin|nibfin-e2e)$ && "$DELIVERED_ISSUE" =~ ^[0-9]+$ ]] \
+            [[ "$DELIVERED_REPO" =~ ^taco3064/(nibfin-core|gh-nibfin|nibfin-e2e)$ ]] \
               || { echo "::error::invalid issue-delivered payload"; exit 2; }
-            args=(--delivered "$DELIVERED_REPO#$DELIVERED_ISSUE" --since-last-retest)
+            if [[ -z "$DELIVERED_ISSUE" && "$VERIFIED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              args=(--verified "$DELIVERED_REPO@$VERIFIED_SHA" --since-last-retest)
+            elif [[ -z "$VERIFIED_SHA" && "$DELIVERED_ISSUE" =~ ^[0-9]+$ ]]; then
+              args=(--delivered "$DELIVERED_REPO#$DELIVERED_ISSUE" --since-last-retest)
+            else
+              echo "::error::invalid issue-delivered payload"; exit 2
+            fi
           else
             for r in ${RULES//,/ }; do
               [[ "$r" =~ ^R[0-9]+\.[0-9]+$ ]] || { echo "::error::invalid rule id: $r"; exit 2; }
