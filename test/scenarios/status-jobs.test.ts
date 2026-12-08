@@ -431,6 +431,7 @@ function scenario(opts: { list?: boolean } = {}) {
     if (first && !hold && world.starts.hold) {
       hold = { id: 'hold1', repo: EXEC, issue: first.number, job: jobId(2), stage: 'shape', provider: 'scripted', startedAt: h.kit.now() };
       n.containers.push(hold);
+      n.logs.set(hold.job, 'Round 1: Shape Author\n');
       n.jobs = [{ id: hold.job, repo: EXEC, issue: first.number, stage: 'shape', provider: 'scripted', state: 'running', startedAt: new Date(hold.startedAt).toISOString() }];
     }
     if (hold && first?.state === 'closed') {

@@ -350,6 +350,7 @@ test('image-switch: a hot swap, an old next job and a built image each fail R5.5
   await fails(imageSwitch, { swaps: 'container' }, /^R5\.55: the running job \S+ got another container than 1{64}: 9{64}$/);
   await fails(imageSwitch, { nextOld: true }, new RegExp(`^R5\\.55: the next job after the upgrade, .* runs ${OLD_REF}, expected ${NEW_REF}; R5\\.55: the host log .* says "Nibfin image: ${OLD_REF}"`));
   await fails(imageSwitch, { builds: true }, /R5\.55: local .* images without a repo digest \(built, not pulled\): built-image/);
+  await fails(imageSwitch, { nextSilent: true }, /^precondition not reached: R5\.55: the next job after the upgrade was not held: the hold job \S+ of \S+ on \S+ ended before its scripted Shape Author was seen under way: /);
   await fails(imageSwitch, { openItems: ['restart nibfin-host-1.service: inactive'] }, /^precondition not reached: R5\.55: the upgrade did not finish: R5\.38: .*inactive/);
 });
 

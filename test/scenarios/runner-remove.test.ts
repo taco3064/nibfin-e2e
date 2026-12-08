@@ -502,6 +502,7 @@ async function run(
     if (issue !== undefined && !h.nibfin.containers.length) {
       const startedAt = Date.now();
       h.nibfin.containers.push({ id: 'shape1', repo: EXEC, issue, job: jobId(2), stage: 'shape', provider: 'scripted', startedAt });
+      h.nibfin.logs.set(jobId(2), 'Round 1: Shape Author\n');
       h.nibfin.jobs = [{ id: jobId(2), repo: EXEC, issue, stage: 'shape', provider: 'scripted', state: 'running', startedAt: new Date(startedAt).toISOString() }];
     }
     const remove = args[1] === 'remove';
@@ -654,6 +655,15 @@ test('a nibfin-host that still runs after the last removal fails naming its serv
     }),
   );
   match(out.reason, /^R5\.32: after the last slot was removed, nibfin-host-1\.service is active, expected it stopped; .*; R5\.32: after the last slot was removed, the container nibfin-host-1 still exists/);
+});
+
+test('a hold that never shows its Shape Author is not reached, and no removal runs', async () => {
+  const { h, out, removes } = await run((h) => {
+    h.nibfin.logs.set = () => h.nibfin.logs;
+  });
+  match(out.reason, /^precondition not reached: no busy hold Job, so no runner remove was run: timed out after 300 s waiting for the host log /);
+  deepEqual(removes, []);
+  equal(h.repo(EXEC).issues[0]?.state, 'closed');
 });
 
 test('a hold that ended before the last removal is not reached and never a pass; one the first removal stopped is a failure', async () => {

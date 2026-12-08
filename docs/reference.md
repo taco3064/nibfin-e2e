@@ -924,8 +924,10 @@ reused). A selected rule with no entry is a coverage gap that gets a `request`
    `schema/status.schema.json`, draft 2020-12, strict),
    `mainDigest`/`requireCurrentImage` (anonymous GHCR `:main`), the hold
    fixture (`startHold` in `hold.ts`: a fixture Issue whose scripted Shape
-   delays and which is then paused, so it keeps one Runner slot busy; it is
-   refused unless every slot is on `scripted`, `finishHold` takes the job's
+   delays and which is paused once the job's host log shows the Shape Author
+   under way, so it keeps one Runner slot busy; when the job ends first or the
+   log does not show it within 5 minutes, it closes the Issue and fails naming
+   what it read; it is refused unless every slot is on `scripted`, `finishHold` takes the job's
    result from the container's `died` event and `removeHold` closes the Issue)
    and `--help` and read-back parsing (`parseRemaining` in `gh.ts` gives the slots left per provider).
    `outcomeOf` (`check.ts`) adds the checks whose condition could not be created or read to the

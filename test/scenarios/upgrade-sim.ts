@@ -84,6 +84,8 @@ export interface Deviations {
   jobSeconds?: number;
   /** The running job's container is replaced on the latest image, under the same id or a new one, once the settings change. */
   swaps?: 'image' | 'container';
+  /** The host log of the job after the upgrade never names the Shape Author. */
+  nextSilent?: boolean;
   /** The job after the upgrade runs the earlier image. */
   nextOld?: boolean;
   /** The host builds an image during the upgrade. */
@@ -185,7 +187,8 @@ export function upgradeSim(d: Deviations = {}) {
     };
     nibfin.containers.push(c);
     nibfin.jobs = [{ id: c.job, repo: EXEC, issue, stage: 'shape', provider: 'scripted', state: 'running', startedAt: new Date(c.startedAt).toISOString() }];
-    nibfin.logs.set(c.job, `Nibfin image: ${image}\n`);
+    const author = n > 1 && d.nextSilent ? '' : 'Round 1: Shape Author\n';
+    nibfin.logs.set(c.job, `Nibfin image: ${image}\n${author}`);
     ends.set(c, kit.now() + (d.jobSeconds ?? seconds) * 1000);
   };
   nibfin.onRestart = () => {

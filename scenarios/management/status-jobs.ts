@@ -282,7 +282,7 @@ async function checkJobs(
     let want: WantedJob;
     try {
       const since = host.now() - MIN;
-      hold = await startHold(host, execution, HOLD_SECONDS);
+      hold = await startHold({ ...host, secrets: () => ctx.secretValues() }, execution, HOLD_SECONDS);
       open.push({ repo: execution, issue: hold.issue });
       const { container } = hold;
       const stage = (await containerHistory(host.exec, execution, since)).find((x) => x.container === container)?.stage;
