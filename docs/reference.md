@@ -304,6 +304,14 @@ after the Owner approves it (see Release below).
     is invalid or expired, or a leg still running, gives the plan without interrupted
     runs plus an `interrupted retest` `fallback` row naming the run and the cause.
 
+- `select --verified <owner/repo>@<40-hex sha> --since-last-retest` plans a retest from a commit
+  that passed verification instead of a delivered Issue (Proposal R3.58, R3.68). It combines
+  with no other selection. With a baseline, and for interrupted runs, it plans exactly as
+  `--delivered … --since-last-retest` does, and the `since` row names the commit. Without a
+  baseline it takes that repository's Issues delivered in the 24 hours before the commit's newest
+  successful `Nibfin · verify` status. When there is no such status or it cannot be read, the
+  window ends at the current time and a `verification time` row says why.
+
 The gate does not open or update the "Proposal updated" request; Nibfin Plus does
 (Proposal R13.5, R8.13).
 

@@ -11,12 +11,14 @@ import { select } from '../select.ts';
 import type { MapEntry, ProvisioningStep, Scenario } from '../types.ts';
 import type { SourceFile } from './changes.ts';
 import { createGhcr } from './ghcr.ts';
-import { parseIssueRef } from './impact.ts';
+import { VERIFY_STATUS_CONTEXT, parseCommitRef, parseIssueRef, verifiedAt } from './impact.ts';
+import type { CommitRef } from './impact.ts';
 import { walkInterrupted } from './interrupted.ts';
 import { ReleaseError, checkRelease, publish, redact, releaseSummary, validateAssets } from './release.ts';
 import { retestHistory } from './retest.ts';
 import { makePlan } from './plan.ts';
 import type { PlanRequest } from './plan.ts';
+import type { Decision } from './decisions.ts';
 import { report } from './report.ts';
 import type { ResultFile, RunEnv } from './report.ts';
 
@@ -51,12 +53,18 @@ export interface GateDeps {
 /** How long one `select` read may wait for the rate limit: below the 10-minute select job timeout. */
 export const SELECT_MAX_WAIT_MS = 5 * 60_000;
 
+/** The requests a retest can be planned as. */
+type RetestRequest = Extract<PlanRequest, { mode: 'delivered' | 'delivered-since' }>;
+
+/** How far before a commit's verification the `--verified` fallback collects delivered Issues. */
+const VERIFIED_FALLBACK_MS = 24 * 60 * 60_000;
+
 /** An ISO 8601 UTC time, as `--delivered-since` accepts it. */
 const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
 
 export const USAGE = `usage: npm run gate -- <subcommand>
-  select (--delivered <owner/repo>#<n> [--since-last-retest] | --delivered-since <YYYY-MM-DDTHH:MM:SSZ>
-          | --rule R<s>.<n> ... --section <n> ... | --all [--real-ai])
+  select (--delivered <owner/repo>#<n> [--since-last-retest] | --verified <owner/repo>@<sha> --since-last-retest
+          | --delivered-since <YYYY-MM-DDTHH:MM:SSZ> | --rule R<s>.<n> ... --section <n> ... | --all [--real-ai])
   report [--plan <path>] --results <dir> [--requests-out <file>]
   report --leg --results <dir> [--requests-out <file>]
   release-check --run <run id> --version vX.Y.Z
@@ -82,6 +90,7 @@ export async function main(argv: string[], deps: GateDeps): Promise<number> {
   const options = {
     select: {
       delivered: { type: 'string' },
+      verified: { type: 'string' },
       'delivered-since': { type: 'string' },
       'since-last-retest': { type: 'boolean' },
       rule: { type: 'string', multiple: true },
@@ -206,27 +215,39 @@ export async function main(argv: string[], deps: GateDeps): Promise<number> {
     const rules = (values.rule as string[] | undefined) ?? [];
     const sections = (values.section as string[] | undefined) ?? [];
     const delivered = values.delivered as string | undefined;
+    const verified = values.verified as string | undefined;
     const since = values['delivered-since'] as string | undefined;
     const sinceLast = values['since-last-retest'] === true;
     const modes = [
       delivered !== undefined,
+      verified !== undefined,
       since !== undefined,
       values.all === true,
       rules.length + sections.length > 0,
     ].filter(Boolean).length;
     let request: PlanRequest | undefined;
+    /** The commit of `--verified`; its request is built from the retest history below. */
+    let commit: CommitRef | undefined;
     const realAi = values['real-ai'] === true;
-    if (sinceLast && delivered === undefined) usage.push('--since-last-retest needs --delivered <owner/repo>#<n>');
+    if (sinceLast && delivered === undefined && verified === undefined)
+      usage.push('--since-last-retest needs --delivered <owner/repo>#<n> or --verified <owner/repo>@<sha>');
+    if (verified !== undefined && !sinceLast) usage.push('--verified needs --since-last-retest');
     if (realAi && values.all !== true)
       usage.push(
         '--real-ai needs --all: only a full run uses real AI (Proposal R8.27); retests and rule or section runs never do',
       );
     if (modes !== 1)
-      usage.push('select needs exactly one of --delivered, --delivered-since, --all or a --rule/--section selection');
+      usage.push(
+        'select needs exactly one of --delivered, --verified, --delivered-since, --all or a --rule/--section selection',
+      );
     else if (delivered !== undefined) {
       const ref = parseIssueRef(delivered);
       if ('error' in ref) usage.push(ref.error);
       else request = { mode: 'delivered', ref };
+    } else if (verified !== undefined) {
+      const ref = parseCommitRef(verified);
+      if ('error' in ref) usage.push(ref.error);
+      else commit = ref;
     } else if (since !== undefined) {
       if (!ISO_UTC.test(since) || Number.isNaN(Date.parse(since)))
         usage.push(`--delivered-since ${since}: expected an ISO 8601 UTC time such as 2026-11-28T00:00:00Z`);
@@ -236,14 +257,16 @@ export async function main(argv: string[], deps: GateDeps): Promise<number> {
       request = { mode: 'select', rules, sections };
       usage.push(...select(map.entries, deps.scenarios, { all: false, rules, sections }).errors);
     }
-    if (usage.length || !request || token === undefined) return fail('usage', usage);
+    if (usage.length || (!request && !commit) || token === undefined) return fail('usage', usage);
     try {
       const client = selectGh();
-      if (sinceLast && request.mode === 'delivered') {
+      // What a retest is planned from: the delivered Issue or the verified commit.
+      const seed = commit ?? (sinceLast && request?.mode === 'delivered' ? request.ref : undefined);
+      if (seed) {
         const registry = { entries: map.entries, scenarios: deps.scenarios, steps: deps.steps };
         const history = await retestHistory(client, deps.env.GITHUB_RUN_ID, registry);
         const start = history.last;
-        const ref = `${request.ref.repo}#${request.ref.number}`;
+        const ref = 'sha' in seed ? `${seed.repo}@${seed.sha}` : `${seed.repo}#${seed.number}`;
         // A completed run that did not test its selection is not the baseline; it is walked like an interrupted run.
         const passedOver = history.interrupted.flatMap((run) =>
           run.passedOver === undefined
@@ -256,7 +279,23 @@ export async function main(argv: string[], deps: GateDeps): Promise<number> {
                 },
               ],
         );
-        const plain: PlanRequest = start
+        // Without a baseline: the delivered Issue alone, or what the commit's repository delivered before it was verified.
+        const withoutBaseline = async (): Promise<RetestRequest> =>
+          'sha' in seed
+            ? verifiedFallback(client, seed, (deps.now ?? Date.now)(), passedOver)
+            : {
+                mode: 'delivered',
+                ref: seed,
+                preface: [
+                  {
+                    subject: 'since',
+                    decision: `only ${ref}`,
+                    reason: '--since-last-retest: no completed, non-cancelled retest run that tested its selection was found',
+                  },
+                  ...passedOver,
+                ],
+              };
+        const plain: RetestRequest = start
           ? {
               mode: 'delivered-since',
               since: start,
@@ -269,17 +308,7 @@ export async function main(argv: string[], deps: GateDeps): Promise<number> {
                 ...passedOver,
               ],
             }
-          : {
-              ...request,
-              preface: [
-                {
-                  subject: 'since',
-                  decision: `only ${ref}`,
-                  reason: '--since-last-retest: no completed, non-cancelled retest run that tested its selection was found',
-                },
-                ...passedOver,
-              ],
-            };
+          : await withoutBaseline();
         request = plain;
         if (history.interrupted.length) {
           // Interrupted retests: run what they left unfinished plus what was delivered since (Proposal R8.28).
@@ -318,7 +347,8 @@ export async function main(argv: string[], deps: GateDeps): Promise<number> {
           }
         }
       }
-      const out = await makePlan(client, map.entries, deps.scenarios, request, () => deps.sources(), deps.now ?? Date.now);
+      // A `--verified` request was built just above, from its commit.
+      const out = await makePlan(client, map.entries, deps.scenarios, request as PlanRequest, () => deps.sources(), deps.now ?? Date.now);
       if ('usage' in out) return fail('usage', out.usage);
       print(out.plan);
       return 0;
@@ -366,6 +396,45 @@ export async function main(argv: string[], deps: GateDeps): Promise<number> {
   } catch (error) {
     return fail('github', [(error as Error).message], 1);
   }
+}
+
+/**
+ * The `--verified` retest without a baseline: the commit's repository's Issues delivered in the
+ * 24 hours before its verification. When that time cannot be had, the window ends at `now` and a
+ * decision says why, so a token that cannot read commit statuses still gets a plan.
+ */
+async function verifiedFallback(
+  gh: GitHub,
+  commit: CommitRef,
+  now: number,
+  passedOver: Decision[],
+): Promise<RetestRequest> {
+  const ref = `${commit.repo}@${commit.sha}`;
+  let at: string | null = null;
+  let cause = `it has no successful \`${VERIFY_STATUS_CONTEXT}\` status`;
+  try {
+    at = await verifiedAt(gh, commit);
+  } catch (error) {
+    cause = `its commit statuses could not be read: ${(error as Error).message}`;
+  }
+  const until = at ?? new Date(now).toISOString();
+  const since = new Date(Date.parse(until) - VERIFIED_FALLBACK_MS).toISOString();
+  return {
+    mode: 'delivered-since',
+    since,
+    within: { repo: commit.repo, until },
+    preface: [
+      {
+        subject: 'since',
+        decision: `${commit.repo} Issues delivered in the 24 hours before ${until}`,
+        reason: `--since-last-retest for ${ref}: no completed, non-cancelled retest run that tested its selection was found`,
+      },
+      ...(at === null
+        ? [{ subject: 'verification time', decision: 'the current time is used', reason: `${ref}: ${cause}` }]
+        : []),
+      ...passedOver,
+    ],
+  };
 }
 
 function readRunEnv(env: Env, usage: string[]): RunEnv | undefined {

@@ -14,6 +14,8 @@ const CORE = 'taco3064/nibfin-core';
 const GH = 'taco3064/gh-nibfin';
 const E2E = 'taco3064/nibfin-e2e';
 const SINCE = '2026-11-28T00:00:00Z';
+const SHA = '0123456789abcdef0123456789abcdef01234567';
+const STATUSES = `/repos/${CORE}/commits/${SHA}/statuses`;
 
 function deliveredAt(gh: FakeGate, repo: string, closed: string, rules: string, over: Partial<FakeIssue> = {}) {
   return gh.addIssue(repo, {
@@ -219,7 +221,7 @@ const env: Env = {
   GITHUB_REPOSITORY: E2E,
 };
 
-async function gate(argv: string[], gh = new FakeGate()) {
+async function gate(argv: string[], gh = new FakeGate(), now?: string) {
   let stdout = '';
   let stderr = '';
   const clients: boolean[] = [];
@@ -239,6 +241,7 @@ async function gate(argv: string[], gh = new FakeGate()) {
     sources: () => [],
     stdout: (t) => (stdout += t),
     stderr: (t) => (stderr += t),
+    ...(now ? { now: () => Date.parse(now) } : {}),
   });
   equal(stdout.includes('owner-secret') || stderr.includes('owner-secret'), false);
   return { code, json: JSON.parse(stdout), stderr, gh, clients };
@@ -279,6 +282,88 @@ test('select --delivered --since-last-retest plans from the last retest, or fall
   deepEqual(direct.json.selection, { all: false, rules: ['R3.2'] });
 });
 
+const verifiedArgs = ['select', '--verified', `${CORE}@${SHA}`, '--since-last-retest'];
+const status = (state: string, created_at: string, context = 'Nibfin · verify') => ({ context, state, created_at });
+const issues = (plan: { sources: { issue: string }[] }) => plan.sources.map((s) => s.issue);
+
+/** Core Issues around the 24 hours before 2026-11-28T10:00:00Z, and one of another repository inside them. */
+function aroundVerification(): FakeGate {
+  const gh = new FakeGate();
+  deliveredAt(gh, CORE, '2026-11-27T09:59:59Z', 'R5.13'); // CORE#1, before the window
+  deliveredAt(gh, CORE, '2026-11-27T10:00:00Z', 'R3.1'); // CORE#2, its first instant
+  deliveredAt(gh, CORE, '2026-11-28T10:00:00Z', 'R3.2'); // CORE#3, its last instant
+  deliveredAt(gh, CORE, '2026-11-28T10:00:01Z', 'R5.14'); // CORE#4, delivered after the verification
+  deliveredAt(gh, GH, '2026-11-28T09:00:00Z', 'R5.14');
+  return gh;
+}
+
+test('select --verified without a baseline takes the repository Issues delivered in the 24 hours before the verification', async () => {
+  const gh = aroundVerification();
+  gh.commitStatuses.set(STATUSES, [
+    status('success', '2026-11-28T11:00:00Z', 'ci'),
+    status('pending', '2026-11-28T10:30:00Z'),
+    status('success', '2026-11-28T10:00:00Z'), // the newest successful verification
+    status('success', '2026-11-28T08:00:00Z'),
+  ]);
+  const r = await gate(verifiedArgs, gh, '2026-11-28T12:00:00Z');
+  equal(r.code, 0);
+  equal(r.json.mode, 'delivered-since');
+  equal(r.json.since, '2026-11-27T10:00:00.000Z');
+  deepEqual(issues(r.json), [`${CORE}#2`, `${CORE}#3`]);
+  deepEqual(r.json.selection, { all: false, rules: ['R3.1', 'R3.2'] });
+  match(
+    r.json.summary,
+    /\| since \| taco3064\/nibfin-core Issues delivered in the 24 hours before 2026-11-28T10:00:00\.000Z \| --since-last-retest for taco3064\/nibfin-core@0123456789abcdef0123456789abcdef01234567: no completed/,
+  );
+  match(r.json.summary, /at or after 2026-11-27T10:00:00\.000Z and at or before 2026-11-28T10:00:00\.000Z in taco3064\/nibfin-core: /);
+  equal(r.json.summary.includes('verification time'), false);
+  equal(gh.reads.some((p) => p.startsWith(`/repos/${GH}/issues?state=closed`)), false);
+  deepEqual(r.clients, [true]);
+  deepEqual(gh.writes, []);
+});
+
+test('select --verified ends the fallback window now when the verification time cannot be had', async () => {
+  const cases: [(gh: FakeGate) => void, RegExp][] = [
+    [(gh) => gh.commitStatuses.set(STATUSES, [status('failure', '2026-11-28T09:00:00Z')]), /it has no successful .Nibfin · verify. status/],
+    [(gh) => gh.commitStatuses.set(STATUSES, [status('success', 'not a time')]), /it has no successful/],
+    [(gh) => gh.deny.set(`GET ${STATUSES}`, 403), /its commit statuses could not be read: .*403/],
+  ];
+  for (const [arrange, cause] of cases) {
+    const gh = aroundVerification();
+    arrange(gh);
+    const r = await gate(verifiedArgs, gh, '2026-11-28T10:00:00Z');
+    equal(r.code, 0);
+    equal(r.json.since, '2026-11-27T10:00:00.000Z');
+    deepEqual(issues(r.json), [`${CORE}#2`, `${CORE}#3`]);
+    const row = r.json.decisions.find((d: { subject: string }) => d.subject === 'verification time');
+    equal(row.decision, 'the current time is used');
+    match(row.reason, cause);
+  }
+
+  const empty = await gate(verifiedArgs, new FakeGate(), '2026-11-28T10:00:00Z');
+  equal(empty.code, 0);
+  equal(empty.json.execute, false);
+  match(empty.json.summary, /no delivered Issue found/);
+});
+
+test('select --verified with a baseline plans what --delivered plans, naming the commit', async () => {
+  const gh = new FakeGate();
+  deliveredAt(gh, CORE, '2026-11-28T01:00:00Z', 'R3.1');
+  deliveredAt(gh, GH, '2026-11-28T03:00:00Z', 'R3.2');
+  gh.workflowRuns.set(`${E2E}/e2e.yml`, [
+    run(41, { created_at: '2026-11-28T00:30:00Z', run_started_at: '2026-11-28T00:30:00Z' }),
+  ]);
+  gh.artifacts.set('41', [planArtifact()]);
+  const byIssue = await gate(['select', '--delivered', `${CORE}#1`, '--since-last-retest'], gh, '2026-11-28T12:00:00Z');
+  const byCommit = await gate(verifiedArgs, gh, '2026-11-28T12:00:00Z');
+  equal(byCommit.code, 0);
+  equal(byCommit.json.since, '2026-11-28T00:30:00.000Z');
+  deepEqual(issues(byCommit.json), [`${CORE}#1`, `${GH}#1`]);
+  deepEqual(byCommit.json.selection, byIssue.json.selection);
+  match(byCommit.json.summary, /--since-last-retest for taco3064\/nibfin-core@0123456789abcdef0123456789abcdef01234567: the newest completed/);
+  equal(gh.reads.some((p) => p.includes('/statuses')), false);
+});
+
 test('bad --delivered-since values and flag combinations are usage errors before any GitHub call', async () => {
   const cases: [string[], RegExp][] = [
     [['select', '--delivered-since', '2026-11-28'], /expected an ISO 8601 UTC time/],
@@ -286,8 +371,13 @@ test('bad --delivered-since values and flag combinations are usage errors before
     [['select', '--delivered-since', '2026-13-40T00:00:00Z'], /expected an ISO 8601 UTC time/],
     [['select', '--delivered-since', '2026-11-28T00:00:00Z', '--all'], /exactly one of/],
     [['select', '--delivered-since', '2026-11-28T00:00:00Z', '--delivered', `${CORE}#1`], /exactly one of/],
-    [['select', '--since-last-retest', '--all'], /--since-last-retest needs --delivered/],
-    [['select', '--since-last-retest', '--delivered-since', '2026-11-28T00:00:00Z'], /--since-last-retest needs --delivered/],
+    [['select', '--since-last-retest', '--all'], /--since-last-retest needs --delivered <owner\/repo>#<n> or --verified/],
+    [['select', '--since-last-retest', '--delivered-since', '2026-11-28T00:00:00Z'], /--since-last-retest needs --delivered <owner\/repo>#<n> or --verified/],
+    [['select', '--verified', `${CORE}@abc1234`, '--since-last-retest'], /expected <owner\/repo>@<40-hex sha>/],
+    [['select', '--verified', `${CORE}#1`, '--since-last-retest'], /expected <owner\/repo>@<40-hex sha>/],
+    [['select', '--verified', `taco3064/other@${SHA}`, '--since-last-retest'], /--verified .*the repository must be one of/],
+    [['select', '--verified', `${CORE}@${SHA}`], /--verified needs --since-last-retest/],
+    [['select', '--verified', `${CORE}@${SHA}`, '--delivered', `${CORE}#1`, '--since-last-retest'], /exactly one of --delivered, --verified,/],
   ];
   for (const [argv, expected] of cases) {
     const r = await gate(argv);
