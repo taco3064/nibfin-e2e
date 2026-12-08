@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { parseHostStatus } from '../../scenarios/lib/host-status.ts';
-import { HIDDEN_REPO, changedFields, hideOutput, hideRepos, overlappingJobs, repoSection, sandboxJobs, textIssueNumbers, unregisteredRepo } from '../../scenarios/management/status-view-checks.ts';
+import { HIDDEN_REPO, changedFields, findRepoSection, hideOutput, hideRepos, overlappingJobs, repoSection, sandboxJobs, textIssueNumbers, unregisteredRepo } from '../../scenarios/management/status-view-checks.ts';
 import type { RepoNames } from '../../scenarios/management/status-view-checks.ts';
 import { podmanScript, statusLogin } from '../../scenarios/management/status-no-host.ts';
 import { r542Decision, runStatusViews, snapshotDiff } from '../../scenarios/management/status-views.ts';
@@ -485,26 +485,80 @@ test('a person text without fixture A is read again after search is confirmed ag
   equal(once(), 1);
 });
 
-test('a person text that never lists fixture A is run state with the lists of search and of the view', async () => {
+/** Leaves fixture A out of the person JSON that is read with each later person text, so both views lack it on the last read. */
+const jsonDropsA = (t: ReturnType<typeof harness>, textReads: () => number) =>
+  (t.hooks.view = (v, repo) => void (repo === undefined && textReads() > 1 && (v.repos = [])));
+const HEADER_FOUND = `in the text the header line "${EXEC}" of ${EXEC} was found`;
+const NO_HEADER = `in the text no header line names ${EXEC}`;
+const jsonListed = (numbers: string) => `gh nibfin status --json of that read listed ${EXEC} Issues [${numbers}]`;
+const textOnly = (header: string, section: string) =>
+  `R5.44: gh nibfin status (read 3 of 3): the text output does not list ${EXEC}#${A}, which its JSON lists; ${header}; ${section}; ${jsonListed(`${A}`)}`;
+const FOUND = `the header line "${EXEC}" of ${EXEC} was found`;
+const SECTION = `its section is: #${C} e2e status: open blocker | #${P} other`;
+
+test('a person text that never lists fixture A while its JSON does is an R5.44 failure, not run state', async () => {
   const t = harness();
   const reads = personText(t, withoutA);
+  let jsonAfterText = 0;
+  t.hooks.view = (_, repo) => void (repo === undefined && reads() > 0 && jsonAfterText++);
   const out = await t.run();
   equal(out.status, 'failed');
-  equal(out.reason, `precondition not reached: ${stayedOut('gh nibfin status', `${C}, ${P}`)}`);
+  equal(out.reason, textOnly(FOUND, SECTION));
+  equal(reads(), 3);
+  // Reads 2 and 3 each have their own JSON read; read 1 uses the one of the measurement.
+  equal(jsonAfterText, 2);
+  equal(searches(t.calls).length, 3);
+});
+
+test('a person text and JSON that both lack fixture A on the last read are run state with what each showed', async () => {
+  const t = harness();
+  const reads = personText(t, withoutA);
+  jsonDropsA(t, reads);
+  const out = await t.run();
+  equal(out.status, 'failed');
+  equal(out.reason, `precondition not reached: ${stayedOut('gh nibfin status', `${C}, ${P}`)}; ${HEADER_FOUND}; ${jsonListed('none')}`);
   equal(reads(), 3);
   equal(searches(t.calls).length, 3);
+});
+
+test('a person JSON that cannot be read beside the text leaves the absence as run state with its error', async () => {
+  const t = harness();
+  const reads = personText(t, withoutA);
+  let failed = 0;
+  // Only the two JSON reads beside the re-read texts fail, not the later ones without nibfin-host.
+  t.hooks.status = (args) => (args.join(' ') === 'status --json' && reads() > 1 && failed++ < 2 ? { code: 1, stderr: 'boom' } : undefined);
+  const out = await t.run();
+  equal(
+    out.reason,
+    `precondition not reached: ${stayedOut('gh nibfin status', `${C}, ${P}`)}; ${HEADER_FOUND}; gh nibfin status --json of that read could not be read: gh nibfin status --json exited 1: stderr: boom; stdout: no output`,
+  );
 });
 
 test('an Issue of another repository with the number of fixture A is not taken for it', async () => {
   for (const line of ['    job route: success on elsewhere', '    ran elsewhere']) {
     const reason = await failure((t) => void personText(t, (x) => [withoutA(x), SECRET, `  #${A} theirs`, line, '  #77 theirs too'].join('\n')));
-    equal(reason, `precondition not reached: ${stayedOut('gh nibfin status', `${C}, ${P}`)}`);
+    equal(reason, textOnly(FOUND, SECTION));
   }
 });
 
-test('a person text without a section for the execution sandbox listed none of its Issues', async () => {
-  const reason = await failure((t) => void personText(t, (x) => x.replace(`\n${EXEC}\n`, '\nrepository\n')));
-  equal(reason, `precondition not reached: ${stayedOut('gh nibfin status', 'none')}`);
+test('a person text without a header for the execution sandbox says so and quotes the end of the text', async () => {
+  const change = (x: string) => x.replace(`\n${EXEC}\n`, '\nrepository\n');
+  const reason = await failure((t) => void personText(t, change));
+  ok(reason.startsWith(`R5.44: gh nibfin status (read 3 of 3): the text output does not list ${EXEC}#${A}, which its JSON lists; no header line names ${EXEC}; the text ends: `), reason);
+  ok(reason.endsWith(` | repository | #${C} e2e status: open blocker | #${A} e2e status: blocked Issue | blocked by: ${EXEC}#${C} open | job route: success on desk-1a2b3c4d | #${P} other; ${jsonListed(`${A}`)}`), reason);
+
+  const long = await failure((t) => void personText(t, (x) => `${'x'.repeat(700)}\n${change(x)}`));
+  match(long, /the text ends: …/);
+  ok(!long.includes('x'.repeat(600)), long);
+
+  const t = harness();
+  jsonDropsA(t, personText(t, change));
+  equal((await t.run()).reason, `precondition not reached: ${stayedOut('gh nibfin status', 'none')}; ${NO_HEADER}; ${jsonListed('none')}`);
+});
+
+test('a header of the execution sandbox with nothing under it is said to have an empty section', async () => {
+  const reason = await failure((t) => void personText(t, (x) => x.slice(0, x.indexOf(`\n${EXEC}\n`) + EXEC.length + 1)));
+  equal(reason, textOnly(FOUND, 'its section is empty'));
 });
 
 test('fixture A listed without any line under it is an R5.44 failure that says so', async () => {
@@ -530,7 +584,7 @@ test('a search that stops returning fixture A during the re-check is run state, 
   equal(out.status, 'failed');
   equal(count(), 1);
   deepEqual(rulesOf(out.reason), ['R5.49']);
-  match(out.reason, /^R5\.49: .*; precondition not reached: gh nibfin status did not list o\/exec#2, and timed out after 300 s waiting for GitHub search .*; search last returned o\/exec Issues \[1\] and 0 result\(s\) of other repositories$/);
+  match(out.reason, /^R5\.49: .*; precondition not reached: gh nibfin status did not list o\/exec#2, and timed out after 300 s waiting for GitHub search .*; search last returned o\/exec Issues \[1\] and 0 result\(s\) of other repositories; in the text the header line "o\/exec" of o\/exec was found; gh nibfin status --json of that read listed o\/exec Issues \[2\]$/);
 });
 
 test('a failed re-read of the person text is reported as a text output that was not judged', async () => {
@@ -582,6 +636,12 @@ test('repoSection gives the lines under the repository\'s own header, and only t
   deepEqual(textIssueNumbers(repoSection(text, EXEC)), [1]);
   deepEqual(repoSection(`${EXEC}\n  #1 a\n  #2 b`, EXEC), ['  #1 a', '  #2 b']);
   deepEqual(repoSection('o/peer\n  #1 o/exec in a title', EXEC), []);
+});
+
+test('findRepoSection tells a missing header from a header with nothing under it', () => {
+  equal(findRepoSection('o/peer\n  #1 o/exec in a title', EXEC), undefined);
+  deepEqual(findRepoSection(`  ${EXEC} (ADMIN)\n  o/peer\n    #9 theirs`, EXEC), { header: `  ${EXEC} (ADMIN)`, lines: [] });
+  deepEqual(findRepoSection(EXEC, EXEC), { header: EXEC, lines: [] });
 });
 
 test('R5.46: an unregistered entry, a missing or wrong public one, a failed read and a sandbox that is gone', async () => {

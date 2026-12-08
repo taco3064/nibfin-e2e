@@ -100,7 +100,7 @@ export interface StatusOutput {
 const guides = (text: string) => /\b(no|none)\b/i.test(text) && /\bhost\b/i.test(text) && /\brunner add\b/i.test(text);
 
 /** The Issues the person view's JSON lists for `repo`. */
-const issuesOf = (data: PersonView, repo: string) =>
+export const issuesOf = (data: PersonView, repo: string) =>
   (data.repos ?? []).find((r) => r.repo.toLowerCase() === repo.toLowerCase())?.issues ?? [];
 
 /**

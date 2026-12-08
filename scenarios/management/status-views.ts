@@ -18,10 +18,11 @@ import { waitFor } from '../lib/wait.ts';
 import { ghNibfinWithoutCloudflare } from '../lib/worker-gist.ts';
 import { judgeHostSource, judgeRecordsRead, readGistRecord } from '../lib/worker-source.ts';
 import { checkWorkerOfGist } from './runner-add-setup.ts';
-import { judgeNoHost, judgeNoLogin, noHostIssueNumbers, prepareNoHost } from './status-no-host.ts';
+import { issuesOf, judgeNoHost, judgeNoLogin, noHostIssueNumbers, prepareNoHost } from './status-no-host.ts';
 import type { StatusHost, StatusOutput } from './status-no-host.ts';
 import {
   changedFields,
+  findRepoSection,
   hideOutput,
   hideRepos,
   judgeAdopted,
@@ -145,6 +146,10 @@ interface Searched {
 const searchResult = (s: Searched, repo: string) =>
   `${repo} Issues [${s.numbers.join(', ') || 'none'}] and ${s.others} result(s) of other repositories`;
 
+/** One line of quoted text output: its non-blank lines joined, capped as other quoted output is. */
+const quoted = (lines: string[]) =>
+  tail({ stdout: lines.map((l) => l.trim()).filter(Boolean).join(' | '), stderr: '' });
+
 /** Runs the scenario on `base`, whose clock tests replace; every reason leaves through `hideRepos`. */
 export async function runStatusViews(
   ctx: RunContext,
@@ -246,18 +251,20 @@ async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames): 
   const searched = await search();
   if ('error' in searched) return precondition(searched.error);
 
-  /** Search-built views that still left A out: that is the state of GitHub's search, not a verdict on status. */
+  /** Why a search-built view that still left A out was not judged: the state of GitHub's search, not a verdict on status. */
   const notReached: string[] = [];
   /**
    * One search that returned A does not mean that a later one does. While a view built from search
    * leaves A out, search is waited for again and the view is read again. `listed` gives the execution
    * sandbox's Issue numbers of an output, or undefined when the output is to be judged as it is.
-   * Returns the last output; when A stayed out, also adds why to `notReached`.
+   * Returns the last output; when A stayed out, also adds why to `notReached`. `absence` may add
+   * facts to that entry, and after the last read may give a product failure to record instead.
    */
   const untilListed = async <T extends { command: string }>(
     first: T,
     read: () => Promise<T>,
     listed: (out: T) => number[] | undefined,
+    absence?: (out: T, reads: number) => { facts: string; failure?: { rule: string; problem: string } },
   ): Promise<T> => {
     let out = first;
     let last = searched.value;
@@ -265,14 +272,17 @@ async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames): 
       const numbers = listed(out);
       if (numbers === undefined || numbers.includes(issueA.number)) return out;
       if (reads === VIEW_READS) {
-        notReached.push(
-          `${out.command} did not list ${execution}#${issueA.number} in ${reads} reads although GitHub search last returned ${searchResult(last, execution)}; it listed ${execution} Issues [${numbers.join(', ') || 'none'}]`,
-        );
+        const found = absence?.(out, reads);
+        if (found?.failure) c.fail(found.failure.rule, found.failure.problem);
+        else
+          notReached.push(
+            `${out.command} did not list ${execution}#${issueA.number} in ${reads} reads although GitHub search last returned ${searchResult(last, execution)}; it listed ${execution} Issues [${numbers.join(', ') || 'none'}]${found?.facts ?? ''}`,
+          );
         return out;
       }
       const again = await search();
       if ('error' in again) {
-        notReached.push(`${out.command} did not list ${execution}#${issueA.number}, and ${again.error}`);
+        notReached.push(`${out.command} did not list ${execution}#${issueA.number}, and ${again.error}${absence?.(out, reads).facts ?? ''}`);
         return out;
       }
       last = again.value;
@@ -417,12 +427,46 @@ async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames): 
     else if ('value' in json) judgeHostText(c, text.value.command, text.value.stdout, json.value.status);
   }
   // The person text is built from search: while its section of the execution sandbox lacks A, it is read
-  // again, after the window R5.42 measures.
+  // again, after the window R5.42 measures. Each read has a person JSON read with it, which tells an A
+  // that search left out of both from one that only the text leaves out.
   if ('value' in personText) {
     const section = (t: { shown: ExecResult }) => repoSection(t.shown.stdout, execution);
-    const last = await attempt(() => untilListed(personText.value, () => status([]), (t) => textIssueNumbers(section(t))));
+    const jsonNumbers = (json: () => Promise<PersonView>) =>
+      attempt(async () => issuesOf(await json(), execution).map((i) => i.number));
+    const paired = async (text: typeof personText.value, json: () => Promise<PersonView>) => ({
+      ...text,
+      json: await jsonNumbers(json),
+    });
+    const readBoth = async () => paired(await status([]), async () => (await statusJson<PersonView>([])).data);
+    const absence = ({ command, shown, json }: Awaited<ReturnType<typeof readBoth>>, reads: number) => {
+      const found = findRepoSection(shown.stdout, execution);
+      const header = found
+        ? `the header line "${quoted([found.header])}" of ${execution} was found`
+        : `no header line names ${execution}`;
+      const listedByJson =
+        'value' in json
+          ? `${command} --json of that read listed ${execution} Issues [${json.value.join(', ') || 'none'}]`
+          : `${command} --json of that read could not be read: ${json.error}`;
+      const facts = `; in the text ${header}; ${listedByJson}`;
+      if (!('value' in json) || !json.value.includes(issueA.number)) return { facts };
+      const text = !found
+        ? `the text ends: ${quoted(shown.stdout.split(/\r?\n/)) || 'no output'}`
+        : quoted(found.lines)
+          ? `its section is: ${quoted(found.lines)}`
+          : 'its section is empty';
+      const problem = `${command} (read ${reads} of ${VIEW_READS}): the text output does not list ${execution}#${issueA.number}, which its JSON lists; ${header}; ${text}; ${listedByJson}`;
+      return { facts, failure: { rule: 'R5.44', problem } };
+    };
+    const last = await attempt(async () =>
+      untilListed(
+        await paired(personText.value, async () => measured.person.data),
+        readBoth,
+        (t) => textIssueNumbers(section(t)),
+        absence,
+      ),
+    );
     if ('error' in last) unjudged(last.error);
-    // An A that is still missing is in notReached.
+    // An A that is still missing is already a failure or in notReached.
     else judgeIssueText(c, last.value.command, section(last.value), want);
   }
   // The repository text does not depend on search, so an Issue it leaves out is the product's failure.
