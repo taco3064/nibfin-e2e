@@ -152,7 +152,13 @@ async function checks(
   c.that(oldLine === oldRef, RULE, `the host log of job ${hold.jobId} says "Nibfin image: ${oldLine ?? 'none'}", expected ${oldRef}`);
 
   // The next job runs the new image, which reached the host only as a pulled one.
-  const next = await startHold(kit, repo, NEXT_SECONDS);
+  let next: Hold;
+  try {
+    next = await startHold(kit, repo, NEXT_SECONDS);
+  } catch (error) {
+    if (kit.signal.aborted) throw error;
+    throw new NotReached(`the next job after the upgrade was not held: ${message(error)}`, { cause: error });
+  }
   started.holds.push(next);
   const nextImage = (await inspect(kit.exec, next.container))?.imageName ?? 'an image that could not be read';
   c.that(

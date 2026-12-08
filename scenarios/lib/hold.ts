@@ -1,10 +1,14 @@
+import { redact as redactPatterns } from './check.ts';
+import { redact as redactValues } from './checks.ts';
 import { containerHistory, runningJobContainers } from './containers.ts';
 import type { JobContainer } from './containers.ts';
 import { TASK_BODY } from './files.ts';
 import { addLabel, close, openFixture } from './fixture.ts';
 import { hostText, readHostStatus } from './host-status.ts';
 import type { HostStatus } from './host-status.ts';
+import { readHostLog } from './issue-jobs.ts';
 import { message } from './kit.ts';
+import type { Kit } from './kit.ts';
 import { isoOf } from './runners.ts';
 import type { RunnerHost } from './runners.ts';
 import { withScript } from './script.ts';
@@ -25,8 +29,8 @@ export interface Hold {
   startedAt: string;
   seconds: number;
   /**
-   * When `pause` was added, right after the container started. It is on the harness clock, while
-   * `startedAt` and a job's `completedAt` are on Podman's.
+   * When `pause` was added, once the job's host log showed the Shape Author under way. It is on the
+   * harness clock, while `startedAt` and a job's `completedAt` are on Podman's.
    */
   pausedAt: string;
 }
@@ -43,6 +47,8 @@ export interface HoldJob {
 const MIN = 60_000;
 /** How long the hold's job may take to start: the Issue's route job runs first. */
 const START_DEADLINE = 10 * MIN;
+/** How long a started job may take until its host log shows the Shape Author under way. */
+const UNDER_WAY_DEADLINE = 5 * MIN;
 /** How long the job may take beyond its delay. */
 const END_GRACE = 10 * MIN;
 
@@ -82,13 +88,57 @@ function slotProblem(status: HostStatus): string | undefined {
   return `the hold fixture needs every Runner slot on scripted: ${hostText(status)}`;
 }
 
+// eslint-disable-next-line no-control-regex -- ANSI escape sequences are control characters
+const withoutAnsi = (text: string) => text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+
+/**
+ * Whether a job's host log names the Shape Author, the role whose scripted run is the delay. The
+ * Shape stage names it only after it has checked that it may run, so a `pause` added from then on
+ * no longer keeps the delay from happening (Proposal R4.12). Only the role's name counts, not the
+ * wording around it.
+ */
+export const shapeAuthorSeen = (log: string) => /\bshape author\b/i.test(withoutAnsi(log));
+
+/** The last whole lines of a log, at most 5 lines and 600 characters, as a message quotes them. */
+function lastLines(log: string): string {
+  const lines = log.split(/\r?\n/).filter((l) => l.trim()).slice(-5);
+  while (lines.length > 1 && lines.join(' | ').length > 600) lines.shift();
+  const text = lines.join(' | ');
+  return text.length > 600 ? `…${text.slice(-600)}` : text;
+}
+
+/**
+ * One read of a job's host log: whether it shows the Shape Author, and what to quote of it. A failed
+ * read is described and not thrown. Harness secret values and token patterns are removed before
+ * anything is cut.
+ */
+async function readAuthorLog(host: RunnerHost & Pick<Kit, 'secrets'>, jobId: string): Promise<{ seen: boolean; read: string }> {
+  const secrets = host.secrets();
+  const hide = (text: string) => redactPatterns(redactValues(text, secrets));
+  // Secret values leave the command's output already here, as a failed read cuts it for its message.
+  const exec: RunnerHost['exec'] = async (argv, options) => {
+    const r = await host.exec(argv, options);
+    return { ...r, stdout: redactValues(r.stdout, secrets), stderr: redactValues(r.stderr, secrets) };
+  };
+  try {
+    const log = await readHostLog({ exec, github: host.github, profile: host.profile }, jobId);
+    const lines = lastLines(hide(withoutAnsi(log)));
+    return { seen: shapeAuthorSeen(log), read: lines ? `host log lines: ${lines}` : 'an empty host log' };
+  } catch (error) {
+    return { seen: false, read: `the host log could not be read: ${hide(message(error))}` };
+  }
+}
+
 /**
  * Keeps one slot busy for at least `seconds`: opens a fixture Issue whose Shape delays that long,
- * waits until nibfin-host lists its Shape job as running and its container started, and then adds
- * `pause`. It refuses before any write unless every slot is on `scripted`. When a step after
- * opening the Issue fails, the Issue is closed and the error names the state last read.
+ * waits until nibfin-host lists its Shape job as running and its container started, then until the
+ * job's host log shows the Shape Author under way, and only then adds `pause`: added earlier, it
+ * can keep the Shape stage from being entered, and the job then ends without its delay. It refuses
+ * before any write unless every slot is on `scripted`. When a step after opening the Issue fails,
+ * also because the job ended first or its log never showed the Shape Author, the Issue is closed and
+ * the error names the state last read.
  */
-export async function startHold(host: RunnerHost, repo: string, seconds: number): Promise<Hold> {
+export async function startHold(host: RunnerHost & Pick<Kit, 'secrets'>, repo: string, seconds: number): Promise<Hold> {
   const problem = slotProblem(await readHostStatus(host.ghNibfin));
   if (problem) throw new Error(problem);
   const body = withScript(TASK_BODY, { 'shape-author': { delay: seconds } });
@@ -103,7 +153,10 @@ export async function startHold(host: RunnerHost, repo: string, seconds: number)
       const job = status.nibfinHost?.jobs.find((j) => j.repo === repo && j.issue === issue && j.stage === 'shape');
       if (job?.state !== 'running') return undefined;
       const c = (await containerHistory(host.exec, repo, since)).find((x) => x.job === job.id);
-      if (c?.exitCode !== undefined) throw new Error(`the hold job ${job.id} of ${repo}#${issue} ended at once with exit code ${c.exitCode}`);
+      if (c?.exitCode !== undefined) {
+        last += `; its container ${c.container} started at ${iso(c.startedAt) ?? 'an unknown time'} and ended at ${iso(c.endedAt) ?? 'an unknown time'}`;
+        throw new Error(`the hold job ${job.id} of ${repo}#${issue} ended at once with exit code ${c.exitCode}`);
+      }
       if (c?.startedAt === undefined) return undefined;
       return {
         repo,
@@ -115,6 +168,19 @@ export async function startHold(host: RunnerHost, repo: string, seconds: number)
         seconds,
       };
       // pausedAt is added below, once the label exists.
+    });
+    const container = `its container ${started.container}, started at ${started.startedAt}`;
+    const what = `the host log of ${describeHold(started)} to show its scripted Shape Author under way (${container}, is still running)`;
+    last = 'the host log was not read';
+    await remoteWait(host, what, UNDER_WAY_DEADLINE, 5000, async () => {
+      const c = (await containerHistory(host.exec, repo, since)).find((x) => x.container === started.container);
+      const log = await readAuthorLog(host, started.jobId);
+      last = log.read;
+      if (c?.exitCode !== undefined)
+        throw new Error(
+          `${describeHold(started)} ended before its scripted Shape Author was seen under way: ${container}, ended (exit code ${c.exitCode}) at ${iso(c.endedAt) ?? 'an unknown time'}`,
+        );
+      return log.seen ? true : undefined;
     });
     await addLabel(host, repo, issue, 'pause');
     return { ...started, pausedAt: isoOf(host.now()) };

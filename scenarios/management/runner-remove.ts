@@ -5,7 +5,7 @@ import type { HostRun } from '../../src/host/hoststate.ts';
 import { describeLimit, readCoreLimit, waitForCoreLimit } from '../../src/host/ratelimit.ts';
 import type { CoreLimit, CoreLimitWaited } from '../../src/host/ratelimit.ts';
 import type { Outcome, Scenario } from '../../src/types.ts';
-import { Check, message, outcomeOf, redact, tail } from '../lib/check.ts';
+import { Check, message, outcomeOf, precondition, redact, tail } from '../lib/check.ts';
 import { parseRemaining } from '../lib/gh.ts';
 import { nibfinFacts, whoami } from '../lib/github.ts';
 import type { StartTaskRecord, TaskSeen } from '../lib/github.ts';
@@ -587,7 +587,14 @@ export const runnerRemove: Scenario = {
       minRemaining: 1000,
     });
 
-    const hold = await startHold(host, execution, HOLD_SECONDS);
+    let hold: Hold;
+    try {
+      hold = await startHold({ ...host, secrets: () => ctx.secretValues() }, execution, HOLD_SECONDS);
+    } catch (error) {
+      if (ctx.signal.aborted) throw error;
+      // Without a busy slot no removal runs, so no rule is judged.
+      return precondition(`no busy hold Job, so no runner remove was run: ${message(error)}`);
+    }
     try {
       const readJob = async (): Promise<HoldRead> => {
         try {
