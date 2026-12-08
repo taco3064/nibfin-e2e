@@ -25,8 +25,9 @@ import { ctxFor } from './sim.ts';
 
 type Harness = ReturnType<typeof setup>;
 const CI = '.github/workflows/ci.yml';
+const CONFIG = '.nibfin.json';
 
-/** init's rules for main (Proposal R5.76); without a CI job it requires no check (R5.77). */
+/** init's rules for main (Proposal R5.76); `ci` adds the CI job's check, which only the traditional mode with a CI job has (R5.77). */
 const initRules = (ci: boolean): NonNullable<FakeRuleset['rules']> => [
   {
     type: 'pull_request',
@@ -58,7 +59,11 @@ function simulateInit(h: Harness, name: string): string {
   });
   const out = [`https://github.com/${name}/settings`, 'merge methods: rebase only'];
   if (!Array.isArray(repo.rulesets)) return [...out, 'the plan has no rulesets'].join('\n');
-  const ci = mainFiles(h, name)?.has(CI) ?? false;
+  const files = mainFiles(h, name);
+  const setting = files?.get(CONFIG)?.content;
+  const waitForCi = setting !== undefined && (JSON.parse(setting) as { waitForCi?: boolean }).waitForCi === true;
+  const hasCi = files?.has(CI) ?? false;
+  const ci = waitForCi && hasCi;
   const found = repo.rulesets[0];
   if (!found)
     repo.rulesets.push({
@@ -74,7 +79,8 @@ function simulateInit(h: Harness, name: string): string {
     const completed = (found.rules ?? []).map((r) => {
       const p = structuredClone(r.parameters ?? {});
       if (r.type === 'pull_request') Object.assign(p, { dismiss_stale_reviews_on_push: true, required_review_thread_resolution: true });
-      if (r.type === 'required_status_checks') {
+      // In the default mode the Repository's own required checks stay as they are.
+      if (r.type === 'required_status_checks' && ci) {
         p.strict_required_status_checks_policy = false;
         const checks = p.required_status_checks as { context: string }[];
         if (!checks.some((x) => x.context === CI_JOB)) checks.push({ context: CI_JOB });
@@ -91,7 +97,8 @@ function simulateInit(h: Harness, name: string): string {
     out.push('branch protection on main: up to date off');
   }
   out.push('require a pull request, dismiss stale approvals, resolve conversations', 'block force pushes', 'restrict deletions');
-  out.push(ci ? `require status checks ${CI_JOB}` : 'no CI job found');
+  if (!waitForCi) out.push('no required status checks: merges are verified afterwards');
+  else out.push(hasCi ? `require status checks ${CI_JOB}` : 'no CI job found');
   return out.join('\n');
 }
 
@@ -125,7 +132,8 @@ function harness(after: (h: Harness, n: number) => Partial<ExecResult> | undefin
     deepEqual([...r.branches.keys()], ['main']);
     deepEqual(r.pulls.filter((p) => p.state === 'open'), []);
     equal(r.protection, undefined);
-    deepEqual((r.rulesets as FakeRuleset[]).map((x) => [x.name, x.rules]), [['Nibfin', initRules(true)]]);
+    deepEqual((r.rulesets as FakeRuleset[]).map((x) => [x.name, x.rules]), [['Nibfin', initRules(false)]]);
+    equal(mainFiles(h, EXEC)?.has(CONFIG), false);
   };
   return { h, commands, run: async () => initSettings(() => h.kit).run(ctx), restored };
 }
@@ -146,25 +154,88 @@ test('init-settings passes when init registers, applies the settings and writes 
   equal(out.status, 'passed', out.reason);
   t.restored();
   const inits = t.h.calls.filter((x) => x.argv.join(' ') === 'gh nibfin init --yes');
-  equal(inits.length, 2);
+  equal(inits.length, 3);
   for (const { options } of inits) for (const name of CLOUDFLARE_ENV_BLANK) equal(options.env?.[name], '', name);
 });
 
-test('a provisioning init that reports no CI job passes without a required check and names the part not exercised', async () => {
+/** The execution sandbox's rulesets in the fake. */
+const execRulesets = (h: Harness) => h.repo(EXEC).rulesets as FakeRuleset[];
+/** The required_status_checks rule of the first ruleset, added when there is none. */
+function checksRule(h: Harness) {
+  const rules = (execRulesets(h)[0] as FakeRuleset).rules as NonNullable<FakeRuleset['rules']>;
+  let rule = rules.find((r) => r.type === 'required_status_checks');
+  if (!rule) {
+    rule = { type: 'required_status_checks', parameters: { strict_required_status_checks_policy: false, required_status_checks: [] } };
+    rules.push(rule);
+  }
+  return rule.parameters as { strict_required_status_checks_policy: boolean; required_status_checks: { context: string }[] };
+}
+
+test('a provisioning init that requires the CI job in the default mode fails R5.76', async () => {
   const t = harness();
-  // The provisioning init ran on a main without the CI workflow; the later inits see it again.
-  const rulesets = t.h.repo(EXEC).rulesets as FakeRuleset[];
-  rulesets.splice(0, rulesets.length, { ...(rulesets[0] as FakeRuleset), rules: initRules(false) });
-  const command = t.commands[0] as { stdout: string };
-  command.stdout = command.stdout.replace(`require status checks ${CI_JOB}`, 'no CI job found');
-  const out = outcome(await t.run());
-  equal(out.status, 'passed', out.reason);
-  match(out.reason, /every R5\.76 rule except the required status check/);
-  match(out.reason, /note: R5\.76's required status check for the CI job test was not exercised: .*\("no CI job found"\)$/);
+  checksRule(t.h).required_status_checks.push({ context: CI_JOB });
+  const { reason } = outcome(await t.run());
+  match(reason, /R5\.76: o\/exec: the default-branch ruleset after the provisioning init: init requires a status check in the default delivery mode: required_status_checks requires \[test\]/);
+});
+
+test('a seeded-ruleset rerun that adds the CI job or drops the seeded check fails R5.76', async () => {
+  const added = harness((h, n) => {
+    if (n === 0) checksRule(h).required_status_checks.push({ context: CI_JOB });
+  });
+  match(outcome(await added.run()).reason, /R5\.76: .*ruleset e2e-init-settings: required_status_checks gained .*the CI job test among them; init adds no required check in the default delivery mode/);
+  added.restored();
+  const dropped = harness((h, n) => {
+    if (n === 0) checksRule(h).required_status_checks.length = 0;
+  });
+  match(outcome(await dropped.run()).reason, /R5\.76: .*required_status_checks lost the seeded \[\{"context":"e2e-init-settings"\}\]/);
+  dropped.restored();
+});
+
+test('with waitForCi, an init that does not require the CI job fails R5.76 and R7.16, and .nibfin.json is removed', async () => {
+  const t = harness((h, n) => {
+    if (n !== 1) return;
+    equal(mainFiles(h, EXEC)?.get(CONFIG)?.content, '{"waitForCi": true}\n');
+    const rules = (execRulesets(h)[0] as FakeRuleset).rules as NonNullable<FakeRuleset['rules']>;
+    rules.splice(rules.findIndex((r) => r.type === 'required_status_checks'), 1);
+  });
+  const { reason } = outcome(await t.run());
+  match(reason, /R5\.76: o\/exec after init --yes with waitForCi true on main: init did not add the missing rule: no required_status_checks rule/);
+  match(reason, /R7\.16: .*with waitForCi true init requires the CI job test, but the ruleset does not/);
+  t.restored();
+});
+
+test('with waitForCi, a required check that demands an up-to-date branch fails R5.76', async () => {
+  const t = harness((h, n) => {
+    if (n === 1) checksRule(h).strict_required_status_checks_policy = true;
+  });
+  const { reason } = outcome(await t.run());
+  match(reason, /R5\.76: .*with waitForCi true on main: required_status_checks strict_required_status_checks_policy is true, expected false/);
+  t.restored();
+});
+
+test('without a CI workflow in the traditional mode, a required check fails R5.77', async () => {
+  const t = harness((h, n) => {
+    if (n !== 2) return;
+    equal(mainFiles(h, EXEC)?.has(CONFIG), true);
+    equal(mainFiles(h, EXEC)?.has(CI), false);
+    checksRule(h).required_status_checks.push({ context: CI_JOB });
+  });
+  const { reason } = outcome(await t.run());
+  match(reason, /R5\.77: .*requires \[test\], expected no required status check when init finds no CI job/);
+  t.restored();
+});
+
+test('a waitForCi step that throws still removes .nibfin.json and restores the ruleset', async () => {
+  const t = harness((h, n) => {
+    if (n === 1) h.fake.failures.set(`GET /repos/${EXEC}/pulls`, 403);
+  });
+  await rejects(t.run);
+  equal(mainFiles(t.h, EXEC)?.has(CONFIG), false);
+  deepEqual(execRulesets(t.h).map((x) => [x.name, x.rules]), [['Nibfin', initRules(false)]]);
 });
 
 test('a later init that signs in to Cloudflare or fails without it fails R5.36, and the sandbox is restored', async () => {
-  for (const at of [0, 1]) {
+  for (const at of [0, 1, 2]) {
     const t = harness((_h, n) => (n === at ? { code: 1, stderr: 'Run wrangler login first' } : undefined));
     const { reason } = outcome(await t.run());
     match(reason, /R5\.36: init --yes on .*, run with no Cloudflare credential, exited 1; /);
@@ -203,7 +274,7 @@ test('a host list that cannot be read is an R5.36 problem and the other checks s
 });
 
 test('a later init that opens a pull request fails R5.35 and R5.37, and the restore removes it', async () => {
-  for (const at of [0, 1]) {
+  for (const at of [0, 1, 2]) {
     const t = harness((h, n) => {
       if (n === at) openPull(h, 50);
     });

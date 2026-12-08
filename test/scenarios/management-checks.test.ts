@@ -402,11 +402,11 @@ const withParams = (rules: Rule[], type: string, params: Record<string, unknown>
   rules.map((r) => (r.type === type ? { ...r, parameters: { ...r.parameters, ...params } } : r));
 
 test('rulesetGaps: an init-like ruleset passes, also without allowed_merge_methods', () => {
-  deepEqual(rulesetGaps(initRules(), ['test'], true), []);
+  deepEqual(rulesetGaps(initRules(), ['test'], true, 'traditional'), []);
   const unlisted = initRules().map((r) =>
     r.type === 'pull_request' ? { ...r, parameters: { ...r.parameters, allowed_merge_methods: undefined } } : r,
   );
-  deepEqual(rulesetGaps(JSON.parse(JSON.stringify(unlisted)) as Rule[], ['test'], true), []);
+  deepEqual(rulesetGaps(JSON.parse(JSON.stringify(unlisted)) as Rule[], ['test'], true, 'traditional'), []);
 });
 
 test('rulesetGaps names each missing rule or setting, a limited merge-method list, strict true and a missing test', () => {
@@ -414,11 +414,13 @@ test('rulesetGaps names each missing rule or setting, a limited merge-method lis
     const gaps = rulesetGaps(
       initRules().filter((r) => r.type !== type),
       ['test'],
+      false,
+      'traditional',
     );
     equal(gaps.length, 1, type);
     match(gaps[0]?.text ?? '', new RegExp(`no ${type} rule`), type);
   }
-  const one = (rules: Rule[], created = true) => texts(rulesetGaps(rules, ['test'], created));
+  const one = (rules: Rule[], created = true) => texts(rulesetGaps(rules, ['test'], created, 'traditional'));
   deepEqual(one(withParams(initRules(), 'pull_request', { dismiss_stale_reviews_on_push: false })), [
     'pull_request dismiss_stale_reviews_on_push is false, expected true',
   ]);
@@ -430,22 +432,34 @@ test('rulesetGaps names each missing rule or setting, a limited merge-method lis
     one(withParams(initRules(), 'required_status_checks', { strict_required_status_checks_policy: true })).join(),
     /strict_required_status_checks_policy is true, expected false/,
   );
-  const noTest = rulesetGaps(withParams(initRules(), 'required_status_checks', { required_status_checks: [{ context: 'lint' }] }), ['test']);
+  const noTest = rulesetGaps(withParams(initRules(), 'required_status_checks', { required_status_checks: [{ context: 'lint' }] }), ['test'], false, 'traditional');
   equal(noTest.length, 1);
   match(noTest[0]?.text ?? '', /requires \[lint\], missing the CI job test/);
   equal(noTest[0]?.ci, true);
-  equal(rulesetGaps(initRules().filter((r) => r.type !== 'required_status_checks'), ['test'])[0]?.ci, true);
-  equal(rulesetGaps(initRules().filter((r) => r.type !== 'deletion'), ['test'])[0]?.ci, undefined);
+  equal(rulesetGaps(initRules().filter((r) => r.type !== 'required_status_checks'), ['test'], false, 'traditional')[0]?.ci, true);
+  equal(rulesetGaps(initRules().filter((r) => r.type !== 'deletion'), ['test'], false, 'traditional')[0]?.ci, undefined);
 });
 
 test("rulesetGaps with 'none': no required check passes; a present one is named under R5.77", () => {
   const without = initRules().filter((r) => r.type !== 'required_status_checks');
-  deepEqual(rulesetGaps(without, 'none', true), []);
-  deepEqual(rulesetGaps(withParams(initRules(), 'required_status_checks', { required_status_checks: [] }), 'none', true), []);
-  const present = rulesetGaps(initRules(), 'none', true);
+  deepEqual(rulesetGaps(without, 'none', true, 'traditional'), []);
+  deepEqual(rulesetGaps(withParams(initRules(), 'required_status_checks', { required_status_checks: [] }), 'none', true, 'traditional'), []);
+  const present = rulesetGaps(initRules(), 'none', true, 'traditional');
   deepEqual(present.map((f) => f.rule), ['R5.77']);
   match(present[0]?.text ?? '', /requires \[test\], expected no required status check/);
-  match(texts(rulesetGaps(without.filter((r) => r.type !== 'non_fast_forward'), 'none')).join(), /no non_fast_forward rule/);
+  match(texts(rulesetGaps(without.filter((r) => r.type !== 'non_fast_forward'), 'none', false, 'traditional')).join(), /no non_fast_forward rule/);
+});
+
+test('rulesetGaps in the default mode: no required check is asked for, and one init made is named under R5.76', () => {
+  const unchecked = initRules().filter((r) => r.type !== 'required_status_checks');
+  deepEqual(rulesetGaps(unchecked, [], true, 'default'), []);
+  deepEqual(rulesetGaps(withParams(initRules(), 'required_status_checks', { required_status_checks: [] }), [], true, 'default'), []);
+  const strict = withParams(initRules(), 'required_status_checks', { strict_required_status_checks_policy: true });
+  const made = rulesetGaps(strict, [], true, 'default');
+  deepEqual(made.map((f) => f.rule), ['R5.76']);
+  match(made[0]?.text ?? '', /init requires a status check in the default delivery mode: .*\[test\]/);
+  deepEqual(rulesetGaps(strict, [], false, 'default'), []);
+  match(texts(rulesetGaps(unchecked.filter((r) => r.type !== 'deletion'), [], true, 'default')).join(), /no deletion rule/);
 });
 
 /** The seeded ruleset of the drift step, and gh-nibfin's completion of it. */
@@ -497,12 +511,12 @@ const completed = (): Rule[] => [
 ];
 
 test('completionProblems: the gh-nibfin-style completion of the seed passes, in any rule or context order', () => {
-  deepEqual(completionProblems(seedRules(), completed(), ['test']), []);
-  deepEqual(completionProblems(seedRules(), [...completed()].reverse(), ['test']), []);
+  deepEqual(completionProblems(seedRules(), completed(), ['test'], 'traditional'), []);
+  deepEqual(completionProblems(seedRules(), [...completed()].reverse(), ['test'], 'traditional'), []);
 });
 
 test('completionProblems names a changed, removed or extra rule, a missing added rule and a dropped seeded context', () => {
-  const p = (after: Rule[]) => completionProblems(seedRules(), after, ['test']);
+  const p = (after: Rule[]) => completionProblems(seedRules(), after, ['test'], 'traditional');
   match(texts(p(withParams(completed(), 'pull_request', { require_code_owner_review: true }))).join(), /^pull_request was .* expected .*only stale-approval dismissal/);
   match(texts(p(completed().filter((r) => r.type !== 'required_linear_history'))).join(), /the seeded rule required_linear_history .* was removed/);
   match(texts(p([...completed(), { type: 'creation' }])).join(), /init added the rule \{"type":"creation"\}/);
@@ -526,68 +540,53 @@ test('completionProblems names a changed, removed or extra rule, a missing added
   match(noTest[0]?.text ?? '', /missing the CI job test/);
 });
 
+/** gh-nibfin's completion of the seed in the default mode: the seeded required checks as they were. */
+const completedDefault = (): Rule[] =>
+  withParams(completed(), 'required_status_checks', {
+    strict_required_status_checks_policy: true,
+    required_status_checks: [{ context: 'e2e-init-settings' }],
+  });
+
+test('completionProblems in the default mode keeps the seeded checks, adds none and does not judge strict', () => {
+  const p = (after: Rule[], before = seedRules()) => completionProblems(before, after, [], 'default');
+  deepEqual(p(completedDefault()), []);
+  deepEqual(p(withParams(completedDefault(), 'required_status_checks', { strict_required_status_checks_policy: false })), []);
+  const added = p(completed());
+  deepEqual(added.map((f) => f.rule), ['R5.76']);
+  match(added[0]?.text ?? '', /gained .*the CI job test among them; init adds no required check in the default delivery mode/);
+  match(
+    texts(p(withParams(completedDefault(), 'required_status_checks', { required_status_checks: [] }))).join(),
+    /lost the seeded \[\{"context":"e2e-init-settings"\}\]/,
+  );
+  match(
+    texts(p(withParams(completedDefault(), 'required_status_checks', { do_not_enforce_on_create: true }))).join(),
+    /parameters other than the checks/,
+  );
+  const unseeded = seedRules().filter((r) => r.type !== 'required_status_checks');
+  deepEqual(p(completedDefault().filter((r) => r.type !== 'required_status_checks'), unseeded), []);
+  match(texts(p(completedDefault(), unseeded)).join(), /^init added the rule .*no required check in the default delivery mode/);
+});
+
 const detail = (rules: Rule[], enforcement = 'active') => ({ id: 1, name: 'Nibfin protected default branch', enforcement, rules });
 const without = (...types: string[]) => initRules().filter((r) => !types.includes(r.type));
-const NO_CI = 'no required status checks: no CI job found';
-const UNSAID = /init's output does not say it found no CI job \(R5\.77\)/;
 
-test('provisioningRulesetJudgment without a no-CI-job notice requires the CI job test, with no harness note', () => {
-  deepEqual(provisioningRulesetJudgment([detail(initRules())], 'ok'), { findings: [] });
-  for (const rules of [
-    without('required_status_checks'),
-    withParams(initRules(), 'required_status_checks', { required_status_checks: [{ context: 'lint' }] }),
-  ]) {
-    const j = provisioningRulesetJudgment([detail(rules)], '');
-    equal(j.ciNotExercised, undefined);
-    deepEqual(j.findings.map((f) => f.rule), ['R5.76']);
-    match(j.findings[0]?.text ?? '', /CI job test/);
-    match(j.findings[0]?.text ?? '', UNSAID);
-    equal(texts(j.findings).join().includes(CI_HISTORY_NOTE), false);
-  }
-  const lintStrict = provisioningRulesetJudgment(
-    [
-      detail(
-        withParams(initRules(), 'required_status_checks', {
-          required_status_checks: [{ context: 'lint' }],
-          strict_required_status_checks_policy: true,
-        }),
-      ),
-    ],
-    '',
-  ).findings;
-  deepEqual(lintStrict.map((f) => UNSAID.test(f.text)), [true, false]);
-  const strict = provisioningRulesetJudgment(
-    [detail(withParams(initRules(), 'required_status_checks', { strict_required_status_checks_policy: true }))],
-    '',
-  ).findings;
-  equal(strict.length, 1);
-  equal(UNSAID.test(strict[0]?.text ?? ''), false);
-});
-
-test('provisioningRulesetJudgment after a no-CI-job notice expects no required check and names the unexercised part', () => {
-  const ok = provisioningRulesetJudgment([detail(without('required_status_checks'))], `plan:\n  ${NO_CI}\n`);
-  deepEqual(ok.findings, []);
-  equal(
-    ok.ciNotExercised,
-    `R5.76's required status check for the CI job test was not exercised: the provisioning init reported no CI job ("${NO_CI}")`,
-  );
-  const other = provisioningRulesetJudgment([detail(without('required_status_checks', 'deletion'))], NO_CI);
-  deepEqual(other.findings, [{ rule: 'R5.76', text: 'no deletion rule (deletion not restricted)' }]);
-  const present = provisioningRulesetJudgment([detail(initRules())], NO_CI);
-  deepEqual(present.findings.map((f) => f.rule), ['R5.77']);
-  equal(present.ciNotExercised, ok.ciNotExercised);
-});
-
-test('provisioningRulesetJudgment judges the covering count and enforcement with or without the notice', () => {
-  deepEqual(provisioningRulesetJudgment([], ''), {
-    findings: [{ rule: 'R5.76', text: '0 rulesets cover main, expected exactly one' }],
-  });
-  const two = provisioningRulesetJudgment([detail(initRules()), { ...detail(initRules()), id: 2 }], NO_CI);
-  deepEqual(texts(two.findings), ['2 rulesets cover main, expected exactly one']);
-  match(two.ciNotExercised ?? '', /was not exercised/);
-  deepEqual(texts(provisioningRulesetJudgment([detail(initRules(), 'evaluate')], '').findings), [
-    'its enforcement is "evaluate", expected active',
+test('provisioningRulesetJudgment expects every R5.76 rule and no required status check', () => {
+  deepEqual(provisioningRulesetJudgment([detail(without('required_status_checks'))]), []);
+  deepEqual(provisioningRulesetJudgment([detail(without('required_status_checks', 'deletion'))]), [
+    { rule: 'R5.76', text: 'no deletion rule (deletion not restricted)' },
   ]);
+  const required = provisioningRulesetJudgment([detail(initRules())]);
+  deepEqual(required.map((f) => f.rule), ['R5.76']);
+  match(required[0]?.text ?? '', /default delivery mode/);
+});
+
+test('provisioningRulesetJudgment judges the covering count and enforcement', () => {
+  const rules = without('required_status_checks');
+  deepEqual(texts(provisioningRulesetJudgment([])), ['0 rulesets cover main, expected exactly one']);
+  deepEqual(texts(provisioningRulesetJudgment([detail(rules), { ...detail(rules), id: 2 }])), [
+    '2 rulesets cover main, expected exactly one',
+  ]);
+  deepEqual(texts(provisioningRulesetJudgment([detail(rules, 'evaluate')])), ['its enforcement is "evaluate", expected active']);
   match(CI_HISTORY_NOTE, /deletes \.github\/workflows\/ci\.yml from main and adds it back/);
 });
 
@@ -615,14 +614,13 @@ test("namesRulesetItems: gh-nibfin's wording and variants name every item; outpu
   deepEqual(namesRulesetItems(GH_NIBFIN_RULESET.replace('  block force pushes\n', ''), RULESET_ITEMS), ['force push']);
 });
 
-test('the provisioning output-items check accepts the no-CI-job notice in place of the status-check item', () => {
+const NO_CI = 'no required status checks: no CI job found';
+
+test('the provisioning output-items check asks for no status-check item', () => {
   const unchecked = GH_NIBFIN_RULESET.replace('  require status checks test\n', '');
-  const said = `${unchecked}\n  ${NO_CI}`;
-  deepEqual(namesRulesetItems(said, provisioningRulesetItems(said)), []);
-  deepEqual(namesRulesetItems(unchecked, provisioningRulesetItems(unchecked)), ['status check']);
-  const noForce = said.replace('  block force pushes\n', '');
-  deepEqual(namesRulesetItems(noForce, provisioningRulesetItems(noForce)), ['force push']);
-  equal(noCiJobLine(said), NO_CI);
+  deepEqual(namesRulesetItems(unchecked, provisioningRulesetItems()), []);
+  deepEqual(namesRulesetItems(unchecked.replace('  block force pushes\n', ''), provisioningRulesetItems()), ['force push']);
+  equal(noCiJobLine(`${unchecked}\n  ${NO_CI}`), NO_CI);
   equal(noCiJobLine(GH_NIBFIN_RULESET), undefined);
 });
 

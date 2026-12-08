@@ -567,6 +567,14 @@ App and Worker cover the sandboxes. The harness needs these environment variable
     files, `init-settings` removes `ci.yml` and puts it back, a reset restores the template, and
     `init` opens its cleanup pull request.
 
+    `init-settings` judges `init`'s default-branch ruleset by the sandbox's delivery mode
+    (Proposal R3.58, R5.76, R7.16). The template has no `.nibfin.json`, so the provisioning `init`
+    and the rerun over a seeded ruleset must add no required check. The scenario then writes
+    `.nibfin.json` with `{"waitForCi": true}` to the execution sandbox's `main`, where `init` must
+    require the CI job, and, in that mode, also removes `ci.yml`, where `init` must require none
+    (R5.77). After each of these steps `main` goes back to the baseline and `init`'s default-mode
+    ruleset is re-created.
+
   A classic token reaches every Repository its account can access, which is accepted for a dedicated
   test account; the harness writes only to the two sandboxes. It sends the token only in its own
   GitHub API calls, as `GH_TOKEN` to `gh` and `gh nibfin`, and in the `setup` scenario's one
