@@ -269,7 +269,9 @@ after the Owner approves it (see Release below).
   cancelled leg whose interrupted result recorded no failure requests nothing.
 - `report --leg --results <dir>`: the final step of one `run` leg, so that
   leg's failures are collected when it ends instead of after the other leg. It needs
-  `RUNNER_NAME` and takes no `--plan`. It lists the root failures of the leg's
+  `RUNNER_NAME` and takes no `--plan`; it reads this run's `plan` artifact only to
+  name each request's `assignee` (Proposal R8.20), and goes without one, saying why,
+  when it cannot. It lists the root failures of the leg's
   results with the same titles, or, when the leg has no usable result,
   `Job failed: <job>` for its own job (found by `RUNNER_NAME`, still in
   progress) with the steps that failed so far. Other jobs, plan gaps and the
