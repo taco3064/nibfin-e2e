@@ -24,6 +24,11 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
+          # A workflow_dispatch run (the verification line's test stage) has no base:
+          # check the newest commit against its parent.
+          if [[ -z "$BASE" ]]; then
+            BASE=$(git rev-parse HEAD~1 2>/dev/null || git hash-object -t tree /dev/null)
+          fi
           if [[ "$BASE" == 0000000000000000000000000000000000000000 ]]; then
             BASE=$(git hash-object -t tree /dev/null)
           fi
