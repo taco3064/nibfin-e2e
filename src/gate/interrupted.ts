@@ -5,11 +5,14 @@ import type { LegPlatform, PlanFile } from '../plan-file.ts';
 import { select } from '../select.ts';
 import { isExcluded } from '../types.ts';
 import type { RuleId } from '../types.ts';
+import { readArtifact as readArtifactFile } from './artifact.ts';
+import type { Artifact } from './artifact.ts';
+import { mergeAttributions, readAttributions } from './attribution.ts';
+import type { Attribution } from './attribution.ts';
 import type { Decision } from './decisions.ts';
 import { validateResult } from './report.ts';
 import type { Registry, UsableResult } from './report.ts';
 import type { InterruptedRun } from './retest.ts';
-import { readZipEntry } from './zip.ts';
 
 /** A scenario an interrupted retest left unfinished on one platform. */
 export interface Owed {
@@ -17,6 +20,8 @@ export interface Owed {
   rules: Set<RuleId>;
   /** The latest interrupted run that left it unfinished. */
   by: string;
+  /** The delivered Issues that selected it in the owing runs, each limited to this scenario. */
+  from: Attribution[];
 }
 
 /** What interrupted retests leave for the next round, per leg platform (Proposal R8.28). */
@@ -39,12 +44,6 @@ export type Walk =
   }
   | { fallback: { run: string; cause: string } };
 
-interface Artifact {
-  id?: number;
-  name?: string;
-  expired?: boolean;
-}
-
 interface Job {
   name?: string;
   status?: string;
@@ -57,13 +56,27 @@ class Unusable extends Error {}
 /** A retest leg's job: `run`, or a matrix job such as `run (windows-2025)`. */
 const isLegJob = (job: Job) => job.name === 'run' || (typeof job.name === 'string' && job.name.startsWith('run ('));
 
-export async function readArtifact(gh: GitHub, artifact: Artifact, file: string): Promise<string> {
+async function readArtifact(gh: GitHub, artifact: Artifact, file: string): Promise<string> {
   try {
-    const { bytes } = await gh.downloadBytes(`/repos/${E2E_REPO}/actions/artifacts/${artifact.id}/zip`);
-    return new TextDecoder('utf-8', { fatal: true }).decode(readZipEntry(bytes, file));
+    return await readArtifactFile(gh, artifact, file);
   } catch (error) {
-    throw new Unusable(`cannot read artifact ${artifact.name}: ${(error as Error).message}`);
+    throw new Unusable((error as Error).message);
   }
+}
+
+/**
+ * The attribution a run's raw plan records, from its `sources` and `carried` lists. A malformed
+ * list drops the attribution and says why; it never makes the run unusable, because attribution
+ * does not change what runs.
+ */
+function planAttributions(raw: unknown): { attributions: Attribution[]; attributionError?: string } {
+  const attributions: Attribution[] = [];
+  for (const key of ['sources', 'carried'] as const) {
+    const read = readAttributions((raw as Record<string, unknown>)[key]);
+    if ('error' in read) return { attributions: [], attributionError: `its plan's ${key} is invalid: ${read.error}` };
+    attributions.push(...read);
+  }
+  return { attributions };
 }
 
 /** What one retest run's own artifacts say it planned and finished. */
@@ -80,6 +93,9 @@ export type RetestRead =
     byPlatform: Map<LegPlatform, UsableResult>;
     /** The scenarios its plan selected per leg platform: the plan's own list, else the rules' scenarios there. */
     selection: Record<LegPlatform, string[]>;
+    /** Which delivered Issues selected which scenarios, as its plan records it. */
+    attributions: Attribution[];
+    attributionError?: string;
   };
 
 /** Thrown for a run that has a result artifact but no plan artifact. */
@@ -140,7 +156,7 @@ async function readRetestRun(gh: GitHub, run: InterruptedRun, registry: Registry
       plan.scenarios?.[platform] ?? (selected ?? []).filter((s) => s.platforms.includes(platform)).map((s) => s.id),
     ]),
   ) as Record<LegPlatform, string[]>;
-  return { plan, planRules, byPlatform, selection };
+  return { plan, planRules, byPlatform, selection, ...planAttributions(raw) };
 }
 
 export type Tested = { tested: true } | { tested: false; reason: string };
@@ -204,7 +220,8 @@ export async function walkInterrupted(
         });
         continue;
       }
-      const { planRules, byPlatform, selection: selections } = read;
+      const { planRules, byPlatform, selection: selections, attributions, attributionError } = read;
+      if (attributionError) decisions.push({ subject, decision: 'no attribution', reason: attributionError });
 
       const owe = (platform: LegPlatform, id: string) => {
         const scenario = scenarios.get(id);
@@ -218,7 +235,12 @@ export async function walkInterrupted(
           return;
         }
         const prior = owed[platform].get(id);
-        owed[platform].set(id, { rules: new Set([...(prior?.rules ?? []), ...rules]), by: run.url });
+        const selectedBy = attributions.filter((a) => a.scenarios.includes(id)).map((a) => ({ ...a, scenarios: [id] }));
+        owed[platform].set(id, {
+          rules: new Set([...(prior?.rules ?? []), ...rules]),
+          by: run.url,
+          from: mergeAttributions(prior?.from ?? [], selectedBy),
+        });
         finishedBy[platform].delete(id);
       };
 

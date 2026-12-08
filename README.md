@@ -102,6 +102,11 @@ Without the flag they only print the verdict.
     subsets by size and then by position, so the single platforms come first and the whole
     list, equal to `body`, last. A filer that finds some legs already marked on an Issue
     with this title uses the entry for the rest.
+  - `assignee`: present only when the gate found one, for a `Scenario failed` request:
+    the login of the first Assignee of the delivered Issue whose rules selected the failing
+    scenario, or a scenario listed with it, the last delivered one when several did. The
+    texts name that Issue. When it is absent, the filer applies the fallback to the e2e
+    repository's owner (Proposal R8.20).
 
 `body`, `comment` and `texts` carry no markers; the filer writes
 `run.marker` on the first line and, for a leg-built request, the `legs.markers` of the

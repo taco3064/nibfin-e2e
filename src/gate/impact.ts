@@ -81,6 +81,12 @@ export interface ImpactSource {
   fallback?: { ids: RuleId[]; sections: number[] };
   /** For a nibfin-e2e Issue, the merged pull requests whose changed files were read. */
   pulls?: string[];
+  /** For a delivered Issue, when it was closed. */
+  closedAt?: string;
+  /** For a delivered Issue, the login of its first Assignee (Proposal R4.20). */
+  assignee?: string;
+  /** For a delivered Issue, the scenarios of the plan that its rules selected. */
+  scenarios?: string[];
 }
 
 /** What a nibfin-e2e Issue's changed files are matched against. */
@@ -96,6 +102,8 @@ interface Issue {
   body?: string | null;
   labels?: (string | { name?: string })[];
   pull_request?: unknown;
+  assignees?: { login?: string }[];
+  closed_at?: string | null;
 }
 
 interface Comment {
@@ -142,6 +150,10 @@ export async function readImpact(
   let state: ImpactState;
   let ids: RuleId[] = [];
   const source: ImpactSource = { issue: name, url, state: 'no-shape' };
+  if (issue.closed_at) source.closedAt = issue.closed_at;
+  // Only the first Assignee GitHub returns counts (Proposal R4.20).
+  const assignee = issue.assignees?.[0]?.login;
+  if (assignee) source.assignee = assignee;
   if (shapes.length === 1) {
     const shape = shapes[0] as Comment;
     if (shape.html_url) source.shape = shape.html_url;

@@ -2,9 +2,13 @@ import { E2E_REPO } from '../host/config.ts';
 import type { GitHub } from '../host/github.ts';
 import { PLATFORMS, STATUSES } from '../types.ts';
 import type { MapEntry, Platform, ProvisioningStep, RuleId, Scenario, Status } from '../types.ts';
+import { readArtifact } from './artifact.ts';
+import type { Artifact } from './artifact.ts';
+import { assigneeFor, readAttributions } from './attribution.ts';
+import type { Attribution } from './attribution.ts';
 import { decisionTable } from './decisions.ts';
 import type { Decision } from './decisions.ts';
-import { cap, fence, MAX_BODY } from './file.ts';
+import { cap, fence, MAX_BODY, SCENARIO_FAILED } from './file.ts';
 import type { Subject } from './file.ts';
 import { isRetestRun, laterRetest } from './delivery-retest.ts';
 import type { LaterRetest } from './delivery-retest.ts';
@@ -223,6 +227,8 @@ export interface PlanView {
   unselectedGaps: { id: RuleId; missingPlatforms: Platform[] }[];
   coverage: { passed: boolean; covered: number; total: number };
   source: { issue?: string; url?: string } | null;
+  /** Which delivered Issues selected which scenarios: `sources`, then `carried`. Empty for an older plan. */
+  attributions: Attribution[];
 }
 
 const RULE = /^R(0|[1-9]\d*)\.[1-9]\d*$/;
@@ -277,6 +283,12 @@ export function readPlanView(text: string): PlanView | { error: string } {
   ) {
     return { error: 'coverage must be {passed, covered, total}' };
   }
+  const attributions: Attribution[] = [];
+  for (const key of ['sources', 'carried'] as const) {
+    const read = readAttributions(raw[key]);
+    if ('error' in read) return { error: `${key} is invalid: ${read.error}` };
+    attributions.push(...read);
+  }
   const src = isObject(source)
     ? {
         issue: typeof source.issue === 'string' ? source.issue : undefined,
@@ -291,7 +303,25 @@ export function readPlanView(text: string): PlanView | { error: string } {
     unselectedGaps: unselectedGaps as PlanView['unselectedGaps'],
     coverage: coverage as PlanView['coverage'],
     source: src,
+    attributions,
   };
+}
+
+/**
+ * A leg's report takes no `--plan`, and the plan file in its workspace sits where agents ran, so
+ * the attribution comes from this run's own `plan` artifact, read through the API. Anything short
+ * of one usable plan leaves the requests without an Assignee and never fails the leg.
+ */
+async function legAttributions(gh: GitHub, runId: string): Promise<Attribution[] | { error: string }> {
+  try {
+    const artifacts = await gh.list<Artifact>(`/repos/${E2E_REPO}/actions/runs/${runId}/artifacts`, 'artifacts');
+    const plans = artifacts.filter((a) => a.name === 'plan');
+    if (plans.length !== 1) return { error: plans.length ? 'more than one plan artifact' : 'no plan artifact' };
+    const view = readPlanView(await readArtifact(gh, plans[0] as Artifact, 'plan.json'));
+    return 'error' in view ? { error: `unusable plan: ${view.error}` } : view.attributions;
+  } catch (error) {
+    return { error: cap((error as Error).message, 300) };
+  }
 }
 
 const FOOTER =
@@ -350,7 +380,8 @@ export interface ReportInput {
   /**
    * Leg mode: the final step of one `run` leg, on the runner `RUNNER_NAME` names. It requests that
    * leg's own failures (or `Job failed` for its own job when it has no usable result) and leaves
-   * other jobs, plan gaps and the coverage check to the final report; the plan is not read.
+   * other jobs, plan gaps and the coverage check to the final report. `plan` is not used: only the
+   * Assignee attribution is read, from the run's `plan` artifact.
    */
   leg?: { runner: string };
   /**
@@ -465,18 +496,26 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
   const runLink = `${env.serverUrl}/${E2E_REPO}/actions/runs/${env.runId}`;
 
   let plan: PlanView | null = null;
+  let attributions: Attribution[] = [];
   if (leg) {
     decisions.push({
       subject: 'plan',
       decision: 'left to the final report',
       reason: `leg mode on runner ${leg.runner}: other jobs, plan gaps, unselected gaps and the coverage check are filed or checked by the final report`,
     });
+    const read = await legAttributions(gh, env.runId);
+    if ('error' in read)
+      decisions.push({ subject: 'plan', decision: 'no attribution', reason: `no Assignee is set: ${read.error}` });
+    else attributions = read;
   } else if ('error' in input.plan) decisions.push({ subject: 'plan', decision: 'no plan', reason: input.plan.error });
   else {
     const view = readPlanView(input.plan.text);
     if ('error' in view)
       decisions.push({ subject: 'plan', decision: 'no plan', reason: `unusable plan: ${view.error}` });
-    else plan = view;
+    else {
+      plan = view;
+      attributions = view.attributions;
+    }
   }
 
   const { data: run } = await gh.rest<RunInfo>('GET', `/repos/${E2E_REPO}/actions/runs/${env.runId}`);
@@ -591,19 +630,38 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
   for (const [title, occurrences] of failures) {
     const kind = title.slice(0, title.indexOf(':'));
     const platforms = [...new Set(occurrences.map((o) => o.platform))];
+    // Only a scenario failure has an Assignee: the scenarios listed with it count too (Proposal R8.20).
+    const scenarioId = title.startsWith(SCENARIO_FAILED) ? title.slice(SCENARIO_FAILED.length) : undefined;
+    const assignee =
+      scenarioId === undefined
+        ? undefined
+        : assigneeFor([scenarioId, ...occurrences.flatMap((o) => (o.listed ?? []).map((l) => l.id))], attributions);
+    const assigneeLine = assignee
+      ? `\n\nAssignee: the first Assignee of ${assignee.from}, the last delivered Issue whose rules selected this scenario (Proposal R8.20).`
+      : '';
     const render = (some: readonly string[]) => {
       const these = occurrences.filter((o) => some.includes(o.platform));
       return occurrencesBody(
-        `${runLine}\n\n**${kind}** in ${these.length} leg${these.length === 1 ? '' : 's'}.`,
+        `${runLine}\n\n**${kind}** in ${these.length} leg${these.length === 1 ? '' : 's'}.${assigneeLine}`,
         these,
       );
     };
-    subjects.push({ title, body: render(platforms), legs: { platforms, render } });
+    subjects.push({ title, body: render(platforms), legs: { platforms, render }, ...(assignee ? { assignee } : {}) });
     decisions.push({
       subject: title,
       decision: 'failure: request',
       reason: occurrences.map((o) => `${o.platform}: ${cap(o.reason, 200)}`).join('; '),
     });
+    if (scenarioId !== undefined)
+      decisions.push(
+        assignee
+          ? { subject: title, decision: 'assignee', reason: `${assignee.login}, from ${assignee.from}` }
+          : {
+              subject: title,
+              decision: 'no assignee: no delivered Issue selected it',
+              reason: 'the filer applies the fallback (Proposal R8.20)',
+            },
+      );
   }
 
   if (!leg) {

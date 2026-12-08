@@ -6,7 +6,7 @@ import type { LegPlatform } from '../plan-file.ts';
 import { decisionTable } from './decisions.ts';
 import type { Decision } from './decisions.ts';
 import type { Ghcr } from './ghcr.ts';
-import { readArtifact } from './interrupted.ts';
+import { readArtifact } from './artifact.ts';
 import { validateResult } from './report.ts';
 import type { Registry } from './report.ts';
 
