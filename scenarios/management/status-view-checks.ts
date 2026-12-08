@@ -409,22 +409,28 @@ export const textIssueNumbers = (lines: string[]): number[] =>
   });
 
 /**
- * The lines the person text view lists under `repo`: those after the first line that names it and is no
- * Issue, blocker or job line, up to the next line indented no deeper than that one. Without such a
- * line the section is empty, so another repository's Issue of the same number is never taken for it.
+ * The header line of `repo` in the person text view, the first line that names it and is no Issue,
+ * blocker or job line, with the lines under it up to the next line indented no deeper than the header.
+ * Undefined without a header line, which is not the same as a header with nothing under it.
  */
-export function repoSection(text: string, repo: string): string[] {
+export function findRepoSection(text: string, repo: string): { header: string; lines: string[] } | undefined {
   const lines = text.split(/\r?\n/);
   // The whole name, alone or after `github.com/`; a longer owner or repository name is another one.
   const named = new RegExp(`(?<![\\w.-]|(?<!github\\.com)/)${literal(repo)}(?![\\w/-]|\\.\\w)`, 'i');
   const header = lines.findIndex((l) => named.test(l) && !/#\d|\bblocked by\b|\bjob\b/i.test(l));
-  if (header < 0) return [];
+  if (header < 0) return undefined;
   const indent = (l: string) => l.length - l.trimStart().length;
   const depth = indent(lines[header] as string);
   const rest = lines.slice(header + 1);
   const end = rest.findIndex((l) => l.trim() !== '' && indent(l) <= depth);
-  return end < 0 ? rest : rest.slice(0, end);
+  return { header: lines[header] as string, lines: end < 0 ? rest : rest.slice(0, end) };
 }
+
+/**
+ * The lines the person text view lists under `repo`. Without its header line there are none, so
+ * another repository's Issue of the same number is never taken for it.
+ */
+export const repoSection = (text: string, repo: string): string[] => findRepoSection(text, repo)?.lines ?? [];
 
 /**
  * R5.44 in text output: a job line of the stage between the Issue's line and the next Issue's, among
