@@ -19,6 +19,7 @@ const SKILL = (path: string) => json({ skills: { shape: { mode: 'extend', path }
 const NOTE: FixtureFile = { path: '.nibfin/skills/note.md', content: 'Keep the Shape short.\n' };
 
 export interface RejectionCase {
+  expect?: 'rejected';
   name: string;
   rule: RuleId;
   files: FixtureFile[];
@@ -26,7 +27,22 @@ export interface RejectionCase {
   names: string[];
 }
 
-export const CASES: RejectionCase[] = [
+/** A `.nibfin.json` that must not reject its Job. */
+export interface AcceptedCase {
+  expect: 'accepted';
+  name: string;
+  /** Every rule the case is judged under; each of its checks is held once per rule. */
+  rules: RuleId[];
+  files: FixtureFile[];
+  /** Items no rejection comment may name. */
+  unnamed: string[];
+}
+
+export type ConfigCase = RejectionCase | AcceptedCase;
+
+const rulesOf = (k: ConfigCase): RuleId[] => (k.expect === 'accepted' ? k.rules : [k.rule]);
+
+export const CASES: ConfigCase[] = [
   {
     name: 'JSON syntax error',
     rule: 'R7.2',
@@ -87,6 +103,20 @@ export const CASES: RejectionCase[] = [
       },
     ],
     names: ['.nibfin.json', 'provider', 'token', 'workflow', 'scripts'],
+  },
+  {
+    // `verify` is the one way the file may declare a workflow and a command (R7.1, R7.15). With
+    // `waitForCi: true` it has no effect (R7.16), so no verification line runs in the sandbox.
+    expect: 'accepted',
+    name: 'verify declared with waitForCi',
+    rules: ['R7.1', 'R7.15'],
+    files: [
+      {
+        path: '.nibfin.json',
+        content: json({ waitForCi: true, verify: { test: { workflow: 'ci.yml' }, e2e: { run: 'npm test' } } }),
+      },
+    ],
+    unnamed: ['verify', 'workflow', 'run'],
   },
   {
     name: 'unknown models provider',
@@ -192,6 +222,74 @@ const where = (repo: string, n: number, job: string | undefined, sha: string | u
 /** What the pending comment is, for a report. */
 const commentOf = (p: PendingComment) => `the pending comment (code ${p.code ?? 'unknown'})`;
 
+/** A pending comment's body without its `Code:` and `Run:` lines: what its diagnostic itself says. */
+const diagnostic = (body: string) => body.replace(/^[ \t]*[-*]?[ \t]*(?:Code|Run):.*\n?/gm, '');
+
+/** What an attempt's final read of its Issue showed, as the case's checks judge it. */
+interface Judged {
+  /** The attempt's Issue, its job and its commit. */
+  at: string;
+  labels: string[];
+  comments: Comment[];
+  pending?: PendingComment;
+  /** Why an agent ran, when something shows it did. */
+  ran: string | undefined;
+  /** When the read was made. */
+  when: string;
+}
+
+/** The checks of a case whose `.nibfin.json` must be rejected. */
+function rejectedHolds(o: RejectionCase, { labels: l, comments: cs, pending: rej, ran, when }: Judged): Hold[] {
+  const pending = l.includes('pending');
+  const missing = o.names.filter((s) => !names(rej?.body ?? '', s));
+  const judged = rej
+    ? `judged the pending comment of job ${rej.job ?? 'unknown'}: ${describeComments([{ body: diagnostic(rej.body) }])}`
+    : `no pending comment; ${describeComments(cs)}`;
+  return [
+    [
+      o.rule,
+      `${o.name}: the Issue gets pending`,
+      pending,
+      pending ? l.join(', ') : `labels: ${l.join(', ') || 'none'}; ${when}`,
+    ],
+    [
+      o.rule,
+      `${o.name}: the comment names ${o.names.join(', ')}`,
+      missing.length === 0,
+      missing.length ? `missing ${missing.join(', ')}; ${judged}; ${when}` : 'all named',
+    ],
+    [o.rule, `${o.name}: no agent ran`, ran === undefined, ran ?? 'no shaped label, no Shape comment'],
+  ];
+}
+
+/**
+ * The checks of a case whose `.nibfin.json` must be accepted, each held under every rule of the
+ * case. An agent having run is the positive sign: an invalid `.nibfin.json` stops a Job before any
+ * agent. A failing check names the Issue, the job and the commit that job read.
+ */
+function acceptedHolds(o: AcceptedCase, { at, labels: l, comments: cs, pending: rej, ran, when }: Judged): Hold[] {
+  const pending = l.includes('pending');
+  // The `Run:` line is left out, so it is never counted as naming `run`.
+  const text = diagnostic(rej?.body ?? '');
+  const named = o.unnamed.filter((s) => names(text, s));
+  const labelled = `labels: ${l.join(', ') || 'none'}`;
+  // Quoted without their `Code:` and `Run:` lines too, so the bounded quote reaches the diagnostic.
+  const quoted = describeComments(cs.map((c) => ({ ...c, body: diagnostic(c.body ?? '') })));
+  const seen = `${at}: ${labelled}; ${quoted}; ${when}`;
+  const checks: [what: string, ok: boolean, detail: string][] = [
+    [`${o.name}: the Issue does not get pending`, !pending, pending ? seen : labelled],
+    [
+      `${o.name}: no rejection comment names ${o.unnamed.slice(0, -1).join(', ')} or ${o.unnamed.at(-1)}`,
+      named.length === 0,
+      named.length
+        ? `${at}: the pending comment of job ${rej?.job ?? 'unknown'} (code ${rej?.code ?? 'unknown'}) names ${named.join(', ')}: ${describeComments([{ body: text }])}; ${when}`
+        : 'none named',
+    ],
+    [`${o.name}: the Job went past the configuration check (an agent ran)`, ran !== undefined, ran ?? seen],
+  ];
+  return o.rules.flatMap((rule) => checks.map((c): Hold => [rule, ...c]));
+}
+
 /**
  * Makes one attempt for case `k` on the commit already written for it (`commit`): opens its
  * fixture Issue, waits for its first Job, and then for the rejection Nibfin writes. The rejection
@@ -207,14 +305,15 @@ const commentOf = (p: PendingComment) => `the pending comment (code ${p.code ?? 
  * and comments are re-read until they show `pending` with a pending comment that can be
  * attributed, or an agent is seen to have run, up to REJECTION_WAIT after the stage Job was seen
  * completed and never past `workEndsAt`; a failing check names that read and when it was made.
- * It never rejects, and always closes the Issue it opened. `onPinned` is called once, when the
+ * It never rejects, and always closes the Issue it opened. An attempt opened for an accepted case
+ * adds `pause` once its Job starts, so no later stage holds a Runner slot. `onPinned` is called once, when the
  * rejection was attributed, the wait ended or the attempt ended: until then every Job of the Issue
  * may still check out main, so the caller writes the next case only after it.
  */
 async function runAttempt(
   kit: Kit,
   repo: string,
-  k: RejectionCase,
+  k: ConfigCase,
   commit: string,
   claim: Claim,
   jobs: Registry,
@@ -231,6 +330,8 @@ async function runAttempt(
       file: 'config-rejections',
       deadlineMs: DEADLINE.rejected,
       stage: 'rejected',
+      // The running Shape still finishes and publishes, which is what an accepted case is judged on.
+      pause: k.expect === 'accepted',
       onOpen: (i) => (n = i),
     });
     // A Job with a log was read as completed: the rejection wait counts from here.
@@ -265,29 +366,10 @@ async function runAttempt(
     onPinned();
     if (typeof c === 'string') return { kind: 'unattributed', detail: `${at}: ${cause(c)} ${own}` };
     owner = { caseIndex: c, at };
-    const o = CASES[c] as RejectionCase;
-    const when = readTime(read, completedAt);
-    const pending = l.includes('pending');
-    const rej = read.pending;
-    const missing = o.names.filter((s) => !names(rej?.body ?? '', s));
-    const holds: Hold[] = [
-      [
-        o.rule,
-        `${o.name}: the Issue gets pending`,
-        pending,
-        pending ? l.join(', ') : `labels: ${l.join(', ') || 'none'}; ${when}`,
-      ],
-    ];
-    const judged = rej
-      ? `judged the pending comment of job ${rej.job ?? 'unknown'}: ${describeComments([{ body: rej.body.replace(/^[ \t]*[-*]?[ \t]*(?:Code|Run):.*\n?/gm, '') }])}`
-      : `no pending comment; ${describeComments(cs)}`;
-    holds.push([
-      o.rule,
-      `${o.name}: the comment names ${o.names.join(', ')}`,
-      missing.length === 0,
-      missing.length ? `missing ${missing.join(', ')}; ${judged}; ${when}` : 'all named',
-    ]);
-    holds.push([o.rule, `${o.name}: no agent ran`, ran === undefined, ran ?? 'no shaped label, no Shape comment']);
+    const o = CASES[c] as ConfigCase;
+    const judged: Judged = { at, labels: l, comments: cs, ran, when: readTime(read, completedAt) };
+    if (read.pending) judged.pending = read.pending;
+    const holds = o.expect === 'accepted' ? acceptedHolds(o, judged) : rejectedHolds(o, judged);
     return { kind: 'judged', caseIndex: c, holds, at };
   } catch (error) {
     return { kind: 'failed', error: message(error), ...owner };
@@ -390,27 +472,25 @@ async function runCases(kit: Kit, repo: string, limit: number, workEndsAt?: numb
   const done = new Set<number>();
   /** Cases an attempt is judging right now; each gets its verdict from that attempt. */
   const claimed = new Set<number>();
+  /** Fails case `i` as not judged, under every rule of the case. */
+  const notRun = (i: number, detail: string) => {
+    const k = CASES[i] as ConfigCase;
+    for (const rule of rulesOf(k)) holds[i]?.push([rule, `${k.name}: the case ran`, false, detail]);
+  };
   const failed = (i: number, error: unknown) => {
     if (done.has(i)) return;
     done.add(i);
-    const k = CASES[i] as RejectionCase;
-    holds[i]?.push([k.rule, `${k.name}: the case ran`, false, message(error)]);
+    notRun(i, message(error));
   };
   const unjudged = (i: number, why: string) => {
     if (done.has(i)) return;
     done.add(i);
-    const k = CASES[i] as RejectionCase;
     const list = (tries[i] ?? []).map((t, a) => `attempt ${a + 1}: ${t}`).join(', ');
-    holds[i]?.push([
-      k.rule,
-      `${k.name}: the case ran`,
-      false,
-      `run state: no Job could be paired with a commit written for this case (${list}); no further attempt was made: ${why}`,
-    ]);
+    notRun(i, `run state: no Job could be paired with a commit written for this case (${list}); no further attempt was made: ${why}`);
   };
   let first: { commit: string } | undefined;
   try {
-    first = await prepareFixture(kit, repo, { files: (CASES[0] as RejectionCase).files });
+    first = await prepareFixture(kit, repo, { files: (CASES[0] as ConfigCase).files });
   } catch (error) {
     CASES.forEach((_, i) => failed(i, error));
     return holds;
@@ -433,7 +513,7 @@ async function runCases(kit: Kit, repo: string, limit: number, workEndsAt?: numb
     const claim: Claim = (sha) => {
       const j = written.get(sha);
       if (j === undefined) return 'no case wrote its commit';
-      const held = `its commit holds the .nibfin.json of case '${(CASES[j] as RejectionCase).name}'`;
+      const held = `its commit holds the .nibfin.json of case '${(CASES[j] as ConfigCase).name}'`;
       if (done.has(j)) return `${held}, which was already judged`;
       if (claimed.has(j)) return `${held}, which another attempt is judging`;
       claimed.add(j);
@@ -460,7 +540,7 @@ async function runCases(kit: Kit, repo: string, limit: number, workEndsAt?: numb
         return;
       }
       claimed.delete(j);
-      const name = (CASES[j] as RejectionCase).name;
+      const name = (CASES[j] as ConfigCase).name;
       if (result.kind === 'judged') {
         holds[j]?.push(...result.holds);
         done.add(j);
@@ -488,7 +568,7 @@ async function runCases(kit: Kit, repo: string, limit: number, workEndsAt?: numb
         await Promise.race(inFlight);
         continue;
       }
-      const k = CASES[i] as RejectionCase;
+      const k = CASES[i] as ConfigCase;
       let commit: string;
       try {
         // After an abort the remaining attempts fail with its reason and main is not written again.
@@ -518,7 +598,9 @@ async function runCases(kit: Kit, repo: string, limit: number, workEndsAt?: numb
 
 /**
  * Proposal R7.1, R7.2, R7.4, R7.5, R7.7, R7.10, R7.13: an invalid `.nibfin.json` rejects the Job
- * with a readable diagnostic. The cases' Jobs run together, never more than the Owner Runner count at
+ * with a readable diagnostic. R7.1, R7.15: the case list also holds one accepted case, a `verify`
+ * declaration the user writes, which must not reject its Job; that Job's Issue is paused at start.
+ * The cases' Jobs run together, never more than the Owner Runner count at
  * once; the next case is written only once the previous attempt attributed its rejection, stopped
  * waiting for it or ended. Each case is judged only on the rejection written by a Job whose commit
  * that case wrote, so on the `.nibfin.json` that Job read, whichever case's Issue started it; a
@@ -528,7 +610,7 @@ async function runCases(kit: Kit, repo: string, limit: number, workEndsAt?: numb
 export function configRejections(kitFor: KitFor): Scenario {
   return {
     id: 'config-rejections',
-    rules: ['R7.1', 'R7.2', 'R7.4', 'R7.5', 'R7.7', 'R7.10', 'R7.13'],
+    rules: ['R7.1', 'R7.2', 'R7.4', 'R7.5', 'R7.7', 'R7.10', 'R7.13', 'R7.15'],
     platforms: ['linux'],
     requires: ['nibfin'],
     async run(ctx) {
