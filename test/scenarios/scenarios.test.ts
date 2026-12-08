@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { CASES, configRejections, names } from '../../scenarios/config-rejections.ts';
+import { REJECTIONS, withAccepted } from './config-cases.ts';
 import { hostMemoryCheck } from '../../scenarios/host-memory-check.ts';
 import { imageProvenance } from '../../scenarios/image-provenance.ts';
 import { OVERRIDE_MARKER } from '../../scenarios/lib/files.ts';
@@ -21,10 +22,10 @@ const init = (model: string) =>
   `2026-11-26T00:00:01Z {"type":"system","subtype":"init","model":"${model}","mcp_servers":[]}`;
 /** Nibfin's marked pending comment naming the Job that wrote it (`{job}` is replaced by the simulator). */
 const pend = (text: string) => `<!-- nibfin:pending -->\n- Code: CONFIG_INVALID\n- Run: job {job}\n\n${text}`;
-const ALL_NAMES = [...new Set(['.nibfin.json', ...CASES.flatMap((k) => k.names)])].join(', ');
+const ALL_NAMES = [...new Set(['.nibfin.json', ...REJECTIONS.flatMap((k) => k.names)])].join(', ');
 
 test('config-rejections: every case passes when Nibfin rejects it with pending and a comment naming the item', async () => {
-  const sim = simulate(() => ({
+  const sim = withAccepted(() => ({
     labels: ['pending'],
     comments: [pend(`CONFIG_INVALID: .nibfin.json is not valid: ${ALL_NAMES}. Fix it, then remove pending.`)],
     log: '2026-11-26T00:00:00Z CONFIG_INVALID\n',
@@ -48,7 +49,7 @@ test('config-rejections: items are matched as whole words', () => {
 
 test('config-rejections: a comment listing only the valid role names does not name the wrong one', async () => {
   let n = 0;
-  const sim = simulate(() =>
+  const sim = withAccepted(() =>
     n++ === 1
       ? { labels: ['pending'], comments: [pend('.nibfin.json: valid skills are accept, deliver, scope, shape')] }
       : { labels: ['pending'], comments: [pend(`.nibfin.json ${ALL_NAMES}`)] },
@@ -59,7 +60,7 @@ test('config-rejections: a comment listing only the valid role names does not na
 
 test('config-rejections: a case whose comment misses an item, or where an agent ran, fails naming the case', async () => {
   let n = 0;
-  const sim = simulate(() => {
+  const sim = withAccepted(() => {
     const i = n++;
     if (i === 1) return { labels: ['pending'], comments: [pend('.nibfin.json: unknown skill shap')], log: '' };
     if (i === 5) return { labels: ['shaped'], comments: [pend(`.nibfin.json ${ALL_NAMES}`)], log: init('claude-opus-4-5') };
@@ -81,17 +82,18 @@ test('config-rejections: a case whose comment misses an item, or where an agent 
 });
 
 const caseIndex = (name: string) => CASES.findIndex((k) => k.name === name);
-const R77 = CASES.flatMap((k, i) => (k.rule === 'R7.7' ? [i] : []));
+const rejectionNamed = (name: string | undefined) => REJECTIONS.find((k) => k.name === name) as (typeof REJECTIONS)[number];
+const R77 = CASES.flatMap((k, i) => (k.expect !== 'accepted' && k.rule === 'R7.7' ? [i] : []));
 
 test('config-rejections: an R7.7 case passes when its comment names only the rejected path, not .nibfin.json', async () => {
   equal(R77.length, 3);
   let n = 0;
-  const sim = simulate(() => {
+  const sim = withAccepted(() => {
     const i = n++;
     if (R77.includes(i))
       return {
         labels: ['pending'],
-        comments: [pend(`CONFIG_INVALID: skill path ${CASES[i]?.names.join(', ')} was rejected.`)],
+        comments: [pend(`CONFIG_INVALID: skill path ${rejectionNamed(CASES[i]?.name).names.join(', ')} was rejected.`)],
         log: '2026-11-26T00:00:00Z CONFIG_INVALID\n',
       };
     return { labels: ['pending'], comments: [pend(`.nibfin.json ${ALL_NAMES}`)], log: '' };
@@ -103,7 +105,7 @@ test('config-rejections: an R7.7 case passes when its comment names only the rej
 test('config-rejections: an R7.7 case whose comment names .nibfin.json but not its path fails naming the path', async () => {
   const target = caseIndex('path outside the workspace');
   let n = 0;
-  const sim = simulate(() => {
+  const sim = withAccepted(() => {
     const i = n++;
     if (i === target)
       return { labels: ['pending'], comments: [pend('CONFIG_INVALID: .nibfin.json has an invalid skill path')], log: '' };
@@ -122,7 +124,7 @@ test('config-rejections: a non-R7.7 case whose comment lacks .nibfin.json still 
   const syntax = caseIndex('JSON syntax error');
   const domains = caseIndex('removed allowedDomains');
   let n = 0;
-  const sim = simulate(() => {
+  const sim = withAccepted(() => {
     const i = n++;
     if (i === syntax)
       return { labels: ['pending'], comments: [pend('CONFIG_INVALID: unexpected end of JSON input')], log: '' };
@@ -148,7 +150,7 @@ const MODELS = [
 /** Runs the scenario with the given comment on each R7.13 case's Issue; every other case is rejected properly. */
 async function withModelsComments(comment: (m: (typeof MODELS)[number]) => string) {
   let n = 0;
-  const sim = simulate(() => {
+  const sim = withAccepted(() => {
     const i = n++;
     const m = MODELS.find((x) => caseIndex(x.name) === i);
     return { labels: ['pending'], comments: [pend(m ? comment(m) : `.nibfin.json ${ALL_NAMES}`)], log: '' };
@@ -158,7 +160,7 @@ async function withModelsComments(comment: (m: (typeof MODELS)[number]) => strin
 
 test('config-rejections: the R7.13 cases pass when the comment names the wrong provider or item, without the valid names', async () => {
   deepEqual(
-    CASES.filter((k) => k.rule === 'R7.13').map((k) => k.name),
+    REJECTIONS.filter((k) => k.rule === 'R7.13').map((k) => k.name),
     MODELS.map((m) => m.name),
   );
   const out = await withModelsComments((m) => `CONFIG_INVALID: .nibfin.json is invalid:\n${m.line}`);

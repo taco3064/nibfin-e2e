@@ -1162,6 +1162,43 @@ for the connection and idle slots; the hold ends by itself within 600 s. A defer
 Reasons and log lines name only the sandboxes. Taking work back after the offline limit is not tested
 (R4.23, R8.15).
 
+### The `config-rejections` scenario
+
+`config-rejections` (Linux) checks what happens to a `.nibfin.json` the user writes. Each case writes
+its files to the execution sandbox's default branch, opens a fixture Issue and judges what the Job
+that read them leaves on it.
+
+Every case but one must be rejected: the Issue gets `pending`, Nibfin's pending comment names the
+rejected item, and no agent runs.
+
+| Rule | Rejected |
+| --- | --- |
+| R7.1 | top-level `provider`, `token`, `workflow` and `scripts` keys |
+| R7.2 | a JSON syntax error |
+| R7.4 | the removed `allowedDomains` |
+| R7.5 | a wrong role name under `skills` |
+| R7.7 | a skill path outside the workspace, a symlink escape, a missing file |
+| R7.10 | the removed `writerBackend` |
+| R7.13 | an unknown provider or item under `models` |
+
+At most as many cases run at once as there are Owner Runners, and the next case is written only after
+the previous attempt's rejection was attributed, its wait for one ended or the attempt ended. A case
+is judged on the Job whose checked-out commit that case wrote, whichever case's Issue started it. A
+Job that cannot be paired this way is retried, up to three attempts, and then reported as
+`run state`, not as a failure of a rule.
+
+**The accepted case** is the one exception R7.1 names, `verify` (R7.15). It declares:
+
+```json
+{ "waitForCi": true, "verify": { "test": { "workflow": "ci.yml" }, "e2e": { "run": "npm test" } } }
+```
+
+With `waitForCi: true`, `verify` has no effect (R7.16), so no verification line runs in the sandbox.
+It passes, under R7.1 and R7.15, when the Issue has no `pending`, no pending comment names `verify`,
+`workflow` or `run`, and an agent ran (`shaped` or a Shape comment). The Issue opened for it gets
+`pause` as soon as its Job starts, so the Shape finishes (R4.12) and no later stage follows. The
+verification line itself is not tested (R3.61–R3.68, R8.15).
+
 ### The `offline-requeue-setting` scenario
 
 `offline-requeue-setting` checks what a user sees of `offlineRequeueMinutes` in `.nibfin.json`
