@@ -5,7 +5,7 @@ import type { BranchRule } from '../../src/host/sandbox.ts';
 import type { ExecResult } from '../../src/host/exec.ts';
 import type { RunContext, Scenario } from '../../src/types.ts';
 import { Check, message, tail } from '../lib/check.ts';
-import { LIBRARY_VARIABLES, RULESET_FIELDS, removeInitWrites, rulesetBody, writeFixtureContent } from '../lib/fixture.ts';
+import { LIBRARY_VARIABLES, RULESET_FIELDS, quiesceSandbox, removeInitWrites, rulesetBody, writeFixtureContent } from '../lib/fixture.ts';
 import type { RulesetDetail } from '../lib/fixture.ts';
 import { nibfinFacts, repoRefs, whoami } from '../lib/github.ts';
 import type { RepoRefs } from '../lib/github.ts';
@@ -1101,13 +1101,16 @@ async function run(ctx: RunContext, kit: Kit) {
   await finish('the drift step', failure);
 
   // A step that writes main past init's ruleset must not start while a Nibfin stage could merge.
-  const requireNoOpenIssue = async (step: string): Promise<void> => {
+  // Earlier scenarios of the leg leave Issues open and may leave runs or Job containers, so that work
+  // is ended first; an Issue still open afterwards stops the step.
+  const quiesceBeforeMain = async (step: string): Promise<void> => {
+    await quiesceSandbox(kit, execution);
     const open = (await gh.list<{ number: number; pull_request?: unknown }>(`${r}/issues?state=open`)).filter(
       (i) => i.pull_request === undefined,
     );
     if (open.length)
       throw new Error(
-        `${execution} has open Issue ${open.map((i) => `#${i.number}`).join(', ')}; ${step} writes main past init's ruleset, which needs no Nibfin stage able to merge, so it did not start`,
+        `${execution} has open Issue ${open.map((i) => `#${i.number}`).join(', ')} after the quiesce closed the earlier ones; ${step} writes main past init's ruleset, which needs no Nibfin stage able to merge, so it did not start`,
       );
   };
 
@@ -1115,7 +1118,7 @@ async function run(ctx: RunContext, kit: Kit) {
   // default-mode ruleset with the CI job as required status check (R5.76).
   let waitFailure: unknown;
   try {
-    await requireNoOpenIssue('the waitForCi step');
+    await quiesceBeforeMain('the waitForCi step');
     await writeFixtureContent(kit, execution, [WAIT_FOR_CI]);
     const before = await covering(gh, execution);
     const idsBefore = (await rulesets(gh, execution)).map((x) => x.id).sort((a, b) => a - b);
@@ -1169,7 +1172,7 @@ async function run(ctx: RunContext, kit: Kit) {
   // CI workflow and with no ruleset.
   let noCiFailure: unknown;
   try {
-    await requireNoOpenIssue('the no-CI-job step');
+    await quiesceBeforeMain('the no-CI-job step');
     await writeFixtureContent(kit, execution, [WAIT_FOR_CI, { path: CI_WORKFLOW, delete: true }]);
     await deleteCovering(gh, execution, 'before the no-CI-job init');
     const old = await oldWorkflowsOnMain(gh, execution);

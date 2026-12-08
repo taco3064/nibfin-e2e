@@ -457,3 +457,52 @@ test('the Worker a sandbox is registered with must be the one the owner\'s gist 
   match((await judge((h) => void (h.nibfin.repoStatus = () => ({})))).join(), /: registered is absent$/);
   match((await judge((h) => void (h.nibfin.repos = []))).join(), /^R5\.89: .*: registered is false$/);
 });
+
+/** An Issue as an earlier scenario of the leg leaves it in the execution sandbox. */
+const leftIssue = (h: Harness, number: number) =>
+  void h.repo(EXEC).issues.push({ number, node_id: `I${number}`, state: 'open', labels: [], comments: [] });
+const issueStates = (h: Harness) =>
+  h.repo(EXEC).issues.map((i) => [i.number, i.state, (i as { state_reason?: string }).state_reason]);
+const inits = (h: Harness) => h.calls.filter((x) => x.argv.join(' ') === 'gh nibfin init --yes').length;
+
+test('open Issues left by earlier scenarios are closed as not planned before each step that writes main', async () => {
+  const t = harness((h, n) => {
+    // Opened during the waitForCi step, so only the quiesce of the no-CI-job step can close it.
+    if (n === 1) leftIssue(h, 498);
+  });
+  for (const n of [495, 496, 497]) leftIssue(t.h, n);
+  const out = outcome(await t.run());
+  equal(out.status, 'passed', out.reason);
+  equal(inits(t.h), 3);
+  deepEqual(issueStates(t.h), [495, 496, 497, 498].map((n) => [n, 'closed', 'not_planned']));
+  t.restored();
+});
+
+test('an Issue open after the quiesce stops the step before main is written, naming it, and the sandbox is restored', async () => {
+  for (const [at, step, ran] of [
+    [0, 'the waitForCi step', 1],
+    [1, 'the no-CI-job step', 2],
+  ] as const) {
+    const t = harness();
+    const exec = t.h.kit.exec;
+    let quiesces = 0;
+    // The quiesce lists the Job containers after it has closed the Issues, so this one appears in between.
+    t.h.kit.exec = (argv, options) => {
+      if (argv[1] === 'ps' && argv.includes('--quiet') && quiesces++ === at) leftIssue(t.h, 499);
+      return exec(argv, options);
+    };
+    await rejects(t.run, {
+      message: `o/exec has open Issue #499 after the quiesce closed the earlier ones; ${step} writes main past init's ruleset, which needs no Nibfin stage able to merge, so it did not start`,
+    });
+    equal(inits(t.h), ran);
+    t.restored();
+  }
+});
+
+test('a quiesce that fails ends the step with its own reason, and the sandbox is restored', async () => {
+  const t = harness();
+  t.h.fake.failures.set(`GET /repos/${EXEC}/actions/runs`, 403);
+  await rejects(t.run, /^Error: GitHub GET \/repos\/o\/exec\/actions\/runs\?\S+ returned 403: refused by fake$/);
+  equal(inits(t.h), 1);
+  t.restored();
+});
