@@ -30,7 +30,7 @@ test('config-rejections: every case passes when Nibfin rejects it with pending a
     comments: [pend(`CONFIG_INVALID: .nibfin.json is not valid: ${ALL_NAMES}. Fix it, then remove pending.`)],
     log: '2026-11-26T00:00:00Z CONFIG_INVALID\n',
   }));
-  const out = await configRejections(() => sim.kit).run(ctxFor());
+  const out = await configRejections(() => sim.kit).run({ ...ctxFor(), start: sim.start });
   equal(out.status, 'passed', out.reason);
   const writes = sim.fake.writes.filter((w) => w === `POST /repos/${EXEC}/issues`);
   equal(writes.length, CASES.length);
@@ -54,7 +54,7 @@ test('config-rejections: a comment listing only the valid role names does not na
       ? { labels: ['pending'], comments: [pend('.nibfin.json: valid skills are accept, deliver, scope, shape')] }
       : { labels: ['pending'], comments: [pend(`.nibfin.json ${ALL_NAMES}`)] },
   );
-  const out = await configRejections(() => sim.kit).run(ctxFor());
+  const out = await configRejections(() => sim.kit).run({ ...ctxFor(), start: sim.start });
   match(out.reason, /R7\.5: wrong role name: the comment names .* \(observed: missing shap; judged the pending comment of job [0-9a-f-]{36}: read 1 comment: .*; read 0 s after the stage Job was seen completed \(waited up to 300 s\)\)/);
 });
 
@@ -69,7 +69,7 @@ test('config-rejections: a case whose comment misses an item, or where an agent 
       return { labels: ['pending'], comments: [`<!-- nibfin:shape-blocked -->\n.nibfin.json ${ALL_NAMES}`], log: '' };
     return { labels: ['pending'], comments: [pend(`.nibfin.json ${ALL_NAMES}`)], log: '' };
   });
-  const out = await configRejections(() => sim.kit).run(ctxFor());
+  const out = await configRejections(() => sim.kit).run({ ...ctxFor(), start: sim.start });
   equal(out.status, 'failed');
   match(out.reason, /R7\.5: wrong role name: the comment names .* \(observed: missing accept, deliver, scope, shape; judged the pending comment of job [0-9a-f-]{36}: read 1 comment: /);
   match(out.reason, /R7\.4: removed allowedDomains: the Issue gets pending \(observed: labels: scope, shaped; read 0 s after the stage Job was seen completed \(waited up to 300 s\)\)/);
@@ -98,7 +98,7 @@ test('config-rejections: an R7.7 case passes when its comment names only the rej
       };
     return { labels: ['pending'], comments: [pend(`.nibfin.json ${ALL_NAMES}`)], log: '' };
   });
-  const out = await configRejections(() => sim.kit).run(ctxFor());
+  const out = await configRejections(() => sim.kit).run({ ...ctxFor(), start: sim.start });
   equal(out.status, 'passed', out.reason);
 });
 
@@ -111,7 +111,7 @@ test('config-rejections: an R7.7 case whose comment names .nibfin.json but not i
       return { labels: ['pending'], comments: [pend('CONFIG_INVALID: .nibfin.json has an invalid skill path')], log: '' };
     return { labels: ['pending'], comments: [pend(`.nibfin.json ${ALL_NAMES}`)], log: '' };
   });
-  const out = await configRejections(() => sim.kit).run(ctxFor());
+  const out = await configRejections(() => sim.kit).run({ ...ctxFor(), start: sim.start });
   equal(out.status, 'failed');
   match(
     out.reason,
@@ -132,7 +132,7 @@ test('config-rejections: a non-R7.7 case whose comment lacks .nibfin.json still 
       return { labels: ['pending'], comments: [pend('CONFIG_INVALID: allowedDomains was removed')], log: '' };
     return { labels: ['pending'], comments: [pend(`.nibfin.json ${ALL_NAMES}`)], log: '' };
   });
-  const out = await configRejections(() => sim.kit).run(ctxFor());
+  const out = await configRejections(() => sim.kit).run({ ...ctxFor(), start: sim.start });
   equal(out.status, 'failed');
   match(out.reason, /R7\.2: JSON syntax error: the comment names \.nibfin\.json \(observed: missing \.nibfin\.json; judged the pending comment of job [0-9a-f-]{36}: read 1 comment: /);
   match(
@@ -155,7 +155,7 @@ async function withModelsComments(comment: (m: (typeof MODELS)[number]) => strin
     const m = MODELS.find((x) => caseIndex(x.name) === i);
     return { labels: ['pending'], comments: [pend(m ? comment(m) : `.nibfin.json ${ALL_NAMES}`)], log: '' };
   });
-  return configRejections(() => sim.kit).run(ctxFor());
+  return configRejections(() => sim.kit).run({ ...ctxFor(), start: sim.start });
 }
 
 test('config-rejections: the R7.13 cases pass when the comment names the wrong provider or item, without the valid names', async () => {

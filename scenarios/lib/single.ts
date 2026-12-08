@@ -1,3 +1,5 @@
+import { untilAborted } from '../../src/abort.ts';
+import type { ExecResult, Running } from '../../src/host/exec.ts';
 import { tail } from './check.ts';
 import { watchJobContainers } from './containers.ts';
 import type { Projection } from './containers.ts';
@@ -122,18 +124,71 @@ export async function runFirstJob(
   }
 }
 
+/** What bounds a commit read, and the stoppable child process it runs as. */
+export interface CommitBound {
+  timeoutMs: number;
+  start: (argv: string[]) => Running;
+  /** Ends the read at once, as `kit.signal` does. */
+  signal?: AbortSignal;
+}
+
+const FULL_ID = /^[0-9a-f]{40}$/;
+const unread = (why: string): CommitRead => ({ error: `the commit of the Job could not be read: ${why}` });
+
+/** Judges what the read's command left: only an output that is exactly one full commit id is taken. */
+function judgeCommit(argv: string[], r: ExecResult): CommitRead {
+  if (r.code !== 0) return unread(`${argv.join(' ')} exited ${r.code}: ${tail(r) || 'no output'}`);
+  const commit = r.stdout.trim();
+  if (!FULL_ID.test(commit)) return unread(`${argv.join(' ')} did not print a 40-digit commit id`);
+  return { commit };
+}
+
 /**
  * The commit checked out in a running Job container. nibfin-host clones the repository before the
  * container starts, so a later write to main does not change it. Only a full commit id is taken
- * from the output, which the Job's own programs could influence. It never rejects.
+ * from the output, which the Job's own programs could influence. It never rejects. Without `bound`
+ * the read waits as long as the command runs. With it, the command runs as a child that is stopped
+ * once it ended, once `timeoutMs` passed, or at once when `kit.signal` or `bound.signal` aborts; a
+ * read ended by the time or by an abort gives an error naming the command and how long it waited.
  */
-export async function readCommit(kit: Kit, container: string): Promise<CommitRead> {
+export async function readCommit(kit: Kit, container: string, bound?: CommitBound): Promise<CommitRead> {
   const argv = ['podman', 'exec', container, 'git', '-C', '/workspace', 'rev-parse', 'HEAD'];
-  const r = await tryExec(kit.exec, argv);
-  if (r.code !== 0) return { error: `the commit of the Job could not be read: ${argv.join(' ')} exited ${r.code}: ${tail(r) || 'no output'}` };
+  if (!bound) return judgeCommit(argv, await tryExec(kit.exec, argv));
+  try {
+    return await boundedRead(kit, argv, bound);
+  } catch (error) {
+    return unread(`${argv.join(' ')}: ${message(error)}`);
+  }
+}
+
+async function boundedRead(kit: Kit, argv: string[], { timeoutMs, start, signal }: CommitBound): Promise<CommitRead> {
+  const abort = AbortSignal.any(signal ? [kit.signal, signal] : [kit.signal]);
+  const began = kit.now();
+  if (abort.aborted) return unread(`${argv.join(' ')} was not started: ${message(abort.reason)}`);
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const child = start(argv);
+  // A pattern that never matches: the wait ends only when the child does (or could not run). Its own
+  // timeout is set past `timeout`, which is what bounds the read.
+  const ended = child.waitFor(/(?!)/, timeoutMs + 1000).then(
+    () => '',
+    (error: unknown) => message(error),
+  );
+  ended.catch(() => {});
+  let how = '';
+  try {
+    how = await untilAborted(ended, AbortSignal.any([abort, timeout]));
+  } catch {
+    // Timed out or aborted; the signals say which.
+  }
+  const stopped = abort.aborted || timeout.aborted;
+  const r = await child.stop();
+  if (!stopped) return how.startsWith('cannot run ') ? unread(`${argv.join(' ')}: ${how}`) : judgeCommit(argv, r);
+  // A child stopped right after it printed the whole id still counts.
   const commit = r.stdout.trim();
-  if (!/^[0-9a-f]{40}$/.test(commit)) return { error: `the commit of the Job could not be read: ${argv.join(' ')} did not print a 40-digit commit id` };
-  return { commit };
+  if (FULL_ID.test(commit)) return { commit };
+  if (abort.aborted)
+    return unread(`${argv.join(' ')} was stopped after ${Math.round((kit.now() - began) / 1000)} s: ${message(abort.reason)}`);
+  return unread(`${argv.join(' ')} printed no commit within ${Math.round(timeoutMs / 1000)} s`);
 }
 
 /**

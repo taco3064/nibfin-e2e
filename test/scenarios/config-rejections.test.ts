@@ -1,7 +1,6 @@
 import { deepEqual, equal, match, ok } from 'node:assert/strict';
 import { test } from 'node:test';
-import { CASES, MAX_ATTEMPTS, REJECTION_WAIT, configRejections } from '../../scenarios/config-rejections.ts';
-import { DEADLINE } from '../../scenarios/lib/waits.ts';
+import { ATTEMPT_BOUND, CASES, MARGIN, MAX_ATTEMPTS, REJECTION_WAIT, configRejections } from '../../scenarios/config-rejections.ts';
 import { ACCEPTED, ACCEPTED_CASE, REJECTIONS, caseOf, withAccepted } from './config-cases.ts';
 import { EXEC } from './kit.ts';
 import { ctxFor, simulate, until } from './sim.ts';
@@ -13,6 +12,12 @@ const pendingText = (text: string, code = 'CONFIG_INVALID') =>
   `<!-- nibfin:pending -->\n- Code: ${code}\n- Run: job {job}\n\n${text}`;
 const REJECTED: JobPlan = { labels: ['pending'], comments: [pendingText(`.nibfin.json ${ALL_NAMES}`)], log: '' };
 const tick = () => new Promise((r) => setImmediate(r));
+/** The scenario's context, whose commit reads are the simulation's stoppable children. */
+const ctxOf = (sim: ReturnType<typeof simulate>, workEndsAt?: number) => ({
+  ...ctxFor(),
+  start: sim.start,
+  ...(workEndsAt === undefined ? {} : { workEndsAt }),
+});
 
 /** Every rejection case's checks of a passing run, in CASES order, as a one-case-after-another run lists them. */
 const SEQUENTIAL = REJECTIONS.flatMap((k) => [
@@ -32,7 +37,7 @@ test('config-rejections: with two Runners, no more than two attempts are in flig
     () => ({ ...REJECTED, hold: new Promise<void>((r) => releases.push(r)) }),
     { runners: 2 },
   );
-  const run = configRejections(() => sim.kit).run(ctxFor());
+  const run = configRejections(() => sim.kit).run(ctxOf(sim));
   for (let i = 0; i < CASES.length; i++) {
     await until(() => of(sim.timeline, 'start').length === i + 1, `${i + 1} started Jobs`);
     // While the Job is held its rejection cannot be attributed, so no further case is written or opened, Runner free or not.
@@ -52,7 +57,7 @@ test('config-rejections: with two Runners, no more than two attempts are in flig
 });
 test('config-rejections: with one Runner, the cases run one at a time', async () => {
   const sim = withAccepted(() => REJECTED, { runners: 1 });
-  const out = await configRejections(() => sim.kit).run(ctxFor());
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
   equal(out.status, 'passed', out.reason);
   equal(Math.max(...sim.openAtStart), 1);
   const opens = of(sim.timeline, 'open');
@@ -65,7 +70,7 @@ test('config-rejections: with one Runner, the cases run one at a time', async ()
 
 test("config-rejections: each case is written in CASES order, after the previous attempt's rejection was attributed, and its Job runs on it", async () => {
   const sim = withAccepted(() => REJECTED, { runners: 4 });
-  const out = await configRejections(() => sim.kit).run(ctxFor());
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
   equal(out.status, 'passed', out.reason);
   const repo = sim.repo(EXEC);
   const writes = of(sim.timeline, 'main');
@@ -94,7 +99,7 @@ test('config-rejections: one case failing among the cases fails only that case, 
     () => (n++ === target ? { labels: ['pending'], comments: [pendingText('.nibfin.json has a bad path')], log: '' } : REJECTED),
     { runners: 3 },
   );
-  const out = await configRejections(() => sim.kit).run(ctxFor());
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
   equal(out.status, 'failed');
   // The pending comment never names the path; it is the rejection, so the check did not wait for another.
   match(
@@ -148,7 +153,7 @@ test("config-rejections: Jobs that ran on an already judged case's commit on eve
   const { sim, attempts } = byAttempt((name, _a, sim) =>
     targets.includes(name) ? { ...REJECTED, commit: of(sim.timeline, 'main')[source] } : undefined,
   );
-  const out = await configRejections(() => sim.kit).run(ctxFor());
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
   equal(out.status, 'failed');
   const fs = failures(out.reason);
   equal(fs.length, 2, out.reason);
@@ -190,7 +195,7 @@ test("config-rejections: a rejection from a Job on an earlier, not yet judged ca
       };
     return undefined;
   }, 2);
-  const out = await configRejections(() => sim.kit).run(ctxFor());
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
   equal(out.status, 'passed', out.reason);
   deepEqual(listed(out.reason), SEQUENTIAL);
   for (const name of [a, b]) equal(out.reason.split(`${name}: the Issue gets pending`).length, 2, `${name} was not judged exactly once`);
@@ -210,7 +215,7 @@ test("config-rejections: a case's attempt that judged another case is listed as 
     if (attempt === 1) return { ...REJECTED, commit: commitOf(sim, attempts.find((x) => x.name === a)?.issue as number) };
     return { ...REJECTED, commitGone: true };
   }, 2);
-  const out = await configRejections(() => sim.kit).run(ctxFor());
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
   equal(out.status, 'failed');
   const fs = failures(out.reason);
   equal(fs.length, 1, out.reason);
@@ -232,7 +237,7 @@ test('config-rejections: a Job whose container was gone before inspection is jud
   const { sim, attempts } = byAttempt((name) =>
     name === 'removed allowedDomains' ? { ...REJECTED, gone: true } : undefined,
   );
-  const out = await configRejections(() => sim.kit).run(ctxFor());
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
   equal(out.status, 'passed', out.reason);
   deepEqual(listed(out.reason), SEQUENTIAL);
   equal(attempts.filter((x) => x.name === 'removed allowedDomains').length, 1);
@@ -244,7 +249,7 @@ test('config-rejections: a Job on a commit no case wrote, or whose commit cannot
     if (name === 'removed writerBackend') return { ...REJECTED, commit: 'HEAD' };
     return undefined;
   });
-  const out = await configRejections(() => sim.kit).run(ctxFor());
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
   equal(out.status, 'failed');
   const fs = failures(out.reason);
   equal(fs.length, 2, out.reason);
@@ -266,7 +271,7 @@ test("config-rejections: the next case is written only after the previous reject
   const { sim, attempts } = byAttempt((_name, attempt) =>
     attempts.length === 1 && attempt === 1 ? { ...REJECTED, commitHold: held } : undefined,
   4);
-  const run = configRejections(() => sim.kit).run(ctxFor());
+  const run = configRejections(() => sim.kit).run(ctxOf(sim));
   await until(() => of(sim.timeline, 'start').length === 1, 'the first Job to start');
   for (let t = 0; t < 200; t++) await tick();
   // The first container started, but the read of its commit is held: no further case is written or opened.
@@ -287,31 +292,176 @@ test('config-rejections: with retries, no more attempts than Runners are in flig
   const total = CASES.length + retried.length;
   // The first Job of a retried case cannot be attributed (its container is gone), so the case is attempted again.
   const { sim, attempts } = byAttempt((name, attempt) => (retried.includes(name) && attempt === 1 ? { ...REJECTED, commitGone: true } : undefined), 2);
-  const out = await configRejections(() => sim.kit).run(ctxFor());
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
   equal(out.status, 'passed', out.reason);
   equal(attempts.length, total);
   ok(Math.max(...sim.openAtStart) <= 2, String(sim.openAtStart));
   deepEqual(listed(out.reason), SEQUENTIAL);
 });
-test("config-rejections: an unattributed case gets no further attempt that could not end before the scenario's work limit", async () => {
-  const { sim, attempts } = byAttempt((name) => (name === 'missing file' ? { ...REJECTED, commitGone: true } : undefined));
-  // There is room for one more Job and its log wait, but not also the rejection wait: an attempt's bound is the Job
-  // plus two waits.
-  const out = await configRejections(() => sim.kit).run({
-    ...ctxFor(),
-    workEndsAt: DEADLINE.rejected + 2 * DEADLINE.jobLog - 60_000,
-  });
+/** A time limit whose cutoff leaves `spare` ms more than one attempt's bound from the start of the fake clock. */
+const limitWith = (spare: number) => ATTEMPT_BOUND + MARGIN + spare;
+
+test("config-rejections: an unattributed case gets no further attempt that could not end before the scenario's cutoff", async () => {
+  const target = CASES.at(-1)?.name as string;
+  const { sim, attempts } = byAttempt((name) => (name === target ? { ...REJECTED, commitGone: true, resultsAfterMs: 60_000 } : undefined), 1);
+  // The target's first attempt takes 60 s, after which another could not end before the cutoff.
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim, limitWith(30_000)));
   equal(out.status, 'failed');
-  equal(attempts.filter((x) => x.name === 'missing file').length, 1);
+  equal(attempts.filter((x) => x.name === target).length, 1);
   match(
     out.reason,
-    /^R7\.7: missing file: the case ran \(observed: run state: .*attempt 1: .*the commit of the Job could not be read.*no further attempt was made: another attempt could not end before the scenario's work limit \(.*\)\)$/,
+    /^R7\.13: unknown models item: the case ran \(observed: run state: not judged in time: stopped at opening on o\/exec \(no Issue opened\); \d+ s remained before the scenario's time limit \(.*\); an attempt \(up to 1500 s\) could not end before the cutoff \(.*\); earlier attempts: attempt 1: .*the commit of the Job could not be read.*\)$/,
   );
+});
+
+/** Every case's run state of a not-started attempt, by the start of its failing check. */
+const NOT_STARTED = /: the case ran \(observed: run state: not judged in time: stopped at opening on o\/exec \(no Issue opened\); \d+ s remained before the scenario's time limit \(.*\); an attempt \(up to 1500 s\) could not end before the cutoff /;
+const CHECKS_PER_RUN = CASES.flatMap((k) => (k.expect === 'accepted' ? k.rules : [k.rule])).length;
+
+test('config-rejections: first attempts that would overrun the limit are not opened and are reported as run state', async () => {
+  const none = byAttempt(() => undefined, 1);
+  const out = await configRejections(() => none.sim.kit).run(ctxOf(none.sim, limitWith(-1)));
+  equal(out.status, 'failed');
+  equal(none.attempts.length, 0);
+  deepEqual(of(none.sim.timeline, 'open'), []);
+  deepEqual(of(none.sim.timeline, 'main'), []);
+  const fs = failures(out.reason);
+  equal(fs.length, CHECKS_PER_RUN, out.reason);
+  for (const f of fs) match(f, NOT_STARTED);
+
+  // Only the first case's attempt fits: it takes 60 s, so none of the others is written or opened.
+  const first = CASES[0]?.name as string;
+  const some = byAttempt((name) => (name === first ? { ...REJECTED, resultsAfterMs: 60_000 } : undefined), 1);
+  const end = limitWith(30_000);
+  const partly = await configRejections(() => some.sim.kit).run(ctxOf(some.sim, end));
+  equal(partly.status, 'failed');
+  deepEqual(some.attempts.map((x) => x.name), [first]);
+  equal(of(some.sim.timeline, 'main').length, 1);
+  const rest = failures(partly.reason);
+  equal(rest.length, CHECKS_PER_RUN - 1, partly.reason);
+  for (const f of rest) match(f, NOT_STARTED);
+  ok(some.sim.kit.now() < end);
+});
+
+/** Advances the fake clock to `at`. */
+const advanceTo = (sim: Sim, at: number) => sim.kit.sleep(at - sim.kit.now());
+
+/** A Job that moves the fake clock to `at` while it runs, then ends unless `never`. */
+const jumping = (sim: Sim, at: number, plan: JobPlan, never = false): JobPlan => {
+  const p: JobPlan = {
+    ...plan,
+    during: () => {
+      const moved = advanceTo(sim, at);
+      p.hold = never ? new Promise<void>(() => {}) : moved;
+    },
+  };
+  return p;
+};
+
+/** The one attempt's check of the first case and, after it, every other case's not-started check. */
+function cutRun(out: { status: string; reason: string }) {
+  equal(out.status, 'failed');
+  const [cut = '', ...rest] = failures(out.reason);
+  equal(rest.length, CHECKS_PER_RUN - 1, out.reason);
+  for (const f of rest) match(f, NOT_STARTED);
+  ok(cut.startsWith('R7.2: JSON syntax error: the case ran (observed: run state: not judged in time: '), cut);
+  return cut;
+}
+
+const END = limitWith(0);
+const LEFT = `120 s remained before the scenario's time limit \\(${esc(new Date(END).toISOString())}\\)`;
+
+test('config-rejections: a rejection wait cut at the margin is run state naming the wait, never an R7 verdict', async () => {
+  const { sim, attempts } = byAttempt((_name, _a, sim) =>
+    jumping(sim, ATTEMPT_BOUND - 120_000, { ...REJECTED, resultsAfterMs: Infinity }), 1);
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim, END));
+  const cut = cutRun(out);
+  const issue = attempts[0]?.issue as number;
+  const job = [...sim.jobs].find(([, j]) => j.issue === issue) as [string, { id: string }];
+  match(
+    cut,
+    new RegExp(`stopped at the rejection wait on o/exec#${issue} \\(job ${job[1].id}, commit ${commitOf(sim, issue)}\\) in container ${job[0]}; ${LEFT}\\)$`),
+  );
+  ok(!/the (Issue gets pending|comment names|no agent ran)/.test(out.reason), out.reason);
+  ok(sim.kit.now() < END);
+  ok(sim.repo(EXEC).issues.every((i) => i.state === 'closed'));
+});
+
+test('config-rejections: a Job that never ends is cut, and the scenario returns its own outcome before its limit', async () => {
+  const { sim, attempts } = byAttempt((_name, _a, sim) => jumping(sim, ATTEMPT_BOUND, REJECTED, true), 1);
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim, END));
+  const cut = cutRun(out);
+  equal(attempts.length, 1);
+  match(cut, new RegExp(`stopped at the Job on o/exec#${attempts[0]?.issue} \\(job [0-9a-f-]{36}, commit [0-9a-f]+\\) in container \\d+; ${LEFT}`));
+  ok(sim.kit.now() < END);
+  ok(sim.repo(EXEC).issues.every((i) => i.state === 'closed'));
+});
+
+test('config-rejections: a commit read that never returns is stopped at the cut and reported with the commit unknown', async () => {
+  const { sim } = byAttempt((_name, _a, sim) =>
+    jumping(sim, ATTEMPT_BOUND, { ...REJECTED, commitHold: new Promise<void>(() => {}) }), 1);
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim, END));
+  const cut = cutRun(out);
+  match(cut, new RegExp(`stopped at (the Job|the rejection wait) on o/exec#\\d+ \\(job [0-9a-f-]{36}, commit unknown\\) in container \\d+; ${LEFT}`));
+  const mine = sim.reads.filter((r) => sim.jobs.has(r.argv[2] ?? ''));
+  equal(mine.length, 1);
+  equal(mine[0]?.stops, 1);
+  ok(sim.kit.now() < END);
+});
+
+/** Keeps the process alive while a test waits on a request that never answers. */
+async function alive<T>(p: Promise<T>): Promise<T> {
+  const timer = setInterval(() => {}, 1000);
+  try {
+    return await p;
+  } finally {
+    clearInterval(timer);
+  }
+}
+
+/** Replaces the answer of the requests `pick` names with what `answer` returns. */
+function onRequest(sim: Sim, pick: (method: string, path: string) => boolean, answer: (send: () => Promise<unknown>) => Promise<unknown>) {
+  const real = sim.kit.github.rest;
+  sim.kit.github.rest = ((method: string, path: string, ...rest: unknown[]) => {
+    const send = () => (real as (...a: unknown[]) => Promise<unknown>)(method, path, ...rest);
+    return pick(method, path) ? answer(send) : send();
+  }) as typeof real;
+}
+
+test('config-rejections: an Issue read and a close that never answer are both cut before the limit', async () => {
+  const { sim } = byAttempt(() => undefined, 1);
+  const never = () => new Promise<never>(() => {});
+  // The rejection wait's first read of the labels never answers.
+  const list = sim.kit.github.list;
+  sim.kit.github.list = (async (path: string, ...rest: unknown[]) => {
+    if (!/\/issues\/\d+\/labels/.test(path)) return (list as (...a: unknown[]) => Promise<unknown>)(path, ...rest);
+    await advanceTo(sim, END - 5_000);
+    return never();
+  }) as typeof list;
+  onRequest(sim, (m, path) => m === 'PATCH' && /\/issues\/\d+$/.test(path), never);
+  const out = await alive(configRejections(() => sim.kit).run(ctxOf(sim, END)));
+  const cut = cutRun(out);
+  match(cut, /stopped at the rejection wait on o\/exec#\d+ .*; 5 s remained .*; the close was cut too\)$/);
+  ok(sim.kit.now() < END);
+  ok(sim.logs.some((l) => /o\/exec#\d+ was left open: the close had not ended/.test(l)), sim.logs.join('\n'));
+});
+
+test('config-rejections: an attempt without a verdict that the cut reaches while closing is run state naming the close', async () => {
+  const { sim, attempts } = byAttempt(() => ({ ...REJECTED, commitGone: true }), 1);
+  onRequest(sim, (m, path) => m === 'PATCH' && /\/issues\/\d+$/.test(path), async (send) => {
+    await advanceTo(sim, ATTEMPT_BOUND);
+    // Longer than the cut's timer takes to re-read the clock.
+    await new Promise((r) => setTimeout(r, 1_200));
+    return send();
+  });
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim, END));
+  equal(attempts.length, 1);
+  match(cutRun(out), new RegExp(`stopped at the close on o/exec#${attempts[0]?.issue} .*; ${LEFT}\\)$`));
 });
 
 test('config-rejections: after an abort no further case is written or opened, and every case fails with the reason', async () => {
   const sim = withAccepted(() => ({ ...REJECTED, hold: new Promise<void>(() => {}) }), { runners: 2 });
-  const run = configRejections(() => sim.kit).run(ctxFor());
+  const run = configRejections(() => sim.kit).run(ctxOf(sim));
   await until(() => of(sim.timeline, 'start').length === 1, 'a started Job');
   const at = sim.timeline.length;
   sim.abort();
@@ -337,7 +487,7 @@ test('config-rejections: pending and the comment arriving late, within the bound
   const target = 'wrong role name';
   const { sim } = byAttempt((name) => (name === target ? { ...REJECTED, resultsAfterMs: 60_000 } : undefined), 1);
   const began = sim.kit.now();
-  const out = await configRejections(() => sim.kit).run(ctxFor());
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
   equal(out.status, 'passed', out.reason);
   deepEqual(listed(out.reason), SEQUENTIAL);
   // Every other case shows its rejection at once; this one only 60 s later, well within REJECTION_WAIT.
@@ -349,24 +499,11 @@ test('config-rejections: pending and the comment arriving late, within the bound
 test('config-rejections: pending that never shows fails the R7 pending check, not run state, naming the read time after completion', async () => {
   const target = 'symlink escape';
   const { sim } = byAttempt((name) => (name === target ? { ...REJECTED, labels: [], comments: [] } : undefined), 1);
-  const out = await configRejections(() => sim.kit).run(ctxFor());
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
   equal(out.status, 'failed');
   deepEqual(failures(out.reason), [
     'R7.7: symlink escape: the Issue gets pending (observed: labels: scope; read 300 s after the stage Job was seen completed (waited up to 300 s))',
     'R7.7: symlink escape: the comment names .nibfin/skills/escape.md (observed: missing .nibfin/skills/escape.md; no pending comment; read 0 comments; read 300 s after the stage Job was seen completed (waited up to 300 s))',
-  ]);
-});
-
-test("config-rejections: a rejection wait cut by the scenario's work limit says so and after how many seconds", async () => {
-  const target = 'JSON syntax error';
-  const { sim } = byAttempt((name) => (name === target ? { ...REJECTED, resultsAfterMs: Infinity } : undefined), 1);
-  // The first case's Job completes at once, so its wait can last only 120 s before the work limit.
-  const out = await configRejections(() => sim.kit).run({ ...ctxFor(), workEndsAt: sim.kit.now() + 120_000 });
-  equal(out.status, 'failed');
-  const cut = "read 120 s after the stage Job was seen completed (wait cut at the scenario's work limit after 120 s of 300 s)";
-  deepEqual(failures(out.reason), [
-    `R7.2: JSON syntax error: the Issue gets pending (observed: labels: scope; ${cut})`,
-    `R7.2: JSON syntax error: the comment names .nibfin.json (observed: missing .nibfin.json; no pending comment; read 0 comments; ${cut})`,
   ]);
 });
 
@@ -376,7 +513,7 @@ test('config-rejections: a rejection written by a later Job of the Issue is judg
   const { sim, attempts } = byAttempt((name) =>
     targets.includes(name) ? { labels: [], comments: [], log: '', later: [{ stage: 'finish', ...REJECTED }] } : undefined,
   );
-  const out = await configRejections(() => sim.kit).run(ctxFor());
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
   equal(out.status, 'passed', out.reason);
   deepEqual(listed(out.reason), SEQUENTIAL);
   equal(attempts.length, CASES.length);
@@ -395,7 +532,7 @@ test("config-rejections: a pending comment written by a Job on another case's co
         }
       : undefined,
   );
-  const out = await configRejections(() => sim.kit).run(ctxFor());
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
   equal(out.status, 'failed');
   const fs = failures(out.reason);
   equal(fs.length, 1, out.reason);
@@ -423,7 +560,7 @@ test('config-rejections: a pending comment that names no job, or a job never see
       ? { labels: ['pending'], comments: [`<!-- nibfin:pending -->\n- Code: CONFIG_INVALID\n${run}\n\n.nibfin/skills/escape.md`], log: '' }
       : undefined;
   });
-  const out = await configRejections(() => sim.kit).run(ctxFor());
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
   equal(out.status, 'failed');
   const fs = failures(out.reason);
   equal(fs.length, 2, out.reason);
@@ -454,7 +591,7 @@ test('config-rejections: the accepted case declares a verify workflow, a verify 
 
 test('config-rejections: the accepted case passes under R7.1 and R7.15 when the Job on its commit publishes a Shape and sets no pending', async () => {
   const { sim, attempts } = byAttempt(() => undefined, 1);
-  const out = await configRejections(() => sim.kit).run(ctxFor());
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
   equal(out.status, 'passed', out.reason);
   for (const check of [...acceptedChecks('R7.1'), ...acceptedChecks('R7.15')]) ok(out.reason.includes(check), check);
   const mine = attempts.filter((x) => x.name === ACCEPTED_CASE.name);
@@ -474,7 +611,7 @@ test('config-rejections: the accepted case fails when its Job is rejected naming
       ? { labels: ['pending'], comments: [pendingText('.nibfin.json: $.verify: unknown key')], log: '' }
       : undefined,
   );
-  const out = await configRejections(() => sim.kit).run(ctxFor());
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
   equal(out.status, 'failed');
   const issue = attempts.find((x) => x.name === ACCEPTED_CASE.name)?.issue as number;
   const job = [...sim.jobs.values()].find((r) => r.issue === issue)?.id as string;
@@ -497,7 +634,7 @@ test("config-rejections: the pending comment's own Run line is not counted as na
       ? { labels: ['shaped', 'pending'], comments: [pendingText('the Job could not finish')], log: '' }
       : undefined,
   );
-  const out = await configRejections(() => sim.kit).run(ctxFor());
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
   equal(out.status, 'failed');
   deepEqual(
     failures(out.reason).map((f) => f.slice(0, f.indexOf(' (observed: '))),
@@ -507,7 +644,7 @@ test("config-rejections: the pending comment's own Run line is not counted as na
 
 test('config-rejections: the accepted case fails when its Issue has no pending but no agent ran by the end of the wait', async () => {
   const { sim, attempts } = byAttempt((name) => (name === ACCEPTED_CASE.name ? { labels: [], comments: [], log: '' } : undefined), 1);
-  const out = await configRejections(() => sim.kit).run(ctxFor());
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
   equal(out.status, 'failed');
   const issue = attempts.find((x) => x.name === ACCEPTED_CASE.name)?.issue as number;
   const fs = failures(out.reason);
@@ -530,7 +667,7 @@ test("config-rejections: a rejection case's Job on the accepted case's commit ju
       return { ...ACCEPTED, commit: commitOf(sim, attempts.find((x) => x.name === ACCEPTED_CASE.name)?.issue as number) };
     return undefined;
   }, 2);
-  const out = await configRejections(() => sim.kit).run(ctxFor());
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
   equal(out.status, 'passed', out.reason);
   deepEqual(listed(out.reason), SEQUENTIAL);
   for (const check of acceptedChecks('R7.15')) equal(out.reason.split(check).length, 2, check);

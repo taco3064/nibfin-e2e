@@ -1,4 +1,5 @@
-import { throwIfAborted } from '../src/abort.ts';
+import { throwIfAborted, untilAborted } from '../src/abort.ts';
+import type { Running } from '../src/host/exec.ts';
 import type { KitFor } from './lib/kit.ts';
 import type { RuleId, Scenario } from '../src/types.ts';
 import { Checks } from './lib/checks.ts';
@@ -6,7 +7,7 @@ import { json } from './lib/files.ts';
 import type { Comment, FixtureFile } from './lib/fixture.ts';
 import { close, comments, labels, prepareFixture, writeFixtureContent } from './lib/fixture.ts';
 import { agentRan, describeComments, markerOf, nibfinRunOf } from './lib/analysis.ts';
-import { watchJobContainers } from './lib/containers.ts';
+import { LIGHT_STAGES, watchJobContainers } from './lib/containers.ts';
 import { PENDING_MARKER } from './lib/marks.ts';
 import { runnerCount } from './lib/github.ts';
 import { message } from './lib/kit.ts';
@@ -154,10 +155,81 @@ export const REJECTION_WAIT = DEADLINE.jobLog;
 const REJECTION_INTERVAL = 10_000;
 
 /**
- * The longest one attempt takes: its Job (DEADLINE.rejected), the wait for its log, and the wait
- * for its rejection (DEADLINE.jobLog each).
+ * The planning estimate of one attempt: its Job (DEADLINE.rejected), the wait for its log, and the
+ * wait for its rejection (DEADLINE.jobLog each). No attempt is started when it would pass the
+ * cutoff. It need not cover every wait inside an attempt: the cut at the cutoff is what makes the
+ * scenario return in time.
  */
-const ATTEMPT_BOUND = DEADLINE.rejected + 2 * DEADLINE.jobLog;
+export const ATTEMPT_BOUND = DEADLINE.rejected + 2 * DEADLINE.jobLog;
+
+/**
+ * How long before the scenario's time limit the cutoff lies: every wait ends there. What follows
+ * must fit in it: closing the Issues (one request each, bounded by the GitHub client's 60 s
+ * response timeout), stopping a commit read's child (at most 10 s) and returning the outcome.
+ */
+export const MARGIN = 2 * 60_000;
+
+/** How long before the time limit a close is given up, so the outcome is still returned. */
+const CLOSE_SLACK = 5_000;
+
+/** The longest one commit read takes; `git rev-parse` normally prints at once. */
+export const COMMIT_READ_BOUND = 60_000;
+
+/** How often the cut's timer re-reads the clock. */
+const CUT_CHECK = 1_000;
+
+/** The scenario's time limit and the cut before it. Without a limit the cut never fires. */
+interface Limit {
+  workEndsAt: number | undefined;
+  /** `workEndsAt` less MARGIN. */
+  cutoff: number | undefined;
+  /** Aborts at the cutoff. */
+  signal: AbortSignal;
+  /** The kit of every wait the cut ends: its signal also aborts at the cutoff, and no sleep passes it. */
+  kit: Kit;
+  fire(): void;
+  stop(): void;
+}
+
+function limitOf(kit: Kit, workEndsAt: number | undefined): Limit {
+  const controller = new AbortController();
+  const cutoff = workEndsAt === undefined ? undefined : workEndsAt - MARGIN;
+  const fire = () => {
+    if (workEndsAt !== undefined)
+      controller.abort(new Error(`cut ${MARGIN / 1000} s before the scenario's time limit (${new Date(workEndsAt).toISOString()})`));
+  };
+  const check = () => {
+    if (cutoff !== undefined && kit.now() >= cutoff) fire();
+  };
+  const timer = cutoff === undefined ? undefined : setInterval(check, CUT_CHECK);
+  timer?.unref();
+  const sleep = async (ms: number) => {
+    if (cutoff === undefined) return kit.sleep(ms);
+    await kit.sleep(Math.max(0, Math.min(ms, cutoff - kit.now())));
+    check();
+  };
+  return {
+    workEndsAt,
+    cutoff,
+    signal: controller.signal,
+    kit: { ...kit, signal: AbortSignal.any([kit.signal, controller.signal]), sleep },
+    fire,
+    stop: () => clearInterval(timer),
+  };
+}
+
+/** `p`, or a rejection as soon as the signal aborts; what `p` does later is then ignored. */
+function raced<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
+  p.catch(() => {});
+  return untilAborted(p, signal);
+}
+
+/** The step an attempt is on. */
+type Step = 'opening' | 'the Job' | 'the rejection wait' | 'the commit read' | 'the close';
+
+/** The run state of a case not judged in time: the step it stopped at, where, and the time then left. */
+const notInTime = (step: Step, at: string, remainingMs: number, workEndsAt: number) =>
+  `run state: not judged in time: stopped at ${step} on ${at}; ${seconds(remainingMs)} s remained before the scenario's time limit (${new Date(workEndsAt).toISOString()})`;
 
 /**
  * What one attempt found. A Job reads the `.nibfin.json` of the commit it checked out, so the
@@ -170,12 +242,14 @@ const ATTEMPT_BOUND = DEADLINE.rejected + 2 * DEADLINE.jobLog;
  *   that case already has a verdict or another attempt is judging it), so it says nothing about
  *   any case and the attempt may be repeated;
  * - `failed`: the attempt itself failed (a timeout, an abort, a failed read), with the reason;
- *   `caseIndex` and `at` are set when it failed while judging the case it had claimed.
+ *   `caseIndex` and `at` are set when it failed while judging the case it had claimed;
+ * - `cut`: the cutoff before the scenario's time limit stopped it at `step`, before a verdict.
  */
 type Attempt =
   | { kind: 'judged'; caseIndex: number; holds: Hold[]; at: string }
   | { kind: 'unattributed'; detail: string }
-  | { kind: 'failed'; error: string; caseIndex?: number; at?: string };
+  | { kind: 'failed'; error: string; caseIndex?: number; at?: string }
+  | { kind: 'cut'; step: Step; at: string; remainingMs: number; closeCut?: boolean };
 
 /**
  * Pairs a Job's commit with the case to judge on it and claims that case at once, so no
@@ -185,14 +259,19 @@ type Claim = (sha: string) => number | string;
 
 /** A Job container seen start in the repository, with the commit read from it. */
 interface SeenJob {
+  container: string;
   /** The read of the container's commit; never rejects. */
   read: Promise<CommitRead>;
   /** The settled read, once it has. */
   done?: CommitRead;
 }
 
-/** Every Job container of the repository by job id, light stages included, as the scenario's watch saw it start. */
-type Registry = Map<string, SeenJob>;
+/**
+ * Every Job container of the repository, light stages included, as the scenario's watch saw it
+ * start: by job id, and in `agents` the id of each Issue's latest agent-stage container, which is
+ * known also when its labels name no job.
+ */
+type Registry = Map<string, SeenJob> & { agents: Map<number, string> };
 
 /** Nibfin's marked pending comment of an Issue, as far as it names its run. */
 export interface PendingComment {
@@ -304,8 +383,11 @@ function acceptedHolds(o: AcceptedCase, { at, labels: l, comments: cs, pending: 
  * usual, so a missing rejection is still the failure of the case that Job read. The Issue's labels
  * and comments are re-read until they show `pending` with a pending comment that can be
  * attributed, or an agent is seen to have run, up to REJECTION_WAIT after the stage Job was seen
- * completed and never past `workEndsAt`; a failing check names that read and when it was made.
- * It never rejects, and always closes the Issue it opened. An attempt opened for an accepted case
+ * completed and never past the cutoff; a failing check names that read and when it was made.
+ * At the cutoff every wait is cut, and an attempt without a verdict by then, or whose rejection
+ * wait reached the cutoff, is returned as `cut` with the step it was on, never judged. It never
+ * rejects, and closes the Issue it opened unless the close cannot end before the time limit, which
+ * is logged. An attempt opened for an accepted case
  * adds `pause` once its Job starts, so no later stage holds a Runner slot. `onPinned` is called once, when the
  * rejection was attributed, the wait ended or the attempt ended: until then every Job of the Issue
  * may still check out main, so the caller writes the next case only after it.
@@ -318,37 +400,76 @@ async function runAttempt(
   claim: Claim,
   jobs: Registry,
   onPinned: () => void,
-  workEndsAt: number | undefined,
+  limit: Limit,
 ): Promise<Attempt> {
   let n: number | undefined;
   let owner: { caseIndex: number; at: string } | undefined;
-  try {
+  let step: Step = 'opening';
+  /** The job whose commit pairs the attempt, once known. */
+  let pairing: string | undefined;
+  /** Moves on to `next`; after the cut the step stays the one the cut stopped. */
+  const on = (next: Step) => {
+    if (!limit.signal.aborted) step = next;
+  };
+  /** Where the attempt is: its Issue, the job or else the container, and the commit, as far as known. */
+  const place = () => {
+    if (n === undefined) return `${repo} (no Issue opened yet)`;
+    const agent = jobs.agents.get(n);
+    const id = pairing ?? [...jobs].find(([, j]) => j.container === agent)?.[0];
+    const seen = id === undefined ? undefined : jobs.get(id);
+    const container = seen?.container ?? (id === undefined ? agent : undefined);
+    return `${where(repo, n, id, seen?.done?.commit)}${container === undefined ? '' : ` in container ${container}`}`;
+  };
+  const stopped = (at: Step): Attempt => ({
+    kind: 'cut',
+    step: at,
+    at: place(),
+    remainingMs: (limit.workEndsAt as number) - kit.now(),
+  });
+  /** Whether the cut, not the scenario's own abort, ended the attempt. */
+  const wasCut = () => limit.signal.aborted && !kit.signal.aborted;
+  const body = async (): Promise<Attempt> => {
     // After an abort no further Issue is opened, so no Nibfin Job is started for nothing.
-    throwIfAborted(kit.signal);
-    const job = await runFirstJob(kit, repo, {
+    throwIfAborted(limit.kit.signal);
+    const job = await runFirstJob(limit.kit, repo, {
       title: `e2e config rejection: ${k.name}`,
       file: 'config-rejections',
       deadlineMs: DEADLINE.rejected,
       stage: 'rejected',
       // The running Shape still finishes and publishes, which is what an accepted case is judged on.
       pause: k.expect === 'accepted',
-      onOpen: (i) => (n = i),
+      onOpen: (i) => {
+        n = i;
+        on('the Job');
+      },
     });
     // A Job with a log was read as completed: the rejection wait counts from here.
     const completedAt = kit.now();
-    n = job.issue;
+    const issue = job.issue;
+    n = issue;
     const first = job.job?.id;
-    const read = await rejection(kit, repo, n, jobs, first, completedAt, workEndsAt);
+    pairing = first;
+    throwIfAborted(limit.signal);
+    on('the rejection wait');
+    const read = await rejection(limit.kit, repo, issue, jobs, first, completedAt, limit.cutoff);
     const { labels: l, comments: cs } = read;
     const ran = agentRan(l, cs);
     const pc = ran === undefined ? read.pending : undefined;
     // The job whose commit pairs the attempt: the one the pending comment names, else the first agent Job.
     const named = pc ? pc.job : first;
+    pairing = named;
+    if (read.cut && !read.early) {
+      limit.fire();
+      return stopped('the rejection wait');
+    }
     const seen = named === undefined ? undefined : jobs.get(named);
     const own = `(this case's commit is ${commit})`;
+    on('the commit read');
     const got = await seen?.read;
+    // Nothing is claimed after the cut: the attempt was already returned as cut.
+    throwIfAborted(limit.signal);
     const sha = got?.commit;
-    const at = where(repo, n, named, sha);
+    const at = where(repo, issue, named, sha);
     // What the comment says, then why no case can be judged on it.
     const cause = (why: string) => [pc && `${commentOf(pc)} ${named === undefined ? 'names no job' : 'names this job'}`, why].filter(Boolean).join('; ');
     if (sha === undefined) {
@@ -371,11 +492,53 @@ async function runAttempt(
     if (read.pending) judged.pending = read.pending;
     const holds = o.expect === 'accepted' ? acceptedHolds(o, judged) : rejectedHolds(o, judged);
     return { kind: 'judged', caseIndex: c, holds, at };
+  };
+  let result: Attempt;
+  try {
+    result = await raced(body(), limit.signal);
+    if (result.kind === 'unattributed' && wasCut()) result = stopped(step);
   } catch (error) {
-    return { kind: 'failed', error: message(error), ...owner };
+    result = wasCut() && !owner ? stopped(step) : { kind: 'failed', error: message(error), ...owner };
+  }
+  onPinned();
+  if (n === undefined) return result;
+  const cutBefore = limit.signal.aborted;
+  const left = await closeInTime(kit, repo, n, limit.workEndsAt);
+  if (left) kit.log(`config-rejections: ${repo}#${n} was left open: ${left.why}`);
+  if (result.kind === 'cut') return left?.cut ? { ...result, closeCut: true } : result;
+  // Without a verdict, an attempt the time stopped while it was closing is not repeated.
+  const late = left?.cut || (!cutBefore && wasCut());
+  return result.kind === 'unattributed' && late && !kit.signal.aborted ? stopped('the close') : result;
+}
+
+/**
+ * Closes the Issue, giving up CLOSE_SLACK before the time limit. Returns why it was left open,
+ * with `cut` when the time ran out; undefined once it is closed. It never rejects.
+ */
+async function closeInTime(
+  kit: Kit,
+  repo: string,
+  n: number,
+  workEndsAt: number | undefined,
+): Promise<{ why: string; cut: boolean } | undefined> {
+  const closing = close(kit, repo, n).then(
+    () => undefined,
+    (error: unknown) => ({ why: message(error), cut: false }),
+  );
+  if (workEndsAt === undefined) return closing;
+  const bound = Math.max(0, workEndsAt - CLOSE_SLACK - kit.now());
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<{ why: string; cut: boolean }>((resolve) => {
+    timer = setTimeout(
+      () => resolve({ why: `the close had not ended after ${seconds(bound)} s, just before the scenario's time limit`, cut: true }),
+      bound,
+    );
+    timer.unref();
+  });
+  try {
+    return await Promise.race([closing, timedOut]);
   } finally {
-    onPinned();
-    if (n !== undefined) await close(kit, repo, n).catch(() => {});
+    clearTimeout(timer);
   }
 }
 
@@ -389,8 +552,8 @@ interface RejectionRead {
   at: number;
   /** When the wait would have ended at the latest. */
   waitEnd: number;
-  /** Whether the scenario's work limit, not REJECTION_WAIT, set waitEnd. */
-  cutByWorkLimit: boolean;
+  /** Whether the cutoff before the scenario's time limit, not REJECTION_WAIT, set waitEnd. */
+  cut: boolean;
   /** Whether the wait ended before waitEnd: the rejection could be attributed, or an agent ran. */
   early: boolean;
 }
@@ -399,8 +562,9 @@ interface RejectionRead {
  * Re-reads the Issue's labels and comments every REJECTION_INTERVAL until it shows `pending` with
  * a pending comment that names no job or a job whose commit read has settled, or an agent is
  * seen to have run (no rejection follows then; `first`, the first agent Job, must have its commit
- * read settled too), up to REJECTION_WAIT after `completedAt` and never past `workEndsAt`; at
- * that bound it returns the last read instead of failing. It reads at least once. An abort or a
+ * read settled too), up to REJECTION_WAIT after `completedAt` and never past `cutoff`; at
+ * that bound it returns the last read instead of failing, with `cut` when the cutoff set it, so
+ * that read is not judged. Unless aborted it reads at least once. An abort (the cut included) or a
  * failed read rejects.
  */
 async function rejection(
@@ -410,11 +574,11 @@ async function rejection(
   jobs: Registry,
   first: string | undefined,
   completedAt: number,
-  workEndsAt: number | undefined,
+  cutoff: number | undefined,
 ): Promise<RejectionRead> {
   const full = completedAt + REJECTION_WAIT;
-  const cutByWorkLimit = workEndsAt !== undefined && workEndsAt < full;
-  const waitEnd = cutByWorkLimit ? (workEndsAt as number) : full;
+  const cut = cutoff !== undefined && cutoff < full;
+  const waitEnd = cut ? cutoff : full;
   const settled = (id: string | undefined) => id === undefined || jobs.get(id)?.done !== undefined;
   for (;;) {
     throwIfAborted(kit.signal);
@@ -425,7 +589,7 @@ async function rejection(
     const early =
       (l.includes('pending') && pending !== undefined && settled(pending.job)) ||
       (agentRan(l, cs) !== undefined && settled(first));
-    const out: RejectionRead = { labels: l, comments: cs, at, waitEnd, cutByWorkLimit, early };
+    const out: RejectionRead = { labels: l, comments: cs, at, waitEnd, cut, early };
     if (pending) out.pending = pending;
     if (early || at >= waitEnd) return out;
     await kit.sleep(Math.min(REJECTION_INTERVAL, waitEnd - at));
@@ -437,8 +601,6 @@ const seconds = (ms: number) => Math.max(0, Math.round(ms / 1000));
 /** When a rejection read was made, relative to the stage Job's completion, and how long the wait could last. */
 function readTime(r: RejectionRead, completedAt: number): string {
   const after = `read ${seconds(r.at - completedAt)} s after the stage Job was seen completed`;
-  if (r.cutByWorkLimit && !r.early)
-    return `${after} (wait cut at the scenario's work limit after ${seconds(r.waitEnd - completedAt)} s of ${seconds(REJECTION_WAIT)} s)`;
   return `${after} (waited up to ${seconds(REJECTION_WAIT)} s)`;
 }
 
@@ -457,14 +619,26 @@ function readTime(r: RejectionRead, completedAt: number): string {
  * case, on that Issue, whichever case's attempt it was. A case gets one verdict; a case judged by another case's attempt leaves the queue, and
  * its own attempt's result is then discarded. An attempt that judged no case of its own puts
  * its case back in the queue, until it had MAX_ATTEMPTS attempts, another attempt
- * (ATTEMPT_BOUND) would pass `workEndsAt` (the scenario's work limit, in kit.now() time), or
- * `kit.signal` aborted. Such a case then fails with one `run state:` check listing every
+ * (ATTEMPT_BOUND) would pass the cutoff (MARGIN before `workEndsAt`, the scenario's time limit
+ * in kit.now() time), or `kit.signal` aborted. Such a case then fails with one `run state:` check listing every
  * attempt (its Issue, the job the comment names, that job's commit and why it was not paired) and why no further one was
  * made, never with an R7 check. A retry prefers the case whose files main already holds, as it
  * then needs no new commit. Once `kit.signal` aborts, nothing more is written or opened and the
- * cases not yet attempted fail with the abort reason. Returns each case's holds, by case index.
+ * cases not yet attempted fail with the abort reason.
+ *
+ * With `workEndsAt`, it returns before it. No attempt, the first included, is started when
+ * ATTEMPT_BOUND would pass the cutoff, and at the cutoff every wait ends. A case not judged in time
+ * fails with a `run state:` check naming the step it was on, where, and the time then left. Each
+ * commit read runs as a child of `start`, bounded and stopped. Returns each case's holds, by case
+ * index.
  */
-async function runCases(kit: Kit, repo: string, limit: number, workEndsAt?: number): Promise<Hold[][]> {
+async function runCases(
+  kit: Kit,
+  repo: string,
+  runners: number,
+  start: (argv: string[]) => Running,
+  workEndsAt?: number,
+): Promise<Hold[][]> {
   const holds: Hold[][] = CASES.map(() => []);
   /** Each case's attempts that judged no case of its own, described. */
   const tries: string[][] = CASES.map(() => []);
@@ -485,27 +659,54 @@ async function runCases(kit: Kit, repo: string, limit: number, workEndsAt?: numb
   const unjudged = (i: number, why: string) => {
     if (done.has(i)) return;
     done.add(i);
-    const list = (tries[i] ?? []).map((t, a) => `attempt ${a + 1}: ${t}`).join(', ');
-    notRun(i, `run state: no Job could be paired with a commit written for this case (${list}); no further attempt was made: ${why}`);
+    notRun(i, `run state: no Job could be paired with a commit written for this case (${listed(i)}); no further attempt was made: ${why}`);
   };
-  let first: { commit: string } | undefined;
+  /** Each attempt of case `i` that judged no case of its own, listed. */
+  const listed = (i: number) => (tries[i] ?? []).map((t, a) => `attempt ${a + 1}: ${t}`).join(', ');
+  /** Fails case `i` as not judged in time. */
+  const outOfTime = (i: number, detail: string) => {
+    if (done.has(i)) return;
+    done.add(i);
+    notRun(i, tries[i]?.length ? `${detail}; earlier attempts: ${listed(i)}` : detail);
+  };
+  const limit = limitOf(kit, workEndsAt);
+  const { cutoff } = limit;
+  /** Whether an attempt started now could pass the cutoff. */
+  const tooLate = () => cutoff !== undefined && (limit.signal.aborted || kit.now() + ATTEMPT_BOUND > cutoff);
+  /** Fails case `i` without an attempt, as one could not end in time. */
+  const notStarted = (i: number) => {
+    const end = workEndsAt as number;
+    const why = `an attempt (up to ${seconds(ATTEMPT_BOUND)} s) could not end before the cutoff (${new Date(cutoff as number).toISOString()})`;
+    outOfTime(i, `${notInTime('opening', `${repo} (no Issue opened)`, end - kit.now(), end)}; ${why}`);
+  };
+  /** Whether the cut, not the scenario's own abort, ended a wait. */
+  const wasCut = () => limit.signal.aborted && !kit.signal.aborted;
+  /** Every Job container of the repository seen start. */
+  const jobs: Registry = Object.assign(new Map<string, SeenJob>(), { agents: new Map<number, string>() });
+  let watch: ReturnType<typeof watchJobContainers> | undefined;
   try {
-    first = await prepareFixture(kit, repo, { files: (CASES[0] as ConfigCase).files });
-  } catch (error) {
-    CASES.forEach((_, i) => failed(i, error));
-    return holds;
-  }
-  /** Every Job container of the repository seen start, by job id. */
-  const jobs: Registry = new Map();
-  const watch = watchJobContainers(kit, repo, undefined, (e) => {
-    const id = e.labels.job;
-    if (id === undefined) return;
-    const seen: SeenJob = { read: readCommit(kit, e.id) };
-    // Not awaited, so the next event is not held back; the read never rejects.
-    seen.read.then((r) => (seen.done = r));
-    jobs.set(id, seen);
-  });
-  try {
+    // An abort is reported by the fixture's own failure, as without a time limit.
+    if (!kit.signal.aborted && tooLate()) {
+      CASES.forEach((_, i) => notStarted(i));
+      return holds;
+    }
+    let first: { commit: string } | undefined;
+    try {
+      first = await raced(prepareFixture(limit.kit, repo, { files: (CASES[0] as ConfigCase).files }), limit.signal);
+    } catch (error) {
+      CASES.forEach((_, i) => (wasCut() ? notStarted(i) : failed(i, error)));
+      return holds;
+    }
+    watch = watchJobContainers(kit, repo, undefined, (e) => {
+      const { job: id, issue, stage } = e.labels;
+      if (issue !== undefined && !LIGHT_STAGES.includes(stage ?? '')) jobs.agents.set(issue, e.id);
+      if (id === undefined) return;
+      const timeoutMs = cutoff === undefined ? COMMIT_READ_BOUND : Math.max(0, Math.min(COMMIT_READ_BOUND, cutoff - kit.now()));
+      const seen: SeenJob = { container: e.id, read: readCommit(kit, e.id, { timeoutMs, start, signal: limit.signal }) };
+      // Not awaited, so the next event is not held back; the read never rejects.
+      seen.read.then((r) => (seen.done = r));
+      jobs.set(id, seen);
+    });
     /** Each commit an attempt wrote, with its case's index. */
     const written = new Map<string, number>();
     /** The case whose files main holds: the one written last. */
@@ -527,12 +728,17 @@ async function runCases(kit: Kit, repo: string, limit: number, workEndsAt?: numb
       tries[i]?.push(detail);
       if ((tries[i]?.length ?? 0) >= MAX_ATTEMPTS) unjudged(i, `${MAX_ATTEMPTS} attempts were made`);
       else if (kit.signal.aborted) unjudged(i, message(kit.signal.reason));
-      else if (workEndsAt !== undefined && kit.now() + ATTEMPT_BOUND > workEndsAt)
-        unjudged(i, `another attempt could not end before the scenario's work limit (${new Date(workEndsAt).toISOString()})`);
+      else if (tooLate()) notStarted(i);
       else queue.push(i);
     };
     const settle = (i: number, result: Attempt) => {
       if (result.kind === 'unattributed') return retry(i, result.detail);
+      if (result.kind === 'cut') {
+        // A case another attempt is judging gets its verdict from that attempt.
+        if (claimed.has(i)) return;
+        const closing = result.closeCut ? '; the close was cut too' : '';
+        return outOfTime(i, `${notInTime(result.step, result.at, result.remainingMs, workEndsAt as number)}${closing}`);
+      }
       const j = result.caseIndex;
       if (j === undefined) {
         // A case another attempt is judging gets its verdict from that attempt.
@@ -558,7 +764,7 @@ async function runCases(kit: Kit, repo: string, limit: number, workEndsAt?: numb
     };
     const inFlight = new Set<Promise<void>>();
     for (;;) {
-      if (inFlight.size >= limit) {
+      if (inFlight.size >= runners) {
         await Promise.race(inFlight);
         continue;
       }
@@ -573,10 +779,15 @@ async function runCases(kit: Kit, repo: string, limit: number, workEndsAt?: numb
       try {
         // After an abort the remaining attempts fail with its reason and main is not written again.
         throwIfAborted(kit.signal);
-        commit = first ? first.commit : (await writeFixtureContent(kit, repo, k.files)).commit;
+        if (tooLate()) {
+          notStarted(i);
+          continue;
+        }
+        commit = first ? first.commit : (await raced(writeFixtureContent(limit.kit, repo, k.files), limit.signal)).commit;
         first = undefined;
       } catch (error) {
-        if (tries[i]?.length) unjudged(i, message(error));
+        if (wasCut()) notStarted(i);
+        else if (tries[i]?.length) unjudged(i, message(error));
         else failed(i, error);
         continue;
       }
@@ -584,14 +795,15 @@ async function runCases(kit: Kit, repo: string, limit: number, workEndsAt?: numb
       onMain = i;
       let pinned = () => {};
       const pin = new Promise<void>((resolve) => (pinned = resolve));
-      const task: Promise<void> = runAttempt(kit, repo, k, commit, claim, jobs, () => pinned(), workEndsAt)
+      const task: Promise<void> = runAttempt(kit, repo, k, commit, claim, jobs, () => pinned(), limit)
         .then((result) => settle(i, result))
         .finally(() => inFlight.delete(task));
       inFlight.add(task);
       await Promise.race([pin, task]);
     }
   } finally {
-    watch.stop();
+    watch?.stop();
+    limit.stop();
   }
   return holds;
 }
@@ -606,6 +818,7 @@ async function runCases(kit: Kit, repo: string, limit: number, workEndsAt?: numb
  * that case wrote, so on the `.nibfin.json` that Job read, whichever case's Issue started it; a
  * rejection from another case's commit, or from a Job whose commit cannot be tied to a case, is
  * retried, then reported as run state, since which commit Nibfin's Job uses is not what these rules judge.
+ * A case that cannot be judged before the scenario's time limit is reported as run state too.
  */
 export function configRejections(kitFor: KitFor): Scenario {
   return {
@@ -617,9 +830,9 @@ export function configRejections(kitFor: KitFor): Scenario {
       const kit = kitFor(ctx);
       const repo = kit.sandbox.execution;
       const c = new Checks(kit.secrets());
-      const limit = Math.max(1, runnerCount(kit.facts));
+      const runners = Math.max(1, runnerCount(kit.facts));
       // Replayed in CASES order, so the result lists the checks as a sequential run would.
-      for (const caseHolds of await runCases(kit, repo, limit, ctx.workEndsAt)) for (const h of caseHolds) c.hold(...h);
+      for (const caseHolds of await runCases(kit, repo, runners, (argv) => ctx.start(argv), ctx.workEndsAt)) for (const h of caseHolds) c.hold(...h);
       return c.outcome();
     },
   };
