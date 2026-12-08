@@ -127,6 +127,11 @@ async function snapshot(gh: GitHub, repos: string[]): Promise<Snapshot> {
 /** How long the fixture Issue's `route` job may take to leave a record. */
 const JOB_DEADLINE_MS = 10 * 60_000;
 
+/** How long GitHub's search index may take to return a new fixture Issue. */
+const SEARCH_DEADLINE_MS = 5 * 60_000;
+/** Four reads a minute, well under the search API's limit of 30. */
+const SEARCH_INTERVAL_MS = 15_000;
+
 /** Runs the scenario on `base`, whose clock tests replace; every reason leaves through `hideRepos`. */
 export async function runStatusViews(
   ctx: RunContext,
@@ -222,6 +227,10 @@ async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames): 
   const ready = await finishedJob(host, execution, issueA);
   if ('error' in ready) return precondition(ready.error);
   const job = ready.value;
+
+  // The person view lists what GitHub's search returns (Proposal R5.48), and the index lags behind new Issues.
+  const searched = await searchedFixture(gh, host, { repo: execution, login: me.login, want: issueA.number, not: issueP.number });
+  if ('error' in searched) return precondition(searched.error);
 
   // R5.42 measures only the status calls: start with every slot idle, and count every sandbox job
   // that ran since the baseline as overlapping the window.
@@ -505,6 +514,48 @@ async function finishedJob(host: RunnerHost, repo: string, issue: Issue): Promis
   const good = last.find(succeeded);
   if (good) return { value: good };
   return { error: `no Nibfin job of ${repo}#${issue.number} ended with success and exit code 0; last seen: ${describeJob(last.filter(complete).at(-1) as IssueJob)}` };
+}
+
+/**
+ * Waits until GitHub's search for the open `scope` Issues assigned to `login` returns #`want` of
+ * `repo` and not #`not`, which has no `scope`. Until then the person view cannot be judged, so the
+ * timeout is run state. It quotes only Issue numbers of `repo` and counts the other results.
+ */
+async function searchedFixture(
+  gh: GitHub,
+  host: RunnerHost,
+  { repo, login, want, not }: { repo: string; login: string; want: number; not: number },
+): Promise<Read<void>> {
+  const query = `is:issue is:open label:scope assignee:${login}`;
+  const what = `GitHub search "${query}" (login searched: ${login}) to return ${repo}#${want} and not #${not}`;
+  let last: { numbers: number[]; others: number } | undefined;
+  let failed: string | undefined;
+  try {
+    await waitFor(
+      async () => {
+        failed = undefined;
+        try {
+          const items = await gh.list<{ number: number; repository_url: string }>(`/search/issues?q=${encodeURIComponent(query)}`, 'items');
+          const here = items.filter((i) => i.repository_url.toLowerCase().endsWith(`/repos/${repo.toLowerCase()}`));
+          return (last = { numbers: here.map((i) => i.number), others: items.length - here.length });
+        } catch (error) {
+          failed = message(error);
+          throw error;
+        }
+      },
+      (found) => found.numbers.includes(want) && !found.numbers.includes(not),
+      { what, deadlineMs: SEARCH_DEADLINE_MS, intervalMs: SEARCH_INTERVAL_MS, signal: host.signal, now: () => host.now(), sleep: (ms) => host.sleep(ms) },
+    );
+  } catch (error) {
+    if (host.signal.aborted) throw error;
+    const returned = last
+      ? `search last returned ${repo} Issues [${last.numbers.join(', ') || 'none'}] and ${last.others} result(s) of other repositories` +
+        (last.numbers.includes(not) ? `, listing #${not}, which has no scope label` : '')
+      : 'search returned no result';
+    const why = failed === undefined ? '' : `; the last read failed: ${failed}`;
+    return { error: `timed out after ${SEARCH_DEADLINE_MS / 1000} s waiting for ${what}; ${returned}${why}` };
+  }
+  return { value: undefined };
 }
 
 export const statusViews: Scenario = {
