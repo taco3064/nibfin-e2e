@@ -2,7 +2,7 @@ import type { ExecResult } from '../../src/host/exec.ts';
 import type { GitHub } from '../../src/host/github.ts';
 import { userRuntimeDir } from '../../src/host/hoststate.ts';
 import type { RunContext, Scenario, ScenarioOutcome } from '../../src/types.ts';
-import { Check, message, precondition, redact, tail } from '../lib/check.ts';
+import { Check, message, outcomeOf, precondition, redact, tail } from '../lib/check.ts';
 import { createIssue, READ_ONLY_REPO, runnerCount, whoami } from '../lib/github.ts';
 import type { Issue } from '../lib/github.ts';
 import { commandOutput, logDeletedIssueJobs, parseHostStatus, readHostStatus, withoutDeletedIssueJobs } from '../lib/host-status.ts';
@@ -18,7 +18,7 @@ import { waitFor } from '../lib/wait.ts';
 import { ghNibfinWithoutCloudflare } from '../lib/worker-gist.ts';
 import { judgeHostSource, judgeRecordsRead, readGistRecord } from '../lib/worker-source.ts';
 import { checkWorkerOfGist } from './runner-add-setup.ts';
-import { judgeNoHost, judgeNoLogin, prepareNoHost } from './status-no-host.ts';
+import { judgeNoHost, judgeNoLogin, noHostIssueNumbers, prepareNoHost } from './status-no-host.ts';
 import type { StatusHost, StatusOutput } from './status-no-host.ts';
 import {
   changedFields,
@@ -36,7 +36,9 @@ import {
   parseHostFeed,
   permissionOf,
   registeredRepos,
+  repoSection,
   sandboxJobs,
+  textIssueNumbers,
   unregisteredRepo,
 } from './status-view-checks.ts';
 import type { Access, PersonView, PublicRepo, Read, RepoNames, RepoView, View } from './status-view-checks.ts';
@@ -131,6 +133,17 @@ const JOB_DEADLINE_MS = 10 * 60_000;
 const SEARCH_DEADLINE_MS = 5 * 60_000;
 /** Four reads a minute, well under the search API's limit of 30. */
 const SEARCH_INTERVAL_MS = 15_000;
+/** How often one search-built view is read in all while it leaves the fixture Issue out. */
+const VIEW_READS = 3;
+
+/** What GitHub's search returned: the execution sandbox's Issue numbers, and how many results are other repositories'. */
+interface Searched {
+  numbers: number[];
+  others: number;
+}
+
+const searchResult = (s: Searched, repo: string) =>
+  `${repo} Issues [${s.numbers.join(', ') || 'none'}] and ${s.others} result(s) of other repositories`;
 
 /** Runs the scenario on `base`, whose clock tests replace; every reason leaves through `hideRepos`. */
 export async function runStatusViews(
@@ -229,8 +242,43 @@ async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames): 
   const job = ready.value;
 
   // The person view lists what GitHub's search returns (Proposal R5.48), and the index lags behind new Issues.
-  const searched = await searchedFixture(gh, host, { repo: execution, login: me.login, want: issueA.number, not: issueP.number });
+  const search = () => searchedFixture(gh, host, { repo: execution, login: me.login, want: issueA.number, not: issueP.number });
+  const searched = await search();
   if ('error' in searched) return precondition(searched.error);
+
+  /** Search-built views that still left A out: that is the state of GitHub's search, not a verdict on status. */
+  const notReached: string[] = [];
+  /**
+   * One search that returned A does not mean that a later one does. While a view built from search
+   * leaves A out, search is waited for again and the view is read again. `listed` gives the execution
+   * sandbox's Issue numbers of an output, or undefined when the output is to be judged as it is.
+   * Returns the last output; when A stayed out, also adds why to `notReached`.
+   */
+  const untilListed = async <T extends { command: string }>(
+    first: T,
+    read: () => Promise<T>,
+    listed: (out: T) => number[] | undefined,
+  ): Promise<T> => {
+    let out = first;
+    let last = searched.value;
+    for (let reads = 1; ; reads++) {
+      const numbers = listed(out);
+      if (numbers === undefined || numbers.includes(issueA.number)) return out;
+      if (reads === VIEW_READS) {
+        notReached.push(
+          `${out.command} did not list ${execution}#${issueA.number} in ${reads} reads although GitHub search last returned ${searchResult(last, execution)}; it listed ${execution} Issues [${numbers.join(', ') || 'none'}]`,
+        );
+        return out;
+      }
+      const again = await search();
+      if ('error' in again) {
+        notReached.push(`${out.command} did not list ${execution}#${issueA.number}, and ${again.error}`);
+        return out;
+      }
+      last = again.value;
+      out = await read();
+    }
+  };
 
   // R5.42 measures only the status calls: start with every slot idle, and count every sandbox job
   // that ran since the baseline as overlapping the window.
@@ -250,7 +298,7 @@ async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames): 
     const feedBefore = await feed();
     const person = await statusJson<PersonView>([]);
     const repo = await statusJson<RepoView>(['-R', execution]);
-    const texts = [await attempt(() => status([])), await attempt(() => status(['-R', execution]))];
+    const texts = [await attempt(() => status([])), await attempt(() => status(['-R', execution]))] as const;
     const feedAfter = await feed();
     const settingsAfter = await settings();
     const diff = snapshotDiff(before, await snapshot(gh, sandboxes));
@@ -362,13 +410,27 @@ async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames): 
   const execRepo = (person.data.repos ?? []).find((r) => r.repo === execution);
   if ('value' in personRead) judgeIssue(c, personRead.value, execRepo?.issues, want);
   if ('value' in repoRead) judgeIssue(c, repoRead.value, repoView.data.issues, want);
-  for (const [i, text] of measured.texts.entries()) {
-    const json = i === 0 ? personRead : repoRead;
-    if ('error' in text) c.fail('R5.43', `the text output was not judged: ${text.error}`);
-    else {
-      if ('value' in json) judgeHostText(c, text.value.command, text.value.stdout, json.value.status);
-      judgeIssueText(c, text.value.command, text.value.stdout, want);
-    }
+  const unjudged = (error: string) => c.fail('R5.43', `the text output was not judged: ${error}`);
+  const [personText, repoText] = measured.texts;
+  for (const [text, json] of [[personText, personRead], [repoText, repoRead]] as const) {
+    if ('error' in text) unjudged(text.error);
+    else if ('value' in json) judgeHostText(c, text.value.command, text.value.stdout, json.value.status);
+  }
+  // The person text is built from search: while its section of the execution sandbox lacks A, it is read
+  // again, after the window R5.42 measures.
+  if ('value' in personText) {
+    const section = (t: { shown: ExecResult }) => repoSection(t.shown.stdout, execution);
+    const last = await attempt(() => untilListed(personText.value, () => status([]), (t) => textIssueNumbers(section(t))));
+    if ('error' in last) unjudged(last.error);
+    // An A that is still missing is in notReached.
+    else judgeIssueText(c, last.value.command, section(last.value), want);
+  }
+  // The repository text does not depend on search, so an Issue it leaves out is the product's failure.
+  if ('value' in repoText) {
+    const { command, shown } = repoText.value;
+    const absent = judgeIssueText(c, command, shown.stdout.split(/\r?\n/), want);
+    if (absent)
+      c.fail('R5.44', `${command}: #${issueA.number} is not listed in the text output; it lists [${absent.missing.join(', ') || 'none'}]`);
   }
 
   // R5.45 and R5.48
@@ -451,7 +513,9 @@ async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames): 
       const r = await ghNibfin(args, env);
       return { command: `gh nibfin ${args.join(' ')} without nibfin-host`, stdout: r.stdout, shown: show(r) };
     };
-    return { json: await read(['status', '--json']), text: await read(['status']) };
+    const readJson = () => read(['status', '--json']);
+    const json = await untilListed(await readJson(), readJson, (o) => noHostIssueNumbers(o, execution));
+    return { json, text: await read(['status']) };
   });
   if ('error' in noHost) c.fail('R5.90', `not exercised without nibfin-host: ${noHost.error}`);
   else
@@ -462,7 +526,9 @@ async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames): 
       sandboxes,
       issue: { repo: execution, number: issueA.number },
     });
-  return c.outcome(
+  return outcomeOf(
+    c,
+    notReached,
     "both status views match the schema and agree with the host, GitHub and the Worker on nibfin-host, its slots, the login, the queue, Issues, blockers, jobs, permissions and registrations; status wrote nothing; without a Cloudflare login it read the Worker in nibfin-host's settings and, without nibfin-host, the one in the gist with the guide to runner add",
   );
 }
@@ -520,15 +586,16 @@ async function finishedJob(host: RunnerHost, repo: string, issue: Issue): Promis
  * Waits until GitHub's search for the open `scope` Issues assigned to `login` returns #`want` of
  * `repo` and not #`not`, which has no `scope`. Until then the person view cannot be judged, so the
  * timeout is run state. It quotes only Issue numbers of `repo` and counts the other results.
+ * Returns the result that satisfied the wait.
  */
 async function searchedFixture(
   gh: GitHub,
   host: RunnerHost,
   { repo, login, want, not }: { repo: string; login: string; want: number; not: number },
-): Promise<Read<void>> {
+): Promise<Read<Searched>> {
   const query = `is:issue is:open label:scope assignee:${login}`;
   const what = `GitHub search "${query}" (login searched: ${login}) to return ${repo}#${want} and not #${not}`;
-  let last: { numbers: number[]; others: number } | undefined;
+  let last: Searched | undefined;
   let failed: string | undefined;
   try {
     await waitFor(
@@ -549,13 +616,13 @@ async function searchedFixture(
   } catch (error) {
     if (host.signal.aborted) throw error;
     const returned = last
-      ? `search last returned ${repo} Issues [${last.numbers.join(', ') || 'none'}] and ${last.others} result(s) of other repositories` +
+      ? `search last returned ${searchResult(last, repo)}` +
         (last.numbers.includes(not) ? `, listing #${not}, which has no scope label` : '')
       : 'search returned no result';
     const why = failed === undefined ? '' : `; the last read failed: ${failed}`;
     return { error: `timed out after ${SEARCH_DEADLINE_MS / 1000} s waiting for ${what}; ${returned}${why}` };
   }
-  return { value: undefined };
+  return { value: last as Searched };
 }
 
 export const statusViews: Scenario = {

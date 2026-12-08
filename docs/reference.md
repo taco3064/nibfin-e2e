@@ -1083,10 +1083,21 @@ fixture and not the assigned one without `scope`. Otherwise it ends as `precondi
 without rule verdicts, naming the query, the login, the execution sandbox's Issue numbers returned
 last, any error of the last read and the time waited.
 
+A later read can still miss the fixture. So when the person text, or the person JSON without
+nibfin-host, does not list it, the scenario waits for that search again and reads the view again, up
+to three reads in all. These reads come after the R5.42 measurement. A view that still leaves the
+fixture out ends as `precondition not reached`, without an R5.44 or R5.90 verdict for that absence,
+naming the command, the number of reads, the search's last result and the execution sandbox's Issue
+numbers the view listed. In the person text the fixture counts only under the execution sandbox's own
+line, so an Issue of the same number in another repository is not taken for it. The `-R` view does not
+depend on search: a fixture it leaves out fails the rule. A listed fixture without a job line fails
+R5.44, and the reason quotes the lines under it.
+
 Every `status` of the scenario runs with each Cloudflare variable empty. The search for a Cloudflare
 login leaves out Issue titles, because a title may mention one and may be private.
 
-For the part without nibfin-host, two more `status` calls run with their own `XDG_DATA_HOME` under
+For the part without nibfin-host, two more `status` calls, JSON and text, and any re-reads of the JSON
+run with their own `XDG_DATA_HOME` under
 `.e2e-work/no-host/` (`status-no-host.ts`). nibfin-host's files lie below that variable, so `status`
 finds none, while the Owner's nibfin-host, its settings and the `gh` login stay as they are. `gh` also
 keeps its extensions there, so the built gh-nibfin is linked into it. Rootless Podman keeps its storage

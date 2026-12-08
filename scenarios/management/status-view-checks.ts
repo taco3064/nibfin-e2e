@@ -1,5 +1,6 @@
 // What status-views judges of one `gh nibfin status` read, as pure functions over what was read.
 import { isDeepStrictEqual } from 'node:util';
+import { tail } from '../lib/check.ts';
 import type { Check } from '../lib/check.ts';
 import { downProblem, errorLine, jobListProblem, listsRepo, sameUrl, workerAt, workerRecords } from '../lib/host-status.ts';
 import type { HostStatus, StatusError, WorkerRecord, WorkerStatus } from '../lib/host-status.ts';
@@ -397,19 +398,57 @@ export function judgeIssue(c: Check, v: View, issues: ViewIssue[] | null | undef
     );
 }
 
-/** R5.44 in the text output: a job line of the stage between the Issue's line and the next Issue's. */
-export function judgeIssueText(c: Check, command: string, text: string, want: IssueWant): void {
-  const lines = text.split(/\r?\n/);
-  // Blocker and job lines belong to the Issue above them, whatever number they name.
-  const issueOf = (l: string) => (/\bblocked by\b|\bjob\b/i.test(l) ? undefined : /#(\d+)\b/.exec(l)?.[1]);
-  const found = lines.some((l, i) => {
-    if (issueOf(l) !== String(want.number)) return false;
-    const next = lines.findIndex((x, j) => j > i && issueOf(x) !== undefined);
-    return lines
-      .slice(i + 1, next < 0 ? undefined : next)
-      .some((x) => /\bjob\b/i.test(x) && new RegExp(`\\b${literal(want.job.stage)}\\b`).test(x));
+/** The Issue number a line of text status starts. Blocker and job lines belong to the Issue above them, whatever number they name. */
+const issueOf = (l: string) => (/\bblocked by\b|\bjob\b/i.test(l) ? undefined : /#(\d+)\b/.exec(l)?.[1]);
+
+/** The Issue numbers of the Issue lines among these lines of text status. */
+export const textIssueNumbers = (lines: string[]): number[] =>
+  lines.flatMap((l) => {
+    const n = issueOf(l);
+    return n === undefined ? [] : [Number(n)];
   });
-  c.that(found, 'R5.44', `${command}: the text output has no job line of the ${want.job.stage} stage under #${want.number}`);
+
+/**
+ * The lines the person text view lists under `repo`: those after the first line that names it and is no
+ * Issue, blocker or job line, up to the next line indented no deeper than that one. Without such a
+ * line the section is empty, so another repository's Issue of the same number is never taken for it.
+ */
+export function repoSection(text: string, repo: string): string[] {
+  const lines = text.split(/\r?\n/);
+  // The whole name, alone or after `github.com/`; a longer owner or repository name is another one.
+  const named = new RegExp(`(?<![\\w.-]|(?<!github\\.com)/)${literal(repo)}(?![\\w/-]|\\.\\w)`, 'i');
+  const header = lines.findIndex((l) => named.test(l) && !/#\d|\bblocked by\b|\bjob\b/i.test(l));
+  if (header < 0) return [];
+  const indent = (l: string) => l.length - l.trimStart().length;
+  const depth = indent(lines[header] as string);
+  const rest = lines.slice(header + 1);
+  const end = rest.findIndex((l) => l.trim() !== '' && indent(l) <= depth);
+  return end < 0 ? rest : rest.slice(0, end);
+}
+
+/**
+ * R5.44 in text output: a job line of the stage between the Issue's line and the next Issue's, among
+ * `lines`, which must have other repositories' names hidden because a failure quotes them. When the
+ * Issue has no line there, nothing is recorded and the numbers that are listed are returned, because
+ * what an absent Issue means depends on how the view was built.
+ */
+export function judgeIssueText(c: Check, command: string, lines: string[], want: IssueWant): { missing: number[] } | undefined {
+  const at = lines.flatMap((l, i) => (issueOf(l) === String(want.number) ? [i] : []));
+  if (!at.length) return { missing: textIssueNumbers(lines) };
+  const under = at.map((i) => {
+    const next = lines.findIndex((x, j) => j > i && issueOf(x) !== undefined);
+    return lines.slice(i + 1, next < 0 ? undefined : next);
+  });
+  const stage = new RegExp(`\\b${literal(want.job.stage)}\\b`);
+  if (under.flat().some((x) => /\bjob\b/i.test(x) && stage.test(x))) return undefined;
+  const shown = under
+    .flat()
+    .map((x) => x.trim())
+    .filter(Boolean)
+    .join(' | ');
+  const quoted = shown ? `the lines under it are: ${tail({ stdout: shown, stderr: '' })}` : 'there are no lines under it';
+  c.fail('R5.44', `${command}: #${want.number} is listed, but no line under it is a job line of the ${want.job.stage} stage; ${quoted}`);
+  return undefined;
 }
 
 // --- R5.46 -----------------------------------------------------------------------------------
