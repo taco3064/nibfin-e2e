@@ -25,7 +25,7 @@ on:
         type: boolean
         required: false
         default: true
-  # issue-delivered: sent by nibfin-e2e-notify.yml in nibfin-core, gh-nibfin and this repository
+  # issue-delivered: sent by Nibfin Plus when an Issue of nibfin-core, gh-nibfin or this repository is delivered (R13.3)
   # (client_payload: repository, issue).
   repository_dispatch:
     types: [issue-delivered]
