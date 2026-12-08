@@ -16,7 +16,7 @@ import { cap, fence } from './file.ts';
 import { HISTORY_WINDOW_DAYS, readFailureHistory } from './history.ts';
 import type { Decision } from './decisions.ts';
 import { listDeliveredSince, readImpact } from './impact.ts';
-import type { ChangeContext, ImpactSource, IssueRef } from './impact.ts';
+import type { ChangeContext, DeliveredWithin, ImpactSource, IssueRef } from './impact.ts';
 import type { Resume } from './interrupted.ts';
 
 /** `preface` holds decisions made before planning, such as how `since` was found; they lead the summary. */
@@ -25,6 +25,8 @@ export type PlanRequest =
   | {
     mode: 'delivered-since';
     since: string;
+    /** Limits the Issues to one repository and an upper time; absent, every delivered repository up to now. */
+    within?: DeliveredWithin;
     preface?: Decision[];
     /**
        * What interrupted retests left (Proposal R8.28): the run then covers the impact of the Issues
@@ -156,13 +158,17 @@ export async function makePlan(
     ids = impact.ids;
     decisions.push(...impact.decisions);
   } else if (request.mode === 'delivered-since') {
-    const refs = await listDeliveredSince(gh, request.since);
+    const { within } = request;
+    const refs = await listDeliveredSince(gh, request.since, within);
+    const window = within
+      ? `at or after ${request.since} and at or before ${within.until} in ${within.repo}`
+      : `at or after ${request.since}`;
     decisions.push({
       subject: 'selection',
       decision: refs.length ? 'every Issue delivered since' : 'no delivered Issue found',
       reason: refs.length
-        ? `closed with \`delivered\` at or after ${request.since}: ${refs.map((r) => `${r.repo}#${r.number}`).join(', ')}`
-        : `no Issue was closed with \`delivered\` at or after ${request.since}`,
+        ? `closed with \`delivered\` ${window}: ${refs.map((r) => `${r.repo}#${r.number}`).join(', ')}`
+        : `no Issue was closed with \`delivered\` ${window}`,
     });
     ids = [];
     for (const ref of refs) {

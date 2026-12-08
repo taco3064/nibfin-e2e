@@ -75,6 +75,8 @@ export class FakeGate implements GitHub {
   workflowRuns = new Map<string, FakeWorkflowRun[]>();
   /** Artifacts per run id. */
   artifacts = new Map<string, FakeArtifact[]>();
+  /** Commit statuses, newest first, per `/repos/<repo>/commits/<sha>/statuses` path. */
+  commitStatuses = new Map<string, { context: string; state: string; created_at: string }[]>();
   writes: string[] = [];
   reads: string[] = [];
   /** Throws before the call whose "METHOD path" (without query) matches, once. */
@@ -153,6 +155,7 @@ export class FakeGate implements GitHub {
     const denied = this.deny.get(key);
     if (denied) throw new GitHubError(method, path, denied, 'Denied by the fake');
     if (key === 'GET /user') return { login: this.login };
+    if (method === 'GET' && /\/commits\/[0-9a-f]{40}\/statuses$/.test(path)) return this.commitStatuses.get(path) ?? [];
     let m = /^\/repos\/([^/]+\/[^/]+\/actions\/workflows\/[^/]+)\/runs$/.exec(path);
     if (m && method === 'GET') {
       const key = (m[1] as string).replace('/actions/workflows', '');

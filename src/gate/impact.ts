@@ -23,6 +23,49 @@ export function parseIssueRef(text: string): IssueRef | { error: string } {
   return { repo: m[1] as string, number: Number(m[2]) };
 }
 
+export interface CommitRef {
+  repo: string;
+  sha: string;
+}
+
+const COMMIT_REF = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)@([0-9a-f]{40})$/;
+
+/** Parses `<owner/repo>@<sha>`; the repository must be one whose delivered Issues select a rerun. */
+export function parseCommitRef(text: string): CommitRef | { error: string } {
+  const m = COMMIT_REF.exec(text);
+  if (!m) return { error: `--verified ${text}: expected <owner/repo>@<40-hex sha>` };
+  if (!DELIVERED_REPOS.includes(m[1] as string)) {
+    return { error: `--verified ${text}: the repository must be one of ${DELIVERED_REPOS.join(', ')}` };
+  }
+  return { repo: m[1] as string, sha: m[2] as string };
+}
+
+/** The commit status context a passed verification round writes on its commit (Proposal R3.68). */
+export const VERIFY_STATUS_CONTEXT = 'Nibfin · verify';
+
+interface CommitStatus {
+  context?: string;
+  state?: string;
+  created_at?: string;
+}
+
+/**
+ * When the commit passed verification: the creation time of its newest successful verification
+ * status, or null without one. GitHub lists statuses newest first, so one page is read.
+ */
+export async function verifiedAt(gh: GitHub, ref: CommitRef): Promise<string | null> {
+  const { data } = await gh.rest<CommitStatus[]>('GET', `/repos/${ref.repo}/commits/${ref.sha}/statuses?per_page=100`);
+  const status = data.find((s) => s.context === VERIFY_STATUS_CONTEXT && s.state === 'success');
+  const at = Date.parse(status?.created_at ?? '');
+  return Number.isNaN(at) ? null : new Date(at).toISOString();
+}
+
+/** Narrows the delivered Issues to one repository, closed no later than `until`. */
+export interface DeliveredWithin {
+  repo: string;
+  until: string;
+}
+
 export type ImpactState =
   'not-delivered' | 'line' | 'none' | 'missing-line' | 'malformed-line' | 'no-shape' | 'multiple-shapes';
 
@@ -174,11 +217,13 @@ interface ListedIssue {
  * `delivered` at or after `since`, in repository order and then by number. The list's `since`
  * filters by last update, which is never earlier than closing, so it only narrows the
  * candidates; `closed_at` is then compared as a timestamp. `readImpact` rechecks each Issue.
+ * With `within`, only its repository is listed, and only Issues closed no later than its `until`.
  */
-export async function listDeliveredSince(gh: GitHub, since: string): Promise<IssueRef[]> {
+export async function listDeliveredSince(gh: GitHub, since: string, within?: DeliveredWithin): Promise<IssueRef[]> {
   const from = Date.parse(since);
+  const to = within ? Date.parse(within.until) : Infinity;
   const out: IssueRef[] = [];
-  for (const repo of DELIVERED_REPOS) {
+  for (const repo of within ? [within.repo] : DELIVERED_REPOS) {
     const issues = await gh.list<ListedIssue>(
       `/repos/${repo}/issues?state=closed&labels=delivered&since=${encodeURIComponent(since)}`,
     );
@@ -186,7 +231,7 @@ export async function listDeliveredSince(gh: GitHub, since: string): Promise<Iss
       .filter((i) => {
         if (i.pull_request || !Number.isInteger(i.number) || (i.number as number) < 1) return false;
         const closed = typeof i.closed_at === 'string' ? Date.parse(i.closed_at) : NaN;
-        return !Number.isNaN(closed) && closed >= from;
+        return !Number.isNaN(closed) && closed >= from && closed <= to;
       })
       .map((i) => i.number as number);
     for (const number of [...new Set(numbers)].sort((a, b) => a - b)) out.push({ repo, number });
