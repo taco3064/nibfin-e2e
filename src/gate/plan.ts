@@ -10,6 +10,8 @@ import type { WaitingRule } from '../run.ts';
 import { LEG_PLATFORMS } from '../plan-file.ts';
 import type { LegPlatform, PlanHistory, ScenarioRestriction } from '../plan-file.ts';
 import type { Selection } from '../select.ts';
+import { mergeAttributions } from './attribution.ts';
+import type { Attribution } from './attribution.ts';
 import { authorityCitations } from './citations.ts';
 import { decisionTable } from './decisions.ts';
 import { cap, fence } from './file.ts';
@@ -69,6 +71,11 @@ export interface Plan {
     since: string;
     leftOut: { scenario: string; platform: LegPlatform; finishedBy: string }[];
   };
+  /**
+   * After interrupted retests: the delivered Issues of earlier windows that selected the scenarios
+   * this round runs because they were left unfinished, so a failure keeps its Assignee (R8.20, R8.28).
+   */
+  carried?: Attribution[];
   /**
    * Whether the run uses real AI: only an `--all` plan asked for with `--real-ai` (Proposal R8.27).
    * The harness takes it from the plan; retests and rule or section runs never use real AI.
@@ -147,6 +154,8 @@ export async function makePlan(
   /** Per rule, the URLs of the covered Issues that selected it (`delivered-since` only). */
   const selectedBy = new Map<RuleId, string[]>();
   let ids: RuleId[];
+  /** Per delivered Issue read, the rules it affects. */
+  const sourceRules = new Map<ImpactSource, RuleId[]>();
   /** In `delivered-since` mode, the rules the delivered Issues affect, apart from what interrupted retests owe. */
   let impactIds = new Set<RuleId>();
   const resume = request.mode === 'delivered-since' ? request.resume : undefined;
@@ -155,6 +164,7 @@ export async function makePlan(
     const impact = await readImpact(gh, request.ref, entries, { scenarios, sources });
     source = impact.source;
     covered.push(impact.source);
+    sourceRules.set(impact.source, impact.ids);
     ids = impact.ids;
     decisions.push(...impact.decisions);
   } else if (request.mode === 'delivered-since') {
@@ -174,6 +184,7 @@ export async function makePlan(
     for (const ref of refs) {
       const impact = await readImpact(gh, ref, entries, { scenarios, sources });
       covered.push(impact.source);
+      sourceRules.set(impact.source, impact.ids);
       decisions.push(...impact.decisions);
       for (const id of impact.ids) {
         if (!ids.includes(id)) ids.push(id);
@@ -297,8 +308,17 @@ export async function makePlan(
   const runIds = runnable.map((e) => e.id);
   let restriction: ScenarioRestriction | undefined;
   let resumed: Plan['resumed'];
+  let carried: Attribution[] | undefined;
   if (resume && request.mode === 'delivered-since') {
-    ({ restriction, resumed } = resumeScenarios(entries, scenarios, runIds, impactIds, resume, request.since, decisions));
+    ({ restriction, resumed, carried } = resumeScenarios(entries, scenarios, runIds, impactIds, resume, request.since, decisions));
+  }
+  // An Issue selected a scenario when one of its rules that runs is one of the scenario's rules.
+  for (const s of covered) {
+    if (s.state === 'not-delivered') continue;
+    const rules = (sourceRules.get(s) ?? []).filter((id) => runIds.includes(id));
+    s.scenarios = select(entries, scenarios, { all: false, rules, sections: [] }, { realAi })
+      .selected.scenarios.map((sc) => sc.id)
+      .filter((id) => !restriction || LEG_PLATFORMS.some((p) => restriction[p].includes(id)));
   }
   const selection: Plan['selection'] = all
     ? { all: true }
@@ -331,6 +351,7 @@ export async function makePlan(
     ...(request.mode === 'delivered-since' ? { since: request.since } : {}),
     selection,
     ...(resumed ? { resumed } : {}),
+    ...(carried ? { carried } : {}),
     realAi,
     notInMode,
     waiting,
@@ -353,7 +374,8 @@ export async function makePlan(
  * still run. Every other scenario of the selected rules is left out with a decision row. Every
  * scenario an interrupted run finished (passed or failed) that does not run again is listed with
  * that run, whether or not its rules are selected: it already ran there, and its failure was filed
- * from that run (Proposal R8.20).
+ * from that run (Proposal R8.20). `carried` is the attribution of the scenarios that run because
+ * they were left unfinished.
  */
 function resumeScenarios(
   entries: MapEntry[],
@@ -363,7 +385,8 @@ function resumeScenarios(
   resume: Resume,
   since: string,
   decisions: Decision[],
-): { restriction: ScenarioRestriction; resumed: NonNullable<Plan['resumed']> } {
+): { restriction: ScenarioRestriction; resumed: NonNullable<Plan['resumed']>; carried: Attribution[] } {
+  let carried: Attribution[] = [];
   const pick = (rules: RuleId[]) => select(entries, scenarios, { all: false, rules, sections: [] }).selected.scenarios;
   const running = new Set(runIds);
   const impact = pick(runIds.filter((id) => impactIds.has(id)));
@@ -382,6 +405,7 @@ function resumeScenarios(
       if ((isOwed && candidates.has(s.id)) || affected.has(s.id)) {
         restriction[platform].push(s.id);
         if (isOwed) {
+          carried = mergeAttributions(carried, owed.from);
           const also = affected.has(s.id) ? `; a later delivery also affects it: ${by.join(', ')}` : '';
           decisions.push({ subject, decision: 'run', reason: `not finished by interrupted run ${owed.by}${also}` });
         } else if (finisher) {
@@ -407,7 +431,7 @@ function resumeScenarios(
       }
     }
   }
-  return { restriction, resumed: { runs: resume.runs, since, leftOut } };
+  return { restriction, resumed: { runs: resume.runs, since, leftOut }, carried };
 }
 
 /**

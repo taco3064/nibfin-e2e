@@ -24,6 +24,8 @@ export interface RequestEntry {
    * some legs looks up the text for the rest.
    */
   legs?: { platforms: string[]; markers: Record<string, string>; texts: LegText[] };
+  /** The login to assign the request to; absent when the gate found none (Proposal R8.20). */
+  assignee?: string;
 }
 
 /** The requests file `report --requests-out` writes: every request this run decided to open. */
@@ -79,6 +81,7 @@ export function requestsFile(
     requests: subjects.map((s) => {
       const entry: RequestEntry = { title: s.title, body: s.body };
       if (s.comment !== undefined) entry.comment = s.comment;
+      if (s.assignee) entry.assignee = s.assignee.login;
       if (s.legs) {
         const { platforms, render } = s.legs;
         entry.legs = {

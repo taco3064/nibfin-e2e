@@ -31,6 +31,8 @@ export interface Subject {
    * subset of them, so the filer can write only the legs not yet marked on an Issue with this title.
    */
   legs?: { platforms: string[]; render(platforms: readonly string[]): string };
+  /** Who the request is assigned to, and the delivered Issue that names them (Proposal R8.20). */
+  assignee?: { login: string; from: string };
 }
 
 /** The title prefix of the requests a covering Issue may stand in for (Proposal R8.20). */
