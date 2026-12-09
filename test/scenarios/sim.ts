@@ -45,6 +45,13 @@ export interface JobPlan {
    * stage is `route` or `finish` is a light Job.
    */
   later?: LaterJob[];
+  /**
+   * The Issue's `route` container leaves these labels and comments and answers the commit read
+   * (main's head when the Issue was opened, unless given); it is then in `jobs` too.
+   */
+  route?: Omit<LaterJob, 'stage'>;
+  /** No agent Job runs after the `route` container, nor any `later` Job. */
+  noAgent?: boolean;
   /** `labels` and `comments` show on the Issue only this long (fake-clock ms) after the container died; Infinity for never. */
   resultsAfterMs?: number;
 }
@@ -64,7 +71,8 @@ export async function until(cond: () => boolean, what = 'the expected point') {
  * whose host log, labels and comments `plan` returns. A finished Job has a Worker record.
  * `timeline` records, in order, `main <commit>` for each update of main, `open <n>`, `start <n>`
  * and `died <n>` for each fixture Issue and `commit <n>` when its Job's commit was read, with the
- * number of open Issues at each start in `openAtStart`. `jobs` has each agent Job by container id.
+ * number of open Issues at each start in `openAtStart`. `jobs` has each agent and `later` Job by
+ * container id, and a `route` Job only when the plan sets `route`.
  */
 export function simulate(
   plan: (repo: string, issue: number) => JobPlan,
@@ -136,6 +144,8 @@ export function simulate(
   };
   const original = h.fake.fetch;
   const started: Promise<void>[] = [];
+  /** The fixture Issues whose containers are still starting. */
+  const starting = new Set<string>();
   /** Labels and comments a Job leaves after its container died, each shown once the fake clock reaches `at`. */
   const later: { at: number; show: () => void }[] = [];
   const fetchFn: typeof fetch = async (input, init) => {
@@ -150,7 +160,9 @@ export function simulate(
       const repo = created[1] as string;
       const { number } = (await res.clone().json()) as { number: number };
       timeline.push(`open ${number}`);
-      started.push(runJob(repo, number, h.repo(repo).branches.get('main') ?? ''));
+      const key = `${repo}#${number}`;
+      starting.add(key);
+      started.push(runJob(repo, number, h.repo(repo).branches.get('main') ?? '').finally(() => starting.delete(key)));
     }
     return res;
   };
@@ -163,14 +175,31 @@ export function simulate(
     c.endedAt = h.kit.now();
     h.events.emitFor(c.repo, eventLine('died', c));
   };
+  /** Adds a Job's labels and comments to its Issue; `{job}` becomes the Job's id. */
+  const leave = (repo: string, number: number, job: string, l: Omit<LaterJob, 'stage'>) => {
+    const issue = h.repo(repo).issues.find((i) => i.number === number);
+    if (!issue) return;
+    issue.labels = [...new Set([...(issue.labels ?? []), ...(l.labels ?? [])])];
+    issue.comments = [...(issue.comments ?? []), ...(l.comments ?? []).map((x) => x.replaceAll('{job}', job))];
+  };
   async function runJob(repo: string, number: number, head: string) {
     // A watch of another Issue may be open already, so the ticks give this Issue's own watch the time to open.
     await until(() => h.events.watching(repo).length > 0, `a watch on ${repo}#${number}`);
     for (let i = 0; i < 5; i++) await tick();
     const route: FakeContainer = { id: String(900 + next), repo, issue: number, job: jobId(900 + next), stage: 'route', startedAt: h.kit.now() };
-    start(route);
-    end(route);
     const p = plan(repo, number);
+    const r = p.route;
+    if (r) {
+      const rp: JobPlan = r.commitGone ? { commitGone: true } : {};
+      jobs.set(route.id, { repo, issue: number, plan: rp, commit: r.commit ?? head, id: route.job });
+    }
+    start(route);
+    if (r) {
+      await tick();
+      leave(repo, number, route.job, r);
+    }
+    end(route);
+    if (p.noAgent) return;
     const id = String(100 + ++next);
     const job = jobId(100 + next);
     jobs.set(id, { repo, issue: number, plan: p, commit: p.commit ?? head, id: job });
@@ -180,6 +209,7 @@ export function simulate(
     if (p.unlabelled) c.job = '';
     start(c);
     await tick();
+    starting.delete(`${repo}#${number}`);
     p.during?.();
     await p.hold;
     const show = () => {
@@ -210,20 +240,18 @@ export function simulate(
       const lc: FakeContainer = { id: lid, repo, issue: number, job: ljob, stage: l.stage ?? 'finish', startedAt: h.kit.now() };
       start(lc);
       await tick();
-      const issue = h.repo(repo).issues.find((i) => i.number === number);
-      if (issue) {
-        issue.labels = [...new Set([...(issue.labels ?? []), ...(l.labels ?? [])])];
-        issue.comments = [...(issue.comments ?? []), ...(l.comments ?? []).map((x) => x.replaceAll('{job}', ljob))];
-      }
+      leave(repo, number, ljob, l);
       end(lc);
     }
   }
   // A re-reading wait advances the fake clock without yielding to setImmediate; one tick per
-  // sleep lets the simulated Job go on, as real time would.
+  // sleep lets the simulated Job go on, as real time would. Containers start within moments of
+  // their Issue, so a sleep taken while one is still starting passes no time on the fake clock.
   const sleep = h.kit.sleep;
   h.kit.sleep = async (ms) => {
+    const early = starting.size > 0;
     await tick();
-    await sleep(ms);
+    await sleep(early ? 0 : ms);
   };
   h.kit.github = createGitHub(() => 'tok', fetchFn);
   h.kit.fetch = fetchFn;

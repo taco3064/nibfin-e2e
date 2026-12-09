@@ -1,5 +1,7 @@
 import { deepEqual, equal, match, ok } from 'node:assert/strict';
 import { test } from 'node:test';
+import type { TestContext } from 'node:test';
+import { DEADLINE } from '../../scenarios/lib/waits.ts';
 import { ATTEMPT_BOUND, CASES, MARGIN, MAX_ATTEMPTS, REJECTION_WAIT, configRejections } from '../../scenarios/config-rejections.ts';
 import { ACCEPTED, ACCEPTED_CASE, REJECTIONS, caseOf, withAccepted } from './config-cases.ts';
 import { EXEC } from './kit.ts';
@@ -674,3 +676,104 @@ test("config-rejections: a rejection case's Job on the accepted case's commit ju
   equal(attempts.filter((x) => x.name === ACCEPTED_CASE.name).length, 1);
   equal(attempts.filter((x) => x.name === other).length, 2);
 });
+
+/** Nibfin rejects on the `route` container and starts no agent-stage container. */
+const AT_ROUTE: JobPlan = { route: REJECTED, noAgent: true };
+
+test('config-rejections: a rejection with no agent-stage container is judged on its first attempt, long before the agent Job bound', async () => {
+  const { sim, attempts } = byAttempt((name) => (name === ACCEPTED_CASE.name ? undefined : AT_ROUTE), 1);
+  const began = sim.kit.now();
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
+  equal(out.status, 'passed', out.reason);
+  deepEqual(listed(out.reason), SEQUENTIAL);
+  equal(attempts.length, CASES.length);
+  // Each rejected case took at most one re-read interval, not DEADLINE.rejected.
+  const spent = sim.kit.now() - began;
+  ok(spent <= REJECTIONS.length * 10_000, `the run took ${spent} ms`);
+  ok(spent < DEADLINE.rejected);
+  ok(sim.repo(EXEC).issues.every((i) => i.state === 'closed'));
+});
+
+test('config-rejections: a rejection written by the route Job is judged on that Job and its commit', async () => {
+  const target = 'missing file';
+  const { sim, attempts } = byAttempt((name) =>
+    name === target ? { route: { labels: ['pending'], comments: [pendingText('.nibfin.json has a bad path')] }, noAgent: true } : undefined,
+  1);
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
+  equal(out.status, 'failed');
+  const issue = attempts.find((x) => x.name === target)?.issue as number;
+  const [, route] = [...sim.jobs].find(([, j]) => j.issue === issue) as [string, { id: string; commit: string }];
+  equal(route.commit, commitOf(sim, issue));
+  equal(failures(out.reason).length, 1, out.reason);
+  match(
+    out.reason,
+    new RegExp(
+      `^R7\\.7: missing file: the comment names \\.nibfin/skills/missing\\.md \\(observed: .*judged the pending comment of job ${route.id}: .*; read \\d+ s after the Issue was opened, before any agent-stage Job container started\\)$`,
+    ),
+  );
+});
+
+test('config-rejections: the accepted case rejected before any agent-stage container fails on pending and on no agent', async () => {
+  const { sim } = byAttempt((name) => (name === ACCEPTED_CASE.name ? AT_ROUTE : undefined), 1);
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
+  equal(out.status, 'failed');
+  match(out.reason, /R7\.1: verify declared with waitForCi: the Issue does not get pending/);
+  match(out.reason, /R7\.15: verify declared with waitForCi: the Job went past the configuration check \(an agent ran\)/);
+});
+
+test('config-rejections: the accepted case with an agent Job is paused at its start and judged on its published Shape', async () => {
+  const { sim, attempts } = byAttempt(() => undefined, 1);
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
+  equal(out.status, 'passed', out.reason);
+  const issue = attempts.find((x) => x.name === ACCEPTED_CASE.name)?.issue as number;
+  const labels = sim.repo(EXEC).issues.find((i) => i.number === issue)?.labels ?? [];
+  ok(labels.includes('pause') && labels.includes('shaped'), labels.join(', '));
+});
+
+test('config-rejections: a comment naming a job never seen, with no agent-stage container, is run state at the bound', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const target = CASES.at(-1)?.name as string;
+  const { sim, attempts } = byAttempt((name) =>
+    name === target
+      ? { route: { labels: ['pending'], comments: ['<!-- nibfin:pending -->\n- Code: CONFIG_INVALID\n- Run: job 11111111-2222-3333-4444-555555555555'] }, noAgent: true }
+      : undefined,
+  1);
+  const out = await pastBound(t, sim, configRejections(() => sim.kit).run(ctxOf(sim)));
+  equal(out.status, 'failed');
+  equal(attempts.filter((x) => x.name === target).length, MAX_ATTEMPTS);
+  equal(failures(out.reason).length, 1, out.reason);
+  match(out.reason, /^R7\.13: unknown models item: the case ran \(observed: run state: .*the job was not seen among the repository's Job containers/);
+});
+
+test('config-rejections: with neither a rejection nor an agent Job by the bound, the case fails naming the labels, the latest comment and the containers seen', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const target = CASES.at(-1)?.name as string;
+  const { sim, attempts } = byAttempt((name) =>
+    name === target ? { route: { comments: ['Routing the Issue.'] }, noAgent: true } : undefined,
+  1);
+  const out = await pastBound(t, sim, configRejections(() => sim.kit).run(ctxOf(sim)));
+  equal(out.status, 'failed');
+  equal(attempts.filter((x) => x.name === target).length, 1);
+  const issue = attempts.find((x) => x.name === target)?.issue as number;
+  const [container, route] = [...sim.jobs].find(([, j]) => j.issue === issue) as [string, { id: string }];
+  equal(failures(out.reason).length, 1, out.reason);
+  match(
+    out.reason,
+    new RegExp(
+      `^R7\\.13: unknown models item: the case ran \\(observed: timed out after 900 s waiting for the rejected Job container of o/exec#${issue} to start; o/exec#${issue} labels \\[scope\\]; latest comment: Routing the Issue\\.; Job containers seen for it: route \\(job ${route.id}, container ${container}\\)\\)$`,
+    ),
+  );
+  ok(sim.repo(EXEC).issues.every((i) => i.state === 'closed'));
+});
+
+/** Fires the mocked agent Job bound whenever the run opened no further Issue for a while, until it ends. */
+async function pastBound<T>(t: TestContext, sim: Sim, run: Promise<T>): Promise<T> {
+  let over = false;
+  const done = run.finally(() => (over = true));
+  while (!over) {
+    const opened = of(sim.timeline, 'open').length;
+    for (let i = 0; i < 2000 && !over; i++) await tick();
+    if (!over && of(sim.timeline, 'open').length === opened) t.mock.timers.tick(DEADLINE.rejected);
+  }
+  return done;
+}
