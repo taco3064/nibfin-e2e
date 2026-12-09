@@ -16,7 +16,6 @@ import {
   clockValues,
   dateFormat,
   dateTexts,
-  deployProblems,
   fieldProblems,
   fieldsFromAriaSnapshot,
   hasCount,
@@ -53,7 +52,6 @@ import {
   shiftedBy,
   snapshotOpenIssues,
   snapshotRepos,
-  workflowTriggers,
   TOKEN_PATTERN,
   updateMarkerState,
 } from '../../scenarios/dashboard/checks.ts';
@@ -374,29 +372,6 @@ test('cross-repository blockedBy, runs and runners objects never bind a reposito
   const runnersOnly = { result: { runners: [{ repo: 'taco3064/gh-nibfin', issues: [{ number: 1 }] }] } };
   deepEqual(Object.fromEntries(snapshotOpenIssues(runnersOnly, names)), {});
   deepEqual(snapshotRepos(runnersOnly), []);
-});
-
-test('deploy triggers: push among several passes; manual runs beside a push run pass; a sha with only manual runs fails', () => {
-  const yaml =
-    'name: Website\non:\n  push:\n    branches: [main]\n    paths:\n      - dashboard/**\n  workflow_dispatch:\njobs:\n  x: {}\n';
-  deepEqual(workflowTriggers(yaml), { events: ['push', 'workflow_dispatch'], pushBranches: ['main'] });
-  deepEqual(workflowTriggers('on: [push, workflow_dispatch]\n'), { events: ['push', 'workflow_dispatch'] });
-  deepEqual(workflowTriggers('on:\n  push:\n    branches:\n      - main\n      - "release/*"\n'), {
-    events: ['push'],
-    pushBranches: ['main', 'release/*'],
-  });
-  const run = (event: string, sha: string) => ({ event, head_branch: 'main', head_sha: sha });
-  deepEqual(deployProblems('w.yml', yaml, [run('push', 'a'), run('workflow_dispatch', 'a')]), []);
-  deepEqual(deployProblems('w.yml', yaml, [run('push', 'a'), run('workflow_dispatch', 'b')]), [
-    'w.yml: main commit b has only workflow_dispatch runs',
-  ]);
-  deepEqual(deployProblems('w.yml', 'on: workflow_dispatch\n', []), [
-    'w.yml: push is not among its triggers (workflow_dispatch)',
-    'w.yml: no push run on main',
-  ]);
-  deepEqual(deployProblems('w.yml', 'on:\n  push:\n    branches: [dev]\n', [run('push', 'a')]), [
-    'w.yml: push is limited to branches dev, without main',
-  ]);
 });
 
 test('the timeline interval matches the job record within one minute', () => {

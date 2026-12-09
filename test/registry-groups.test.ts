@@ -8,12 +8,9 @@ const groups = () =>
     .map((g) => g.map((s) => s.id))
     .filter((g) => g.length > 1);
 
-test('the two read-only site scenarios start together, apart from their neighbours', () => {
-  equal(
-    groups().some((g) => g.join(' ') === 'live-page site-deploy-on-push'),
-    true,
-    JSON.stringify(groups()),
-  );
+test('live-page starts apart from its neighbours', () => {
+  const g = scenarioGroups(scenarios).find((x) => x.some((s) => s.id === 'live-page'));
+  deepEqual(g?.map((s) => s.id), ['live-page']);
 });
 
 test('scenarios that stop Runners, change shared state or scan the whole sandbox stay out of every concurrent group', () => {
