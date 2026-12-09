@@ -151,6 +151,8 @@ export class FakeGitHub {
   lost = new Map<string, { applied: boolean; times?: number }>();
   /** Trees by sha: path → mode and content. Trees built with `base_tree` start from one of these. */
   trees = new Map<string, Map<string, { mode: string; content: string }>>();
+  /** Messages of commits created through POST git/commits, by sha. */
+  commitMessages = new Map<string, string>();
   /** Every GET path, decoded, and "POST /graphql" for each GraphQL query (not a mutation). */
   reads: string[] = [];
   /** Called on each accepted cancel, for example to finish the run. */
@@ -275,7 +277,7 @@ export class FakeGitHub {
         sha: x[1],
         parents: c.parents.map((sha) => ({ sha })),
         commit: {
-          message: c.message ?? '',
+          message: c.message ?? this.commitMessages.get(x[1] as string) ?? '',
           tree: { sha: c.tree },
           author: { name: c.author?.name ?? 'fake-author', email: 'fake@example.invalid', date: '2026-01-01T00:00:00Z' },
         },
@@ -468,11 +470,9 @@ export class FakeGitHub {
     }
     if (rest === '/git/commits') {
       const sha = `c${String(++this.n).padStart(39, '0')}`;
-      repo.commits.set(sha, {
-        tree: String(body?.tree),
-        parents: body?.parents as string[],
-        message: String(body?.message ?? ''),
-      });
+      repo.commits.set(sha, { tree: String(body?.tree), parents: body?.parents as string[] });
+      // Kept apart from the commit record so tests comparing that record keep their shape.
+      this.commitMessages.set(sha, String(body?.message ?? ''));
       return { status: 201, data: { sha } };
     }
     if (rest === '/labels') return ok(repo.labels.map((name) => ({ name })));
