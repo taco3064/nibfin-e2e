@@ -1168,7 +1168,7 @@ test("main stuck at the old head: the error names the fixture commit's parent ca
   const h = setup();
   const err = String(await writeFixtureContent(settling(h, { lag: Infinity }), EXEC, A.files).catch((e: Error) => e.message));
   match(err, FIELDS(/fixture commit (c\d+)/.exec(err)?.[1] as string));
-  match(err, /is c0 \(tree .*\), parents none, /);
+  match(err, /is c0 \(tree .*\), parents none, "" by fake-author at /);
   match(err, /the fixture commit is not an ancestor of main's head \(compare: behind/);
   match(err, /main is still behind, at the fixture commit's parent: the branch read lagged or the ref update did not apply/);
 });
