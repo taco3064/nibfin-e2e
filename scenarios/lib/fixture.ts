@@ -463,27 +463,41 @@ async function writeContent(kit: Kit, repo: string, files: FixtureFile[]): Promi
     const startedAt = kit.now();
     let last: { commit: string; tree: string } | undefined;
     let reads = 0;
+    const read = async () => {
+      reads++;
+      let got: Awaited<ReturnType<typeof mainHead>>;
+      try {
+        got = await mainHead(kit.github, repo);
+      } catch (error) {
+        throw new Error(
+          `${repo}: reading main after fast-forwarding it to the fixture commit ${commit} failed: ${errorText(error)}`,
+          { cause: error },
+        );
+      }
+      last = got;
+      return got?.commit === commit ? got : undefined;
+    };
     try {
-      after = await remoteWait(
-        kit,
-        `main of ${repo} to be at the fixture commit ${commit}`,
-        DEADLINE.mainSettle,
-        SETTLE_INTERVAL_MS,
-        async () => {
-          reads++;
-          let got: Awaited<ReturnType<typeof mainHead>>;
-          try {
-            got = await mainHead(kit.github, repo);
-          } catch (error) {
-            throw new Error(
-              `${repo}: reading main after fast-forwarding it to the fixture commit ${commit} failed: ${errorText(error)}`,
-              { cause: error },
-            );
-          }
-          last = got;
-          return got?.commit === commit ? got : undefined;
-        },
-      );
+      // The first read comes before any abort check, so a write that settles at once is accepted
+      // even after the scenario's budget ran out (cleanup writes rely on this); only re-reads honour the abort.
+      const first = await read();
+      let firstUsed = false;
+      after =
+        first ??
+        (await remoteWait(
+          kit,
+          `main of ${repo} to be at the fixture commit ${commit}`,
+          DEADLINE.mainSettle,
+          SETTLE_INTERVAL_MS,
+          async () => {
+            // remoteWait's first call is the read already made above; only the later ones read again.
+            if (!firstUsed) {
+              firstUsed = true;
+              return undefined;
+            }
+            return read();
+          },
+        ));
     } catch (error) {
       if (kit.signal?.aborted || !(error instanceof Error) || !error.message.startsWith('timed out after')) throw error;
       throw await unsettledMain(kit, repo, { commit, tree, parent: head.commit }, last, reads, startedAt);
