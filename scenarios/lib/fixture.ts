@@ -201,8 +201,93 @@ export async function quiesceContainers(kit: Kit, repo: string, deadlineMs: numb
 
 /** Closes every open Issue of the repository, so no further stage starts, and ends the work already running (`quiesceContainers`). */
 export async function quiesceSandbox(kit: Kit, repo: string, deadlineMs?: number): Promise<void> {
-  await closeOpenIssues(kit, repo);
+  await quiesceSandboxClosing(kit, repo, deadlineMs);
+}
+
+/** `quiesceSandbox`, returning the numbers of the Issues its close targeted, for a caller that confirms them afterwards (`settleOpenIssues`). */
+export async function quiesceSandboxClosing(kit: Kit, repo: string, deadlineMs?: number): Promise<number[]> {
+  const closed = await closeOpenIssues(kit, repo);
   await quiesceContainers(kit, repo, deadlineMs);
+  return closed;
+}
+
+/** One Issue as `GET /repos/{repo}/issues/{n}` reads it. */
+export interface IssueRead {
+  number: number;
+  state: string;
+  state_reason?: string | null;
+  user?: { login?: string } | null;
+  created_at?: string;
+  updated_at?: string;
+  closed_at?: string | null;
+}
+
+/** An Issue still open when `settleOpenIssues` gave up: its last read and whether the quiesce's own close targeted it. */
+export interface StillOpenIssue {
+  read: IssueRead;
+  targetedByQuiesce: boolean;
+}
+
+/** One Issue's state, reason, author and times, for a log line or a failure message. */
+export function describeIssueRead(r: IssueRead, targetedByQuiesce: boolean): string {
+  const times = [`created_at ${r.created_at ?? 'unread'}`, `updated_at ${r.updated_at ?? 'unread'}`];
+  if (r.closed_at) times.push(`closed_at ${r.closed_at}`);
+  return `#${r.number} (state ${r.state}, state_reason ${r.state_reason ?? 'none'}, author ${r.user?.login ?? 'unread'}, ${times.join(', ')}, ${targetedByQuiesce ? 'closed by the quiesce' : "not in the quiesce's listing"})`;
+}
+
+/**
+ * Confirms each Issue the open listing still shows by reading it on its own. An Issue that reads
+ * `closed` is a stale listing entry. One that reads `open` is closed again and read back until it
+ * reads `closed` or `deadlineMs` passes. Returns the Issues still open at the deadline, with their
+ * last read; an empty list means none is really open. A failed read or close, or an abort, ends it
+ * with its own error.
+ */
+export async function settleOpenIssues(
+  kit: Kit,
+  repo: string,
+  closedByQuiesce: number[],
+  deadlineMs: number = DEADLINE.issueSettle,
+): Promise<StillOpenIssue[]> {
+  const listed = (await kit.github.list<Issue>(`/repos/${repo}/issues?state=open`)).filter(
+    (i) => i.pull_request === undefined,
+  );
+  if (!listed.length) return [];
+  const say = (text: string) => kit.log(redact(text, kit.secrets()));
+  const targeted = (n: number) => closedByQuiesce.includes(n);
+  const read = async (n: number) => (await kit.github.rest<IssueRead>('GET', `/repos/${repo}/issues/${n}`)).data;
+  const pending = new Map<number, IssueRead>();
+  for (const { number } of listed) {
+    const r = await read(number);
+    if (r.state === 'closed')
+      say(
+        `${repo}: stale listing entry ${describeIssueRead(r, targeted(number))}: the listing showed it open, but it reads closed`,
+      );
+    else pending.set(number, r);
+  }
+  if (!pending.size) return [];
+  try {
+    await remoteWait(
+      kit,
+      `the Issues ${[...pending.keys()].map((n) => `#${n}`).join(', ')} of ${repo} to read closed after being closed again`,
+      deadlineMs,
+      SETTLE_INTERVAL_MS,
+      async () => {
+        for (const n of [...pending.keys()]) {
+          await close(kit, repo, n);
+          const r = await read(n);
+          if (r.state === 'closed') {
+            pending.delete(n);
+            say(`${repo}: re-closed ${describeIssueRead(r, targeted(n))}`);
+          } else pending.set(n, r);
+        }
+        return pending.size ? undefined : true;
+      },
+    );
+    return [];
+  } catch (error) {
+    if (kit.signal?.aborted || !(error instanceof Error) || !error.message.startsWith('timed out after')) throw error;
+    return [...pending].map(([n, r]) => ({ read: r, targetedByQuiesce: targeted(n) }));
+  }
 }
 
 interface Variable {

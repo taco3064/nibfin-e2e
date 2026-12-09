@@ -22,6 +22,10 @@ export interface FakeRepo {
     node_id: string;
     state?: string;
     state_reason?: string;
+    user?: { login: string };
+    created_at?: string;
+    updated_at?: string;
+    closed_at?: string;
     title?: string;
     labels?: string[];
     comments?: string[];
