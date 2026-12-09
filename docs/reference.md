@@ -1217,6 +1217,8 @@ rejected item, and no agent runs.
 At most as many cases run at once as there are Owner Runners, and the next case is written only after
 the previous attempt's rejection was attributed, its wait for one ended or the attempt ended. A case
 is judged on the Job whose checked-out commit that case wrote, whichever case's Issue started it. A
+Job whose container has no git workspace (a light stage) is paired with main's only case commit not
+yet paired, which holds because the next case is written only after the previous attempt paired. A
 Job that cannot be paired this way is retried, up to three attempts, and then reported as
 `run state`, not as a failure of a rule.
 

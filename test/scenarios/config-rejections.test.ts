@@ -766,6 +766,74 @@ test('config-rejections: with neither a rejection nor an agent Job by the bound,
   ok(sim.repo(EXEC).issues.every((i) => i.state === 'closed'));
 });
 
+/** A light-stage container: it leaves the rejection and holds no git checkout. */
+const LIGHT = { labels: ['pending'], comments: [pendingText(`.nibfin.json ${ALL_NAMES}`)], noWorkspace: true };
+const NO_GIT = /exited 128: fatal: not a git repository/;
+
+test('config-rejections: a rejection written by a route Job without a git workspace is judged as its own case on the first attempt', async () => {
+  const { sim, attempts } = byAttempt((name) => (name === ACCEPTED_CASE.name ? undefined : { route: LIGHT, noAgent: true }), 2);
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
+  equal(out.status, 'passed', out.reason);
+  deepEqual(listed(out.reason), SEQUENTIAL);
+  equal(attempts.length, CASES.length);
+});
+
+test('config-rejections: a failing check of a Job without a git workspace names its commit and where it came from', async () => {
+  const target = 'missing file';
+  const { sim, attempts } = byAttempt((name) =>
+    name === target
+      ? { route: { ...LIGHT, comments: [pendingText('.nibfin.json has a bad path')] }, noAgent: true }
+      : name === ACCEPTED_CASE.name
+        ? { route: LIGHT, noAgent: true }
+        : undefined,
+  1);
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
+  equal(out.status, 'failed');
+  equal(attempts.length, CASES.length);
+  // The rejected case is judged on its own .nibfin.json.
+  match(out.reason, /R7\.7: missing file: the comment names \.nibfin\/skills\/missing\.md/);
+  const issue = attempts.find((x) => x.name === ACCEPTED_CASE.name)?.issue as number;
+  const job = [...sim.jobs.values()].find((r) => r.issue === issue)?.id as string;
+  ok(
+    out.reason.includes(
+      `o/exec#${issue} (job ${job}, commit ${commitOf(sim, issue)}) [commit taken as main's only unpaired case commit: the job's container has no git workspace]: `,
+    ),
+    out.reason,
+  );
+});
+
+test('config-rejections: a rejection written by a later light Job without a git workspace is judged as its own case', async () => {
+  const targets = ['path outside the workspace', 'symlink escape', 'missing file'];
+  const { sim, attempts } = byAttempt((name) =>
+    targets.includes(name) ? { labels: [], comments: [], log: '', later: [{ stage: 'finish', ...LIGHT }] } : undefined,
+  );
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
+  equal(out.status, 'passed', out.reason);
+  deepEqual(listed(out.reason), SEQUENTIAL);
+  equal(attempts.length, CASES.length);
+});
+
+test("config-rejections: another Issue's Job without a git workspace pairs nothing: retried, then run state naming both sources", async () => {
+  const target = CASES.at(-1)?.name as string;
+  const { sim, attempts } = byAttempt((name, _a, sim) => {
+    if (name === CASES[0]?.name) return { route: LIGHT, noAgent: true };
+    if (name !== target) return undefined;
+    // The pending comment names the route Job of the first fixture Issue.
+    const [other] = [...sim.jobs.values()];
+    const comment = `<!-- nibfin:pending -->\n- Code: CONFIG_INVALID\n- Run: job ${other?.id}`;
+    return { route: { labels: ['pending'], comments: [comment], noWorkspace: true }, noAgent: true };
+  }, 1);
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
+  equal(out.status, 'failed');
+  equal(attempts.filter((x) => x.name === target).length, MAX_ATTEMPTS);
+  equal(failures(out.reason).length, 1, out.reason);
+  const other = attempts[0]?.issue as number;
+  ok(out.reason.startsWith(`R7.13: ${target}: the case ran (observed: run state: `), out.reason);
+  match(out.reason, /the pending comment \(code CONFIG_INVALID\) names this job; /);
+  match(out.reason, NO_GIT);
+  ok(out.reason.includes(`.git; the job's container names Issue #${other}, not this Issue (this case's commit is `), out.reason);
+});
+
 /** Fires the mocked agent Job bound whenever the run opened no further Issue for a while, until it ends. */
 async function pastBound<T>(t: TestContext, sim: Sim, run: Promise<T>): Promise<T> {
   let over = false;
