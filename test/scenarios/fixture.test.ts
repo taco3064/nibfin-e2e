@@ -1079,3 +1079,116 @@ test('writeMainFiles changes one file and removes another in one commit', async 
   equal(files?.get(PIN)?.content, 'pinned\n');
   equal(files?.has(ADDED), false);
 });
+
+/**
+ * A kit whose branch reads of main, once the ref update was sent, show the previous head for `lag`
+ * reads (as while GitHub's branch read trails a ref update), and whose ref update runs `after`
+ * once it applied.
+ */
+function settling(h: ReturnType<typeof setup>, opts: { lag?: number; after?: (fixture: string) => void; fail?: string[] }) {
+  const real = h.fake.fetch;
+  const repo = h.repo(EXEC);
+  let lag = opts.lag ?? 0;
+  let previous: string | undefined;
+  const tampered: typeof fetch = async (input, init) => {
+    const { pathname } = new URL(String(input));
+    const method = init?.method ?? 'GET';
+    if (opts.fail?.some((p) => decodeURIComponent(pathname).includes(p)))
+      return new Response(JSON.stringify({ message: 'boom' }), { status: 500 });
+    if (method === 'PATCH' && pathname === `/repos/${EXEC}/git/refs/heads/main`) {
+      previous = repo.branches.get('main');
+      const out = await real(input, init);
+      opts.after?.(repo.branches.get('main') as string);
+      return out;
+    }
+    if (method === 'GET' && pathname === `/repos/${EXEC}/branches/main` && previous !== undefined && lag > 0) {
+      lag--;
+      const tree = repo.commits.get(previous)?.tree;
+      return new Response(JSON.stringify({ commit: { sha: previous, commit: { tree: { sha: tree } } } }));
+    }
+    return real(input, init);
+  };
+  return { ...h.kit, github: createGitHub(() => 'tok', tampered) };
+}
+
+const commitOn = (h: ReturnType<typeof setup>, sha: string, tree: string, parents: string[], message: string) =>
+  h.repo(EXEC).commits.set(sha, { tree, parents, message, author: { name: 'Mallory', login: 'mallory' } });
+
+test('main is re-read until it shows the fixture commit when the branch read lags the fast-forward', async () => {
+  const h = setup();
+  const before = h.kit.now();
+  const out = await writeFixtureContent(settling(h, { lag: 3 }), EXEC, A.files);
+  equal(out.commit, h.repo(EXEC).branches.get('main'));
+  equal(h.kit.now() - before, 3 * 2000);
+  equal(h.fake.reads.some((p) => p.includes('/compare/') || p.includes(`/repos/${EXEC}/commits/`)), false);
+});
+
+test('a write that settles at once costs no extra read or time', async () => {
+  const h = setup();
+  const before = h.kit.now();
+  await writeFixtureContent(h.kit, EXEC, A.files);
+  equal(h.kit.now(), before);
+  equal(h.fake.reads.filter((p) => p === `/repos/${EXEC}/branches/main`).length, 2);
+});
+
+const FIELDS = (fixture: string) => new RegExp(`${EXEC}: main did not settle on the fixture commit ${fixture} \\(tree [0-9a-f]+\\) after 16 reads over 30 s; main's head as last read is `);
+
+test('main moved past the fixture commit: the error names the head, its parents, message and author and the later write', async () => {
+  const h = setup();
+  const kit = settling(h, {
+    after: (fixture) => {
+      commitOn(h, 'cafter', BASE_TREE, [fixture], 'later write');
+      h.repo(EXEC).branches.set('main', 'cafter');
+    },
+  });
+  const err = String(await writeFixtureContent(kit, EXEC, A.files).catch((e: Error) => e.message));
+  const fixture = /fixture commit (c\d+)/.exec(err)?.[1] as string;
+  match(err, FIELDS(fixture));
+  match(err, new RegExp(`is cafter \\(tree ${BASE_TREE}\\), parents ${fixture}, "later write" by Mallory \\[mallory\\] at `));
+  match(err, /the fixture commit is an ancestor of main's head \(compare: ahead, ahead_by 1, behind_by 0\)/);
+  match(err, /main moved past the fixture commit: a later write on top of it/);
+});
+
+test('main on a foreign commit: the error says the fixture commit is not an ancestor and names a foreign write', async () => {
+  const h = setup();
+  const kit = settling(h, {
+    after: () => {
+      commitOn(h, 'cforeign', BASE_TREE, ['c0'], 'foreign write');
+      h.repo(EXEC).branches.set('main', 'cforeign');
+    },
+  });
+  const err = String(await writeFixtureContent(kit, EXEC, A.files).catch((e: Error) => e.message));
+  match(err, FIELDS(/fixture commit (c\d+)/.exec(err)?.[1] as string));
+  match(err, /is cforeign \(tree .*parents c0, "foreign write" by Mallory \[mallory\]/);
+  match(err, /the fixture commit is not an ancestor of main's head \(compare: diverged/);
+  match(err, /a foreign write; find the writer of that commit/);
+});
+
+test("main stuck at the old head: the error names the fixture commit's parent case", async () => {
+  const h = setup();
+  const err = String(await writeFixtureContent(settling(h, { lag: Infinity }), EXEC, A.files).catch((e: Error) => e.message));
+  match(err, FIELDS(/fixture commit (c\d+)/.exec(err)?.[1] as string));
+  match(err, /is c0 \(tree .*\), parents none, /);
+  match(err, /the fixture commit is not an ancestor of main's head \(compare: behind/);
+  match(err, /main is still behind, at the fixture commit's parent: the branch read lagged or the ref update did not apply/);
+});
+
+test('when the commit and compare reads fail the error says so and keeps the mismatch', async () => {
+  const h = setup();
+  const err = String(
+    await writeFixtureContent(settling(h, { lag: Infinity, fail: ['/commits/', '/compare/'] }), EXEC, A.files).catch(
+      (e: Error) => e.message,
+    ),
+  );
+  match(err, /main did not settle on the fixture commit c\d+ .*after 16 reads over 30 s; main's head as last read is c0 /);
+  match(err, /reading main's head c0 failed: .*boom/);
+  match(err, /reading the comparison of c\d+ with c0 failed: .*boom/);
+  match(err, /main is still behind/);
+});
+
+test('an abort during the wait ends it with the abort reason', async () => {
+  const h = setup();
+  const kit = settling(h, { lag: Infinity });
+  h.abort('budget over');
+  await rejects(writeFixtureContent(kit, EXEC, A.files), /budget over/);
+});

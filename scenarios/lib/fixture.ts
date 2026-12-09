@@ -22,7 +22,7 @@ import type { Kit } from './kit.ts';
 import { requireProvider } from './runner-env.ts';
 import type { SandboxProvider } from './runner-env.ts';
 import { waitForIdleRunners, withRunnerHistory } from './runners.ts';
-import { DEADLINE } from './waits.ts';
+import { DEADLINE, remoteWait } from './waits.ts';
 
 export { waitForIdleRunners } from './runners.ts';
 
@@ -357,12 +357,98 @@ export async function moveMainPastRulesets(gh: GitHub, repo: string, sha: string
   if (failure) throw failure;
 }
 
+/** How often main is re-read while it settles on the fixture commit after the fast-forward. */
+const SETTLE_INTERVAL_MS = 2000;
+
+interface CommitRead {
+  parents?: { sha: string }[];
+  commit?: { message?: string; author?: { name?: string; date?: string | null } | null };
+  author?: { login?: string } | null;
+}
+interface CompareRead {
+  status?: string;
+  ahead_by?: number;
+  behind_by?: number;
+}
+
+/**
+ * The error for a main that did not settle on the fixture commit: names main's head as last read,
+ * that head's parents, message and author, whether it contains the fixture commit and which case
+ * this is. A failing extra read is named in the message; the mismatch is always reported.
+ */
+async function unsettledMain(
+  kit: Kit,
+  repo: string,
+  fixture: { commit: string; tree: string; parent: string },
+  last: { commit: string; tree: string } | undefined,
+  reads: number,
+  startedAt: number,
+): Promise<Error> {
+  const gh = kit.github;
+  const failed: unknown[] = [];
+  const readErrors: string[] = [];
+  const read = async <T>(what: string, path: string): Promise<T | undefined> => {
+    try {
+      return (await gh.rest<T>('GET', path)).data;
+    } catch (error) {
+      failed.push(error);
+      readErrors.push(`reading ${what} failed: ${errorText(error)}`);
+      return undefined;
+    }
+  };
+  const seconds = Math.round((kit.now() - startedAt) / 100) / 10;
+  const mismatch = `${repo}: main did not settle on the fixture commit ${fixture.commit} (tree ${fixture.tree}) after ${reads} reads over ${seconds} s`;
+  if (!last) {
+    return new Error(
+      `${mismatch}; main does not exist as last read; this is a foreign write or a deleted branch; find who removed main in the sandbox before rerunning`,
+    );
+  }
+  const c = await read<CommitRead>(`main's head ${last.commit}`, `/repos/${repo}/commits/${last.commit}`);
+  const cmp = await read<CompareRead>(
+    `the comparison of ${fixture.commit} with ${last.commit}`,
+    `/repos/${repo}/compare/${fixture.commit}...${last.commit}?per_page=1`,
+  );
+  const who = c?.commit?.author?.name ?? 'unknown author';
+  const login = c?.author?.login ? ` [${c.author.login}]` : '';
+  const head = c
+    ? `parents ${(c.parents ?? []).map((p) => p.sha).join(', ') || 'none'}, "${excerpt(String(c.commit?.message ?? '').split('\n')[0] ?? '', 120, kit.secrets())}" by ${who}${login} at ${String(c.commit?.author?.date ?? 'unknown date')}`
+    : 'its parents, message and author could not be read';
+  const ancestor =
+    cmp?.status === undefined
+      ? 'whether the fixture commit is an ancestor of it is unknown'
+      : cmp.status === 'ahead' || cmp.status === 'identical'
+        ? 'the fixture commit is an ancestor of main\'s head'
+        : 'the fixture commit is not an ancestor of main\'s head';
+  const compare = cmp?.status === undefined ? '' : ` (compare: ${cmp.status}, ahead_by ${String(cmp.ahead_by)}, behind_by ${String(cmp.behind_by)})`;
+  let kind: string;
+  if (last.commit === fixture.parent)
+    kind =
+      "main is still behind, at the fixture commit's parent: the branch read lagged or the ref update did not apply; rerun, and if it repeats check the ref update against GitHub's status";
+  else if (cmp?.status === 'ahead')
+    kind =
+      'main moved past the fixture commit: a later write on top of it; find which process wrote to the sandbox during the fixture write, the caller must hold no stage that can merge';
+  else if (cmp?.status === undefined)
+    kind = 'the case is undetermined because the comparison could not be read; find the writer of main\'s head before rerunning';
+  else
+    kind =
+      "main is on a commit that does not contain the fixture commit: a foreign write; find the writer of that commit (author above) and stop it before rerunning";
+  const extra = readErrors.length ? `; ${readErrors.join('; ')}` : '';
+  return new Error(
+    redact(
+      `${mismatch}; main's head as last read is ${last.commit} (tree ${last.tree}), ${head}; ${ancestor}${compare}; ${kind}${extra}`,
+      kit.secrets(),
+    ),
+    { cause: failed[0] },
+  );
+}
+
 /** Makes main's tree the baseline plus exactly `files`; returns main's tree and commit as read back. */
 async function writeContent(kit: Kit, repo: string, files: FixtureFile[]): Promise<{ tree: string; commit: string }> {
   const base = baselineOf(kit, repo);
   const head = await mainHead(kit.github, repo);
   if (!head) throw new Error(`${repo}: branch main does not exist`);
   const tree = files.length ? await createTree(kit.github, repo, entries(files), base.tree) : base.tree;
+  let after: { tree: string; commit: string } | undefined = head;
   if (head.tree !== tree) {
     // The commit object exists before any ruleset is touched, so only the ref update is inside the window.
     const commit = await createCommit(
@@ -373,8 +459,36 @@ async function writeContent(kit: Kit, repo: string, files: FixtureFile[]): Promi
       `nibfin-e2e fixture: ${files.map((f) => f.path).join(', ') || 'baseline'}`,
     );
     await moveMainPastRulesets(kit.github, repo, commit);
-  }
-  const after = await mainHead(kit.github, repo);
+    // The ref update succeeded; GitHub's branch read may still show the old head for a moment.
+    const startedAt = kit.now();
+    let last: { commit: string; tree: string } | undefined;
+    let reads = 0;
+    try {
+      after = await remoteWait(
+        kit,
+        `main of ${repo} to be at the fixture commit ${commit}`,
+        DEADLINE.mainSettle,
+        SETTLE_INTERVAL_MS,
+        async () => {
+          reads++;
+          let got: Awaited<ReturnType<typeof mainHead>>;
+          try {
+            got = await mainHead(kit.github, repo);
+          } catch (error) {
+            throw new Error(
+              `${repo}: reading main after fast-forwarding it to the fixture commit ${commit} failed: ${errorText(error)}`,
+              { cause: error },
+            );
+          }
+          last = got;
+          return got?.commit === commit ? got : undefined;
+        },
+      );
+    } catch (error) {
+      if (kit.signal?.aborted || !(error instanceof Error) || !error.message.startsWith('timed out after')) throw error;
+      throw await unsettledMain(kit, repo, { commit, tree, parent: head.commit }, last, reads, startedAt);
+    }
+  } else after = await mainHead(kit.github, repo);
   if (after?.tree !== tree)
     throw new Error(`${repo}: main's tree reads back ${String(after?.tree)}, expected the fixture tree ${tree}`);
   return { tree, commit: after.commit };
