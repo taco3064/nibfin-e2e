@@ -143,6 +143,12 @@ export function fixtureLabelRestore(spec: FixtureSpec, labels: string[]): { add:
   };
 }
 
+/** What a restore that succeeded did to a fixture's labels, for the scenario's note or failure. */
+export function fixtureRestoreNote(spec: FixtureSpec, rewrote: boolean): string {
+  const labels = `[${[...spec.labels].sort().join(', ')}]`;
+  return `fixture ${spec.key}'s labels ${rewrote ? 'were restored to' : 'already matched'} ${labels}`;
+}
+
 /**
  * Why restoring a fixture's labels after the pause/resume step failed, or `undefined` when there
  * was no error and the read-back matches the spec. `before`/`after` are `undefined` when unread.
@@ -1271,6 +1277,102 @@ export function liveMissDiagnosis(r: LiveMissReads): { verdict: LiveMissVerdict;
     `Live page marker: ${readOf(r.liveMarker, String)}`,
     `Live page document: ${readOf(r.liveSameDocument, (same) => (same ? 'kept' : 'reloaded'))}`,
     `Live page last read: ${readOf(r.live, describePauseView)}`,
+  ];
+  return { verdict, text: `${line} — ${reads.join('; ')}` };
+}
+
+/**
+ * What was read when GitHub did not take a pause or resume clicked on fixture F within its window
+ * (R9.20): the last labels read on GitHub and when, the click, F's Issue element before the click
+ * and after the window, whether the clicked button left the document, the open dialogs' texts and
+ * the status text the page showed.
+ */
+export interface ToggleMissReads {
+  direction: 'pause' | 'resume';
+  windowMs: number;
+  github: Read<{ labels: string[]; readAt: string }>;
+  click: { at: string } | { error: string };
+  before: Read<PauseView>;
+  after: Read<PauseView>;
+  replaced: Read<boolean>;
+  dialogs: Read<string[]>;
+  status: string[] | undefined;
+}
+
+export type ToggleMissVerdict = 'click-failed' | 'unreadable' | 'shown-not-written' | 'not-shown';
+
+const clipTo = (t: string, max = 200) => {
+  const flat = t.replace(/\s+/g, ' ').trim();
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+};
+
+/** Whether F's element shows the change the click asked for, compared with before the click. */
+function toggleShown(direction: 'pause' | 'resume', before: PauseView | undefined, after: PauseView): boolean {
+  if (!after.present || !after.text.trim()) return false;
+  // Without the earlier read there is nothing to compare, so only the controls themselves count.
+  const swapped =
+    direction === 'pause'
+      ? after.resumeControls > 0 && after.pauseControls === 0
+      : after.pauseControls > 0 && after.resumeControls === 0;
+  if (before === undefined) return swapped;
+  if (direction === 'pause') return pauseAppeared(before, after);
+  return swapped || pauseMarkers(after) < pauseMarkers(before);
+}
+
+/**
+ * Where a pause or resume clicked on F was lost (R9.20, R1.14): a verdict with its next step,
+ * followed by every read. Only the click and F's element decide the verdict. Dialog and status
+ * texts are quoted as evidence: pause/resume may show a progress or read-back dialog (R9.21), and
+ * a cause code the Dashboard shows there is carried as written.
+ */
+export function toggleMissDiagnosis(r: ToggleMissReads): { verdict: ToggleMissVerdict; text: string } {
+  const pick = (): [ToggleMissVerdict, string] => {
+    if ('error' in r.click)
+      return [
+        'click-failed',
+        `the ${r.direction} was lost at the click, which failed (${clipTo(r.click.error)}); next step: fix the harness, which could not click the control`,
+      ];
+    if (!r.after.ok)
+      return [
+        'unreadable',
+        `F's element could not be read after the click (${clipTo(r.after.error)}), so where the ${r.direction} was lost is unknown; next step: rerun, and see the dialog and status reads`,
+      ];
+    if (toggleShown(r.direction, r.before.ok ? r.before.value : undefined, r.after.value))
+      return [
+        'shown-not-written',
+        `the Dashboard showed the ${r.direction} but GitHub does not have it after ${r.windowMs / 1000} s; next step: route to gh-nibfin with the dialog text below, if any`,
+      ];
+    return [
+      'not-shown',
+      `the click went through but the ${r.direction} was neither shown nor written within ${r.windowMs / 1000} s; next step: route to gh-nibfin with the dialog text below, if any (the clicked control line tells whether the harness clicked a control drawn before an earlier change was shown)`,
+    ];
+  };
+  const [verdict, line] = pick();
+  const dialogs = !r.dialogs.ok
+    ? [`dialogs unreadable (${clipTo(r.dialogs.error)})`]
+    : r.dialogs.value.length
+      ? r.dialogs.value.map(
+          (t) =>
+            `dialog shown after the click (R9.21 allows a progress/read-back dialog without a confirmation step): "${clipTo(t)}"`,
+        )
+      : ['no dialog open'];
+  const view = (v: Read<PauseView>) => readOf(v, describePauseView);
+  const status =
+    r.status === undefined ? 'unreadable' : r.status.length ? r.status.map((t) => `"${t}"`).join(', ') : 'none';
+  const reads = [
+    ...dialogs,
+    `GitHub labels: ${readOf(r.github, (v) => `[${v.labels.join(', ')}] read at ${v.readAt}`)}`,
+    `click: ${'at' in r.click ? `at ${r.click.at}` : `failed (${clipTo(r.click.error)})`}`,
+    `F before the click: ${view(r.before)}`,
+    `F after the window: ${view(r.after)}`,
+    `clicked control: ${
+      r.replaced.ok
+        ? r.replaced.value
+          ? 'replaced after the click'
+          : 'still in the document'
+        : `unknown (${clipTo(r.replaced.error)})`
+    }`,
+    `status shown (quoted as status text, not a verdict): ${status}`,
   ];
   return { verdict, text: `${line} — ${reads.join('; ')}` };
 }
