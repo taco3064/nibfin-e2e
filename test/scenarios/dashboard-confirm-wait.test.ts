@@ -27,8 +27,8 @@ import { childEnv } from '../../src/host/exec.ts';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 
-const changed: PreviewItem = { text: 'update nibfin-issue.yml State: v1 becomes v2', noChange: false };
-const inPlace: PreviewItem = { text: 'create label nibfin:shape No change needed', noChange: true };
+const changed: PreviewItem = { text: 'update nibfin-issue.yml State: v1 becomes v2', noChange: false, badges: ['update'] };
+const inPlace: PreviewItem = { text: 'create label nibfin:shape No change needed', noChange: true, badges: ['no-change'] };
 
 const base: ConfirmWaitState = {
   open: true,
@@ -449,4 +449,38 @@ test('confirmedRun still fails R9.21 for a preview with all items No change need
     );
     return true;
   });
+});
+
+test('changedNoConfirm and unmatched quote the changed rows with their badges, not the No change rows', () => {
+  const noBadge: PreviewItem = { text: 'set  Runner\nalignment', noChange: false, badges: [] };
+  for (const s of [
+    state({ items: [inPlace, changed, noBadge] }),
+    state({ items: [inPlace, changed, noBadge], buttons: ['Cancel', 'Execute'] }),
+  ]) {
+    const { observed } = describeConfirmWait(s, 'R9.21');
+    match(
+      observed,
+      /2 items change, 1 No change needed; changed rows as read \(observation only, not judged\): "update nibfin-issue.yml State: v1 becomes v2" \[badges: update\]; "set Runner alignment" \[no badge\]; /,
+    );
+    ok(!observed.includes('create label'));
+    ok(!observed.includes('more not shown'));
+  }
+});
+
+test('quoted changed rows are capped, clipped and the rest counted', () => {
+  const many = Array.from({ length: 9 }, (_, i) => ({
+    text: `row${i} ${'x'.repeat(500)}`,
+    noChange: false,
+    badges: ['b'.repeat(200)],
+  }));
+  const { observed } = describeConfirmWait(state({ items: many }), 'R9.21');
+  match(observed, /; … and 3 more not shown; /);
+  ok(observed.includes('"row5 '));
+  ok(!observed.includes('row6'));
+  ok(observed.length < 1800, `bounded: ${observed.length}`);
+});
+
+test('texts of the other states carry no quoted rows', () => {
+  ok(!describeConfirmWait(state({ items: [inPlace] }), 'R9.21').observed.includes('changed rows as read'));
+  ok(!describeConfirmWait(state({ planning: true, items: [changed] }), 'R9.21').observed.includes('changed rows as read'));
 });
