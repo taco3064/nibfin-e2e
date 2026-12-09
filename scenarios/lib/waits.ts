@@ -15,12 +15,14 @@ export const DEADLINE = {
   jobLog: 5 * MIN,
   /** A restarted nibfin-host connecting to the Worker again. */
   runnerOnline: 5 * MIN,
+  /** GitHub's branch read lagging a fast-forward of main that already succeeded. */
+  mainSettle: 30_000,
 } as const;
 
 /**
  * The only remote waits: state no local event reports (what a Job's stage shows on GitHub, and
  * nibfin-host's jobs, its slots and its link to the Worker, which `gh nibfin status --json`
- * reports). Re-reads every `intervalMs` until `check` returns a value or the deadline passes,
+ * reports, and main's head after a fixture fast-forward). Re-reads every `intervalMs` until `check` returns a value or the deadline passes,
  * then throws naming `what`. They observe the system under test and
  * drive no Nibfin work. They end with the abort reason once `kit.signal` aborts.
  */

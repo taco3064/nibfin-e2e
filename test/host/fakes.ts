@@ -6,7 +6,7 @@ import type { HostContext } from '../../src/types.ts';
 export interface FakeRepo {
   settings: Record<string, unknown>;
   branches: Map<string, string>;
-  commits: Map<string, { tree: string; parents: string[] }>;
+  commits: Map<string, { tree: string; parents: string[]; message?: string; author?: { name: string; login?: string } }>;
   pulls: {
     number: number;
     state: string;
@@ -268,6 +268,37 @@ export class FakeGitHub {
       if (!sha) return { status: 404, data: { message: 'Branch not found' } };
       return ok({ commit: { sha, commit: { tree: { sha: repo.commits.get(sha)?.tree } } } });
     }
+    if ((x = /^\/commits\/([^/]+)$/.exec(rest)) && method === 'GET') {
+      const c = repo.commits.get(x[1] as string);
+      if (!c) return { status: 404, data: { message: 'No commit found' } };
+      return ok({
+        sha: x[1],
+        parents: c.parents.map((sha) => ({ sha })),
+        commit: {
+          message: c.message ?? '',
+          tree: { sha: c.tree },
+          author: { name: c.author?.name ?? 'fake-author', email: 'fake@example.invalid', date: '2026-01-01T00:00:00Z' },
+        },
+        author: c.author?.login ? { login: c.author.login } : {},
+      });
+    }
+    if ((x = /^\/compare\/([^/.]+)\.\.\.([^/]+)$/.exec(rest)) && method === 'GET') {
+      // Commits reachable from a sha, itself included.
+      const reach = (sha: string) => {
+        const seen = new Set<string>();
+        const todo = [sha];
+        for (let s = todo.pop(); s !== undefined; s = todo.pop())
+          if (!seen.has(s)) (seen.add(s), todo.push(...(repo.commits.get(s)?.parents ?? [])));
+        return seen;
+      };
+      const [base, head] = [x[1] as string, x[2] as string];
+      if (!repo.commits.has(base) || !repo.commits.has(head)) return { status: 404, data: { message: 'Not Found' } };
+      const [fromBase, fromHead] = [reach(base), reach(head)];
+      const ahead = [...fromHead].filter((s) => !fromBase.has(s)).length;
+      const behind = [...fromBase].filter((s) => !fromHead.has(s)).length;
+      const status = ahead && behind ? 'diverged' : ahead ? 'ahead' : behind ? 'behind' : 'identical';
+      return ok({ status, ahead_by: ahead, behind_by: behind });
+    }
     if (rest === '/branches/main/protection') {
       if (repo.protection === 'upgrade')
         return {
@@ -434,7 +465,11 @@ export class FakeGitHub {
     }
     if (rest === '/git/commits') {
       const sha = `c${String(++this.n).padStart(39, '0')}`;
-      repo.commits.set(sha, { tree: String(body?.tree), parents: body?.parents as string[] });
+      repo.commits.set(sha, {
+        tree: String(body?.tree),
+        parents: body?.parents as string[],
+        message: String(body?.message ?? ''),
+      });
       return { status: 201, data: { sha } };
     }
     if (rest === '/labels') return ok(repo.labels.map((name) => ({ name })));
