@@ -156,11 +156,11 @@ export async function setField(d: Locator, label: RegExp, value: string | boolea
 }
 
 /** One item of an operation preview as the Dashboard draws it (`<li data-item>`). */
-export type PreviewItem = { text: string; noChange: boolean };
+export type PreviewItem = { text: string; noChange: boolean; badges: string[] };
 
 /**
- * Reads each `[data-item]` row of the dialog: its text and whether it is marked No change
- * needed. Used only to name the dialog's state in a failure message (R1.14); the scenario does
+ * Reads each `[data-item]` row of the dialog: its text, whether it is marked No change
+ * needed, and the non-empty `data-badge` values of its descendants in document order. Used only to name the dialog's state in a failure message (R1.14); the scenario does
  * not judge what the preview shows.
  */
 export async function readPreviewItems(d: Locator): Promise<PreviewItem[]> {
@@ -169,7 +169,10 @@ export async function readPreviewItems(d: Locator): Promise<PreviewItem[]> {
       (rows as ReadElement[]).map((row) => {
         const text = read.text(row);
         const noChange = row.querySelectorAll('[data-badge="no-change"]').length > 0 || /no change needed/i.test(text);
-        return { text, noChange };
+        const badges = Array.from(row.querySelectorAll('[data-badge]'))
+          .map((b) => (b.getAttribute('data-badge') ?? '').trim())
+          .filter((b) => b !== '');
+        return { text, noChange, badges };
       }),
     ),
   );
@@ -242,6 +245,24 @@ const clip = (s: string, n: number) => {
   return t.length > n ? `${t.slice(0, n - 1)}…` : t;
 };
 
+/** How many changed rows a failure quotes, and how long each quoted row and badge may be. */
+const QUOTED_ROWS = 6;
+const QUOTED_ROW_CHARS = 120;
+const QUOTED_BADGE_CHARS = 30;
+
+/** The changed rows as read, quoted with their badges and bounded; observation only. */
+function quotedChangedRows(items: PreviewItem[]): string {
+  const rows = items.filter((i) => !i.noChange);
+  const shown = rows.slice(0, QUOTED_ROWS).map((r) => {
+    const badges = r.badges.length
+      ? `[badges: ${r.badges.map((b) => clip(b, QUOTED_BADGE_CHARS)).join(', ')}]`
+      : '[no badge]';
+    return `"${clip(r.text, QUOTED_ROW_CHARS)}" ${badges}`;
+  });
+  const more = rows.length - shown.length;
+  return `changed rows as read (observation only, not judged): ${shown.join('; ')}${more > 0 ? `; … and ${more} more not shown` : ''}`;
+}
+
 /** The state a dialog was in when its confirm step did not appear after Preview; see {@link confirmWaitKind}. */
 export type ConfirmWaitKind =
   | 'unreadable'
@@ -306,7 +327,8 @@ export function describeConfirmWait(
   const quote = (t: string | undefined, n = 80) => (t === undefined ? 'none' : `"${clip(t, n)}"`);
   let state: string;
   let withExcerpt = false;
-  switch (confirmWaitKind(s)) {
+  const kind = confirmWaitKind(s);
+  switch (kind) {
     case 'unreadable':
       state = 'whether a dialog is still open could not be read';
       break;
@@ -343,6 +365,7 @@ export function describeConfirmWait(
   const details = [
     `heading ${quote(s.heading)}`,
     `${changed} items change, ${inPlace} No change needed`,
+    ...(kind === 'changedNoConfirm' || kind === 'unmatched' ? [quotedChangedRows(s.items)] : []),
     ...(s.open ? [shownButtons(s.buttons)] : []),
     ...(s.confirmHidden ? [`a button CONFIRM matches exists but is hidden`] : []),
     `after ${Math.round(s.elapsedMs / 1000)} s from the Preview click`,
