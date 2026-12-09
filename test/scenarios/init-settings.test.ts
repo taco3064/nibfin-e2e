@@ -1,5 +1,5 @@
 // init-settings over the fake GitHub and a simulated init: what it must leave alone, and the restore.
-import { deepEqual, equal, match, rejects, throws } from 'node:assert/strict';
+import { deepEqual, equal, match, ok, rejects, throws } from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   CI_JOB,
@@ -478,21 +478,85 @@ test('open Issues left by earlier scenarios are closed as not planned before eac
   t.restored();
 });
 
-test('an Issue open after the quiesce stops the step before main is written, naming it, and the sandbox is restored', async () => {
+/** Opens #499 between the quiesce's close and its post-quiesce listing of the `at`-th quiesce. */
+function openDuringQuiesce(t: ReturnType<typeof harness>, at: number) {
+  const exec = t.h.kit.exec;
+  let quiesces = 0;
+  t.h.kit.exec = (argv, options) => {
+    if (argv[1] === 'ps' && argv.includes('--quiet') && quiesces++ === at) leftIssue(t.h, 499);
+    return exec(argv, options);
+  };
+}
+
+test('an Issue opened after the quiesce close is closed again and the step proceeds', async () => {
+  for (const at of [0, 1]) {
+    const t = harness();
+    openDuringQuiesce(t, at);
+    const out = outcome(await t.run());
+    equal(out.status, 'passed', out.reason);
+    equal(inits(t.h), 3);
+    deepEqual(issueStates(t.h), [[499, 'closed', 'not_planned']]);
+    t.restored();
+  }
+});
+
+test('a listing that still shows closed Issues does not stop the step and names them as stale entries', async () => {
+  const t = harness();
+  leftIssue(t.h, 495);
+  const logs: string[] = [];
+  const log = t.h.kit.log;
+  t.h.kit.log = (line: string) => {
+    logs.push(line);
+    log(line);
+  };
+  const github = t.h.kit.github;
+  const list = github.list.bind(github);
+  // From the second listing on (the post-quiesce one of each step), the lagging listing shows #495 although it is closed.
+  let listed = 0;
+  github.list = (async (path: string, ...rest: unknown[]) => {
+    const got = await (list as (p: string, ...r: unknown[]) => Promise<unknown[]>)(path, ...rest);
+    if (path.endsWith('/issues?state=open') && listed++ % 2 === 1) return [...got, { number: 495 }];
+    return got;
+  }) as typeof github.list;
+  const out = outcome(await t.run());
+  equal(out.status, 'passed', out.reason);
+  equal(inits(t.h), 3);
+  ok(logs.some((l) => /stale listing entry #495 \(state closed/.test(l)), logs.join('\n'));
+  t.restored();
+});
+
+test('an Issue still open at the deadline stops the step before main is written, naming its state, author and times, and the sandbox is restored', async () => {
   for (const [at, step, ran] of [
     [0, 'the waitForCi step', 1],
     [1, 'the no-CI-job step', 2],
   ] as const) {
     const t = harness();
-    const exec = t.h.kit.exec;
-    let quiesces = 0;
-    // The quiesce lists the Job containers after it has closed the Issues, so this one appears in between.
-    t.h.kit.exec = (argv, options) => {
-      if (argv[1] === 'ps' && argv.includes('--quiet') && quiesces++ === at) leftIssue(t.h, 499);
-      return exec(argv, options);
-    };
-    await rejects(t.run, {
-      message: `o/exec has open Issue #499 after the quiesce closed the earlier ones; ${step} writes main past init's ruleset, which needs no Nibfin stage able to merge, so it did not start`,
+    openDuringQuiesce(t, at);
+    const github = t.h.kit.github;
+    const rest = github.rest.bind(github);
+    // Something keeps reopening the Issue after every close.
+    github.rest = (async (method: string, path: string, ...more: unknown[]) => {
+      const got = await (rest as (m: string, p: string, ...r: unknown[]) => Promise<unknown>)(method, path, ...more);
+      const issue = t.h.repo(EXEC).issues.find((i) => i.number === 499);
+      if (method === 'PATCH' && path.endsWith('/issues/499') && issue) {
+        Object.assign(issue, {
+          state: 'open',
+          state_reason: 'reopened',
+          user: { login: 'reopener' },
+          created_at: '2026-01-02T03:04:05Z',
+          updated_at: '2026-01-02T03:05:06Z',
+        });
+      }
+      return got;
+    }) as typeof github.rest;
+    await rejects(t.run, (e: Error) => {
+      match(e.message, /^o\/exec has open Issue #499 after the quiesce closed the earlier ones and closing them again for 60 s /);
+      match(
+        e.message,
+        /#499 \(state open, state_reason reopened, author reopener, created_at 2026-01-02T03:04:05Z, updated_at 2026-01-02T03:05:06Z, not in the quiesce's listing\)/,
+      );
+      match(e.message, new RegExp(`${step} writes main past init's ruleset, which needs no Nibfin stage able to merge, so it did not start$`));
+      return true;
     });
     equal(inits(t.h), ran);
     t.restored();

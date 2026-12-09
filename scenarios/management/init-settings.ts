@@ -5,7 +5,18 @@ import type { BranchRule } from '../../src/host/sandbox.ts';
 import type { ExecResult } from '../../src/host/exec.ts';
 import type { RunContext, Scenario } from '../../src/types.ts';
 import { Check, message, tail } from '../lib/check.ts';
-import { LIBRARY_VARIABLES, RULESET_FIELDS, quiesceSandbox, removeInitWrites, rulesetBody, writeFixtureContent } from '../lib/fixture.ts';
+import {
+  LIBRARY_VARIABLES,
+  RULESET_FIELDS,
+  describeIssueRead,
+  quiesceSandboxClosing,
+  removeInitWrites,
+  rulesetBody,
+  settleOpenIssues,
+  writeFixtureContent,
+} from '../lib/fixture.ts';
+import { redact } from '../lib/checks.ts';
+import { DEADLINE } from '../lib/waits.ts';
 import type { RulesetDetail } from '../lib/fixture.ts';
 import { nibfinFacts, repoRefs, whoami } from '../lib/github.ts';
 import type { RepoRefs } from '../lib/github.ts';
@@ -1104,13 +1115,14 @@ async function run(ctx: RunContext, kit: Kit) {
   // Earlier scenarios of the leg leave Issues open and may leave runs or Job containers, so that work
   // is ended first; an Issue still open afterwards stops the step.
   const quiesceBeforeMain = async (step: string): Promise<void> => {
-    await quiesceSandbox(kit, execution);
-    const open = (await gh.list<{ number: number; pull_request?: unknown }>(`${r}/issues?state=open`)).filter(
-      (i) => i.pull_request === undefined,
-    );
+    const closed = await quiesceSandboxClosing(kit, execution);
+    const open = await settleOpenIssues(kit, execution, closed);
     if (open.length)
       throw new Error(
-        `${execution} has open Issue ${open.map((i) => `#${i.number}`).join(', ')} after the quiesce closed the earlier ones; ${step} writes main past init's ruleset, which needs no Nibfin stage able to merge, so it did not start`,
+        redact(
+          `${execution} has open Issue ${open.map((i) => `#${i.read.number}`).join(', ')} after the quiesce closed the earlier ones and closing them again for ${Math.round(DEADLINE.issueSettle / 1000)} s did not make them read closed: ${open.map((i) => describeIssueRead(i.read, i.targetedByQuiesce)).join('; ')}; ${step} writes main past init's ruleset, which needs no Nibfin stage able to merge, so it did not start`,
+          kit.secrets(),
+        ),
       );
   };
 
