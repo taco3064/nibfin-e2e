@@ -250,6 +250,14 @@ const QUOTED_ROWS = 6;
 const QUOTED_ROW_CHARS = 120;
 const QUOTED_BADGE_CHARS = 30;
 
+/**
+ * Whether a preview row is a manual owner step: a change the Dashboard shows as one only a person
+ * can make outside it (its `data-badge="blocked"` badge, labelled "Needs you"; R5.40's App
+ * settings link is one). Matched on the badge, not the wording, which may appear elsewhere in a
+ * row. A row marked No change needed is never one.
+ */
+export const manualOwnerStep = (i: PreviewItem): boolean => !i.noChange && i.badges.includes('blocked');
+
 /** The changed rows as read, quoted with their badges and bounded; observation only. */
 function quotedChangedRows(items: PreviewItem[]): string {
   const rows = items.filter((i) => !i.noChange);
@@ -272,6 +280,7 @@ export type ConfirmWaitKind =
   | 'planning'
   | 'unmatched'
   | 'nothingToChange'
+  | 'manualStepsOnly'
   | 'changedNoConfirm'
   | 'nothing';
 
@@ -291,20 +300,23 @@ function confirmLikeButtons(s: ConfirmWaitState): string[] {
  * Classifies the dialog's state when its confirm step did not appear after Preview, taking the
  * first that applies: unreadable, closed, replaced (a different heading than before Preview), a
  * planning failure, still planning, a confirm-like button {@link CONFIRM} does not match (only
- * with changed items), a preview whose items are all No change needed, changed items with no
- * confirm step, and nothing read. {@link describeConfirmWait} names the same state, so a caller
+ * with a change Nibfin would perform), a preview whose items are all No change needed, a preview
+ * whose changed items are all manual owner steps ({@link manualOwnerStep}), changed items Nibfin
+ * would perform with no confirm step, and nothing read. {@link describeConfirmWait} names the same state, so a caller
  * that accepts one kind and the failure text can never disagree about the dialog.
  */
 export function confirmWaitKind(s: ConfirmWaitState): ConfirmWaitKind {
   const changed = s.items.some((i) => !i.noChange);
+  const performable = s.items.some((i) => !i.noChange && !manualOwnerStep(i));
   if (s.open === undefined) return 'unreadable';
   if (!s.open) return 'closed';
   if (s.headingBefore !== undefined && s.heading !== undefined && s.headingBefore !== s.heading) return 'replaced';
   if (s.code !== undefined) return 'failure';
   if (s.planning) return 'planning';
-  if (changed && confirmLikeButtons(s).length) return 'unmatched';
+  if (performable && confirmLikeButtons(s).length) return 'unmatched';
   if (s.items.length && !changed) return 'nothingToChange';
-  if (changed) return 'changedNoConfirm';
+  if (!performable && changed) return 'manualStepsOnly';
+  if (performable) return 'changedNoConfirm';
   return 'nothing';
 }
 
@@ -354,6 +366,9 @@ export function describeConfirmWait(
     case 'nothingToChange':
       state = `a preview with all ${s.items.length} items No change needed and no confirm step`;
       break;
+    case 'manualStepsOnly':
+      state = `a preview with ${changed} items to change, all manual owner steps (data-badge "blocked", shown as Needs you), and ${inPlace} No change needed and no confirm step`;
+      break;
     case 'changedNoConfirm':
       state = `a preview with ${changed} items to change and ${inPlace} No change needed but no confirm step; this is a gh-nibfin Dashboard defect`;
       break;
@@ -365,7 +380,7 @@ export function describeConfirmWait(
   const details = [
     `heading ${quote(s.heading)}`,
     `${changed} items change, ${inPlace} No change needed`,
-    ...(kind === 'changedNoConfirm' || kind === 'unmatched' ? [quotedChangedRows(s.items)] : []),
+    ...(kind === 'changedNoConfirm' || kind === 'unmatched' || kind === 'manualStepsOnly' ? [quotedChangedRows(s.items)] : []),
     ...(s.open ? [shownButtons(s.buttons)] : []),
     ...(s.confirmHidden ? [`a button CONFIRM matches exists but is hidden`] : []),
     `after ${Math.round(s.elapsedMs / 1000)} s from the Preview click`,
@@ -504,14 +519,22 @@ export async function awaitConfirm(page: Page, d: Locator, w: ConfirmWait): Prom
  * After the upgrade dialog's Preview click, waits for its confirm step (R9.21) and returns the
  * scenario note; it never clicks Confirm. R9.21 does not say whether a confirm step must appear
  * when every item is already No change needed (不需變更), so that state, read at the end of the
- * full wait, is noted as not judged with its item count and buttons. Every other state without a
+ * full wait, is noted as not judged with its item count and buttons. So is a preview whose
+ * changed items are all manual owner steps (R5.40, see {@link manualOwnerStep}), which leaves
+ * Nibfin nothing to confirm; its rows, badges and buttons are quoted. Every other state without a
  * confirm button fails as {@link awaitConfirm} does. The preview items only classify the state;
  * they are not judged.
  */
 export async function upgradeConfirmOrNothingToChange(page: Page, d: Locator, w: ConfirmWait): Promise<string> {
   const r = await waitForConfirm(page, d, w);
   if ('confirm' in r) return `${w.what} reaches the confirm step after Preview (closed without confirming)`;
-  if (confirmWaitKind(r.state) !== 'nothingToChange') failConfirmWait(r.state, w);
+  const kind = confirmWaitKind(r.state);
+  if (kind === 'manualStepsOnly') {
+    const manual = r.state.items.filter((i) => !i.noChange).length;
+    const noChange = r.state.items.length - manual;
+    return `${w.what} confirm step not judged (${w.rule}): the preview listed ${manual} changed items, all manual owner steps for the owner to make (matched data-badge "blocked", Needs you; R5.40), and ${noChange} No change needed, and no confirm step, so Nibfin would perform nothing; ${quotedChangedRows(r.state.items)}; ${shownButtons(r.state.buttons)}; closed without confirming`;
+  }
+  if (kind !== 'nothingToChange') failConfirmWait(r.state, w);
   return `${w.what} confirm step not judged (${w.rule}): the preview listed all ${r.state.items.length} items No change needed (不需變更) and no confirm step, so nothing would change; ${shownButtons(r.state.buttons)}; closed without confirming`;
 }
 
@@ -681,8 +704,8 @@ async function commandDialogs(page: Page, schema: Map<string, SchemaInput[]>, no
 
 /**
  * R9.21: Upgrade, opened from the Runner view, goes from Preview to its confirm step. A preview that
- * lists every item as No change needed and offers no confirm step is noted as not judged, since
- * R9.21 leaves that case open; see {@link upgradeConfirmOrNothingToChange}. The dialog is then
+ * lists every item as No change needed, or only manual owner steps besides, and offers no confirm
+ * step is noted as not judged, since R9.21 leaves that case open; see {@link upgradeConfirmOrNothingToChange}. The dialog is then
  * closed without confirming, so Upgrade is never applied; what the preview shows is not judged.
  */
 async function upgradeConfirmStep(page: Page, notes: string[]) {

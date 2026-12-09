@@ -390,6 +390,47 @@ test('the upgrade step notes, without failing, a preview with all items No chang
   );
 });
 
+const MANUAL_ROW =
+  '<li data-item="m"><span>add in the App settings https://github.com/settings/apps/x/permissions</span><span data-badge="blocked">Needs you</span><span data-badge="readback">Not confirmed</span></li>';
+
+test('confirmWaitKind tells manual owner steps from changes Nibfin would perform', () => {
+  const manual: PreviewItem = { text: 'add in the App settings', noChange: false, badges: ['blocked', 'readback'] };
+  const manualNoChange: PreviewItem = { ...manual, noChange: true };
+  equal(confirmWaitKind(state({ items: [manual, inPlace] })), 'manualStepsOnly');
+  equal(confirmWaitKind(state({ items: [manual, changed] })), 'changedNoConfirm');
+  equal(confirmWaitKind(state({ items: [manualNoChange, inPlace] })), 'nothingToChange');
+  equal(confirmWaitKind(state({ items: [manual], buttons: ['Cancel', 'Execute'] })), 'manualStepsOnly');
+  equal(confirmWaitKind(state({ items: [manual, changed], buttons: ['Cancel', 'Execute'] })), 'unmatched');
+  ok(!/defect/.test(describeConfirmWait(state({ items: [manual] }), 'R9.21').observed));
+});
+
+test('the upgrade step notes, without failing, a preview whose only changed items are manual owner steps', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const d = await dialogWithPreview(`<ul>${MANUAL_ROW}<li data-item="n"><span>create label x</span><span data-badge="no-change">No change needed</span></li></ul><button>Close</button>`);
+  await d.getByRole('button', { name: 'Preview' }).click();
+  const note = await upgradeConfirmOrNothingToChange(thePage(), d, {
+    ...PLANNING_WAIT,
+    clickedAt: Date.now(),
+    headingBefore: 'Runner add',
+  });
+  match(note, /^upgrade confirm step not judged \(R9\.21\): the preview listed 1 changed items, all manual owner steps .*matched data-badge "blocked", Needs you; R5\.40\), and 1 No change needed, and no confirm step, so Nibfin would perform nothing; /);
+  match(note, /"add in the App settings .*" \[badges: blocked, readback\]; buttons shown: "Close"; closed without confirming$/);
+});
+
+test('the upgrade step fails R9.21 for a preview mixing a manual owner step and a performable change', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const d = await dialogWithPreview(`<ul>${MANUAL_ROW}<li data-item="a"><span>update a</span></li></ul><button>Close</button>`);
+  await d.getByRole('button', { name: 'Preview' }).click();
+  await rejects(
+    upgradeConfirmOrNothingToChange(thePage(), d, { ...PLANNING_WAIT, clickedAt: Date.now(), headingBefore: 'Runner add' }),
+    (error: Error) => {
+      match(error.message, /^R9\.21: expected a confirm step in upgrade; observed a preview with 2 items to change and 0 No change needed but no confirm step; this is a gh-nibfin Dashboard defect; /);
+      match(error.message, /"add in the App settings .*" \[badges: blocked, readback\]; "update a" \[no badge\]/);
+      return true;
+    },
+  );
+});
+
 test('the upgrade step fails R9.21 for a preview with a changed item and no confirm step', async (t) => {
   if (skipped) return t.skip(skipped);
   const d = await dialogWithPreview(
