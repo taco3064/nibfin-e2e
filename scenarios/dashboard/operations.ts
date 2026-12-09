@@ -1160,7 +1160,7 @@ async function pauseResume(ctx: RunContext, secrets: Secrets, f: Fixtures, notes
   }
   const restored = fixtureRestoreNote(FIXTURE_F, rewrote);
   if (failure) throw new Error(`${text(failure.error)}; ${restored}`, { cause: failure.error });
-  if (rewrote) notes.push(restored);
+  notes.push(restored);
 }
 
 export const dashboardOperations = defineScenario({
