@@ -287,8 +287,11 @@ export class FakeGitHub {
       const reach = (sha: string) => {
         const seen = new Set<string>();
         const todo = [sha];
-        for (let s = todo.pop(); s !== undefined; s = todo.pop())
-          if (!seen.has(s)) (seen.add(s), todo.push(...(repo.commits.get(s)?.parents ?? [])));
+        for (let s = todo.pop(); s !== undefined; s = todo.pop()) {
+          if (seen.has(s)) continue;
+          seen.add(s);
+          todo.push(...(repo.commits.get(s)?.parents ?? []));
+        }
         return seen;
       };
       const [base, head] = [x[1] as string, x[2] as string];
