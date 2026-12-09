@@ -845,3 +845,25 @@ async function pastBound<T>(t: TestContext, sim: Sim, run: Promise<T>): Promise<
   }
   return done;
 }
+
+test('config-rejections: a light-stage Job that paired an attempt is kept as a light-stage-job sample, and the verdict is the same', async () => {
+  const pick = (name: string) => (name === ACCEPTED_CASE.name ? undefined : { route: LIGHT, noAgent: true });
+  const samples: { name: string; source: string; text: string }[] = [];
+  const plain = byAttempt(pick, 2);
+  const without = await configRejections(() => plain.sim.kit).run(ctxOf(plain.sim));
+  const { sim } = byAttempt(pick, 2);
+  const out = await configRejections(() => sim.kit).run({
+    ...ctxOf(sim),
+    sample: (name, source, text) => void samples.push({ name, source, text }),
+  });
+  deepEqual(out, without);
+  const kept = samples.filter((s) => s.name === 'light-stage-job');
+  ok(kept.length >= 1);
+  const last = kept.at(-1) as { source: string; text: string };
+  const doc = JSON.parse(last.text) as Record<string, { id?: string; labels?: { stage?: string }; stage?: string; noWorkspace?: boolean; job?: string } | null>;
+  equal(doc.commitRead?.noWorkspace, true);
+  ok(doc.event?.id);
+  ok(last.source.includes(doc.event?.id as string));
+  ok('projection' in doc && 'pendingComment' in doc);
+  ok(doc.projection === null || typeof doc.projection === 'object');
+});

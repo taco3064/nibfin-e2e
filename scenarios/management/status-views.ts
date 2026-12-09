@@ -357,6 +357,10 @@ async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames): 
   }
 
   const { person, repo: repoView } = measured;
+  // Keep the raw person text (with its `registered:` lines) and the JSON read in the same round, with unnameable repositories hidden.
+  const personTextRead = measured.texts[0];
+  if ('value' in personTextRead) ctx.sample?.('status-text', personTextRead.value.command, personTextRead.value.shown.stdout);
+  ctx.sample?.('status-json', person.command, person.shown.stdout);
   for (const v of [person, repoView]) {
     const errors = validate(v.data);
     c.that(!errors.length, 'R5.47', `${v.command} does not match status.schema.json: ${errors.join('; ')}`);

@@ -94,8 +94,26 @@ export interface HostContext extends HostOperations {
   peer(): PeerHandle;
 }
 
+/** Raw output a scenario read, kept in its result entry so a unit-test fixture can be refreshed from a real run. */
+export interface Sample {
+  /** A stable name, such as `status-text`, `status-json`, `help:<command path>` or `light-stage-job`. */
+  name: string;
+  /** The command or source the text came from. */
+  source: string;
+  /** The text, with secrets hidden and cut to the per-sample cap. */
+  text: string;
+  /** True when the text was cut at the cap. */
+  truncated?: true;
+}
+
 /** Context handed to provisioning steps and scenarios. */
 export interface RunContext extends HostContext {
+  /**
+   * Keeps raw output the scenario read as a sample in its result entry (one copy per name; a later call
+   * with the same name replaces the earlier one). The harness hides secrets and cuts the text; the call
+   * never throws and never affects the outcome. Only a scenario's own context has it.
+   */
+  sample?(name: string, source: string, text: string): void;
   /**
    * The earliest limit that cuts this context's work off, in epoch ms, the moment `signal`
    * aborts. For a provisioning step it is the harness budget's work limit (the budget's end

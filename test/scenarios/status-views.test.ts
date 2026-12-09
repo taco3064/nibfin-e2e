@@ -195,7 +195,13 @@ function harness() {
     writeFileSync(join(work, 'gh-nibfin', 'schema', 'status.schema.json'), JSON.stringify(s));
   };
   schema({ type: 'object', properties: { nibfin: {}, host: {} }, required: ['nibfin', 'host'] });
-  const ctx = context(github, { facts: h.kit.facts, workPath: (...p) => join(work, ...p), signal: h.kit.signal });
+  const samples: { name: string; source: string; text: string }[] = [];
+  const ctx = context(github, {
+    facts: h.kit.facts,
+    workPath: (...p) => join(work, ...p),
+    signal: h.kit.signal,
+    sample: (name, source, text) => void samples.push({ name, source, text }),
+  });
   const run = async () => {
     const out = await runStatusViews(ctx, host);
     for (const said of [out.reason, ...h.logs]) nameless(said);
@@ -203,7 +209,7 @@ function harness() {
   };
   /** No reason and no log line names a repository that is private or another owner's. */
   const nameless = (said: string) => ok(!/secret-plan|hidden-thing/i.test(said), said);
-  return { h, n, work, gist, envs, ghCalls, table, calls, hooks, schema, run, abort: h.abort, logs: h.logs };
+  return { samples, h, n, work, gist, envs, ghCalls, table, calls, hooks, schema, run, abort: h.abort, logs: h.logs };
 }
 
 /** Runs the harness after `change` and returns the reason of the failure it must give. */
@@ -304,6 +310,20 @@ test('both views pass on a healthy host, without an Actions run, a runner regist
   equal(t.calls.some((c) => /actions\/runs|actions\/runners|PUT |DELETE /.test(c)), false);
   equal(t.calls.some((c) => c.includes('secret-plan') || c.includes('hidden-thing')), false);
   deepEqual(t.h.calls.filter((c) => c.argv.includes('host-key')), []);
+});
+
+test('the person status text and the status --json read with it are kept as samples, without changing the verdict', async () => {
+  const t = harness();
+  const out = await t.run();
+  equal(out.status, 'passed', out.reason);
+  const [text, json] = [t.samples.find((x) => x.name === 'status-text'), t.samples.find((x) => x.name === 'status-json')];
+  equal(text?.source, 'gh nibfin status');
+  equal(json?.source, 'gh nibfin status --json');
+  ok(text?.text.length);
+  // The JSON sample is the document parseHostStatus reads, and hides the repositories that cannot be named.
+  ok(parseHostStatus(json?.text ?? ''));
+  for (const x of t.samples) ok(!/secret-plan|hidden-thing/i.test(x.text), x.text);
+  deepEqual(t.samples.map((x) => x.name).sort(), ['status-json', 'status-text']);
 });
 
 test('R5.43: each wrong, missing or failed host field is named with what it was compared with', async () => {
