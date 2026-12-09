@@ -1,0 +1,26 @@
+{
+  "recorded": {
+    "provisional": true,
+    "from": [
+      "https://github.com/taco3064/nibfin-e2e/issues/1482 (the failure quote: a registered: line naming the execution sandbox before its header)",
+      "taco3064/gh-nibfin@db6b971 internal/cmd/status.go (header: fmt.Fprintf(w, \"\\n%s\\n\", clean(repo)))",
+      "taco3064/gh-nibfin@db6b971 internal/cmd/status_worker.go (  registered: <repo> (by … at …); job lines)"
+    ],
+    "note": "replace with the next gate run's recorded sample (see README.md)"
+  },
+  "context": {
+    "execution": "june-shoal/nibfin-e2e-sandbox"
+  },
+  "samples": [
+    {
+      "name": "status-text",
+      "source": "gh nibfin status",
+      "text": "Worker https://worker.example.invalid (owner june-shoal)\n  queue: 0 queued, 0 running; hosts: 1 of 1 online\n  registered: june-shoal/nibfin-e2e-sandbox (by e2e-owner at 2026-12-01T08:00:00Z)\n  registered: june-shoal/another-repository (by e2e-owner at 2026-12-01T08:05:00Z)\nlatest image: ghcr.io/taco3064/nibfin@sha256:dddddddddddd\n\nscope or request Issues assigned to e2e-owner on github.com:\njune-shoal/nibfin-e2e-sandbox\n  #101 e2e first case\n    blocked by: june-shoal/another-repository#205\n    job route on e2e-host, 2026-12-01T08:10:00Z to 2026-12-01T08:10:20Z\n  #102 e2e second case\n    job finish here since 2026-12-01T08:12:00Z (log: gh nibfin dashboard)\njune-shoal/another-repository\n  #101 another repository, the same number as the first case\n  #205 another repository, blocks #101\n"
+    },
+    {
+      "name": "status-json",
+      "source": "gh nibfin status --json",
+      "text": "{\"host\":{\"host\":{\"running\":true},\"providers\":[{\"provider\":\"claude\",\"loggedIn\":true}]},\"nibfin\":{\"path\":\"nibfin\",\"source\":\"host\",\"host\":\"present\",\"workers\":[{\"url\":\"https://worker.example.invalid\",\"owner\":\"june-shoal\",\"repos\":[{\"repo\":\"june-shoal/nibfin-e2e-sandbox\"},{\"repo\":\"june-shoal/another-repository\"}]}]},\"repos\":[{\"repo\":\"june-shoal/nibfin-e2e-sandbox\",\"permission\":\"admin\",\"issues\":[{\"number\":101,\"blockedBy\":[{\"repo\":\"june-shoal/another-repository\",\"number\":205,\"state\":\"open\"}]},{\"number\":102}]},{\"repo\":\"june-shoal/another-repository\",\"permission\":\"admin\",\"issues\":[{\"number\":101},{\"number\":205}]}]}"
+    }
+  ]
+}

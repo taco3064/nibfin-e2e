@@ -1,0 +1,19 @@
+{
+  "recorded": {
+    "provisional": true,
+    "from": [
+      "https://github.com/taco3064/nibfin-e2e/issues/1490 (the R5.23 failure on --verification-slots)",
+      "taco3064/gh-nibfin@db6b971 internal/cmd/root.go (runner add flag definitions); internal/op/op.go (DefaultRunnerAddCount = 2)",
+      "Abbreviated: the descriptions of --code, --org and --worker are shortened and --yes (added by addYesFlag) is left out; cobra column layout is reconstructed"
+    ],
+    "note": "replace with the next gate run's recorded sample (see README.md)"
+  },
+  "context": {},
+  "samples": [
+    {
+      "name": "help:runner add",
+      "source": "gh nibfin runner add --help",
+      "text": "Add Runners on this host, or connect it to a Worker to host\n\nUsage:\n  gh nibfin runner add <claude|codex> | --worker URL --code CODE [flags]\n\nFlags:\n      --code string                one-time host registration code of the --worker owner\n      --count int                  number of Runners (default 2)\n  -h, --help                       help for add\n      --org string                 register with this organization's Nibfin Worker (you are an active member)\n      --verification-slots value   verification slots of this host's nibfin-host, apart from Runners (default 1 on a new host; without the flag the current count is kept)\n      --worker string              the organization's Nibfin Worker URL\n"
+    }
+  ]
+}

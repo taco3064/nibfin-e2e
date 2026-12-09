@@ -17,6 +17,8 @@ export interface LaterJob {
   commit?: string;
   commitGone?: boolean;
   noWorkspace?: boolean;
+  /** The exact exit code and output of the commit read, in place of the fixed answers above (for example a recorded real git output). */
+  commitOutput?: { code: number; stdout: string; stderr: string };
 }
 
 /** What simulated Nibfin does with one fixture Issue's first Job. `{job}` in a comment is replaced by the Job's own id. */
@@ -36,6 +38,8 @@ export interface JobPlan {
   commitGone?: boolean;
   /** The container holds no git checkout, as a light-stage Job's does: the commit read exits 128. */
   noWorkspace?: boolean;
+  /** The exact exit code and output of the commit read, in place of the fixed answers of `commit`, `commitGone` and `noWorkspace`. */
+  commitOutput?: { code: number; stdout: string; stderr: string };
   /** The container dies only once this settles, so a test can hold a Job in flight. */
   hold?: Promise<void>;
   /** The built-in `podman container inspect` answers "no such container" for this Job's container, as if it was gone before it could be inspected. */
@@ -116,6 +120,7 @@ export function simulate(
   const readOf = async (job: SimJob, container: string): Promise<ExecResult> => {
     await job.plan.commitHold;
     timeline.push(`commit ${job.issue}`);
+    if (job.plan.commitOutput) return { ...job.plan.commitOutput };
     if (job.plan.noWorkspace)
       return { code: 128, stdout: '', stderr: 'fatal: not a git repository (or any of the parent directories): .git' };
     return job.plan.commitGone
@@ -198,7 +203,7 @@ export function simulate(
     const p = plan(repo, number);
     const r = p.route;
     if (r) {
-      const rp: JobPlan = { ...(r.commitGone ? { commitGone: true } : {}), ...(r.noWorkspace ? { noWorkspace: true } : {}) };
+      const rp: JobPlan = { ...(r.commitGone ? { commitGone: true } : {}), ...(r.noWorkspace ? { noWorkspace: true } : {}), ...(r.commitOutput ? { commitOutput: r.commitOutput } : {}) };
       jobs.set(route.id, { repo, issue: number, plan: rp, commit: r.commit ?? head, id: route.job });
     }
     start(route);
@@ -243,7 +248,7 @@ export function simulate(
     for (const l of p.later ?? []) {
       const lid = String(100 + ++next);
       const ljob = jobId(100 + next);
-      const lp: JobPlan = { ...(l.commitGone ? { commitGone: true } : {}), ...(l.noWorkspace ? { noWorkspace: true } : {}) };
+      const lp: JobPlan = { ...(l.commitGone ? { commitGone: true } : {}), ...(l.noWorkspace ? { noWorkspace: true } : {}), ...(l.commitOutput ? { commitOutput: l.commitOutput } : {}) };
       jobs.set(lid, { repo, issue: number, plan: lp, commit: l.commit ?? h.repo(repo).branches.get('main') ?? '', id: ljob });
       const lc: FakeContainer = { id: lid, repo, issue: number, job: ljob, stage: l.stage ?? 'finish', startedAt: h.kit.now() };
       start(lc);
