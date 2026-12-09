@@ -132,6 +132,34 @@ export function labelMismatch(spec: FixtureSpec, labels: string[]): string | und
     : `has Nibfin labels [${have.join(', ')}], expected [${want.join(', ')}]`;
 }
 
+/** Fixture F's spec, which the pause/resume step restores afterwards. */
+export const FIXTURE_F = FIXTURES.find((f) => f.key === 'F') as FixtureSpec;
+
+/** The label writes that make a fixture's Nibfin labels match its spec; other labels are never touched. */
+export function fixtureLabelRestore(spec: FixtureSpec, labels: string[]): { add: string[]; remove: string[] } {
+  return {
+    add: spec.labels.filter((l) => !labels.includes(l)),
+    remove: labels.filter((l) => (NIBFIN_LABELS as readonly string[]).includes(l) && !spec.labels.includes(l)),
+  };
+}
+
+/**
+ * Why restoring a fixture's labels after the pause/resume step failed, or `undefined` when there
+ * was no error and the read-back matches the spec. `before`/`after` are `undefined` when unread.
+ */
+export function fixtureRestoreProblem(
+  spec: FixtureSpec,
+  where: { repo: string; number: number },
+  before: string[] | undefined,
+  after: string[] | undefined,
+  error?: unknown,
+): string | undefined {
+  if (error === undefined && after && !labelMismatch(spec, after)) return undefined;
+  const shown = (labels: string[] | undefined) => (labels ? `[${labels.join(', ')}]` : 'unread');
+  const cause = error === undefined ? '' : `; ${error instanceof Error ? error.message : String(error)}`;
+  return `restoring fixture ${spec.key} (${where.repo}#${where.number}) to [${[...spec.labels].sort().join(', ')}] after the pause/resume step: labels before ${shown(before)}, after ${shown(after)}${cause}`;
+}
+
 /** Stage of an open Issue by labels only (Proposal R9.2). */
 export function stageOf(labels: string[]): 'Shape' | 'Deliver' | 'Done' | undefined {
   if (labels.includes('delivered')) return 'Done';

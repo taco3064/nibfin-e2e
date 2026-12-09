@@ -54,6 +54,9 @@ import {
   snapshotRepos,
   TOKEN_PATTERN,
   updateMarkerState,
+  fixtureLabelRestore,
+  fixtureRestoreProblem,
+  FIXTURE_F,
 } from '../../scenarios/dashboard/checks.ts';
 
 test('the session URL needs the proof only in the fragment, and reasons never carry it', () => {
@@ -468,6 +471,30 @@ test('the R9.20 target F needs scope+pause without shaped and the open, undelive
   deepEqual(pauseResumePreconditions({ ...F, labels: ['scope', 'shaped', 'pause'] }, A, [{ id: 1 }]), [
     'F has [scope, shaped, pause]',
   ]);
+});
+
+test("fixture F's restore adds missing spec labels, removes extra Nibfin ones and leaves the rest", () => {
+  deepEqual(fixtureLabelRestore(FIXTURE_F, ['scope']), { add: ['pause'], remove: [] });
+  deepEqual(fixtureLabelRestore(FIXTURE_F, ['scope', 'pause']), { add: [], remove: [] });
+  deepEqual(fixtureLabelRestore(FIXTURE_F, ['scope', 'pause', 'bug']), { add: [], remove: [] });
+  deepEqual(fixtureLabelRestore(FIXTURE_F, ['scope', 'pause', 'pending', 'bug']), { add: [], remove: ['pending'] });
+});
+
+test('a failed restore of fixture F names F, the labels before and after and the error', () => {
+  const at = { repo: 'o/r', number: 801 };
+  equal(fixtureRestoreProblem(FIXTURE_F, at, ['scope'], ['pause', 'scope', 'bug']), undefined);
+  equal(
+    fixtureRestoreProblem(FIXTURE_F, at, ['scope'], ['scope']),
+    'restoring fixture F (o/r#801) to [pause, scope] after the pause/resume step: labels before [scope], after [scope]',
+  );
+  equal(
+    fixtureRestoreProblem(FIXTURE_F, at, ['scope'], undefined, new Error('HTTP 502')),
+    'restoring fixture F (o/r#801) to [pause, scope] after the pause/resume step: labels before [scope], after unread; HTTP 502',
+  );
+  equal(
+    fixtureRestoreProblem(FIXTURE_F, at, undefined, undefined, new Error('HTTP 502')),
+    'restoring fixture F (o/r#801) to [pause, scope] after the pause/resume step: labels before unread, after unread; HTTP 502',
+  );
 });
 
 /** The parts of gh-nibfin's status schema the lights need: the repository view of `status -R --json`. */
