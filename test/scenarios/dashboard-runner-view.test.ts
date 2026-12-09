@@ -6,11 +6,13 @@ import { test } from 'node:test';
 import {
   agentContainers,
   busyRow,
+  busySlot,
   endedEarly,
   firstLogLines,
   guideInOrder,
   guideSteps,
   idleRows,
+  jobListRow,
   judgeDashboardLogin,
   judgeViewWorker,
   logProblem,
@@ -382,4 +384,44 @@ test('a Cloudflare login in the Dashboard output or the Runner view is quoted; t
   match(judge({ output: `started\n${login}` }).join(), /^R5\.90: the output of gh nibfin dashboard shows a Cloudflare login in the line "Approve the Cloudflare sign-in: ABCD-1234"/);
   match(judge({ pieces: ['Runners', login] }).join(), /^R5\.90: the Runner view shows a Cloudflare login in the line "Approve/);
   deepEqual(judge({ pieces: [`#7 ${login}`, login], rows: [row(`Scripted 1 Busy o/exec#7 ${login} 3m`)] }), []);
+});
+
+const JOB694 = '#694 · shape Running runnervmdxvd2-abc · offline · Waits for this host to come back, or to be taken back after the offline limit';
+
+test('a Worker job-list row is never a local Runner slot (R9.5, R5.43)', () => {
+  const idle = [1, 2, 3, 4].map((n) => row(`Scripted ${n} Idle`));
+  const rows = [...idle, row(JOB694)];
+  equal(slotRows(rows).map((r) => r.state).join(), 'idle,idle,idle,idle');
+  const four = runnerStatusOf(new FakeNibfinHost({ dataHome: testDataHome() }).install({ scripted: 4, claude: 0 }).status());
+  deepEqual(runnerViewProblems(view({}, { rows }), [four]), []);
+  // Busy local slots still count, beside a job-list row and with title words.
+  const busy = row('Scripted 1 Busy o/exec#7 (opens GitHub) · shape · <1m Open log');
+  equal(busySlot([busy, row(JOB694)], 7)?.text, busy.text);
+  equal(busyRow([busy, row(JOB694)], 7).misses.length, 0);
+  for (const t of ['e2e status jobs: wait for a free slot', 'it waits while running, queued #99'])
+    equal(busySlot([row(`Scripted 1 Busy o/exec#12 ${t} · shape · 1m`), row(JOB694)], 12) !== undefined, true);
+  // Jobs on another host, a commit job and a queued job.
+  for (const t of ['#9 · deliver Running hostB · busy', 'o/exec abc1234f · deliver Running hostB · busy'])
+    equal(slotRows([row(t)]).length, 0, t);
+  equal(jobListRow('o/exec#9 · deliver Queued · Waits for a free Runner'), false);
+  equal(jobListRow('claude-1 busy #967 Scope Deliver 0:12'), false);
+  equal(jobListRow('Scripted 1 Idle'), false);
+});
+
+test('the R9.5 slots problem names the rows left out as job-list rows, capped', () => {
+  const rows = [row('Scripted 1 Idle'), ...[1, 2, 3, 4].map((n) => row(`#${n} · shape Running hostB · offline`))];
+  const p = runnerViewProblems(view({}, { rows }), [host()])[0] ?? '';
+  match(p, /^R9\.5: the Runner rows show 1 idle, 0 busy, 0 offline, status has 2 slot\(s\): 2 idle, 0 busy, 0 offline; left out as Worker job-list rows: "#1 · shape/);
+  match(p, /and 1 more$/);
+  doesNotMatch(p, /#4 ·/);
+});
+
+test('the login judgement keeps the pieces of job-list rows out (R5.90)', () => {
+  const title = '#694 · shape Approve the Cloudflare sign-in: ABCD-1234 Running hostB · offline · Waits for this host to come back';
+  const c = new Check();
+  judgeDashboardLogin(c, { output: 'ok', pieces: [title, title.replace('#694 · ', '')], rows: [row('Scripted 1 Idle'), row(title)] });
+  deepEqual(c.problems, []);
+  const d = new Check();
+  judgeDashboardLogin(d, { output: 'ok', pieces: ['Approve the Cloudflare sign-in: ABCD-1234'], rows: [row('Scripted 1 Idle')] });
+  equal(d.problems.length, 1);
 });

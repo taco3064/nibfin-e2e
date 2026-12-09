@@ -45,12 +45,34 @@ export function stateWords(text: string): SlotState[] {
   return [...new Set((text.match(STATE_WORD) ?? []).map((w) => w.toLowerCase() as SlotState))];
 }
 
+/** A standalone commit sha: 7–40 hex characters with a digit and a letter a–f, not joined to other word characters or `-`. */
+const COMMIT_REF = /(?<![\w-])(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}(?![\w-])/i;
+
 /**
- * The rows that each stand for one Runner slot: those with exactly one distinct state word and no
- * row with a state word inside them. A wider element around several slots, a legend, the timeline's
- * lanes and the guide's steps are none. `at` is the row's index in `rows`.
+ * Whether a row's text is a row of the Worker's queued and running jobs rather than a local Runner
+ * slot (Proposal R5.43, R9.17). A job row names its work (an Issue `#n` or a commit) first and then
+ * its stage, host and waiting reason, so a host's idle/busy/offline word comes after the work. A
+ * local slot row puts its state word before its work, and an Issue title, which follows the work,
+ * cannot move either "first". The test uses no job-state or waiting-reason words, which a title may hold.
  */
-export function slotRows(rows: RunnerRow[]): (RunnerRow & { state: SlotState; at: number })[] {
+export function jobListRow(text: string): boolean {
+  const at = (re: RegExp) => {
+    const i = text.search(re);
+    return i < 0 ? Infinity : i;
+  };
+  const work = Math.min(at(/#\d+/), at(COMMIT_REF));
+  const state = at(STATE_WORD);
+  return work !== Infinity && state !== Infinity && work < state;
+}
+
+type StatedRow = RunnerRow & { state: SlotState; at: number };
+
+/**
+ * The rows with exactly one distinct state word and no row with a state word inside them, job-list
+ * rows included. A wider element around several slots, a legend, the timeline's lanes and the guide's
+ * steps are none. `at` is the row's index in `rows`.
+ */
+export function statedRows(rows: RunnerRow[]): StatedRow[] {
   const stated = rows.map((r) => stateWords(r.text));
   const around = new Set<number>();
   rows.forEach((r, i) => {
@@ -62,6 +84,14 @@ export function slotRows(rows: RunnerRow[]): (RunnerRow & { state: SlotState; at
     return state === undefined || more.length || around.has(i) ? [] : [{ ...r, state, at: i }];
   });
 }
+
+/** The rows that each stand for one local Runner slot: the stated rows that are not Worker job-list rows. */
+export const slotRows = (rows: RunnerRow[]): StatedRow[] => statedRows(rows).filter((r) => !jobListRow(r.text));
+
+/** The distinct texts of the stated rows that were left out of the slots as Worker job-list rows. */
+export const jobListRows = (rows: RunnerRow[]): string[] => [
+  ...new Set(statedRows(rows).filter((r) => jobListRow(r.text)).map((r) => r.text)),
+];
 
 /** What one judge of the slot rows found: the text of the row it judged, if any, and what missed. */
 export interface RowsVerdict {
@@ -221,9 +251,12 @@ const slots: ViewCheck = {
     const shown: Record<SlotState, number> = { idle: 0, busy: 0, offline: 0 };
     for (const r of slotRows(v.rows)) shown[r.state]++;
     const want = slotStates(status);
-    return stateText(shown) === stateText(want)
-      ? undefined
-      : `the Runner rows show ${stateText(shown)}, status has ${slotTotal(status)} slot(s): ${stateText(want)}`;
+    if (stateText(shown) === stateText(want)) return undefined;
+    const left = jobListRows(v.rows);
+    const named = left.length
+      ? `; left out as Worker job-list rows: ${left.slice(0, 3).map((t) => quote(t, 120)).join(', ')}${left.length > 3 ? ` … and ${left.length - 3} more` : ''}`
+      : '';
+    return `the Runner rows show ${stateText(shown)}, status has ${slotTotal(status)} slot(s): ${stateText(want)}${named}`;
   },
 };
 
@@ -347,10 +380,10 @@ export function judgeViewWorker(
 /**
  * Judges that a Dashboard started without a Cloudflare credential began no Cloudflare login (Proposal
  * R5.90): `output` is what its process printed, `pieces` and `rows` what the Runner view shows. The
- * pieces of a busy slot's Issue are left out, because an Issue title may mention a login.
+ * pieces of busy slots and of Worker job-list rows that show an Issue are left out, because an Issue title may mention a login.
  */
 export function judgeDashboardLogin(c: Check, o: { output: string; pieces: string[]; rows: RunnerRow[] }): void {
-  const busy = slotRows(o.rows).filter((r) => /#\d/.test(r.text));
+  const busy = statedRows(o.rows).filter((r) => /#\d/.test(r.text));
   const own = o.pieces.filter((p) => !/#\d/.test(p) && !busy.some((r) => r.text.includes(p)));
   for (const [where, text] of [['the output of gh nibfin dashboard', o.output], ['the Runner view', own.join('\n')]] as const) {
     const login = detectCloudflareLogin(text);
