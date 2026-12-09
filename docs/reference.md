@@ -810,8 +810,7 @@ sandboxes. Without the account the teardown touches nothing and reports that.
 `scenarios/dashboard/` starts `gh nibfin dashboard --no-browser` on the provisioned
 host and drives it in headless Google Chrome through `playwright-core` (no browser
 is downloaded; the host needs Google Chrome, which GitHub-hosted `ubuntu-24.04`
-has). `scenarios/site/` checks the public site's Live page and the site's deploy
-workflows in gh-nibfin. Elements are found by accessible role, name and visible
+has). `scenarios/site/` checks the public site's Live page. Elements are found by accessible role, name and visible
 text only, and the Dashboard's responses are never mocked or intercepted.
 
 - Browser profiles, temporary files and the browser's `HOME` live under

@@ -57,7 +57,6 @@ test('with any one scenario scored high, the fixed places hold on each leg', () 
       if (p === 'linux') {
         equal(order[order.indexOf('upgrade') + 1], 'image-switch', why);
         for (const id of ['setup', 'upgrade', 'image-switch']) ok(order.indexOf(id) < order.indexOf('image-digest'), why);
-        equal(order[order.indexOf('live-page') + 1], 'site-deploy-on-push', why);
         ok(order.indexOf('dashboard-resolution') > order.indexOf('dashboard-views'), why);
         ok(order.indexOf('dashboard-resolution') > order.indexOf('dashboard-operations'), why);
       }

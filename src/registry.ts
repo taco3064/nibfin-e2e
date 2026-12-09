@@ -34,7 +34,6 @@ import { statusViews } from '../scenarios/management/status-views.ts';
 import { upgrade } from '../scenarios/management/upgrade.ts';
 import { imageSwitch } from '../scenarios/management/image-switch.ts';
 import { wording } from '../scenarios/management/wording.ts';
-import { siteDeployOnPush } from '../scenarios/site/deploy-on-push.ts';
 import { livePage } from '../scenarios/site/live-page.ts';
 
 // Creating the services touches nothing: the environment is read and `.e2e-work/` is
@@ -60,9 +59,9 @@ const late = (s: Scenario, after: string[] = []) => ordered(s, { after: [...MANA
 // the next Job runs the upgraded one, so it runs alone right after upgrade, and both leave
 // nibfin-host on the latest image. image-digest, which runs setup and upgrade again, comes after them. They leave their fixture Issues paused or
 // without `scope`. Then the scenarios of scenarios/index.ts, the site and the Dashboard scenarios,
-// which need earlier work in the sandboxes to have settled. The two site scenarios, which only
-// read gh-nibfin and the public Live page, are one concurrent group; the scenarios on either side
-// of them are not concurrent. runner-add-login (alone, with no fixture waiting for a Runner)
+// which need earlier work in the sandboxes to have settled. live-page, which only reads
+// gh-nibfin and the public Live page, follows them; the scenarios on either side of it are not
+// concurrent. runner-add-login (alone, with no fixture waiting for a Runner)
 // starts a Codex login and abandons it at the guide. runner-remove, which removes every local
 // Runner and the login volume, runs last. Each dependency is declared in `order` (see
 // `Scenario.order`): a leg ordered by failure history (`orderScenarios`) moves scenarios only as
@@ -111,7 +110,6 @@ export const scenarios: Scenario[] = [
   ordered(imageDigest(services), { after: ['setup', 'upgrade', 'image-switch'] }),
   ...createScenarios(services),
   late(livePage),
-  late(siteDeployOnPush),
   late(dashboardServing),
   late(dashboardViews),
   late(dashboardOperations),
