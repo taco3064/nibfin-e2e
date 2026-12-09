@@ -134,6 +134,8 @@ function harness() {
     return hooks.text([
       `nibfin-host: ${n.name}, service ${n.service}, image ${n.image}`, ...slots,
       `Worker ${n.worker}`, `  queue: ${n.queued} queued, ${n.running} running`,
+      // As gh nibfin prints them: the person view names the registration before its Issue sections.
+      ...(repo === undefined ? [`  registered: ${EXEC} (by owner at ${iso(0)})`, '', 'scope or request Issues assigned to owner on github.com:'] : []),
       EXEC, `  #${C} e2e status: open blocker`, `  #${A} e2e status: blocked Issue`, `    blocked by: ${EXEC}#${C} open`, `    job route: success on ${n.name}`, `  #${P} other`,
     ].join('\n'), repo);
   };
@@ -630,17 +632,35 @@ test('without nibfin-host: fixture A that appears on a re-read gets the R5.90 ju
   equal((await appears((a) => delete a.jobsError)).reason, `R5.90: ${NO_HOST}${EXEC}#${A} has no jobsError that says why its finished jobs were not read`);
 });
 
-test('repoSection gives the lines under the repository\'s own header, and only those', () => {
-  const text = ['o/exec-two', '  #2 theirs', 'x/o/exec', '  #3 theirs', '  blocked by: o/exec#1', 'github.com/O/Exec (ADMIN)', '  #1 mine', '', '    job route: ok', 'o/peer', '  #9 theirs'].join('\n');
-  deepEqual(repoSection(text, EXEC), ['  #1 mine', '', '    job route: ok']);
+/** The person text up to its Issue sections, laid out as gh nibfin prints it, with every kind of line that mentions the execution sandbox. */
+const BEFORE_SECTIONS = [
+  'nibfin-host: desk-1a2b3c4d, service running, image sha256:0123456789ab',
+  `  job ${EXEC}#9 route running`,
+  'Worker https://nibfin.example.workers.dev',
+  '  queue: 1 queued, 0 running',
+  `  job ${EXEC}@0123abc deliver queued`,
+  `  registered: ${EXEC} (by o at 2026-12-05T11:47:06Z)`,
+  `  registered: ${PEER} (by o at 2026-12-05T11:47:07Z)`,
+  `  diagnostic ${EXEC}: the webhook failed (webhook_failed)`,
+  'latest image: sha256:0123456789ab',
+  '',
+  'scope or request Issues assigned to o on github.com:',
+];
+
+test('repoSection gives the lines under the repository\'s own header, not under a line that only mentions it', () => {
+  const mine = ['  #1 mine', `    blocked by: ${EXEC}#3 open`, '    job route: ok'];
+  const text = [...BEFORE_SECTIONS, `${EXEC}-two`, '  #2 theirs', `x/${EXEC}`, '  #3 theirs', EXEC, ...mine, PEER, '  #9 theirs'].join('\n');
+  deepEqual(findRepoSection(text, EXEC), { header: EXEC, lines: mine });
   deepEqual(textIssueNumbers(repoSection(text, EXEC)), [1]);
-  deepEqual(repoSection(`${EXEC}\n  #1 a\n  #2 b`, EXEC), ['  #1 a', '  #2 b']);
-  deepEqual(repoSection('o/peer\n  #1 o/exec in a title', EXEC), []);
+  deepEqual(repoSection(text.replaceAll('\n', '\r\n'), EXEC), mine);
+  deepEqual(repoSection(`github.com/O/Exec\n  #1 a\n  #2 b`, EXEC), ['  #1 a', '  #2 b']);
 });
 
 test('findRepoSection tells a missing header from a header with nothing under it', () => {
-  equal(findRepoSection('o/peer\n  #1 o/exec in a title', EXEC), undefined);
-  deepEqual(findRepoSection(`  ${EXEC} (ADMIN)\n  o/peer\n    #9 theirs`, EXEC), { header: `  ${EXEC} (ADMIN)`, lines: [] });
+  const noSection = [...BEFORE_SECTIONS, `${EXEC}-two`, '  #2 theirs', PEER, `  #1 ${EXEC} in a title`].join('\n');
+  equal(findRepoSection(noSection, EXEC), undefined);
+  deepEqual(repoSection(noSection, EXEC), []);
+  deepEqual(findRepoSection(`${EXEC}\n${PEER}\n  #9 theirs`, EXEC), { header: EXEC, lines: [] });
   deepEqual(findRepoSection(EXEC, EXEC), { header: EXEC, lines: [] });
 });
 

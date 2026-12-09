@@ -409,15 +409,17 @@ export const textIssueNumbers = (lines: string[]): number[] =>
   });
 
 /**
- * The header line of `repo` in the person text view, the first line that names it and is no Issue,
- * blocker or job line, with the lines under it up to the next line indented no deeper than the header.
- * Undefined without a header line, which is not the same as a header with nothing under it.
+ * The header of `repo`'s own Issue section in the person text view, with the lines under it up to the
+ * next line indented no deeper than the header. `gh nibfin status` prints that header as a line of the
+ * repository's name alone, so a `registered:`, `diagnostic`, `job`, nibfin-host or Worker line that
+ * only mentions the repository is never taken for it. Undefined without a header line, which is not
+ * the same as a header with nothing under it.
  */
 export function findRepoSection(text: string, repo: string): { header: string; lines: string[] } | undefined {
   const lines = text.split(/\r?\n/);
-  // The whole name, alone or after `github.com/`; a longer owner or repository name is another one.
-  const named = new RegExp(`(?<![\\w.-]|(?<!github\\.com)/)${literal(repo)}(?![\\w/-]|\\.\\w)`, 'i');
-  const header = lines.findIndex((l) => named.test(l) && !/#\d|\bblocked by\b|\bjob\b/i.test(l));
+  // The whole line is the name, which may follow `github.com/`; surrounding whitespace does not count.
+  const alone = new RegExp(`^(?:github\\.com/)?${literal(repo)}$`, 'i');
+  const header = lines.findIndex((l) => alone.test(l.trim()));
   if (header < 0) return undefined;
   const indent = (l: string) => l.length - l.trimStart().length;
   const depth = indent(lines[header] as string);
