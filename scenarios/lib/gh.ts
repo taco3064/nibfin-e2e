@@ -2,8 +2,9 @@
 export interface Help {
   /** Names under "Available Commands", without cobra's own `help` and `completion`. */
   commands: string[];
-  /** Flags under "Flags" and "Global Flags", without `help`; `default` is the `(default …)` text unquoted. */
-  flags: { name: string; default?: string }[];
+  /** Flags under "Flags" and "Global Flags", without `help`. `default` is the trailing `(default …)` text unquoted; it may belong to the
+   * flag's own description rather than be cobra's printed default. `line` is the flag line as `--help` printed it, trimmed. */
+  flags: { name: string; default?: string; line: string }[];
 }
 
 const COBRA_BUILTIN = new Set(['help', 'completion']);
@@ -30,8 +31,11 @@ export function parseHelp(text: string): Help {
   for (const l of [...section(text, 'Flags'), ...section(text, 'Global Flags')]) {
     const m = /^\s+(?:-\w,\s+)?--([\w-]+)/.exec(l);
     if (!m || m[1] === 'help') continue;
-    const d = /\(default (.+)\)\s*$/.exec(l);
-    flags.push(d ? { name: m[1] as string, default: unquote(d[1] as string) } : { name: m[1] as string });
+    const d = /^.*\(default (.+)\)\s*$/.exec(l);
+    const line = l.trim();
+    flags.push(
+      d ? { name: m[1] as string, default: unquote(d[1] as string), line } : { name: m[1] as string, line },
+    );
   }
   return { commands, flags };
 }

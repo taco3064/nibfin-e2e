@@ -68,6 +68,24 @@ test('Dashboard flags compare by name and by the default cobra prints', () => {
   );
 });
 
+test('a description ending in (default …) is not a printed default', () => {
+  const usage = 'slots (default 1 on a new host; kept otherwise)';
+  const help = `Flags:\n      --slots int   ${usage}\n`;
+  deepEqual(flagDiff(help, { path: 'x', flags: [{ name: 'slots', default: '', usage }] }), []);
+  const both = `Flags:\n      --slots int   ${usage} (default 2)\n`;
+  const r = flagDiff(both, { path: 'x', flags: [{ name: 'slots', default: '3', usage }] }).join();
+  match(r, /"2" in --help and "3" in \/api\/commands/);
+  match(r, /description in \/api\/commands: .*default 1 on a new host/);
+  match(
+    flagDiff(help, { path: 'x', flags: [{ name: 'slots', default: '' }] }).join(),
+    /default is "1 on a new host; kept otherwise"/,
+  );
+  match(
+    flagDiff('Flags:\n      --n int   n (default 2)\n', { path: 'x', flags: [{ name: 'n', default: '3', usage: 'n' }] }).join(),
+    /"2" in --help and "3"/,
+  );
+});
+
 // A schema shaped like gh-nibfin's status.schema.json: two views, optional *Error keys pointing at op.Error.
 const STATUS_SCHEMA = {
   oneOf: [{ $ref: '#/$defs/status.PersonView' }, { $ref: '#/$defs/status.RepoView' }],
