@@ -1,7 +1,7 @@
 import { deepEqual, equal, ok, throws } from 'node:assert/strict';
 import { test } from 'node:test';
 import { schemaHasField } from '../../scenarios/lib/schema.ts';
-import type { LiveMissReads } from '../../scenarios/dashboard/checks.ts';
+import type { LiveMissReads, PauseView, ToggleMissReads } from '../../scenarios/dashboard/checks.ts';
 import {
   ALREADY_LOGGED_IN,
   CONFIRM,
@@ -37,6 +37,7 @@ import {
   afterManualRefresh,
   issueNotListed,
   liveMissDiagnosis,
+  toggleMissDiagnosis,
   manualPauseMissed,
   pauseAfterManualRefresh,
   pauseAppeared,
@@ -55,6 +56,7 @@ import {
   TOKEN_PATTERN,
   updateMarkerState,
   fixtureLabelRestore,
+  fixtureRestoreNote,
   fixtureRestoreProblem,
   FIXTURE_F,
 } from '../../scenarios/dashboard/checks.ts';
@@ -478,6 +480,11 @@ test("fixture F's restore adds missing spec labels, removes extra Nibfin ones an
   deepEqual(fixtureLabelRestore(FIXTURE_F, ['scope', 'pause']), { add: [], remove: [] });
   deepEqual(fixtureLabelRestore(FIXTURE_F, ['scope', 'pause', 'bug']), { add: [], remove: [] });
   deepEqual(fixtureLabelRestore(FIXTURE_F, ['scope', 'pause', 'pending', 'bug']), { add: [], remove: ['pending'] });
+});
+
+test('a successful restore of fixture F says whether its labels were rewritten', () => {
+  equal(fixtureRestoreNote(FIXTURE_F, true), "fixture F's labels were restored to [pause, scope]");
+  equal(fixtureRestoreNote(FIXTURE_F, false), "fixture F's labels already matched [pause, scope]");
 });
 
 test('a failed restore of fixture F names F, the labels before and after and the error', () => {
@@ -1340,4 +1347,101 @@ test('failedAnswer names the status and the error code and message, never the ra
 test('drawnRead names the repository when the page sent no read (R9.4, R1.14)', () => {
   const none = drawnRead([], 'o/r');
   ok('unreadable' in none && none.unreadable.includes('o/r'));
+});
+
+const PAUSABLE: PauseView = { present: true, text: 'june-shoal Pause', pauseControls: 1, resumeControls: 0 };
+const RESUMABLE: PauseView = { present: true, text: 'june-shoal Paused Resume', pauseControls: 0, resumeControls: 1 };
+const DIRECTIONS = [
+  { direction: 'pause', before: PAUSABLE, changed: RESUMABLE },
+  { direction: 'resume', before: RESUMABLE, changed: PAUSABLE },
+] as const;
+
+function toggleReads(d: (typeof DIRECTIONS)[number], over: Partial<ToggleMissReads> = {}): ToggleMissReads {
+  return {
+    direction: d.direction,
+    windowMs: 60_000,
+    github: { ok: true, value: { labels: ['scope'], readAt: '2026-12-09T10:01:00.000Z' } },
+    click: { at: '2026-12-09T10:00:00.000Z' },
+    before: { ok: true, value: d.before },
+    after: { ok: true, value: d.before },
+    replaced: { ok: true, value: false },
+    dialogs: { ok: true, value: [] },
+    status: [],
+    ...over,
+  };
+}
+
+test('toggleMissDiagnosis: the click and F\'s element alone name where the change was lost', () => {
+  for (const d of DIRECTIONS) {
+    const failed = toggleMissDiagnosis(toggleReads(d, { click: { error: 'element is not enabled' } }));
+    equal(failed.verdict, 'click-failed');
+    ok(failed.text.includes('click: failed (element is not enabled)'), failed.text);
+
+    const shown = toggleMissDiagnosis(toggleReads(d, { after: { ok: true, value: d.changed } }));
+    equal(shown.verdict, 'shown-not-written');
+    ok(shown.text.includes('route to gh-nibfin'), shown.text);
+    ok(shown.text.includes('GitHub labels: [scope] read at 2026-12-09T10:01:00.000Z'), shown.text);
+    ok(shown.text.includes('click: at 2026-12-09T10:00:00.000Z'), shown.text);
+    ok(shown.text.includes(`F before the click: ${describePauseView(d.before)}`), shown.text);
+    ok(shown.text.includes(`F after the window: ${describePauseView(d.changed)}`), shown.text);
+    ok(shown.text.includes('no dialog open'), shown.text);
+    ok(shown.text.includes('status shown (quoted as status text, not a verdict): none'), shown.text);
+
+    equal(toggleMissDiagnosis(toggleReads(d)).verdict, 'not-shown');
+    const unread = toggleMissDiagnosis(toggleReads(d, { after: { ok: false, error: 'page closed' } }));
+    equal(unread.verdict, 'unreadable');
+    ok(unread.text.includes('F after the window: unreadable (page closed)'), unread.text);
+  }
+});
+
+test('toggleMissDiagnosis: a dialog allowed by R9.21 is quoted after the verdict and never decides it', () => {
+  const progress = 'Resuming… failed: E_GITHUB_403 retry after granting triage';
+  for (const d of DIRECTIONS) {
+    for (const [after, verdict] of [
+      [d.changed, 'shown-not-written'],
+      [d.before, 'not-shown'],
+    ] as const) {
+      const r = toggleMissDiagnosis(
+        toggleReads(d, { after: { ok: true, value: after }, dialogs: { ok: true, value: [progress] } }),
+      );
+      equal(r.verdict, verdict);
+      ok(
+        r.text.includes(
+          ` — dialog shown after the click (R9.21 allows a progress/read-back dialog without a confirmation step): "${progress}"; GitHub labels`,
+        ),
+        r.text,
+      );
+    }
+  }
+});
+
+test('toggleMissDiagnosis: status text, dialog reads and the clicked control never change the verdict', () => {
+  for (const d of DIRECTIONS) {
+    for (const [after, verdict] of [
+      [d.changed, 'shown-not-written'],
+      [d.before, 'not-shown'],
+    ] as const) {
+      const at = { after: { ok: true, value: after } } as const;
+      for (const status of ['Refresh failed: X', 'Refreshing…']) {
+        const r = toggleMissDiagnosis(toggleReads(d, { ...at, status: [status] }));
+        equal(r.verdict, verdict);
+        ok(r.text.includes(`status shown (quoted as status text, not a verdict): "${status}"`), r.text);
+      }
+      for (const [replaced, line] of [
+        [{ ok: true, value: true }, 'replaced after the click'],
+        [{ ok: true, value: false }, 'still in the document'],
+        [{ ok: false, error: 'detached' }, 'unknown (detached)'],
+      ] as const) {
+        const r = toggleMissDiagnosis(toggleReads(d, { ...at, replaced }));
+        equal(r.verdict, verdict);
+        ok(r.text.includes(`clicked control: ${line}`), r.text);
+      }
+      const r = toggleMissDiagnosis(
+        toggleReads(d, { ...at, dialogs: { ok: false, error: 'timeout' }, status: undefined }),
+      );
+      equal(r.verdict, verdict);
+      ok(r.text.includes('dialogs unreadable (timeout)'), r.text);
+      ok(r.text.includes('not a verdict): unreadable'), r.text);
+    }
+  }
 });
