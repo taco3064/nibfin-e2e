@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import {
   CHECKPOINT_REASON,
   DEFAULT_SCENARIO_LIMIT_MS,
+  SAMPLE_CAP,
   detectPlatform,
   run,
   scenarioGroups,
@@ -1263,4 +1264,140 @@ test('a leg with no scenario to run logs no order line', async () => {
   const { selected } = select([], [], { all: true });
   await run({ selection: { all: true }, selected, steps: [], target, host, log: (m) => logs.push(m), now: () => new Date(0) });
   deepEqual(logs, []);
+});
+
+// --- samples ---------------------------------------------------------------------------------
+
+const withRun = (id: string, body: (ctx: RunContext) => Promise<Outcome>, limitMs?: number): Scenario => ({
+  id,
+  rules: ['R1.1'],
+  platforms: ['linux'],
+  ...(limitMs === undefined ? {} : { limitMs }),
+  run: body,
+});
+
+test('samples a scenario keeps come with its result, one copy per name, in order', async () => {
+  const r = await runAll([
+    withRun('s', async (ctx) => {
+      ctx.sample?.('a', 'cmd a', 'first');
+      ctx.sample?.('b', 'cmd b', 'text b');
+      ctx.sample?.('a', 'cmd a again', 'second');
+      return passed;
+    }),
+    scenario('n', ['R1.2'], ['linux'], passed),
+  ]);
+  deepEqual(r.scenarios[0]?.samples, [
+    { name: 'a', source: 'cmd a again', text: 'second' },
+    { name: 'b', source: 'cmd b', text: 'text b' },
+  ]);
+  equal('samples' in (r.scenarios[1] ?? {}), false);
+});
+
+test('samples hide tokens, proof fragments and exact secret values in text and source', async () => {
+  const secret = 'hunter2-secret-value';
+  const s = withRun('s', async (ctx) => {
+    ctx.sample?.('x', `from ${secret}`, `token ghp_${'a'.repeat(36)} and ${secret} and http://127.0.0.1:1/#proof=abc123def`);
+    return passed;
+  });
+  const sel = select(entriesFor([s]), [s], { all: true }).selected;
+  const r = await run({
+    selection: { all: true },
+    selected: sel,
+    steps: [],
+    target,
+    host: { ...host, secretValues: () => [secret] },
+    log: () => {},
+    now: () => new Date(0),
+  });
+  const kept = r.scenarios[0]?.samples?.[0];
+  ok(kept);
+  ok(!JSON.stringify(kept).includes(secret));
+  ok(!kept.text.includes('ghp_'));
+  ok(!kept.text.includes('abc123def'));
+});
+
+test('a sample longer than the cap is cut after hiding and marked truncated', async () => {
+  const r = await runAll([
+    withRun('s', async (ctx) => {
+      ctx.sample?.('big', 'cmd', 'x'.repeat(SAMPLE_CAP + 10));
+      ctx.sample?.('small', 'cmd', 'x');
+      return passed;
+    }),
+  ]);
+  const [big, small] = r.scenarios[0]?.samples ?? [];
+  equal(big?.text.length, SAMPLE_CAP);
+  equal(big?.truncated, true);
+  equal(small && 'truncated' in small, false);
+});
+
+test('samples recorded before a throw or a time limit are kept, and later ones are ignored', async () => {
+  let late: RunContext | undefined;
+  const { r } = await runLimited([
+    withRun('t', async (ctx) => {
+      ctx.sample?.('a', 'cmd', 'before throw');
+      throw new Error('boom');
+    }),
+    withRun(
+      'l',
+      async (ctx) => {
+        ctx.sample?.('a', 'cmd', 'before cut');
+        late = ctx;
+        await new Promise(() => {});
+        return passed;
+      },
+      100,
+    ),
+  ]);
+  deepEqual(r.scenarios[0]?.samples, [{ name: 'a', source: 'cmd', text: 'before throw' }]);
+  equal(r.scenarios[0]?.status, 'failed');
+  equal(r.scenarios[0]?.reason, 'boom');
+  equal(r.scenarios[1]?.status, 'failed');
+  late?.sample?.('after', 'cmd', 'too late');
+  deepEqual(r.scenarios[1]?.samples, [{ name: 'a', source: 'cmd', text: 'before cut' }]);
+});
+
+test('a failure while recording drops the sample and leaves the outcome unchanged', async () => {
+  const sel = (() => {
+    const s = withRun('s', async (ctx) => {
+      ctx.sample?.('bad', 'cmd', 5 as unknown as string);
+      ctx.sample?.('good', 'cmd', 'fine');
+      return { status: 'failed', reason: 'own reason' };
+    });
+    return { s, selected: select(entriesFor([s]), [s], { all: true }).selected };
+  })();
+  const logs: string[] = [];
+  const r = await run({
+    selection: { all: true },
+    selected: sel.selected,
+    steps: [],
+    target,
+    host: { ...host, secretValues: () => [] },
+    log: (m) => logs.push(m),
+    now: () => new Date(0),
+  });
+  equal(r.scenarios[0]?.status, 'failed');
+  equal(r.scenarios[0]?.reason, 'own reason');
+  deepEqual(r.scenarios[0]?.samples, [{ name: 'good', source: 'cmd', text: 'fine' }]);
+  ok(logs.some((l) => l.startsWith('sample bad dropped')));
+
+  const throwing = withRun('t', async (ctx) => {
+    ctx.sample?.('a', 'cmd', 'text');
+    return passed;
+  });
+  const r2 = await run({
+    selection: { all: true },
+    selected: select(entriesFor([throwing]), [throwing], { all: true }).selected,
+    steps: [],
+    target,
+    host: {
+      ...host,
+      secretValues: () => {
+        throw new Error('no secrets');
+      },
+    },
+    log: () => {},
+    now: () => new Date(0),
+  });
+  equal(r2.scenarios[0]?.status, 'passed');
+  equal('samples' in (r2.scenarios[0] ?? {}), false);
 });

@@ -268,7 +268,10 @@ export const dashboard: Scenario = {
     const validate = schemaValidator(schema);
     const errorKeys = statusErrorKeys(schema);
     const help = await allHelp((args) => ctx.ghNibfin(args));
-    const commands = leafCommands(help).filter((p) => p !== 'dashboard');
+    const leaves = leafCommands(help);
+    // Keep every leaf's raw --help text, the dashboard's own included, as samples.
+    for (const path of leaves) ctx.sample?.(`help:${path}`, `gh nibfin ${path} --help`, help.get(path) ?? '');
+    const commands = leaves.filter((p) => p !== 'dashboard');
     const status = await ctx.ghNibfin(['status', '--json']);
     const statusResult: unknown = json<Record<string, unknown>>(status.stdout, 'status --json');
 

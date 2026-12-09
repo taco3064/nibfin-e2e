@@ -8,6 +8,7 @@ import type { Comment, FixtureFile } from './lib/fixture.ts';
 import { close, comments, labels, prepareFixture, writeFixtureContent } from './lib/fixture.ts';
 import { agentRan, describeComments, markerOf, nibfinRunOf } from './lib/analysis.ts';
 import { LIGHT_STAGES, watchJobContainers } from './lib/containers.ts';
+import type { ContainerEvent, Projection } from './lib/containers.ts';
 import { PENDING_MARKER } from './lib/marks.ts';
 import { runnerCount } from './lib/github.ts';
 import { message } from './lib/kit.ts';
@@ -268,7 +269,14 @@ interface SeenJob {
   read: Promise<CommitRead>;
   /** The settled read, once it has. */
   done?: CommitRead;
+  /** The allowlisted projection the watch took of the container on its start; absent when the container was already gone. */
+  projection?: Projection;
+  /** The start event as the watch saw it, kept for the light-stage sample. */
+  event?: Pick<ContainerEvent, 'id' | 'labels' | 'image' | 'at'>;
 }
+
+/** Keeps a sample of raw output; the harness hides secrets and never lets it affect the outcome. */
+type Sampler = (name: string, source: string, text: string) => void;
 
 /**
  * Every Job container of the repository, light stages included, as the scenario's watch saw it
@@ -410,6 +418,7 @@ async function runAttempt(
   jobs: Registry,
   onPinned: () => void,
   limit: Limit,
+  sample: Sampler = () => {},
 ): Promise<Attempt> {
   let n: number | undefined;
   let owner: { caseIndex: number; at: string } | undefined;
@@ -471,6 +480,14 @@ async function runAttempt(
     const own = `(this case's commit is ${commit})`;
     on('the commit read');
     const got = await seen?.read;
+    if (seen && named !== undefined && (LIGHT_STAGES.includes(seen.stage ?? '') || got?.noWorkspace)) {
+      // Plain synchronous recording of values in hand: no await, so the claim below still follows the commit read at once.
+      sample(
+        'light-stage-job',
+        `job ${named}, container ${seen.container}; commit read: podman exec ${seen.container} git -C /workspace rev-parse HEAD`,
+        JSON.stringify({ projection: seen.projection ?? null, event: seen.event ?? null, commitRead: got ?? null, pendingComment: pc ?? null }, null, 2),
+      );
+    }
     // Nothing is claimed after the cut: the attempt was already returned as cut.
     throwIfAborted(limit.signal);
     // A job without a checkout to read from used the .nibfin.json of main's last case commit: this
@@ -789,6 +806,7 @@ async function runCases(
   runners: number,
   start: (argv: string[]) => Running,
   workEndsAt?: number,
+  sample: Sampler = () => {},
 ): Promise<Hold[][]> {
   const holds: Hold[][] = CASES.map(() => []);
   /** Each case's attempts that judged no case of its own, described. */
@@ -856,6 +874,10 @@ async function runCases(
       const seen: SeenJob = { container: e.id, read: readCommit(kit, e.id, { timeoutMs, start, signal: limit.signal }) };
       if (issue !== undefined) seen.issue = issue;
       if (stage !== undefined) seen.stage = stage;
+      // The watch takes the projection before it calls this, so this is a synchronous read of its map.
+      const projection = watch?.projections.get(e.id);
+      if (projection) seen.projection = projection;
+      seen.event = { id: e.id, labels: e.labels, ...(e.image === undefined ? {} : { image: e.image }), ...(e.at === undefined ? {} : { at: e.at }) };
       // Not awaited, so the next event is not held back; the read never rejects.
       seen.read.then((r) => (seen.done = r));
       jobs.set(id, seen);
@@ -951,7 +973,7 @@ async function runCases(
       onMain = i;
       let pinned = () => {};
       const pin = new Promise<void>((resolve) => (pinned = resolve));
-      const task: Promise<void> = runAttempt(kit, repo, k, commit, claim, () => latest, jobs, () => pinned(), limit)
+      const task: Promise<void> = runAttempt(kit, repo, k, commit, claim, () => latest, jobs, () => pinned(), limit, sample)
         .then((result) => settle(i, result))
         .finally(() => inFlight.delete(task));
       inFlight.add(task);
@@ -991,7 +1013,7 @@ export function configRejections(kitFor: KitFor): Scenario {
       const c = new Checks(kit.secrets());
       const runners = Math.max(1, runnerCount(kit.facts));
       // Replayed in CASES order, so the result lists the checks as a sequential run would.
-      for (const caseHolds of await runCases(kit, repo, runners, (argv) => ctx.start(argv), ctx.workEndsAt)) for (const h of caseHolds) c.hold(...h);
+      for (const caseHolds of await runCases(kit, repo, runners, (argv) => ctx.start(argv), ctx.workEndsAt, (name, source, text) => ctx.sample?.(name, source, text))) for (const h of caseHolds) c.hold(...h);
       return c.outcome();
     },
   };

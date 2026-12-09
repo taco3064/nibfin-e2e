@@ -1,4 +1,5 @@
 import { redact } from '../scenarios/lib/check.ts';
+import { redact as redactSecrets } from '../scenarios/lib/checks.ts';
 import { computeCoverage } from './coverage.ts';
 import { orderScenarios } from './order.ts';
 import type { ScenarioOrdering } from './order.ts';
@@ -14,6 +15,7 @@ import type {
   RunContext,
   RunTarget,
   RuleId,
+  Sample,
   Scenario,
   ScenarioOutcome,
   StepOutcome,
@@ -50,7 +52,12 @@ export interface ScenarioResult extends ScenarioOutcome {
   rules: RuleId[];
   /** The required step whose failure or waiting kept this scenario from running. */
   blockedBy?: string;
+  /** Raw output the scenario kept (see `RunContext.sample`); absent when it kept none. */
+  samples?: Sample[];
 }
+
+/** The most text one sample keeps; a longer one is cut and marked `truncated`. */
+export const SAMPLE_CAP = 64 * 1024;
 
 /** A selected rule that an open `scope` Issue still cites: the Proposal is ahead of the implementation (Proposal R8.20). */
 export interface WaitingRule {
@@ -469,6 +476,7 @@ export async function run(input: RunInput): Promise<RunResult> {
     bound: 'work' | 'teardown' | number,
     signal: AbortSignal = controller.signal,
     log: (message: string) => void = input.log,
+    sample?: RunContext['sample'],
   ): RunContext => {
     const defer = (fn: () => Promise<unknown>) => void cleanups.push(fn);
     return {
@@ -477,6 +485,7 @@ export async function run(input: RunInput): Promise<RunResult> {
       workEndsAt: bound === 'work' ? workEndsAt : bound === 'teardown' ? undefined : bound,
       target,
       log,
+      ...(sample ? { sample } : {}),
       facts: (id) => results.get(id)?.facts,
       defer,
       upcoming: () =>
@@ -651,6 +660,9 @@ export async function run(input: RunInput): Promise<RunResult> {
       let outcome: (ScenarioOutcome & { blockedBy?: string }) | undefined = blocker(s.requires ?? [], results);
       if (!outcome && pastWork()) outcome = notRun();
       let began: number | undefined;
+      let samples: Sample[] | undefined;
+      const kept = new Map<string, Sample>();
+      let frozen = false;
       if (!outcome) {
         input.log(`scenario ${s.id}`);
         const own: (() => Promise<unknown>)[] = [];
@@ -661,13 +673,30 @@ export async function run(input: RunInput): Promise<RunResult> {
         const limitMs = s.limitMs ?? DEFAULT_SCENARIO_LIMIT_MS;
         // Each scenario records its own last line, so concurrent neighbours never see each other's.
         const recorder = lastLineRecorder(input.log, startedAt);
+        // Samples hide secrets and are cut at the cap; a failure here drops the sample and never reaches the scenario.
+        const sample = (name: string, source: string, text: string): void => {
+          try {
+            if (frozen) return;
+            const hide = (v: string) => redactSecrets(redact(v), input.host.secretValues());
+            const hidden = hide(text);
+            const cut = hidden.length > SAMPLE_CAP;
+            kept.set(name, {
+              name: hide(name),
+              source: hide(source),
+              text: cut ? hidden.slice(0, SAMPLE_CAP) : hidden,
+              ...(cut ? { truncated: true as const } : {}),
+            });
+          } catch (error) {
+            input.log(`sample ${String(name)} dropped: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        };
         const signal = AbortSignal.any([controller.signal, ownAbort.signal]);
         // The scenario's work ends at whichever comes first: its own time limit or the run-wide work limit.
         const endsAt = Math.min(startedAt + limitMs, workEndsAt ?? Infinity);
         outcome = scenarioPlain(
           await bounded(
             `scenario ${s.id}`,
-            () => s.run(contextWith(own, () => next, endsAt, signal, recorder.log)),
+            () => s.run(contextWith(own, () => next, endsAt, signal, recorder.log, sample)),
             `harness budget of ${workBudget} ran out during this scenario`,
             {
               endsAt: startedAt + limitMs,
@@ -680,8 +709,10 @@ export async function run(input: RunInput): Promise<RunResult> {
           ),
         );
         await runCleanups(own, `scenario ${s.id}`, cleanupTimeoutMs, input.log);
+        frozen = true;
+        if (kept.size) samples = [...kept.values()];
       }
-      const r: ScenarioResult = { id: s.id, rules: s.rules, ...outcome };
+      const r: ScenarioResult = { id: s.id, rules: s.rules, ...outcome, ...(samples ? { samples } : {}) };
       // Recorded as it finishes, also inside a concurrent group, so a checkpoint keeps it.
       ranResults.set(r.id, r);
       verdict('scenario', s.id, r, began);

@@ -37,6 +37,20 @@ implementation) with a reason. The result's `meta` records the gh-nibfin commit
 and the Nibfin image digest `init` pinned (`imageDigest`, `null` when no step
 resolved it).
 
+A scenario entry may also carry `samples`: raw output the scenario read, kept so a
+unit-test fixture can be refreshed from a real run. Each sample has `name`, `source` (the
+command or origin), `text` and, when it was cut, `truncated: true`. A scenario records one
+through the optional `ctx.sample(name, source, text)`. The harness hides token patterns,
+`#proof=` fragments and the host's secret values in the text and the source before it cuts the
+text at 64 KiB, keeps one copy per name (the last), and ignores a call after the scenario's
+outcome. A failure while recording is logged and drops the sample; it never changes a
+verdict. `status-views` records `status-text` (the person `status` text, with its
+`registered:` lines) and `status-json` from one measuring round; `dashboard` records
+`help:<command path>` for every leaf command; `config-rejections` records
+`light-stage-job` when a light-stage Job, or one without a git workspace, paired an attempt:
+the watch's allowlisted container projection (credential variable names only), its start
+event, the commit read and its result, and the pending comment that paired it.
+
 Exit codes: `2` usage or validation error, `1` a scenario or a teardown failed
 or the `--all` gate did not pass, `0` otherwise.
 
