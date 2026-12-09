@@ -13,7 +13,7 @@ import { runnerCount } from './lib/github.ts';
 import { message } from './lib/kit.ts';
 import type { Kit } from './lib/kit.ts';
 import { readCommit, runFirstJob } from './lib/single.ts';
-import type { CommitRead } from './lib/single.ts';
+import type { CommitRead, FirstJob } from './lib/single.ts';
 import { DEADLINE } from './lib/waits.ts';
 
 const SKILL = (path: string) => json({ skills: { shape: { mode: 'extend', path } } });
@@ -151,7 +151,7 @@ export const MAX_ATTEMPTS = 3;
  */
 export const REJECTION_WAIT = DEADLINE.jobLog;
 
-/** How often the rejection wait re-reads the Issue's labels and comments. */
+/** How often a wait for a rejection re-reads the Issue's labels and comments. */
 const REJECTION_INTERVAL = 10_000;
 
 /**
@@ -260,6 +260,9 @@ type Claim = (sha: string) => number | string;
 /** A Job container seen start in the repository, with the commit read from it. */
 interface SeenJob {
   container: string;
+  /** The Issue and the stage the container's labels name. */
+  issue?: number;
+  stage?: string;
   /** The read of the container's commit; never rejects. */
   read: Promise<CommitRead>;
   /** The settled read, once it has. */
@@ -371,24 +374,26 @@ function acceptedHolds(o: AcceptedCase, { at, labels: l, comments: cs, pending: 
 
 /**
  * Makes one attempt for case `k` on the commit already written for it (`commit`): opens its
- * fixture Issue, waits for its first Job, and then for the rejection Nibfin writes. The rejection
+ * fixture Issue and goes on at the first of two: a rejection that can be attributed, whichever Job
+ * wrote it and whether or not an agent-stage Job of the Issue ever starts, or the Issue's first
+ * agent Job, after which it waits for the rejection Nibfin writes (firstJobOrRejection). The rejection
  * is the Issue's marked pending comment, which names the job that wrote it; that job is looked up
  * among the Job containers the scenario saw start (`jobs`, the first Job's and any later Job's,
  * light stages included), and the commit its container checked out is paired by `claim` with the
  * case that wrote it, whichever case that is. Only that comment is judged, as that case. Which commit
  * Nibfin's Job uses is Nibfin's automatic workflow, which e2e does not judge, so a comment that
  * names no job, a job whose commit is unknown or on which no case not yet judged can be judged, is
- * returned as `unattributed`, never as a failure. With no pending comment by the bound, or when an
- * agent ran, there is no rejection to attribute, and the first agent Job's commit pairs the attempt as
- * usual, so a missing rejection is still the failure of the case that Job read. The Issue's labels
- * and comments are re-read until they show `pending` with a pending comment that can be
+ * returned as `unattributed`, never as a failure. After a first agent Job, with no pending comment by
+ * the bound, or when an agent ran, there is no rejection to attribute, and that Job's commit pairs the
+ * attempt as usual, so a missing rejection is still the failure of the case that Job read. After that
+ * Job the Issue's labels and comments are re-read until they show `pending` with a pending comment that can be
  * attributed, or an agent is seen to have run, up to REJECTION_WAIT after the stage Job was seen
  * completed and never past the cutoff; a failing check names that read and when it was made.
  * At the cutoff every wait is cut, and an attempt without a verdict by then, or whose rejection
  * wait reached the cutoff, is returned as `cut` with the step it was on, never judged. It never
  * rejects, and closes the Issue it opened unless the close cannot end before the time limit, which
  * is logged. An attempt opened for an accepted case
- * adds `pause` once its Job starts, so no later stage holds a Runner slot. `onPinned` is called once, when the
+ * adds `pause` once its agent Job starts, so no later stage holds a Runner slot. `onPinned` is called once, when the
  * rejection was attributed, the wait ended or the attempt ended: until then every Job of the Issue
  * may still check out main, so the caller writes the next case only after it.
  */
@@ -431,30 +436,26 @@ async function runAttempt(
   const body = async (): Promise<Attempt> => {
     // After an abort no further Issue is opened, so no Nibfin Job is started for nothing.
     throwIfAborted(limit.kit.signal);
-    const job = await runFirstJob(limit.kit, repo, {
-      title: `e2e config rejection: ${k.name}`,
-      file: 'config-rejections',
-      deadlineMs: DEADLINE.rejected,
-      stage: 'rejected',
-      // The running Shape still finishes and publishes, which is what an accepted case is judged on.
-      pause: k.expect === 'accepted',
-      onOpen: (i) => {
-        n = i;
-        on('the Job');
-      },
+    const found = await firstJobOrRejection(limit.kit, repo, k, jobs, (i) => {
+      n = i;
+      on('the Job');
     });
-    // A Job with a log was read as completed: the rejection wait counts from here.
+    // A Job with a log was read as completed: the rejection wait after it counts from here.
     const completedAt = kit.now();
-    const issue = job.issue;
+    const issue = found.kind === 'job' ? found.job.issue : found.issue;
     n = issue;
-    const first = job.job?.id;
+    const first = found.kind === 'job' ? found.job.job?.id : undefined;
     pairing = first;
     throwIfAborted(limit.signal);
-    on('the rejection wait');
-    const read = await rejection(limit.kit, repo, issue, jobs, first, completedAt, limit.cutoff);
+    let read: RejectionRead;
+    if (found.kind === 'job') {
+      on('the rejection wait');
+      read = await rejection(limit.kit, repo, issue, jobs, first, completedAt, limit.cutoff);
+    } else read = found.read;
     const { labels: l, comments: cs } = read;
     const ran = agentRan(l, cs);
-    const pc = ran === undefined ? read.pending : undefined;
+    // Without an agent Job the pending comment is the only thing that can pair the attempt.
+    const pc = found.kind === 'rejection' || ran === undefined ? read.pending : undefined;
     // The job whose commit pairs the attempt: the one the pending comment names, else the first agent Job.
     const named = pc ? pc.job : first;
     pairing = named;
@@ -488,7 +489,8 @@ async function runAttempt(
     if (typeof c === 'string') return { kind: 'unattributed', detail: `${at}: ${cause(c)} ${own}` };
     owner = { caseIndex: c, at };
     const o = CASES[c] as ConfigCase;
-    const judged: Judged = { at, labels: l, comments: cs, ran, when: readTime(read, completedAt) };
+    const when = found.kind === 'job' ? readTime(read, completedAt) : openedReadTime(read, found.openedAt);
+    const judged: Judged = { at, labels: l, comments: cs, ran, when };
     if (read.pending) judged.pending = read.pending;
     const holds = o.expect === 'accepted' ? acceptedHolds(o, judged) : rejectedHolds(o, judged);
     return { kind: 'judged', caseIndex: c, holds, at };
@@ -542,7 +544,7 @@ async function closeInTime(
   }
 }
 
-/** The last labels and comments the rejection wait read, when, and how its wait ended. */
+/** The last labels and comments a wait for a rejection read, when, and how that wait ended. */
 interface RejectionRead {
   labels: string[];
   comments: Comment[];
@@ -558,9 +560,141 @@ interface RejectionRead {
   early: boolean;
 }
 
+/** Whether the pairing of a job can be tried: no job is named, or its container's commit read has ended. */
+const settled = (jobs: Registry, id: string | undefined) => id === undefined || jobs.get(id)?.done !== undefined;
+
+/** Whether the Issue shows `pending` with a pending comment that can be attributed. */
+const attributable = (l: string[], pending: PendingComment | undefined, jobs: Registry) =>
+  l.includes('pending') && pending !== undefined && settled(jobs, pending.job);
+
+/** What ends an attempt's first step: its first agent Job, or a rejection with no agent Job before it. */
+type FirstStep =
+  | { kind: 'job'; job: FirstJob }
+  | { kind: 'rejection'; issue: number; read: RejectionRead; openedAt: number };
+
 /**
- * Re-reads the Issue's labels and comments every REJECTION_INTERVAL until it shows `pending` with
- * a pending comment that names no job or a job whose commit read has settled, or an agent is
+ * Opens the attempt's fixture Issue and returns at the first of two: the Issue shows a rejection
+ * that can be attributed before any agent-stage container of it started, or its first agent Job
+ * ran (runFirstJob, which adds `pause` at its start for an accepted case). Which Job writes a
+ * rejection is Nibfin's own workflow, so an agent Job is not required for one. On the early
+ * rejection the wait for the agent Job is aborted and has ended before this returns.
+ *
+ * When the agent Job's wait fails and no agent-stage container started, an Issue that shows
+ * `pending` with a pending comment is still returned as a rejection, even one naming a job that was
+ * never seen, so it is reported as unpaired and not as a failure. Otherwise the failure also lists
+ * the Job containers seen for the Issue. `kit` is the one the cut ends.
+ */
+async function firstJobOrRejection(
+  kit: Kit,
+  repo: string,
+  k: ConfigCase,
+  jobs: Registry,
+  onOpen: (issue: number) => void,
+): Promise<FirstStep> {
+  const local = new AbortController();
+  let opened: { issue: number; at: number } | undefined;
+  let agentStarted = false;
+  let over = false;
+  // The scenario's own watch may see the agent container before the attempt's watch is done with its start.
+  const agent = () => agentStarted || (opened !== undefined && jobs.agents.has(opened.issue));
+  let rejected: (step: FirstStep) => void = () => {};
+  const early = new Promise<FirstStep>((resolve) => (rejected = resolve));
+  const waiting = runFirstJob({ ...kit, signal: AbortSignal.any([kit.signal, local.signal]) }, repo, {
+    title: `e2e config rejection: ${k.name}`,
+    file: 'config-rejections',
+    deadlineMs: DEADLINE.rejected,
+    stage: 'rejected',
+    // The running Shape still finishes and publishes, which is what an accepted case is judged on.
+    pause: k.expect === 'accepted',
+    onOpen: (issue) => {
+      const at = kit.now();
+      opened = { issue, at };
+      onOpen(issue);
+      void earlyRejection(kit, repo, issue, jobs, at, () => over || agent()).then((read) => {
+        if (read) rejected({ kind: 'rejection', issue, read, openedAt: at });
+      });
+    },
+    onStarted: () => {
+      agentStarted = true;
+    },
+  }).finally(() => (over = true));
+  const ended = waiting.then(
+    (job): FirstStep => ({ kind: 'job', job }),
+    async (error: unknown): Promise<FirstStep> => {
+      // Aborted here for an early rejection, which has already won the race below.
+      if (local.signal.aborted || kit.signal.aborted || !opened) throw error;
+      const { issue, at } = opened;
+      if (!agent()) {
+        const read = await readRejection(kit, repo, issue, at + DEADLINE.rejected).catch(() => undefined);
+        if (read?.pending && read.labels.includes('pending')) return { kind: 'rejection', issue, read, openedAt: at };
+      }
+      throw new Error(`${message(error)}; ${containersSeen(jobs, issue)}`, { cause: error });
+    },
+  );
+  const step = await Promise.race([ended, early]);
+  if (step.kind === 'rejection') {
+    local.abort(new Error('the Issue showed its rejection before any agent-stage Job container started'));
+    await ended.catch(() => {});
+  }
+  return step;
+}
+
+/** The Job containers the scenario's watch saw start for the Issue, for a failure message. */
+function containersSeen(jobs: Registry, n: number): string {
+  const seen = [...jobs]
+    .filter(([, j]) => j.issue === n)
+    .map(([id, j]) => `${j.stage ?? 'unknown stage'} (job ${id}, container ${j.container})`);
+  const agentContainer = jobs.agents.get(n);
+  // An agent container whose labels name no job is known only by its id.
+  if (agentContainer !== undefined && ![...jobs.values()].some((j) => j.container === agentContainer))
+    seen.push(`agent stage (job unknown, container ${agentContainer})`);
+  return `Job containers seen for it: ${seen.join(', ') || 'none'}`;
+}
+
+/** One read of the Issue's labels and comments, as a wait that would end at `waitEnd` returns it. */
+async function readRejection(kit: Kit, repo: string, n: number, waitEnd: number): Promise<RejectionRead> {
+  const l = await labels(kit, repo, n);
+  const cs = await comments(kit, repo, n);
+  const out: RejectionRead = { labels: l, comments: cs, at: kit.now(), waitEnd, cut: false, early: false };
+  const pending = pendingOf(cs);
+  if (pending) out.pending = pending;
+  return out;
+}
+
+/**
+ * Re-reads the Issue every REJECTION_INTERVAL, from its opening up to DEADLINE.rejected, until it
+ * shows a rejection that can be attributed, and returns that read. An agent having run is not
+ * enough here. It returns undefined once `decided` (an agent-stage container started, or the wait
+ * for it ended), at the bound or on an abort. It never rejects: a failed read is logged and made
+ * again, as the wait for the agent Job bounds this step.
+ */
+async function earlyRejection(
+  kit: Kit,
+  repo: string,
+  n: number,
+  jobs: Registry,
+  openedAt: number,
+  decided: () => boolean,
+): Promise<RejectionRead | undefined> {
+  const waitEnd = openedAt + DEADLINE.rejected;
+  while (!decided() && !kit.signal.aborted) {
+    try {
+      const read = await readRejection(kit, repo, n, waitEnd);
+      if (decided()) break;
+      if (attributable(read.labels, read.pending, jobs)) return { ...read, early: true };
+    } catch (error) {
+      kit.log(`config-rejections: reading ${repo}#${n} for its rejection failed: ${message(error)}`);
+    }
+    if (kit.now() >= waitEnd) break;
+    // A sleep ended by an abort ends the loop through its condition.
+    await kit.sleep(Math.min(REJECTION_INTERVAL, waitEnd - kit.now())).catch(() => {});
+  }
+  return undefined;
+}
+
+/**
+ * After the first agent Job, re-reads the Issue's labels and comments every REJECTION_INTERVAL until
+ * it shows `pending` with a pending comment that names no job or a job whose commit read has settled, or an agent is
  * seen to have run (no rejection follows then; `first`, the first agent Job, must have its commit
  * read settled too), up to REJECTION_WAIT after `completedAt` and never past `cutoff`; at
  * that bound it returns the last read instead of failing, with `cut` when the cutoff set it, so
@@ -579,19 +713,12 @@ async function rejection(
   const full = completedAt + REJECTION_WAIT;
   const cut = cutoff !== undefined && cutoff < full;
   const waitEnd = cut ? cutoff : full;
-  const settled = (id: string | undefined) => id === undefined || jobs.get(id)?.done !== undefined;
   for (;;) {
     throwIfAborted(kit.signal);
-    const l = await labels(kit, repo, n);
-    const cs = await comments(kit, repo, n);
-    const at = kit.now();
-    const pending = pendingOf(cs);
-    const early =
-      (l.includes('pending') && pending !== undefined && settled(pending.job)) ||
-      (agentRan(l, cs) !== undefined && settled(first));
-    const out: RejectionRead = { labels: l, comments: cs, at, waitEnd, cut, early };
-    if (pending) out.pending = pending;
-    if (early || at >= waitEnd) return out;
+    const read = await readRejection(kit, repo, n, waitEnd);
+    const { labels: l, comments: cs, pending, at } = read;
+    const early = attributable(l, pending, jobs) || (agentRan(l, cs) !== undefined && settled(jobs, first));
+    if (early || at >= waitEnd) return { ...read, cut, early };
     await kit.sleep(Math.min(REJECTION_INTERVAL, waitEnd - at));
   }
 }
@@ -603,6 +730,10 @@ function readTime(r: RejectionRead, completedAt: number): string {
   const after = `read ${seconds(r.at - completedAt)} s after the stage Job was seen completed`;
   return `${after} (waited up to ${seconds(REJECTION_WAIT)} s)`;
 }
+
+/** When a rejection read with no agent Job before it was made, relative to the Issue's opening. */
+const openedReadTime = (r: RejectionRead, openedAt: number) =>
+  `read ${seconds(r.at - openedAt)} s after the Issue was opened, before any agent-stage Job container started`;
 
 /**
  * Runs every case with at most `limit` attempts in flight. The sandbox is quiesced once; then,
@@ -703,6 +834,8 @@ async function runCases(
       if (id === undefined) return;
       const timeoutMs = cutoff === undefined ? COMMIT_READ_BOUND : Math.max(0, Math.min(COMMIT_READ_BOUND, cutoff - kit.now()));
       const seen: SeenJob = { container: e.id, read: readCommit(kit, e.id, { timeoutMs, start, signal: limit.signal }) };
+      if (issue !== undefined) seen.issue = issue;
+      if (stage !== undefined) seen.stage = stage;
       // Not awaited, so the next event is not held back; the read never rejects.
       seen.read.then((r) => (seen.done = r));
       jobs.set(id, seen);
@@ -812,6 +945,8 @@ async function runCases(
  * Proposal R7.1, R7.2, R7.4, R7.5, R7.7, R7.10, R7.13: an invalid `.nibfin.json` rejects the Job
  * with a readable diagnostic. R7.1, R7.15: the case list also holds one accepted case, a `verify`
  * declaration the user writes, which must not reject its Job; that Job's Issue is paused at start.
+ * An attempt goes on at the first of two: a rejection that can be attributed, or the Issue's first
+ * agent Job.
  * The cases' Jobs run together, never more than the Owner Runner count at
  * once; the next case is written only once the previous attempt attributed its rejection, stopped
  * waiting for it or ended. Each case is judged only on the rejection written by a Job whose commit

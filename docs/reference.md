@@ -1198,7 +1198,8 @@ Reasons and log lines name only the sandboxes. Taking work back after the offlin
 
 `config-rejections` (Linux) checks what happens to a `.nibfin.json` the user writes. Each case writes
 its files to the execution sandbox's default branch, opens a fixture Issue and judges what the Job
-that read them leaves on it.
+that read them leaves on it. It goes on as soon as the Issue shows a rejection that can be paired
+with a Job, whether or not an agent-stage Job starts, and otherwise after the first agent Job.
 
 Every case but one must be rejected: the Issue gets `pending`, Nibfin's pending comment names the
 rejected item, and no agent runs.
@@ -1228,7 +1229,7 @@ Job that cannot be paired this way is retried, up to three attempts, and then re
 With `waitForCi: true`, `verify` has no effect (R7.16), so no verification line runs in the sandbox.
 It passes, under R7.1 and R7.15, when the Issue has no `pending`, no pending comment names `verify`,
 `workflow` or `run`, and an agent ran (`shaped` or a Shape comment). The Issue opened for it gets
-`pause` as soon as its Job starts, so the Shape finishes (R4.12) and no later stage follows. The
+`pause` as soon as its agent Job starts, so the Shape finishes (R4.12) and no later stage follows. The
 verification line itself is not tested (R3.61–R3.68, R8.15).
 
 ### The `offline-requeue-setting` scenario
