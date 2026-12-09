@@ -2,7 +2,7 @@
 // goes through its dialog to the confirm step; what the preview shows is not judged here.
 import type { Locator, Page } from 'playwright-core';
 import type { RunContext } from '../../src/types.ts';
-import { nibfinFacts, READ_ONLY_REPO } from '../lib/github.ts';
+import { addLabels, nibfinFacts, READ_ONLY_REPO, removeLabel } from '../lib/github.ts';
 import { downProblem, hostText, providerProblem, readHostStatus, slotTotal } from '../lib/host-status.ts';
 import type { HostStatus } from '../lib/host-status.ts';
 import { requireProvider, restoreOwnerSlots, setRunnerProvider, slotsToClaude } from '../lib/runner-env.ts';
@@ -15,6 +15,9 @@ import {
   commandSchemaFrom,
   fail,
   fieldProblems,
+  fixtureLabelRestore,
+  fixtureRestoreProblem,
+  FIXTURE_F,
   issuesNotDrawnMessage,
   noToggleMessage,
   notInNibfinMarker,
@@ -954,6 +957,28 @@ const GUIDE_DRAW_MS = 10_000;
 /** Bound on each read of the page for a failure's view state. */
 const VIEW_READ_MS = 2_000;
 
+/**
+ * Puts fixture F back to the Nibfin labels in its spec, writing only what differs and reading it
+ * back, so later scenarios find F as specified. Returns what failed instead of throwing; `rewrote`
+ * says whether any label was written.
+ */
+async function restoreFixtureF(gh: RunContext['github'], F: { repo: string; number: number }) {
+  let before: string[] | undefined;
+  let after: string[] | undefined;
+  let rewrote = false;
+  try {
+    before = (await readIssue(gh, F.repo, F.number)).labels;
+    const { add, remove } = fixtureLabelRestore(FIXTURE_F, before);
+    rewrote = add.length > 0 || remove.length > 0;
+    if (add.length) await addLabels(gh, F.repo, F.number, add);
+    for (const label of remove) await removeLabel(gh, F.repo, F.number, label);
+    after = (await readIssue(gh, F.repo, F.number)).labels;
+    return { rewrote, problem: fixtureRestoreProblem(FIXTURE_F, F, before, after) };
+  } catch (error) {
+    return { rewrote, problem: fixtureRestoreProblem(FIXTURE_F, F, before, after, error) };
+  }
+}
+
 /** R9.20: resume and pause F without confirmation; disabled below triage. */
 async function pauseResume(ctx: RunContext, secrets: Secrets, f: Fixtures, notes: string[]) {
   const gh = ctx.github;
@@ -962,94 +987,108 @@ async function pauseResume(ctx: RunContext, secrets: Secrets, f: Fixtures, notes
   const pre = pauseResumePreconditions(F, A, await blockedBy(gh, F));
   if (pre.length) throw new Error(`precondition for R9.20 on fixture F: ${pre.join('; ')}; nothing was changed`);
 
-  const dash = await startDashboard(ctx, secrets);
+  // Resume and Pause change F's labels, so whatever happens from here, F is restored afterwards.
+  let failure: { error: unknown } | undefined;
   try {
-    const { page } = await openPage(ctx);
-    await openDashboard(page, dash);
-    await gotoView(page, 'person');
-    const el = issueElement(page, F.title);
-    await el
-      .getByRole('button', { name: /^resume\b/i })
-      .first()
-      .waitFor({ state: 'visible', timeout: 90_000 })
-      .catch(() => {});
-    await (await mustButton(el, /^resume\b/i, 'R9.20', 'fixture F')).click();
-    // GitHub's labels changing shows the click took effect, so the page has had that whole wait
-    // to show a confirm step; one shown instead would keep the labels and fail R9.21 here first.
-    const resumed = await until(
-      () => readIssue(gh, F.repo, F.number),
-      (i) => !i.labels.includes('pause') && !i.labels.includes('pending'),
-      60_000,
-      2000,
-    );
-    check(!(await confirmShown(page)), 'R9.21', 'resume without a confirmation step', 'a confirm button appeared');
-    check(
-      !resumed.labels.includes('pause') && !resumed.labels.includes('pending'),
-      'R9.20',
-      'resume to remove pause and pending on GitHub',
-      `[${resumed.labels.join(', ')}]`,
-    );
-    // Wait up to 90 s for the Pause button the resumed Issue shows; mustButton then fails naming the buttons shown.
-    await el
-      .getByRole('button', { name: /^pause\b/i })
-      .first()
-      .waitFor({ state: 'visible', timeout: 90_000 })
-      .catch(() => {});
-    await (await mustButton(el, /^pause\b/i, 'R9.20', 'fixture F after resume')).click();
-    const paused = await until(
-      () => readIssue(gh, F.repo, F.number),
-      (i) => i.labels.includes('pause'),
-      60_000,
-      2000,
-    );
-    check(!(await confirmShown(page)), 'R9.21', 'pause without a confirmation step', 'a confirm button appeared');
-    check(paused.labels.includes('pause'), 'R9.20', 'pause to add pause on GitHub', `[${paused.labels.join(', ')}]`);
-
-    // Below triage: disabled with an explanation. Writes nothing.
-    // Only controls inside the repository's own Issue elements count, so a failure can tell
-    // Issues drawn without controls apart from no Issues drawn (R9.15, R9.19).
-    const titles = await readOnlyPrecondition(ctx, { openIssue: true });
-    await gotoView(page, 'repo');
-    await selectRepo(page, READ_ONLY_REPO);
-    const expected = { repo: READ_ONLY_REPO, titles };
-    const seen = await readRepoIssues(page, titles, {
-      drawMs: ISSUES_DRAW_MS,
-      toggleMs: TOGGLE_WAIT_MS,
-      maxRead: ISSUES_READ_MAX,
-    });
-    if (!seen.drawn.length) {
-      const open = await openRepo(page);
-      const text = await bounded(bodyText(page), VIEW_READ_MS);
-      // What the view showed instead: its Issue links, sections, collapsed disclosures and
-      // status elements, so the failure names it (R1.14) and quotes only real status text.
-      const shown = await readRepoShown(page, READ_ONLY_REPO);
-      throw new Error(
-        issuesNotDrawnMessage(
-          expected,
-          ISSUES_DRAW_MS,
-          { open, notInNibfin: notInNibfinMarker([text ?? '']) },
-          viewStatus(shown?.status, text),
-          { shown, groupsOpened: seen.groupsOpened },
-        ),
+    const dash = await startDashboard(ctx, secrets);
+    try {
+      const { page } = await openPage(ctx);
+      await openDashboard(page, dash);
+      await gotoView(page, 'person');
+      const el = issueElement(page, F.title);
+      await el
+        .getByRole('button', { name: /^resume\b/i })
+        .first()
+        .waitFor({ state: 'visible', timeout: 90_000 })
+        .catch(() => {});
+      await (await mustButton(el, /^resume\b/i, 'R9.20', 'fixture F')).click();
+      // GitHub's labels changing shows the click took effect, so the page has had that whole wait
+      // to show a confirm step; one shown instead would keep the labels and fail R9.21 here first.
+      const resumed = await until(
+        () => readIssue(gh, F.repo, F.number),
+        (i) => !i.labels.includes('pause') && !i.labels.includes('pending'),
+        60_000,
+        2000,
       );
-    }
-    const toggles = seen.toggles;
-    const n = await toggles.count();
-    if (!n) throw new Error(noToggleMessage(expected, seen.drawn.length, seen.reads, seen.unread, seen.rowsOpened));
-    for (let i = 0; i < n; i++)
+      check(!(await confirmShown(page)), 'R9.21', 'resume without a confirmation step', 'a confirm button appeared');
       check(
-        await toggles.nth(i).isDisabled(),
+        !resumed.labels.includes('pause') && !resumed.labels.includes('pending'),
         'R9.20',
-        `pause/resume disabled on ${READ_ONLY_REPO}`,
-        'an enabled control',
+        'resume to remove pause and pending on GitHub',
+        `[${resumed.labels.join(', ')}]`,
       );
-    const why = `${await bodyText(page)} ${(await toggles.first().getAttribute('title')) ?? ''} ${(await toggles.first().getAttribute('aria-description')) ?? ''}`;
-    check(/triage|permission/i.test(why), 'R9.20', 'an explanation that triage permission is needed', 'none');
+      // Wait up to 90 s for the Pause button the resumed Issue shows; mustButton then fails naming the buttons shown.
+      await el
+        .getByRole('button', { name: /^pause\b/i })
+        .first()
+        .waitFor({ state: 'visible', timeout: 90_000 })
+        .catch(() => {});
+      await (await mustButton(el, /^pause\b/i, 'R9.20', 'fixture F after resume')).click();
+      const paused = await until(
+        () => readIssue(gh, F.repo, F.number),
+        (i) => i.labels.includes('pause'),
+        60_000,
+        2000,
+      );
+      check(!(await confirmShown(page)), 'R9.21', 'pause without a confirmation step', 'a confirm button appeared');
+      check(paused.labels.includes('pause'), 'R9.20', 'pause to add pause on GitHub', `[${paused.labels.join(', ')}]`);
 
-    notes.push('F resumed and paused without confirmation and read back; disabled below triage');
-  } finally {
-    await dash.stop();
+      // Below triage: disabled with an explanation. Writes nothing.
+      // Only controls inside the repository's own Issue elements count, so a failure can tell
+      // Issues drawn without controls apart from no Issues drawn (R9.15, R9.19).
+      const titles = await readOnlyPrecondition(ctx, { openIssue: true });
+      await gotoView(page, 'repo');
+      await selectRepo(page, READ_ONLY_REPO);
+      const expected = { repo: READ_ONLY_REPO, titles };
+      const seen = await readRepoIssues(page, titles, {
+        drawMs: ISSUES_DRAW_MS,
+        toggleMs: TOGGLE_WAIT_MS,
+        maxRead: ISSUES_READ_MAX,
+      });
+      if (!seen.drawn.length) {
+        const open = await openRepo(page);
+        const text = await bounded(bodyText(page), VIEW_READ_MS);
+        // What the view showed instead: its Issue links, sections, collapsed disclosures and
+        // status elements, so the failure names it (R1.14) and quotes only real status text.
+        const shown = await readRepoShown(page, READ_ONLY_REPO);
+        throw new Error(
+          issuesNotDrawnMessage(
+            expected,
+            ISSUES_DRAW_MS,
+            { open, notInNibfin: notInNibfinMarker([text ?? '']) },
+            viewStatus(shown?.status, text),
+            { shown, groupsOpened: seen.groupsOpened },
+          ),
+        );
+      }
+      const toggles = seen.toggles;
+      const n = await toggles.count();
+      if (!n) throw new Error(noToggleMessage(expected, seen.drawn.length, seen.reads, seen.unread, seen.rowsOpened));
+      for (let i = 0; i < n; i++)
+        check(
+          await toggles.nth(i).isDisabled(),
+          'R9.20',
+          `pause/resume disabled on ${READ_ONLY_REPO}`,
+          'an enabled control',
+        );
+      const why = `${await bodyText(page)} ${(await toggles.first().getAttribute('title')) ?? ''} ${(await toggles.first().getAttribute('aria-description')) ?? ''}`;
+      check(/triage|permission/i.test(why), 'R9.20', 'an explanation that triage permission is needed', 'none');
+
+      notes.push('F resumed and paused without confirmation and read back; disabled below triage');
+    } finally {
+      await dash.stop();
+    }
+  } catch (error) {
+    failure = { error };
   }
+  // Only after every check of the step has read GitHub and the Dashboard can click no more.
+  const { rewrote, problem } = await restoreFixtureF(gh, F);
+  if (problem) {
+    if (failure) throw new Error(`${text(failure.error)}; run state: ${problem}`, { cause: failure.error });
+    throw new Error(`run state: ${problem}`);
+  }
+  if (failure) throw failure.error;
+  if (rewrote) notes.push("fixture F's labels were restored to [pause, scope]");
 }
 
 export const dashboardOperations = defineScenario({
