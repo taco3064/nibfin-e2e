@@ -53,6 +53,29 @@ test('readCommit, bounded: an exit and a bad output are errors naming the comman
   });
 });
 
+test('readCommit: git finding no workspace is marked, and the error still names the command', async () => {
+  for (const stderr of [
+    'fatal: not a git repository (or any of the parent directories): .git',
+    "fatal: cannot change to '/workspace': No such file or directory",
+  ]) {
+    const want = { error: `the commit of the Job could not be read: ${ARGV} exited 128: ${stderr}`, noWorkspace: true };
+    deepEqual(await read(child({ code: 128, stderr })), want);
+    const h = setup({ respond: (argv) => (argv[1] === 'exec' ? { code: 128, stderr } : undefined) });
+    deepEqual(await readCommit(h.kit, 'c1'), want);
+  }
+});
+
+test('readCommit: no other failure is marked as a missing workspace', async () => {
+  for (const result of [
+    { code: 125, stderr: 'no such container' },
+    { code: 128, stderr: 'fatal: detected dubious ownership' },
+    { code: 1, stderr: 'not a git repository' },
+    { stdout: 'not a git repository' },
+  ])
+    equal((await read(child(result))).noWorkspace, undefined, JSON.stringify(result));
+  equal((await read(child({ stderr: 'not a git repository' }, false), 20)).noWorkspace, undefined);
+});
+
 test('readCommit, bounded: a read that never returns ends at its bound and stops the child', async () => {
   const c = child({}, false);
   deepEqual(await read(c, 20), { error: `the commit of the Job could not be read: ${ARGV} printed no commit within 0 s` });

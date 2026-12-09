@@ -42,6 +42,8 @@ export interface FirstJob {
 export interface CommitRead {
   commit?: string;
   error?: string;
+  /** Set with `error` when git found no workspace in the container, as in a Job that clones nothing. */
+  noWorkspace?: true;
 }
 
 /** How long after the Shape Job container ended `shaped` may still appear: the bound for a Job's results showing on GitHub. */
@@ -135,17 +137,25 @@ export interface CommitBound {
 const FULL_ID = /^[0-9a-f]{40}$/;
 const unread = (why: string): CommitRead => ({ error: `the commit of the Job could not be read: ${why}` });
 
+/** What git prints, with exit code 128, when `/workspace` holds no checkout or does not exist. */
+const NO_WORKSPACE = /not a git repository|cannot change to '\/workspace'/;
+
 /** Judges what the read's command left: only an output that is exactly one full commit id is taken. */
 function judgeCommit(argv: string[], r: ExecResult): CommitRead {
-  if (r.code !== 0) return unread(`${argv.join(' ')} exited ${r.code}: ${tail(r) || 'no output'}`);
+  if (r.code !== 0) {
+    const out = unread(`${argv.join(' ')} exited ${r.code}: ${tail(r) || 'no output'}`);
+    if (r.code === 128 && NO_WORKSPACE.test(r.stderr + r.stdout)) out.noWorkspace = true;
+    return out;
+  }
   const commit = r.stdout.trim();
   if (!FULL_ID.test(commit)) return unread(`${argv.join(' ')} did not print a 40-digit commit id`);
   return { commit };
 }
 
 /**
- * The commit checked out in a running Job container. nibfin-host clones the repository before the
- * container starts, so a later write to main does not change it. Only a full commit id is taken
+ * The commit checked out in a running Job container. Where nibfin-host cloned the repository before
+ * the container started, a later write to main does not change it; a container without a checkout
+ * gives an error marked `noWorkspace`. Only a full commit id is taken
  * from the output, which the Job's own programs could influence. It never rejects. Without `bound`
  * the read waits as long as the command runs. With it, the command runs as a child that is stopped
  * once it ended, once `timeoutMs` passed, or at once when `kit.signal` or `bound.signal` aborts; a

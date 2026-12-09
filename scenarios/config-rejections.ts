@@ -238,7 +238,8 @@ const notInTime = (step: Step, at: string, remainingMs: number, workEndsAt: numb
  * - `judged`: `holds` are case `caseIndex`'s checks, read on the attempt's Issue (`at` names
  *   that Issue, the job and the commit);
  * - `unattributed`: the Issue's Nibfin comment cannot be paired with a case not yet judged (it
- *   names no job, or a job whose commit is unknown or was not read, no case wrote that commit, or
+ *   names no job, or a job whose commit is unknown or was not read and is not settled by main's
+ *   last written commit, no case wrote that commit, or
  *   that case already has a verdict or another attempt is judging it), so it says nothing about
  *   any case and the attempt may be repeated;
  * - `failed`: the attempt itself failed (a timeout, an abort, a failed read), with the reason;
@@ -380,7 +381,9 @@ function acceptedHolds(o: AcceptedCase, { at, labels: l, comments: cs, pending: 
  * is the Issue's marked pending comment, which names the job that wrote it; that job is looked up
  * among the Job containers the scenario saw start (`jobs`, the first Job's and any later Job's,
  * light stages included), and the commit its container checked out is paired by `claim` with the
- * case that wrote it, whichever case that is. Only that comment is judged, as that case. Which commit
+ * case that wrote it, whichever case that is. A light-stage Job's container has no git checkout to
+ * read; such a job of this Issue is paired with this attempt's own commit while that is still the
+ * last commit written to main (`latest`). Only that comment is judged, as that case. Which commit
  * Nibfin's Job uses is Nibfin's automatic workflow, which e2e does not judge, so a comment that
  * names no job, a job whose commit is unknown or on which no case not yet judged can be judged, is
  * returned as `unattributed`, never as a failure. After a first agent Job, with no pending comment by
@@ -403,6 +406,7 @@ async function runAttempt(
   k: ConfigCase,
   commit: string,
   claim: Claim,
+  latest: () => string | undefined,
   jobs: Registry,
   onPinned: () => void,
   limit: Limit,
@@ -469,8 +473,22 @@ async function runAttempt(
     const got = await seen?.read;
     // Nothing is claimed after the cut: the attempt was already returned as cut.
     throwIfAborted(limit.signal);
-    const sha = got?.commit;
-    const at = where(repo, issue, named, sha);
+    // A job without a checkout to read from used the .nibfin.json of main's last case commit: this
+    // attempt's own, as long as nothing was written after it. Checked before onPinned, which is what
+    // allows the next write.
+    let fromMain = false;
+    let unsettled: string | undefined;
+    if (got?.noWorkspace) {
+      const last = latest();
+      if (seen?.issue !== issue)
+        unsettled = `the job's container names ${seen?.issue === undefined ? 'no Issue' : `Issue #${seen.issue}`}, not this Issue`;
+      else if (last !== commit)
+        unsettled = `its container has no git workspace and main's last case commit is now ${last ?? 'unknown'}, not this case's`;
+      else fromMain = true;
+    }
+    const sha = fromMain ? commit : got?.commit;
+    const source = fromMain ? " [commit taken as main's only unpaired case commit: the job's container has no git workspace]" : '';
+    const at = `${where(repo, issue, named, sha)}${source}`;
     // What the comment says, then why no case can be judged on it.
     const cause = (why: string) => [pc && `${commentOf(pc)} ${named === undefined ? 'names no job' : 'names this job'}`, why].filter(Boolean).join('; ');
     if (sha === undefined) {
@@ -479,7 +497,7 @@ async function runAttempt(
         named === undefined
           ? pc ? '' : 'the first Job container names no job id'
           : seen
-            ? (got?.error ?? 'its commit was not read')
+            ? [got?.error ?? 'its commit was not read', unsettled].filter(Boolean).join('; ')
             : "the job was not seen among the repository's Job containers";
       return { kind: 'unattributed', detail: `${at}: ${cause(why)} ${own}` };
     }
@@ -745,7 +763,9 @@ const openedReadTime = (r: RejectionRead, openedAt: number) =>
  * container's commit as it starts.
  *
  * Main's HEAD may not be what a Job checks out, so the rejection is attributed by the commit of the
- * Job that wrote it (the job the Issue's pending comment names): every written commit is recorded
+ * Job that wrote it (the job the Issue's pending comment names). A Job without a git workspace is
+ * paired with the last commit written, which is its attempt's own, as no later case is written until
+ * that attempt pinned. Every written commit is recorded
  * with its case, and a rejection from a Job on the commit of a case without a verdict judges that
  * case, on that Issue, whichever case's attempt it was. A case gets one verdict; a case judged by another case's attempt leaves the queue, and
  * its own attempt's result is then discarded. An attempt that judged no case of its own puts
@@ -844,6 +864,8 @@ async function runCases(
     const written = new Map<string, number>();
     /** The case whose files main holds: the one written last. */
     let onMain: number | undefined;
+    /** The commit of that last write. */
+    let latest: string | undefined;
     const claim: Claim = (sha) => {
       const j = written.get(sha);
       if (j === undefined) return 'no case wrote its commit';
@@ -925,10 +947,11 @@ async function runCases(
         continue;
       }
       written.set(commit, i);
+      latest = commit;
       onMain = i;
       let pinned = () => {};
       const pin = new Promise<void>((resolve) => (pinned = resolve));
-      const task: Promise<void> = runAttempt(kit, repo, k, commit, claim, jobs, () => pinned(), limit)
+      const task: Promise<void> = runAttempt(kit, repo, k, commit, claim, () => latest, jobs, () => pinned(), limit)
         .then((result) => settle(i, result))
         .finally(() => inFlight.delete(task));
       inFlight.add(task);
@@ -950,7 +973,8 @@ async function runCases(
  * The cases' Jobs run together, never more than the Owner Runner count at
  * once; the next case is written only once the previous attempt attributed its rejection, stopped
  * waiting for it or ended. Each case is judged only on the rejection written by a Job whose commit
- * that case wrote, so on the `.nibfin.json` that Job read, whichever case's Issue started it; a
+ * that case wrote, so on the `.nibfin.json` that Job read, whichever case's Issue started it. A Job
+ * without a git workspace is paired with main's only case commit not yet paired. A
  * rejection from another case's commit, or from a Job whose commit cannot be tied to a case, is
  * retried, then reported as run state, since which commit Nibfin's Job uses is not what these rules judge.
  * A case that cannot be judged before the scenario's time limit is reported as run state too.
