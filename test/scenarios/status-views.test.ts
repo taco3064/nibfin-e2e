@@ -320,6 +320,7 @@ test('the person status text and the status --json read with it are kept as samp
   equal(text?.source, 'gh nibfin status');
   equal(json?.source, 'gh nibfin status --json');
   ok(text?.text.length);
+  match(text?.text ?? '', new RegExp(`registered: ${EXEC}`));
   // The JSON sample is the document parseHostStatus reads, and hides the repositories that cannot be named.
   ok(parseHostStatus(json?.text ?? ''));
   for (const x of t.samples) ok(!/secret-plan|hidden-thing/i.test(x.text), x.text);

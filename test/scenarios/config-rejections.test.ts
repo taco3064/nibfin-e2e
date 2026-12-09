@@ -864,6 +864,9 @@ test('config-rejections: a light-stage Job that paired an attempt is kept as a l
   equal(doc.commitRead?.noWorkspace, true);
   ok(doc.event?.id);
   ok(last.source.includes(doc.event?.id as string));
-  ok('projection' in doc && 'pendingComment' in doc);
-  ok(doc.projection === null || typeof doc.projection === 'object');
+  // The projection the simulated watch inspected for this container, and the pending comment that paired it.
+  ok(doc.projection && typeof doc.projection === 'object', 'the watch projection is kept');
+  ok((doc.projection as { imageName?: string }).imageName, 'the projection names its image');
+  ok(doc.pendingComment && typeof doc.pendingComment === 'object', 'the pending comment is kept');
+  equal((doc.pendingComment as { job?: string }).job, (doc.event as { labels?: { job?: string } }).labels?.job);
 });
