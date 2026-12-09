@@ -423,7 +423,7 @@ test('--list shows the mode and the rules not run in it; a real-AI plan runs the
  * Runs an execution with fake files and an injectable signal. Scenario `a` passes, or with
  * `signals` sends them through the registered handler and then waits for the run-wide abort.
  */
-async function signalCli(argv: string[], signals?: string[]) {
+async function signalCli(argv: string[], signals?: string[], sampling = false) {
   let stdout = '';
   let stderr = '';
   const ops: string[] = [];
@@ -435,7 +435,7 @@ async function signalCli(argv: string[], signals?: string[]) {
     ...scenarioA,
     run: (ctx) =>
       signals === undefined
-        ? Promise.resolve(passed)
+        ? Promise.resolve(sampling ? (ctx.sample?.('status-text', 'gh nibfin status', 'raw text'), passed) : passed)
         : new Promise((_resolve, reject) => {
             ctx.signal.addEventListener('abort', () => reject(ctx.signal.reason as Error));
             for (const s of signals) handler(s);
@@ -487,6 +487,16 @@ test('--result writes each checkpoint and the final result by a rename onto the 
   deepEqual([...r.disk.keys()], ['out/result.json']);
   equal('interrupted' in JSON.parse(r.disk.get('out/result.json') as string), false);
   deepEqual(r.exits, []);
+});
+
+test('--result carries the samples a scenario recorded, in the checkpoint after it and in the final write', async () => {
+  const r = await signalCli(['--rule', 'R3.1', ...commit, '--result', 'out/result.json'], undefined, true);
+  equal(r.code, 0);
+  const expected = [{ name: 'status-text', source: 'gh nibfin status', text: 'raw text' }];
+  equal(r.written[0].scenarios.length, 0);
+  deepEqual(r.written[1].scenarios[0].samples, expected);
+  deepEqual(r.written[2].scenarios[0].samples, expected);
+  deepEqual(JSON.parse(r.disk.get('out/result.json') as string).scenarios[0].samples, expected);
 });
 
 test('a signal interrupts the run: the interrupted result is written, to the --result file or stdout, and the exit code is 1', async () => {
