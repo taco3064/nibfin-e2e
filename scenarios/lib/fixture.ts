@@ -431,7 +431,7 @@ async function unsettledMain(
     kind = 'the case is undetermined because the comparison could not be read; find the writer of main\'s head before rerunning';
   else
     kind =
-      "main is on a commit that does not contain the fixture commit: a foreign write; find the writer of that commit (author above) and stop it before rerunning";
+      'main is on a commit that does not contain the fixture commit: a foreign write; find the writer of that commit (author above) and stop it before rerunning';
   const extra = readErrors.length ? `; ${readErrors.join('; ')}` : '';
   return new Error(
     redact(
@@ -448,7 +448,7 @@ async function writeContent(kit: Kit, repo: string, files: FixtureFile[]): Promi
   const head = await mainHead(kit.github, repo);
   if (!head) throw new Error(`${repo}: branch main does not exist`);
   const tree = files.length ? await createTree(kit.github, repo, entries(files), base.tree) : base.tree;
-  let after: { tree: string; commit: string } | undefined = head;
+  let after: { tree: string; commit: string } | undefined;
   if (head.tree !== tree) {
     // The commit object exists before any ruleset is touched, so only the ref update is inside the window.
     const commit = await createCommit(
