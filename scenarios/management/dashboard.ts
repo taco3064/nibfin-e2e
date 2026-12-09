@@ -9,7 +9,7 @@ import { readStatusSchema, schemaValidator } from '../lib/schema.ts';
 interface ApiCommand {
   path: string;
   api?: string;
-  flags?: { name: string; default?: unknown }[];
+  flags?: { name: string; default?: unknown; usage?: unknown }[];
 }
 
 /** cobra prints no `(default …)` for zero values, so those compare as empty. */
@@ -18,6 +18,19 @@ export function normalDefault(v: unknown): string {
     return '';
   if (Array.isArray(v)) return v.length ? `[${v.join(',')}]` : '';
   return String(v);
+}
+
+/**
+ * The default cobra printed for a help flag. A trailing `(default …)` that is the end of the flag's own
+ * description (the schema's `usage`, which the line ends with) is description text, not a printed default.
+ */
+function printedDefault(f: { default?: string; line: string }, usage: unknown): string | undefined {
+  if (f.default === undefined) return undefined;
+  if (typeof usage === 'string') {
+    const u = usage.replace(/`([^`]*)`/, '$1').trim();
+    if (u && /\(default .+\)$/.test(u) && f.line.endsWith(u)) return undefined;
+  }
+  return f.default;
 }
 
 /** Differences between a command's `--help` flags and its `/api/commands` flags (Proposal R5.23). */
@@ -34,9 +47,14 @@ export function flagDiff(helpText: string, api: ApiCommand): string[] {
     out.push(`flags in --help [${names(help)}] differ from /api/commands [${names(apiFlags)}]`);
   for (const f of help) {
     const a = apiFlags.find((x) => x.name === f.name);
-    if (a && normalDefault(f.default) !== normalDefault(a.default)) {
+    const printed = a ? printedDefault(f, a.usage) : undefined;
+    if (a && normalDefault(printed) !== normalDefault(a.default)) {
+      const note =
+        typeof a.usage === 'string' && a.usage.includes('(default')
+          ? ` (description in /api/commands: ${JSON.stringify(a.usage.slice(0, 200))})`
+          : '';
       out.push(
-        `--${f.name} default is ${JSON.stringify(f.default ?? '')} in --help and ${JSON.stringify(a.default ?? '')} in /api/commands`,
+        `--${f.name} default is ${JSON.stringify(printed ?? '')} in --help and ${JSON.stringify(a.default ?? '')} in /api/commands${note}`,
       );
     }
   }

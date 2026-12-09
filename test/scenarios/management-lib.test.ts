@@ -57,6 +57,7 @@ Flags:
   -h, --help          help for add
   -R, --repo string   repository (default "o/r")
       --yes           skip the confirmation
+      --slots int     slots (default 1 on a new host)
 
 Global Flags:
       --verbose   more output
@@ -65,7 +66,13 @@ Global Flags:
 test('help parsing: subcommands without cobra builtins, flags with defaults, without help', () => {
   deepEqual(parseHelp(HELP), {
     commands: [],
-    flags: [{ name: 'count', default: '2' }, { name: 'repo', default: 'o/r' }, { name: 'yes' }, { name: 'verbose' }],
+    flags: [
+      { name: 'count', default: '2', line: '--count int     number of Runners (default 2)' },
+      { name: 'repo', default: 'o/r', line: '-R, --repo string   repository (default "o/r")' },
+      { name: 'yes', line: '--yes           skip the confirmation' },
+      { name: 'slots', default: '1 on a new host', line: '--slots int     slots (default 1 on a new host)' },
+      { name: 'verbose', line: '--verbose   more output' },
+    ],
   });
   const root =
     'Usage:\n  gh nibfin [command]\n\nAvailable Commands:\n  completion  Generate\n  help        Help\n  runner      Runners\n  status      Status\n\nFlags:\n  -h, --help   help\n';
