@@ -100,7 +100,7 @@ test('a covering comment in another repository counts for the title its intro na
     body: `## Gap\n…\n\nOrigin: https://github.com/${E2E}/issues/${root.number}`,
     updated_at: at(24 * 30),
   });
-  const intro = coverIntro(`https://github.com/${E2E}/issues/${root.number}`, [`${CORE}#${cover.number}`], 'Scenario failed: b');
+  const intro = coverIntro(`https://github.com/${E2E}/issues/${root.number}`, [`${CORE}#${cover.number}`], 'Scenario failed: b', `${CORE}#${cover.number}`);
   comment(cover, '400', 6, `${intro}leg text`);
   const { history } = await readFailureHistory(gh, IDS, NOW);
   deepEqual(history.scenarios, { b: { failures: 1, score: round(weight(6)) } });
@@ -120,7 +120,7 @@ test('writes by another author, without a run marker, or an intro inside leg tex
     body: `Origin: https://github.com/${E2E}/issues/1`,
     updated_at: at(1),
   });
-  const quoted = coverIntro(`https://github.com/${E2E}/issues/1`, ['x#1'], 'Scenario failed: d');
+  const quoted = coverIntro(`https://github.com/${E2E}/issues/1`, ['x#1'], 'Scenario failed: d', 'x#1');
   comment(cover, '5', 1, `The leg output said:\n${quoted}`);
   const { history } = await readFailureHistory(gh, IDS, NOW);
   deepEqual(history.scenarios, {});
@@ -128,7 +128,7 @@ test('writes by another author, without a run marker, or an intro inside leg tex
 });
 
 test('coveredTitle reads back exactly the intro coverIntro writes, only at the start', () => {
-  const intro = coverIntro('https://github.com/o/r/issues/1', ['o/r#1', 'o/s#2'], 'Scenario failed: x-y');
+  const intro = coverIntro('https://github.com/o/r/issues/1', ['o/r#1', 'o/s#2'], 'Scenario failed: x-y', 'o/s#2');
   equal(coveredTitle(`${runMarker('9')}\n${intro}more`), 'Scenario failed: x-y');
   equal(coveredTitle(intro), undefined);
   equal(coveredTitle(`${runMarker('9')}\nlead\n${intro}`), undefined);
@@ -147,7 +147,7 @@ test('requests, comments and covering comments the Nibfin Plus App writes count,
     body: `Origin: https://github.com/${E2E}/issues/${a.number}`,
     updated_at: at(24 * 30),
   });
-  const intro = coverIntro(`https://github.com/${E2E}/issues/${a.number}`, [`${CORE}#${cover.number}`], 'Scenario failed: b');
+  const intro = coverIntro(`https://github.com/${E2E}/issues/${a.number}`, [`${CORE}#${cover.number}`], 'Scenario failed: b', `${CORE}#${cover.number}`);
   comment(cover, '4', 2, `${intro}leg text`, plus.user, plus.userType);
   const { history } = await readFailureHistory(gh, IDS, NOW);
   deepEqual(history.scenarios, {
@@ -338,4 +338,47 @@ test('with scores but no move, the summary says whether declarations or registry
       reason: `the order declarations keep every scenario in place (1 failing runs since ${START})`,
     },
   ]);
+});
+
+const plusMarker = (run: string) => `<!-- nibfin-plus:run ${run} -->`;
+const NEW_INTRO = coverIntro('https://github.com/o/r/issues/1', ['o/r#1', 'o/s#2'], 'Scenario failed: b', 'o/s#2');
+const OLD_INTRO =
+  'The earlier request https://github.com/o/r/issues/1 leads here through Origin lines (o/r#1 → o/s#2); ' +
+  'the gate comments here instead of filing `Scenario failed: b` again (Proposal R8.20).\n\n';
+
+test('coveredTitle reads either intro, after either run marker, directly or under one platform heading', () => {
+  for (const intro of [NEW_INTRO, OLD_INTRO]) {
+    for (const marker of [runMarker('9'), plusMarker('9')]) {
+      equal(coveredTitle(`${marker}\n${intro}more`), 'Scenario failed: b');
+      equal(coveredTitle(`${marker}\n### linux\n\n${intro}more`), 'Scenario failed: b');
+    }
+  }
+  for (const body of [
+    `<!-- nibfin-plus:run 9 leg linux -->\n${NEW_INTRO}`,
+    `<!-- nibfin-plus:run 9 entry "x" -->\n${NEW_INTRO}`,
+    `${plusMarker('9')}\n### linux\n\nleg text\n${NEW_INTRO}`,
+    `${plusMarker('9')}\n### linux\n\n### windows\n\n${NEW_INTRO}`,
+  ]) {
+    equal(coveredTitle(body), undefined, body);
+  }
+});
+
+test('Nibfin Plus\'s run marker counts on requests and comments, once per run across both markers', async () => {
+  const gh = new FakeGate();
+  const plus = { user: 'nibfin-plus[bot]', userType: 'Bot' };
+  // A request Nibfin Plus filed because it could not comment on the covering Issue the intro names.
+  const intro = coverIntro('https://github.com/o/r/issues/1', ['o/r#1'], 'Scenario failed: a', 'o/r#2');
+  const a = request(gh, 'a', '0', 5, { ...plus, body: `${plusMarker('1')}\n### linux\n\n${intro}leg text` });
+  const time = at(4);
+  a.comments.push({
+    body: `${plusMarker('2')}\n### linux\n\nfailed again`,
+    ...plus,
+    created_at: time,
+    updated_at: time,
+    html_url: 'x',
+  });
+  // The same run written by an earlier filing.
+  comment(a, '2', 3);
+  const { history } = await readFailureHistory(gh, IDS, NOW);
+  deepEqual(history.scenarios, { a: { failures: 2, score: round(weight(5) + weight(4)) } });
 });

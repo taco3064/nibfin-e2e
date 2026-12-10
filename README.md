@@ -48,77 +48,54 @@ Plus writes them from the files in the run's `requests` and `requests-<os>` arti
 `--requests-out <file>` and write there, as JSON, every request the run decided on.
 Without the flag they only print the verdict.
 
+The file is Nibfin Plus's public list format, version 2 (Proposal R13.12), documented in
+[nibfin-plugin's README](https://github.com/taco3064/nibfin-plugin#filing-a-workflows-failures).
+The gate writes it like any other workflow that uses Plus's failure filing:
+
 ```json
 {
-  "version": 1,
-  "run": {
-    "id": "123",
-    "attempt": 1,
-    "url": "https://github.com/taco3064/nibfin-e2e/actions/runs/123",
-    "marker": "<!-- nibfin-e2e:run 123 -->"
-  },
-  "leg": null,
+  "version": 2,
   "requests": [
-    {
-      "title": "Scenario failed: dashboard-opens",
-      "body": "…",
-      "legs": {
-        "platforms": ["linux", "macos"],
-        "markers": {
-          "linux": "<!-- nibfin-e2e:run 123 leg linux -->",
-          "macos": "<!-- nibfin-e2e:run 123 leg macos -->"
-        },
-        "texts": [
-          { "platforms": ["linux"], "text": "…" },
-          { "platforms": ["macos"], "text": "…" },
-          { "platforms": ["linux", "macos"], "text": "…" }
-        ]
-      }
-    },
-    { "title": "Coverage gap: R5.14", "body": "…" }
+    { "title": "Scenario failed: dashboard-opens", "body": "…", "assignee": "alice", "platform": "linux" },
+    { "title": "Scenario failed: dashboard-opens", "body": "…", "assignee": "alice", "platform": "macos" },
+    { "title": "Coverage gap: R5.14", "body": "…", "assignee": "taco3064" }
   ]
 }
 ```
 
-- `version`: the format version, `1`. It changes only when a field changes meaning or
-  goes away.
-- `run`: the workflow run (`id` is `GITHUB_RUN_ID`), its attempt, its link, and
-  `marker`, the hidden line the filer puts first in every body and comment it writes for the
-  run, so a re-run attempt is recognized.
-- `leg`: `{ "runner": "<RUNNER_NAME>" }` for `report --leg`, which lists only that leg's
-  own requests; `null` for the final report, which also lists `Job failed` and
-  `Coverage gap` requests.
 - `requests`: every request the run decided on, in the order to file them, and nothing
   else. Rows the gate only lists (waiting scenarios, scenarios listed in another
   `Scenario failed` request, work an interruption left undone, jobs a delivery's retest
-  cancelled) are not in it. A run with nothing to file writes `"requests": []`.
-  - `title`, `body`: the request's title and the body of a new request.
-  - `comment`: present only when a comment on an open request with the same title
-    differs from `body`; otherwise the comment is `body`.
-  - `legs`: present only for a failure built from leg results (`Scenario failed`,
-    `Provisioning failed`, `Teardown failed`). `platforms` are the legs it contains,
-    `markers` the hidden marker the filer adds for each of them, and `texts` the text for
-    every non-empty subset of `platforms`: each subset in the order of `platforms`, the
-    subsets by size and then by position, so the single platforms come first and the whole
-    list, equal to `body`, last. A filer that finds some legs already marked on an Issue
-    with this title uses the entry for the rest.
-  - `assignee`: present only when the gate found one, for a `Scenario failed` request:
-    the login of the first Assignee of the delivered Issue whose rules selected the failing
-    scenario, or a scenario listed with it, the last delivered one when several did. The
-    texts name that Issue. When it is absent, the filer applies the fallback to the e2e
-    repository's owner (Proposal R8.20).
+  cancelled) have no entry. A run with nothing to file writes `"requests": []`. The final
+  report also lists `Job failed` and `Coverage gap` requests; `report --leg` lists only
+  that leg's own.
+  - `title`, `body`: the request's title and the text of the new request or comment.
+  - `platform`: present for a failure built from leg results (`Scenario failed`,
+    `Provisioning failed`, `Teardown failed`), which has one entry per leg. Plus joins the
+    entries of one title as sections of one Issue, and adds only the legs not yet written.
+  - `assignee`: for a `Scenario failed` request, the first Assignee of the delivered Issue
+    whose rules selected the failing scenario, or a scenario listed with it, the last
+    delivered one when several did; the body names that Issue. Without one, and for every
+    other request, the e2e repository's owner (Proposal R8.20).
+  - `commentOn`: the Issue, as `owner/repo#number`, to comment on instead of opening a
+    request. It comes from the gate's covering lookup (Proposal R8.20), which runs in the
+    final report only: when no open request has a `Scenario failed` title, and an open
+    `scope` or `request` Issue's `Origin:` chain leads to an earlier request with that
+    title. Each such body starts with a paragraph naming the earlier request, the chain
+    and the target. When Plus cannot comment there, it files the same bodies as a new
+    request, and the paragraph says that this is why.
 
-`body`, `comment` and `texts` carry no markers; the filer writes
-`run.marker` on the first line and, for a leg-built request, the `legs.markers` of the
-legs it contains at the end. The texts are public text, posted as they are, with
-untrusted reasons capped and fenced; the file holds no credential.
+The bodies carry no run markers; Plus adds its own. They are public text, posted as they
+are, with untrusted reasons capped and fenced; the file holds no credential.
 
 The file is written once, whole, after the decisions. A failed write is a
 `requests file` `failed` row and exits `1`. No
 file is written on a usage error (exit `2`, which an empty `--requests-out` also is) or
-when a GitHub read the decision needs (the run or its jobs) fails (exit `1`). A run
-interrupted while writing can leave a truncated file, which is not valid JSON; treat it as
-no file. A re-run attempt rewrites the file with its own `attempt`.
+when a GitHub read the decision needs (the run or its jobs) fails (exit `1`). A covering
+lookup that cannot be read does not fail the run: the entry has no `commentOn`, and a
+`covering lookup unreadable` row says why. A run interrupted while writing can leave a
+truncated file, which is not valid JSON, so it cannot be used. A re-run attempt rewrites
+the file.
 
 ## License
 

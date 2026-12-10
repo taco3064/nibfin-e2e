@@ -150,7 +150,7 @@ test('lastRetestStart skips cancelled, Proposal-update, unfinished and own runs,
   const filler = Array.from({ length: 100 }, (_, i) => run(1000 + i, { conclusion: 'cancelled' }));
   gh.workflowRuns.set(`${E2E}/e2e.yml`, [
     run(1, { status: 'in_progress', conclusion: null }),
-    run(2, { conclusion: 'success', display_title: 'e2e · Proposal updated' }),
+    run(2, { conclusion: 'success', display_title: 'e2e · Spec updated' }),
     run(3, { conclusion: 'failure' }),
     run(4, { event: 'workflow_dispatch', display_title: 'e2e · retest manual' }),
     ...filler,
@@ -165,7 +165,7 @@ test('lastRetestStart skips cancelled, Proposal-update, unfinished and own runs,
       .length,
     3,
   );
-  gh.workflowRuns.set(`${E2E}/e2e.yml`, [run(6, { conclusion: 'cancelled' }), run(7, { display_title: 'e2e · Proposal updated' })]);
+  gh.workflowRuns.set(`${E2E}/e2e.yml`, [run(6, { conclusion: 'cancelled' }), run(7, { display_title: 'e2e · Spec updated' })]);
   equal(await lastRetestStart(gh, undefined, registry), null);
 });
 

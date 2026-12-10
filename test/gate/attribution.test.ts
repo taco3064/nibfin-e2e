@@ -130,8 +130,7 @@ test('one source: the request names its Assignee and the Issue it came from, in 
   const { requests, output } = await decide({ plan, result: failedResult('sa') });
   equal(requests[0]?.assignee, 'alice');
   const line = `Assignee: the first Assignee of ${issueUrl(1)}, the last delivered Issue whose rules selected this scenario (Proposal R8.20).`;
-  for (const text of [requests[0]?.body, ...(requests[0]?.legs?.texts.map((t) => t.text) ?? [])])
-    equal(text?.includes(line), true);
+  for (const { body } of requests) equal(body.includes(line), true);
   deepEqual(rows(output.decisions, 'Scenario failed: sa').map((d) => d.decision), ['failure: request', 'assignee']);
   equal(rows(output.decisions, 'Scenario failed: sa')[1]?.reason, `alice, from ${issueUrl(1)}`);
 });
@@ -148,14 +147,14 @@ test('two sources selecting one scenario: the later delivery wins, and its missi
     plan: planDoc({ sources: [...sources, source(3, '2026-11-28T03:00:00Z', ['sa'])] }),
     result: failedResult('sa'),
   });
-  equal(none.requests[0]?.assignee, undefined);
+  equal(none.requests[0]?.assignee, 'taco3064');
   equal(none.requests[0]?.body.includes('Assignee:'), false);
 });
 
 test('a scenario no source selected has no Assignee; a listed precondition scenario supplies its own', async () => {
   const plan = planDoc({ sources: [source(1, '2026-11-28T01:00:00Z', ['sb'], 'alice')] });
   const alone = await decide({ plan, result: failedResult('sa') });
-  equal(alone.requests[0] && 'assignee' in alone.requests[0], false);
+  equal(alone.requests[0]?.assignee, 'taco3064');
   equal(rows(alone.output.decisions, 'Scenario failed: sa')[1]?.decision, 'no assignee: no delivered Issue selected it');
 
   const listed = await decide({ plan, result: failedResult('sa', ['sb', 'sa']) });
@@ -167,7 +166,7 @@ test('--all and --rule plans select by no Issue, so no request is assigned', asy
     const out = await makePlan(new FakeGate(), map, scenarios, request);
     if ('usage' in out) throw new Error('usage');
     const { requests } = await decide({ plan: out.plan, result: failedResult('sa') });
-    equal(requests[0]?.assignee, undefined);
+    equal(requests[0]?.assignee, 'taco3064');
   }
 });
 
@@ -201,7 +200,7 @@ test("a leg's report takes the Assignee from this run's plan artifact, and goes 
   for (const [artifacts, cause] of cases) {
     const { requests, output } = await run(artifacts);
     equal(requests.length, 1);
-    equal(requests[0]?.assignee, undefined);
+    equal(requests[0]?.assignee, 'taco3064');
     match(rows(output.decisions, 'plan').find((d) => d.decision === 'no attribution')?.reason ?? '', cause);
   }
 });
@@ -330,11 +329,11 @@ test('attribution an interrupted plan lacks or garbles changes nothing but the A
   const older = await resume({ sources: [{ issue: `${CORE}#9`, url: issueUrl(9), state: 'line' }] });
   deepEqual(older.carried, []);
   deepEqual(rows(older.decisions, subject).map((d) => d.decision), ['used']);
-  equal(await assigneeOf(older, 'sa'), undefined);
+  equal(await assigneeOf(older, 'sa'), 'taco3064');
 
   const bad = await resume({ sources: 'x' });
   deepEqual(bad.selection, older.selection);
   deepEqual(rows(bad.decisions, subject).map((d) => d.decision), ['no attribution', 'used']);
   equal(rows(bad.decisions, subject)[0]?.reason, "its plan's sources is invalid: not a list");
-  equal(await assigneeOf(bad, 'sa'), undefined);
+  equal(await assigneeOf(bad, 'sa'), 'taco3064');
 });

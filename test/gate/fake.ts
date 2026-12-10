@@ -69,6 +69,8 @@ export class FakeGate implements GitHub {
   issues = new Map<string, FakeIssue[]>();
   runs = new Map<string, { created_at: string; run_attempt: number; display_title?: string; run_started_at?: string }>();
   jobs = new Map<string, FakeJob[]>();
+  /** Repositories reported as private in cross-reference events. */
+  privateRepos = new Set<string>();
   /** Pull requests per repository; every repository's default branch is `main`. */
   pulls = new Map<string, FakePull[]>();
   /** Runs per `<repo>/<workflow file>`, newest first. */
@@ -137,6 +139,29 @@ export class FakeGate implements GitHub {
       ...(i.closed_at ? { closed_at: i.closed_at } : {}),
       ...(i.pull_request ? { pull_request: {} } : {}),
     };
+  }
+
+  /** As GitHub records it, every Issue whose body mentions this one cross-references it. */
+  private timeline(repo: string, number: number) {
+    const mention = new RegExp(`https://github\\.com/${repo}/issues/${number}(?!\\d)`);
+    return [...this.issues].flatMap(([from, list]) =>
+      list
+        .filter((i) => mention.test(i.body))
+        .map((i) => ({
+          event: 'cross-referenced',
+          source: {
+            type: 'issue',
+            issue: {
+              ...this.view(from, i),
+              repository: {
+                full_name: from,
+                private: this.privateRepos.has(from),
+                owner: { login: from.split('/')[0] },
+              },
+            },
+          },
+        })),
+    );
   }
 
   private route(method: string, full: string): unknown {
@@ -217,6 +242,8 @@ export class FakeGate implements GitHub {
           base: { ref: p.base, repo: { default_branch: 'main' } },
         }));
     }
+    m = /^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/timeline$/.exec(path);
+    if (m && method === 'GET') return this.timeline(m[1] as string, Number(m[2]));
     m = /^\/repos\/([^/]+\/[^/]+)\/issues(?:\/(\d+))?(\/comments)?$/.exec(path);
     if (!m) throw new GitHubError(method, path, 404, 'Not Found');
     const repo = m[1] as string;

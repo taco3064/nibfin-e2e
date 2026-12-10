@@ -6,9 +6,11 @@ import { readArtifact } from './artifact.ts';
 import type { Artifact } from './artifact.ts';
 import { assigneeFor, readAttributions } from './attribution.ts';
 import type { Attribution } from './attribution.ts';
+import { coveringIssue } from './cover.ts';
+import type { CoverShared } from './cover.ts';
 import { decisionTable } from './decisions.ts';
 import type { Decision } from './decisions.ts';
-import { cap, fence, MAX_BODY, SCENARIO_FAILED } from './file.ts';
+import { cap, coverIntro, fence, MAX_BODY, SCENARIO_FAILED } from './file.ts';
 import type { Subject } from './file.ts';
 import { isRetestRun, laterRetest } from './delivery-retest.ts';
 import type { LaterRetest } from './delivery-retest.ts';
@@ -626,6 +628,7 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
   }
 
   const subjects: Subject[] = [];
+  const coverShared: CoverShared = {};
   const runLine = `The release gate run ${runLink} (attempt ${run.run_attempt ?? 1}) reported this.`;
   for (const [title, occurrences] of failures) {
     const kind = title.slice(0, title.indexOf(':'));
@@ -646,7 +649,13 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
         these,
       );
     };
-    subjects.push({ title, body: render(platforms), legs: { platforms, render }, ...(assignee ? { assignee } : {}) });
+    const subject: Subject = {
+      title,
+      body: render(platforms),
+      legs: { platforms, render },
+      ...(assignee ? { assignee } : {}),
+    };
+    subjects.push(subject);
     decisions.push({
       subject: title,
       decision: 'failure: request',
@@ -659,9 +668,29 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
           : {
               subject: title,
               decision: 'no assignee: no delivered Issue selected it',
-              reason: 'the filer applies the fallback (Proposal R8.20)',
+              reason: "assigned to the e2e repository's owner (Proposal R8.20)",
             },
       );
+    // The final report's list is the first Nibfin Plus reads, so it alone decides the comment target.
+    if (scenarioId === undefined || leg) continue;
+    const lookup = await coveringIssue(gh, title, coverShared);
+    if ('unreadable' in lookup) {
+      decisions.push({ subject: title, decision: 'covering lookup unreadable', reason: cap(lookup.unreadable, 300) });
+      continue;
+    }
+    if (lookup.bounded) decisions.push({ subject: title, decision: 'covering lookup bounded', reason: lookup.bounded });
+    if (lookup.cover) {
+      const { repo, number, rootUrl, chain } = lookup.cover;
+      const target = `${repo}#${number}`;
+      const intro = coverIntro(rootUrl, chain, title, target);
+      const covered = (some: readonly string[]) => intro + render(some);
+      Object.assign(subject, { commentOn: target, body: covered(platforms), legs: { platforms, render: covered } });
+      decisions.push({
+        subject: title,
+        decision: 'covered, to be commented',
+        reason: `on ${target}, Origin chain ${chain.join(' → ')}`,
+      });
+    }
   }
 
   if (!leg) {
@@ -788,7 +817,7 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
   let requestsFailed = false;
   if (input.requestsOut) {
     try {
-      input.requestsOut(requestsFile(env, run.run_attempt ?? 1, leg, subjects));
+      input.requestsOut(requestsFile(subjects));
       decisions.push({ subject: 'requests file', decision: 'written', reason: plural(subjects.length, 'request') });
     } catch (error) {
       requestsFailed = true;
