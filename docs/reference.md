@@ -330,23 +330,29 @@ after the Owner approves it (see Release below).
   successful `Nibfin · verify` status. When there is no such status or it cannot be read, the
   window ends at the current time and a `verification time` row says why.
 
-The gate does not open or update the "Proposal updated" request; Nibfin Plus does
-(Proposal R13.5, R8.13).
+The gate does not open or update the "Spec updated" request (titled "Proposal
+updated" when opened before the rename); Nibfin Plus does (Proposal R13.5, R8.13).
 
 `report` and `report --leg` write nothing to GitHub. Nibfin Plus creates or
-comments on the `request` Issues from the requests files (Proposal R13.4), with
-R8.20's rules: an open request with the same title is reused with one comment per
-run; a `Scenario failed` request whose `Origin:` chain leads to an open `scope`
-or `request` Issue is commented there instead; and the hidden
-`<!-- nibfin-e2e:run <id> -->` marker, with one
-`<!-- nibfin-e2e:run <id> leg <platform> -->` marker per leg of a failure built
+comments on the `request` Issues from the requests files (Proposal R13.4): an
+open request with the same title is reused with one comment per run, and the hidden
+`<!-- nibfin-plus:run <id> -->` marker, with one
+`<!-- nibfin-plus:run <id> leg <platform> -->` marker per leg of a failure built
 from leg results, keeps a re-run attempt, the other leg or the final report from
-filing the same thing twice. `select`'s failure history counts the `Scenario
-failed` requests and marked comments written by the Owner (the account of
-`NIBFIN_GITHUB_TOKEN`) or by `nibfin-plus[bot]`, and no one else's.
+filing the same thing twice. The covering lookup is the gate's (Proposal R8.20): in
+the final report, a `Scenario failed` title with no open request, whose earlier
+request an open `scope` or `request` Issue's `Origin:` chain leads to, gets
+`commentOn` naming that Issue. The lookup follows only public repositories of the
+same owner, at most 4 links and 40 timeline reads. `select`'s failure history counts
+the `Scenario failed` requests and marked comments written by the Owner (the account
+of `NIBFIN_GITHUB_TOKEN`) or by `nibfin-plus[bot]`, and no one else's; it reads
+both the `nibfin-plus:run` marker and the earlier `nibfin-e2e:run` one, and both
+wordings of the covering paragraph.
 
-`report` only reads the run, its jobs and later retest runs with
-`NIBFIN_GITHUB_TOKEN`, so any token that can read nibfin-e2e's Actions is enough.
+`report` only reads with `NIBFIN_GITHUB_TOKEN`: the run, its jobs, later retest
+runs and, for the covering lookup, `request` Issues and Issue timelines. The token
+needs to read nibfin-e2e's Actions; when it cannot read Issues or timelines, the
+lookup is unreadable and the failure is filed as a request.
 It needs `GITHUB_RUN_ID`, `GITHUB_SERVER_URL` and `GITHUB_REPOSITORY`
 (`taco3064/nibfin-e2e`).
 

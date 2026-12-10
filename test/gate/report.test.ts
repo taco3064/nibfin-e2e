@@ -2,7 +2,9 @@ import { deepEqual, equal, match, rejects } from 'node:assert/strict';
 import { test } from 'node:test';
 import { report } from '../../src/gate/report.ts';
 import type { ReportInput, ResultFile } from '../../src/gate/report.ts';
-import type { RequestEntry, RequestsFile } from '../../src/gate/requests.ts';
+import type { ListEntry, RequestsFile } from '../../src/gate/requests.ts';
+import { MAX_ORIGIN_HOPS, MAX_TIMELINE_READS } from '../../src/gate/cover.ts';
+import { coveredTitle, coverIntro } from '../../src/gate/file.ts';
 import { map, passed, scenario, step } from '../fixtures.ts';
 import { FakeGate } from './fake.ts';
 import type { FakeJob } from './fake.ts';
@@ -55,21 +57,25 @@ const job = (name: string, conclusion: string | null, runner: string | null, sta
 const requested = (output: { decisions: { subject: string; decision: string }[] }) =>
   output.decisions.filter((d) => /^(failure|coverage gap): request$/.test(d.decision)).map((d) => d.subject);
 
+const titles = (requests: readonly ListEntry[]) => [...new Set(requests.map((r) => r.title))];
+const platformsOf = (requests: readonly ListEntry[], title: string) =>
+  requests.filter((r) => r.title === title).map((r) => r.platform);
+
 /**
  * Runs one report and returns the requests it wrote out. Every run is checked to have made no
- * GitHub write and no `/user` or Issue read, and to list in its decisions exactly the requests it
- * wrote out.
+ * GitHub write and no `/user` read, no Issue read outside the final report's covering lookup, and
+ * to list in its decisions exactly the requests it wrote out, one entry per leg of a failure.
  */
 async function decide(input: ReportInput & { gh: FakeGate }) {
   let doc: RequestsFile | undefined;
   const out = await report({ ...input, requestsOut: (d) => (doc = d) });
   deepEqual(input.gh.writes, []);
   deepEqual(
-    input.gh.reads.filter((r) => r.startsWith('/user') || r.includes('/issues')),
+    input.gh.reads.filter((r) => r.startsWith('/user') || (input.leg !== undefined && r.includes('/issues'))),
     [],
   );
-  const requests: RequestEntry[] = doc?.requests ?? [];
-  deepEqual(requests.map((r) => r.title), requested(out.output));
+  const requests: ListEntry[] = doc?.requests ?? [];
+  deepEqual(titles(requests), requested(out.output));
   equal('filed' in out.output, false);
   return { ...out, requests };
 }
@@ -120,8 +126,9 @@ test('root failures only: one request per failed step or scenario, merged across
     /### 1\. linux, runner `host-l`\n\n- Job: https:\/\/github.com\/taco3064\/nibfin-e2e\/actions\/runs\/7\/job\/linux\n- Related rules: R3\.1, R3\.2/,
   );
   match(body, /````text\nno ```podman\n````/);
-  match(body, /### 2\. windows, runner `host-w`/);
-  match(requests[1]?.body ?? '', /Related rules: R3\.2, R5\.13/);
+  deepEqual(platformsOf(requests, 'Provisioning failed: host'), ['linux', 'windows']);
+  match(requests[1]?.body ?? '', /### 1\. windows, runner `host-w`/);
+  match(requests[2]?.body ?? '', /Related rules: R3\.2, R5\.13/);
   match(output.summary, /waiting, listed only/);
 });
 
@@ -315,7 +322,7 @@ test('report runs once per leg, then once at the end, each listing its own reque
   const first = a.requests[0]?.body ?? '';
   match(first, /\*\*Provisioning failed\*\* in 1 leg\./);
   match(first, /- Job: https:\/\/github.com\/taco3064\/nibfin-e2e\/actions\/runs\/7\/job\/run \(windows-2025\)/);
-  deepEqual(a.requests[0]?.legs?.platforms, ['windows']);
+  deepEqual(platformsOf(a.requests, a.requests[0]?.title ?? ''), ['windows']);
   equal(a.output.coverage, null);
   match(a.output.summary, /\| plan \| left to the final report \|/);
   equal(/\| no plan \||\| coverage check \|/.test(a.output.summary), false);
@@ -355,7 +362,7 @@ test('report runs once per leg, then once at the end, each listing its own reque
   });
   equal(c.failed, true);
   deepEqual(requested(c.output), ['Provisioning failed: host', 'Teardown failed: host', 'Coverage gap: R5.13']);
-  deepEqual(c.requests[0]?.legs?.platforms, ['windows', 'linux']);
+  deepEqual(platformsOf(c.requests, c.requests[0]?.title ?? ''), ['windows', 'linux']);
 });
 
 test('a leg without a usable result requests "Job failed" for its own job; the final report does so for every such job', async () => {
@@ -809,7 +816,7 @@ test('a cancelled job with no result is still filed when a condition is missing,
         retestGate(
           [runningLeg('cancelled')],
           [
-            { id: 101, created: '2026-11-27T09:10:00Z', title: 'e2e · Proposal updated' },
+            { id: 101, created: '2026-11-27T09:10:00Z', title: 'e2e · Spec updated' },
             { id: 102, created: '2026-11-27T09:20:00Z', title: 'e2e · manual' },
           ],
         ),
@@ -896,43 +903,28 @@ test('--requests-out gets every request the final report decides on, in order, a
   deepEqual(gh.writes, []);
   equal(docs.length, 1);
   const doc = docs[0] as RequestsFile;
-  deepEqual(Object.keys(doc), ['version', 'run', 'leg', 'requests']);
-  deepEqual(doc.version, 1);
-  deepEqual(doc.run, {
-    id: '7',
-    attempt: 2,
-    url: 'https://github.com/taco3064/nibfin-e2e/actions/runs/7',
-    marker: '<!-- nibfin-e2e:run 7 -->',
-  });
-  equal(doc.leg, null);
+  deepEqual(Object.keys(doc), ['version', 'requests']);
+  deepEqual(doc.version, 2);
+  deepEqual(titles(doc.requests), requested(output));
   deepEqual(
-    doc.requests.map((r) => r.title),
-    requested(output),
+    doc.requests.map((r) => [r.title, r.platform, r.assignee]),
+    [
+      ['Provisioning failed: host', 'linux', 'taco3064'],
+      ['Provisioning failed: host', 'windows', 'taco3064'],
+      ['Job failed: select', undefined, 'taco3064'],
+      ['Coverage gap: R5.14', undefined, 'taco3064'],
+    ],
   );
-  deepEqual(
-    doc.requests.map((r) => r.title),
-    ['Provisioning failed: host', 'Job failed: select', 'Coverage gap: R5.14'],
-  );
-  const [legs, job_, gap] = doc.requests;
-  deepEqual(legs?.legs?.platforms, ['linux', 'windows']);
-  deepEqual(legs?.legs?.markers, {
-    linux: '<!-- nibfin-e2e:run 7 leg linux -->',
-    windows: '<!-- nibfin-e2e:run 7 leg windows -->',
-  });
-  deepEqual(
-    legs?.legs?.texts.map((t) => t.platforms),
-    [['linux'], ['windows'], ['linux', 'windows']],
-  );
-  match(legs?.legs?.texts[0]?.text ?? '', /\*\*Provisioning failed\*\* in 1 leg\.[\s\S]*no podman/);
-  equal(/no machine/.test(legs?.legs?.texts[0]?.text ?? ''), false);
-  equal(legs?.legs?.texts[2]?.text, legs?.body);
-  equal(/nibfin-e2e:run/.test(JSON.stringify(doc.requests.map((r) => [r.body, r.legs?.texts]))), false);
-  deepEqual(Object.keys(job_ ?? {}), ['title', 'body']);
-  deepEqual(Object.keys(gap ?? {}), ['title', 'body']);
+  const [linux, windows, job_] = doc.requests;
+  match(linux?.body ?? '', /\*\*Provisioning failed\*\* in 1 leg\.[\s\S]*no podman/);
+  equal(/no machine/.test(linux?.body ?? ''), false);
+  match(windows?.body ?? '', /no machine/);
+  equal(/nibfin-(e2e|plus):run/.test(JSON.stringify(doc)), false);
+  deepEqual(Object.keys(job_ ?? {}), ['title', 'body', 'assignee']);
   match(output.summary, /\| requests file \| written \| 3 requests \|/);
 });
 
-test('--requests-out in leg mode names the leg and holds only its own requests; an empty run writes none', async () => {
+test('--requests-out in leg mode holds only the leg\'s own requests; an empty run writes none', async () => {
   const gh = gate([job('run (windows-2025)', null, 'host-w', 'in_progress'), job('linux', 'failure', 'host-l')]);
   const docs: RequestsFile[] = [];
   const results: ResultFile[] = [
@@ -951,12 +943,11 @@ test('--requests-out in leg mode names the leg and holds only its own requests; 
     requestsOut: (doc) => docs.push(doc),
   });
   equal(leg.failed, true);
-  deepEqual(docs[0]?.leg, { runner: 'host-w' });
   deepEqual(
     docs[0]?.requests.map((r) => r.title),
     ['Teardown failed: host'],
   );
-  deepEqual(docs[0]?.requests[0]?.legs?.texts.map((t) => t.platforms), [['windows']]);
+  deepEqual(docs[0]?.requests.map((r) => r.platform), ['windows']);
 
   const empty = await report({ gh: gate(), env, plan: plan(), results: [], registry, requestsOut: (doc) => docs.push(doc) });
   equal(empty.failed, false);
@@ -1029,4 +1020,123 @@ test('a GitHub read failing before the decision writes no requests file', async 
     /simulated crash/,
   );
   equal(called, false);
+});
+
+const issueUrl = (repo: string, n: number) => `https://github.com/${repo}/issues/${n}`;
+const CORE = 'taco3064/nibfin-core';
+const FAILED_A = 'Scenario failed: a';
+
+/** Both legs fail scenario `a`. */
+const bothLegs: ResultFile[] = ['linux', 'windows'].map((platform) => ({
+  path: `${platform}.json`,
+  text: result(platform, `host-${platform}`, {
+    scenarios: [{ id: 'a', rules: ['R3.1'], status: 'failed', reason: `${platform} broke` }],
+  }),
+}));
+
+/** A closed earlier request for scenario `a`. */
+function earlierRequest(gh: FakeGate) {
+  return gh.addIssue(E2E, { title: FAILED_A, labels: ['request'], state: 'closed' });
+}
+
+/** An Issue of `repo` whose `Origin:` line names `parent`. */
+function fromOrigin(gh: FakeGate, repo: string, parent: string, over: Partial<{ state: 'open' | 'closed'; labels: string[] }> = {}) {
+  return gh.addIssue(repo, { title: 'next', labels: ['scope'], body: `## Gap\n\nOrigin: ${parent}\n`, ...over });
+}
+
+const covering = (gh: FakeGate, leg?: { runner: string }) =>
+  decide({ gh, env, plan: plan(), results: leg ? bothLegs.slice(0, 1) : bothLegs, registry, ...(leg ? { leg } : {}) });
+const lookupRows = (output: { decisions: { subject: string; decision: string; reason: string }[] }) =>
+  output.decisions.filter((d) => /^cover/.test(d.decision));
+
+test('a covered scenario names the covering Issue on every platform entry, with an intro that names it', async () => {
+  const gh = gate();
+  const root = earlierRequest(gh);
+  // A closed Issue and an open one without a covering label are walked through, not chosen.
+  const closed = fromOrigin(gh, CORE, issueUrl(E2E, root.number), { state: 'closed' });
+  const plain = fromOrigin(gh, CORE, issueUrl(CORE, closed.number), { labels: ['delivered'] });
+  const cover = fromOrigin(gh, 'taco3064/gh-nibfin', issueUrl(CORE, plain.number));
+  const { requests, output, failed } = await covering(gh);
+  equal(failed, true);
+  const target = `taco3064/gh-nibfin#${cover.number}`;
+  const chain = `${E2E}#${root.number} → ${CORE}#${closed.number} → ${CORE}#${plain.number} → ${target}`;
+  deepEqual(requests.map((r) => [r.platform, r.commentOn]), [['linux', target], ['windows', target]]);
+  const intro = coverIntro(issueUrl(E2E, root.number), chain.split(' → '), FAILED_A, target);
+  for (const r of requests) {
+    equal(r.body.startsWith(intro), true, r.body);
+    equal(coveredTitle(`<!-- nibfin-plus:run 7 -->\n### ${r.platform}\n\n${r.body}`), FAILED_A);
+  }
+  deepEqual(lookupRows(output), [
+    { subject: FAILED_A, decision: 'covered, to be commented', reason: `on ${target}, Origin chain ${chain}` },
+  ]);
+});
+
+test('a cover in this repository wins over one in another', async () => {
+  const gh = gate();
+  const root = earlierRequest(gh);
+  fromOrigin(gh, CORE, issueUrl(E2E, root.number));
+  const own = fromOrigin(gh, E2E, issueUrl(E2E, root.number));
+  const { requests } = await covering(gh);
+  equal(requests[0]?.commentOn, `${E2E}#${own.number}`);
+});
+
+test('an open request with the title is left to be reused: no lookup and no comment target', async () => {
+  const gh = gate();
+  const root = earlierRequest(gh);
+  fromOrigin(gh, CORE, issueUrl(E2E, root.number));
+  gh.addIssue(E2E, { title: FAILED_A, labels: ['request'] });
+  const { requests, output } = await covering(gh);
+  equal(requests.some((r) => 'commentOn' in r), false);
+  equal(gh.reads.some((r) => r.includes('/timeline')), false);
+  deepEqual(lookupRows(output), []);
+});
+
+test('private repositories and other owners are not followed, and the leg report looks nothing up', async () => {
+  const gh = gate([job('run (ubuntu-24.04)', null, 'host-linux', 'in_progress')]);
+  const root = earlierRequest(gh);
+  fromOrigin(gh, 'taco3064/secret', issueUrl(E2E, root.number));
+  gh.privateRepos.add('taco3064/secret');
+  fromOrigin(gh, 'someone/else', issueUrl(E2E, root.number));
+  const final = await covering(gh);
+  equal(final.requests.some((r) => 'commentOn' in r), false);
+
+  fromOrigin(gh, CORE, issueUrl(E2E, root.number));
+  gh.reads.length = 0;
+  const leg = await covering(gh, { runner: 'host-linux' });
+  equal(leg.requests.some((r) => 'commentOn' in r), false);
+  deepEqual(lookupRows(leg.output), []);
+});
+
+test('the lookup follows at most the bounded links and timeline reads, and says so', async () => {
+  const deep = gate();
+  let parent = issueUrl(E2E, earlierRequest(deep).number);
+  for (let i = 0; i <= MAX_ORIGIN_HOPS; i++) {
+    const next = fromOrigin(deep, CORE, parent, { labels: i < MAX_ORIGIN_HOPS ? [] : ['scope'] });
+    parent = issueUrl(CORE, next.number);
+  }
+  const tooFar = await covering(deep);
+  equal(tooFar.requests.some((r) => 'commentOn' in r), false);
+  deepEqual(lookupRows(tooFar.output).map((d) => d.decision), ['covering lookup bounded']);
+
+  const wide = gate();
+  for (let i = 0; i <= MAX_TIMELINE_READS; i++) earlierRequest(wide);
+  const many = await covering(wide);
+  equal(wide.reads.filter((r) => r.includes('/timeline')).length, MAX_TIMELINE_READS);
+  match(lookupRows(many.output)[0]?.reason ?? '', /stopped after 40 timeline reads/);
+});
+
+test('an unreadable lookup files the entry without a comment target and keeps the error', async () => {
+  for (const [path, named] of [
+    [`GET /repos/${E2E}/issues`, /^earlier requests: .*403/],
+    [`GET /repos/${E2E}/issues/1/timeline`, /^taco3064\/nibfin-e2e#1: .*403/],
+  ] as const) {
+    const gh = gate();
+    earlierRequest(gh);
+    gh.deny.set(path, 403);
+    const { requests, output } = await covering(gh);
+    equal(requests.length, 2);
+    equal(requests.some((r) => 'commentOn' in r || r.body.includes('Covering lookup')), false);
+    deepEqual(lookupRows(output).map((d) => d.decision), ['covering lookup unreadable']);
+    match(lookupRows(output)[0]?.reason ?? '', named);
+  }
 });

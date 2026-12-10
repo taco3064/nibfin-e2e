@@ -23,7 +23,7 @@ const run = (id: number, created: string, over: Partial<FakeWorkflowRun> = {}): 
 test('isRetestRun accepts a retest run name and rejects manual and Proposal-update runs', () => {
   equal(isRetestRun({ display_title: `e2e · retest ${CORE}#1` }), true);
   equal(isRetestRun({ display_title: 'e2e · manual' }), false);
-  equal(isRetestRun({ display_title: 'e2e · Proposal updated' }), false);
+  equal(isRetestRun({ display_title: 'e2e · Spec updated' }), false);
   equal(isRetestRun({}), false);
 });
 
@@ -33,7 +33,7 @@ test('laterRetest returns the earliest later retest run, ignoring its own run, o
     // Listed newest first, as GitHub does; the earlier later retest is still chosen.
     run(30, '2026-11-29T14:50:40Z', { html_url: `https://github.com/${E2E}/actions/runs/30` }),
     run(20, '2026-11-29T14:43:04Z', { status: 'in_progress', conclusion: null }),
-    run(19, '2026-11-29T14:00:00Z', { display_title: 'e2e · Proposal updated' }),
+    run(19, '2026-11-29T14:00:00Z', { display_title: 'e2e · Spec updated' }),
     run(18, '2026-11-29T13:50:00Z', { display_title: 'e2e · manual' }),
     run(10, '2026-11-29T14:10:00Z'),
     run(9, SINCE),
@@ -57,7 +57,7 @@ test('laterRetest returns the earliest later retest run, ignoring its own run, o
 test('laterRetest pages past a full page, and ties go to the lowest id', async () => {
   const gh = new FakeGate();
   const filler = Array.from({ length: 100 }, (_, i) =>
-    run(1000 + i, '2026-11-29T15:00:00Z', { display_title: 'e2e · Proposal updated' }),
+    run(1000 + i, '2026-11-29T15:00:00Z', { display_title: 'e2e · Spec updated' }),
   );
   gh.workflowRuns.set(`${E2E}/e2e.yml`, [
     ...filler,

@@ -274,7 +274,7 @@ test('report --requests-out writes the requests file and nothing to GitHub, in b
   equal(path, 'out/requests.json');
   equal(text.endsWith('}\n'), true);
   const doc = JSON.parse(text);
-  deepEqual([doc.version, doc.run.id, doc.run.attempt, doc.leg], [1, '7', 1, null]);
+  deepEqual([doc.version, Object.keys(doc)], [2, ['version', 'requests']]);
   deepEqual(
     doc.requests.map((q: { title: string }) => q.title),
     ['Coverage gap: R5.14'],
@@ -293,7 +293,7 @@ test('report --requests-out writes the requests file and nothing to GitHub, in b
   equal(leg.code, 1);
   assertNoWrite(legGh);
   const legDoc = JSON.parse(leg.written[0]?.[1] ?? '');
-  deepEqual(legDoc.leg, { runner: 'host-l' });
+  equal(legDoc.version, 2);
   deepEqual(
     legDoc.requests.map((q: { title: string }) => q.title),
     ['Job failed: run (ubuntu-24.04)'],
