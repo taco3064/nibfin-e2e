@@ -1,0 +1,9 @@
+{
+  "verify": { "test": { "workflow": "ci.yml" } },
+  "skills": {
+    "scope": { "mode": "extend", "path": ".nibfin/e2e-coverage-scope.md" }
+  },
+  "models": {
+    "claude": { "deliver": "sonnet" }
+  }
+}
