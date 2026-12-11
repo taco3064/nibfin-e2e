@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { PEER_PROFILE, PEER_RUNNER_COUNT, PEER_USER, SANDBOX, requireEnv } from './config.ts';
+import { PEER_PROFILE, PEER_RUNNER_COUNT, PEER_USER, SANDBOX, STAGING_WORKER_URL, requireEnv } from './config.ts';
 import { mustRun } from './exec.ts';
 import type { Exec, ExecResult, Stream } from './exec.ts';
 import type { GitHub } from './github.ts';
@@ -20,7 +20,7 @@ import type { HostSlots, HostStatus } from '../../scenarios/lib/host-status.ts';
 import type { Kit } from '../../scenarios/lib/kit.ts';
 import { removeClaudeSlots, setRunnerProvider, slotsToClaude } from '../../scenarios/lib/runner-env.ts';
 import { hostUnit } from '../../scenarios/lib/runners.ts';
-import { isOwnWorkerUrl } from '../../scenarios/lib/worker-gist.ts';
+import { sameUrl } from '../../scenarios/lib/host-status.ts';
 import type { HostFiles, ProviderRestart, RunnerHost } from '../../scenarios/lib/runners.ts';
 
 /**
@@ -402,13 +402,13 @@ async function preflight(host: HostServices): Promise<{ login: string; id: numbe
 }
 
 /** Checks what `runner add`, the provider switch and `init` left as the collaborator; returns the private sandbox, which its Worker must list. */
-function readBack(status: HostStatus, id: number): string[] {
+function readBack(status: HostStatus): string[] {
   const down = downProblem(status);
   if (down !== undefined) throw new Error(`nibfin-host does not serve its slots: ${down}; ${hostText(status)}`);
   const url = status.nibfinHost?.worker;
-  if (!isOwnWorkerUrl(url ?? '', id, PEER_PROFILE))
+  if (!sameUrl(STAGING_WORKER_URL, url))
     throw new Error(
-      `nibfin-host is registered with the Worker ${url ?? 'none'}, expected the collaborator's own https://nibfin-${id}-${PEER_PROFILE}.<subdomain>.workers.dev (Proposal R5.57, R8.30)`,
+      `nibfin-host is registered with the Worker ${url ?? 'none'}, expected the staging Worker ${STAGING_WORKER_URL} (Proposal R5.57, R8.30)`,
     );
   const worker = workerAt(status, url);
   if (!worker) throw new Error(`gh nibfin status --json does not list the Worker of nibfin-host (${url})`);
@@ -532,7 +532,7 @@ export async function preparePeer(host: HostServices, kit: Kit, facts: PeerFacts
     const status = await readHostStatus(peerHost.ghNibfin);
     const h = status.nibfinHost;
     facts.nibfinHost = { name: h?.name, worker: h?.worker, image: h?.image, service: h?.service, slots: h?.slots ?? [] };
-    return readBack(status, me.id);
+    return readBack(status);
   });
   await requireOwnerUnchanged(kit, owner, "the collaborator's preparation");
 

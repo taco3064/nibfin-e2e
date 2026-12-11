@@ -27,10 +27,8 @@ import {
 } from '../../scenarios/management/runner-remove.ts';
 import type { HostStatus } from '../../scenarios/lib/host-status.ts';
 import type { RemoveDeps, SettingsRead, StatusRead } from '../../scenarios/management/runner-remove.ts';
-import { checkWorkerOfGist } from '../../scenarios/management/runner-add-setup.ts';
 import { withFastClock } from '../host/fakes.ts';
-import { CLOUDFLARE_ENV_BLANK } from '../../scenarios/lib/worker-gist.ts';
-import { EXEC, contextOf, recordGist, setup } from './kit.ts';
+import { EXEC, contextOf, setup } from './kit.ts';
 import { WORKER, jobId } from './nibfin-host.ts';
 
 const PODMAN = 'C:\\Program Files\\RedHat\\Podman\\podman.exe';
@@ -492,7 +490,6 @@ async function run(
   facts: Record<string, unknown> = {},
 ) {
   const h = setup({ runners: 4, respond: (argv) => (argv[1] === 'volume' ? { stdout: 'other\n' } : undefined) });
-  recordGist(h);
   h.nibfin.others = [{ name: 'other', online: false }];
   const ctx = contextOf(h, { hostBefore: { platform: 'linux', units: [] }, ...facts });
   const removes: { args: string; loaded: Record<string, number>; slots: Record<string, number>; running: boolean }[] = [];
@@ -543,8 +540,7 @@ test('runner-remove lets a hold that nibfin-host counts under scripted finish fi
   match(out.reason, /let the busy hold Job finish before the last removal/);
   match(out.reason, /; note: R5\.32's busy wait \(the busy Job finishes before its slot is removed\) was not exercised: the hold job .* was let finish before runner remove claude --delete-login --yes \(completed with success \(started_at .*completed_at .*\)\) because right before the command nibfin-host reported the busy job .* under scripted .*concurrent jobs 1 \(0 busy\) on claude.*settings\.json slots claude 1.*; Proposal R8\.26 .*Proposal R8\.27 .*cannot name that slot or count it as busy$/);
   doesNotMatch(out.reason, /precondition not reached|\bR5\.32:|run state|waited for the busy one/);
-  const env = Object.fromEntries(CLOUDFLARE_ENV_BLANK.map((k) => [k, '']));
-  deepEqual(removeOptions, [{ limitWaited: true, env }, { limitWaited: true, env }]);
+  deepEqual(removeOptions, [{ limitWaited: true }, { limitWaited: true }]);
   deepEqual(removes, [
     // The running nibfin-host still has the scripted slots it loaded; only the file was split.
     { args: 'runner remove claude --count 3 --yes', loaded: { scripted: 4 }, slots: { claude: 4, scripted: 4 }, running: true },
@@ -583,7 +579,7 @@ test('on the scripted-counted path another not-reached cause still fails, with t
 test('a hold that nibfin-host counts under claude is not let finish: the last removal waits for it and passes', async () => {
   const { out, removes } = await run(() => {}, countedAsClaude);
   equal(out.status, 'passed', out.reason);
-  match(out.reason, /^runner remove took the 3 idle slot\(s\) first, waited for the busy one, read back 1 then 0, stopped nibfin-host, revoked its host key at the Worker the owner's gist names and deleted the login volume, with no Cloudflare login$/);
+  match(out.reason, /^runner remove took the 3 idle slot\(s\) first, waited for the busy one, read back 1 then 0, stopped nibfin-host, revoked its host key at its Worker and deleted the login volume$/);
   equal(removes[1]?.running, true);
 });
 
@@ -676,78 +672,4 @@ test('a hold that ended before the last removal is not reached and never a pass;
   doesNotMatch(done.out.reason, /\bR5\.32:/);
   const killed = await run(() => {}, end(137));
   match(killed.out.reason, /^R5\.32: the hold job .* ended with exit code 137 during runner remove claude --count 3 --yes, which must remove only idle slots; precondition not reached: .* completed with exit code 137/);
-});
-
-test('a Cloudflare login in the output of any removal fails R5.89 with its line, also when the command fails', async () => {
-  const login = (at: number, code = 0) => (_h: Harness, n: number, r: ExecResult) => {
-    if (n === at) Object.assign(r, { code, stderr: 'run wrangler login\n' });
-  };
-  const line = 'shows a Cloudflare login in the line "run wrangler login"; it must find the Worker without one: ';
-  const first = await run(() => {}, both(countedAsClaude, login(1)));
-  equal(first.out.status, 'failed');
-  ok(first.out.reason.startsWith(`R5.89: runner remove claude --count 3 --yes ${line}remaining: `), first.out.reason);
-  const last = await run(() => {}, both(countedAsClaude, login(2)));
-  ok(last.out.reason.startsWith(`R5.89: runner remove claude --delete-login --yes ${line}`), last.out.reason);
-  doesNotMatch(last.out.reason, /R(5\.3|6)/);
-  const failed = await run(() => {}, both(countedAsClaude, login(2, 1)));
-  ok(failed.out.reason.startsWith(`R5.89: runner remove claude --delete-login --yes ${line}`), failed.out.reason);
-  match(failed.out.reason, /; R5\.31: runner remove claude --delete-login --yes exited 1: /);
-});
-
-test('a Worker other than the gist names fails R5.89 with both URLs, and the other checks still run', async () => {
-  const elsewhere = 'https://nibfin-1.else.workers.dev';
-  const differs = `R5.89: runner remove claude --delete-login --yes: host.nibfinHost.worker of gh nibfin status --json is ${WORKER}, but workerUrl in the owner's gist is ${elsewhere}`;
-  equal((await run((h) => recordGist(h, elsewhere), countedAsClaude)).out.reason, differs);
-  const twice = await run((h) => {
-    recordGist(h, elsewhere);
-    h.nibfin.revokes = false;
-  }, countedAsClaude);
-  ok(twice.out.reason.startsWith(`${differs}; R6.33: the Worker ${WORKER} had 2 registered host(s)`), twice.out.reason);
-  const running = await run(
-    (h) => recordGist(h, elsewhere),
-    both(countedAsClaude, (h, n) => void (n === 2 && (h.nibfin.service = 'active'))),
-  );
-  ok(running.out.reason.startsWith(`${differs}; R5.32: after the last slot was removed, `), running.out.reason);
-  // A failed last removal ends the scenario early, but not before this comparison.
-  const failed = await run(
-    (h) => recordGist(h, elsewhere),
-    both(countedAsClaude, (_h, n, r) => void (n === 2 && (r.code = 1))),
-  );
-  ok(failed.out.reason.startsWith(`${differs}; R5.31: `), failed.out.reason);
-});
-
-test('an unreadable gist fails R5.89 with its cause and both removals still run', async () => {
-  const { out, removes } = await run((h) => void (h.fake.gists = []), countedAsClaude);
-  match(out.reason, /^R5\.89: the Worker of runner remove claude --delete-login --yes cannot be compared with the owner's gist: worker gist: GET \/gists listed 0 gist\(s\) for owner/);
-  doesNotMatch(out.reason, /R(5\.3|6)\d*:/);
-  equal(removes.length, 2);
-});
-
-test('checkWorkerOfGist names the source that was read, and a missing Worker is never a pass', () => {
-  const problems = (o: { worker?: string; source?: string }) => {
-    const c = new Check();
-    checkWorkerOfGist(c, { command: 'CMD', worker: o.worker, source: o.source, gist: { record: { workerUrl: WORKER, extraKeys: [], problems: [] } } });
-    return c.problems;
-  };
-  deepEqual(problems({ worker: `${WORKER}/` }), []);
-  deepEqual(problems({}), [`R5.89: CMD: host.nibfinHost.worker of gh nibfin status --json names no Worker, but workerUrl in the owner's gist is ${WORKER}`]);
-  deepEqual(problems({ worker: 'https://w', source: 'the record' }), [`R5.89: CMD: the record is https://w, but workerUrl in the owner's gist is ${WORKER}`]);
-});
-
-test('when status cannot be read before the last removal, the Worker the nibfin step recorded is compared and named as the source', async () => {
-  const { out, removes } = await run(
-    (h) => recordGist(h, 'https://nibfin-1.else.workers.dev'),
-    (h, n) => {
-      const answer = h.nibfin.ghNibfin.bind(h.nibfin);
-      if (n === 1) h.nibfin.ghNibfin = (args) => (args[0] === 'status' ? { code: 1, stdout: '', stderr: 'boom' } : answer(args));
-    },
-    { nibfinHost: { worker: WORKER } },
-  );
-  equal(removes.length, 2);
-  ok(
-    out.reason.includes(
-      `R5.89: runner remove claude --delete-login --yes: the Worker the nibfin step recorded (status could not be read before this command) is ${WORKER}, but workerUrl in the owner's gist is https://nibfin-1.else.workers.dev`,
-    ),
-    out.reason,
-  );
 });

@@ -2,12 +2,13 @@
 import { equal, match, rejects } from 'node:assert/strict';
 import { test } from 'node:test';
 import type { ExecResult } from '../../src/host/exec.ts';
+import { STAGING_WORKER_URL } from '../../src/host/config.ts';
 import { readHostState } from '../../src/host/hoststate.ts';
 import type { Outcome, RunContext } from '../../src/types.ts';
 import { hostRun, runnerAddSetup, slotsLine, waitConnected, workerListing } from '../../scenarios/management/runner-add-setup.ts';
 import { readHostStatus } from '../../scenarios/lib/host-status.ts';
 import { withFastClock } from '../host/fakes.ts';
-import { contextOf, recordGist, setup } from './kit.ts';
+import { contextOf, setup } from './kit.ts';
 import { TCP_HEADER, WORKER, socketRow } from './nibfin-host.ts';
 
 type Harness = ReturnType<typeof setup>;
@@ -76,11 +77,11 @@ test('the slot count is the value of the last slots: line', () => {
 const UNIT = 'nibfin-host-1-e2e.service';
 const SHOWN = 'ActiveState=active\nUnitFileState=generated\nWantedBy=default.target\n';
 
-/** Runs the scenario on a correct Linux host with four slots, which `change` may alter; `gistWorker` null leaves the account without a gist. */
+/** Runs the scenario on a correct Linux host with four slots on `worker`, which `change` may alter. */
 async function run(
-  change: (h: Harness, o: { show: string; cat: string; gistWorker: string | null; facts: Record<string, unknown>; noPodman: () => void }) => void = () => {},
+  change: (h: Harness, o: { show: string; cat: string; worker: string; facts: Record<string, unknown>; noPodman: () => void }) => void = () => {},
 ): Promise<Outcome> {
-  const o = { show: SHOWN, cat: '', gistWorker: WORKER as string | null, facts: {} as Record<string, unknown>, noPodman: () => {} };
+  const o = { show: SHOWN, cat: '', worker: STAGING_WORKER_URL, facts: {} as Record<string, unknown>, noPodman: () => {} };
   const h = setup({
     runners: 4,
     respond: (argv, options) => {
@@ -108,7 +109,9 @@ async function run(
     runnerAddDir: '/home/me',
   };
   change(h, o);
-  if (o.gistWorker !== null) recordGist(h, o.gistWorker);
+  // Rewrites the settings with the Worker; a test that installs other slots does so afterwards.
+  h.nibfin.worker = o.worker;
+  h.nibfin.install(h.nibfin.slots());
   const facts = ctx.facts;
   ctx.facts = (id) => (id === 'nibfin' ? { ...facts(id), ...o.facts } : undefined);
   return withFastClock(() => runnerAddSetup.run(ctx));
@@ -120,9 +123,9 @@ const addRecord = (o: { facts: Record<string, unknown> }) => (o.facts.commands a
 test('runner-add-setup passes on an installed, connected nibfin-host without any open port', async () => {
   const out = await run();
   equal(out.status, 'passed', out.reason);
-  match(out.reason, /^runner add in \/home\/me installed nibfin-host desk-1a2b3c4d, which is connected to the account's Worker https:\/\/nibfin-1\.test\.workers\.dev with 4 slots .*; it needed no Cloudflare login and the Worker is the one the owner's gist names;/);
+  match(out.reason, /^runner add in \/home\/me installed nibfin-host desk-1a2b3c4d, which is connected to the account's Worker https:\/\/nibfin-worker-staging\.june-shoal\.workers\.dev with 4 slots /);
   // A final slash makes no difference to the Worker's URL.
-  equal((await run((_h, o) => (o.gistWorker = `${WORKER}/`))).status, 'passed');
+  equal((await run((_h, o) => (o.worker = `${STAGING_WORKER_URL}/`))).status, 'passed');
   // systemd may not report who wants the unit; its own text does.
   equal((await run((_h, o) => Object.assign(o, { show: SHOWN.replace('default.target', ''), cat: '[Install]\nWantedBy=default.target\n' }))).status, 'passed');
 });
@@ -130,13 +133,7 @@ test('runner-add-setup passes on an installed, connected nibfin-host without any
 test('each difference fails its own rule and names what was read', async () => {
   type Change = Parameters<typeof run>[0];
   const cases: [string, Change, RegExp][] = [
-    ['another Worker', (_h, o) => (o.gistWorker = 'https://nibfin-1.else.workers.dev'), /^R5\.29: nibfin-host uses the Worker https:\/\/nibfin-1\.test\.workers\.dev, but the account's record gist names https:\/\/nibfin-1\.else\.workers\.dev; R5\.89: runner add claude --count 4 --yes: host\.nibfinHost\.worker of gh nibfin status --json is https:\/\/nibfin-1\.test\.workers\.dev, but workerUrl in the owner's gist is https:\/\/nibfin-1\.else\.workers\.dev$/],
-    ['gist without a Worker', (_h, o) => (o.gistWorker = ''), /^R5\.29: .*; R5\.89: the Worker of runner add claude --count 4 --yes cannot be compared: the owner's gist names no Worker: nibfin-worker-1\.json: workerUrl is missing or empty$/],
-    ['no gist', (_h, o) => (o.gistWorker = null), /^R5\.29: worker gist: GET \/gists listed 0 gist\(s\) for owner .*; R5\.89: the Worker of runner add claude --count 4 --yes cannot be compared with the owner's gist: worker gist: GET \/gists listed 0 gist\(s\)/],
-    ['login on stdout', (_h, o) => addRecord(o).stdout = 'Approve the Cloudflare sign-in\nslots: 4\n', /^R5\.89: runner add claude --count 4 --yes shows a Cloudflare login in the line "Approve the Cloudflare sign-in"; it must find the Worker without one: Approve the Cloudflare sign-in\nslots: 4$/],
-    ['login on stderr', (_h, o) => addRecord(o).stderr = 'run wrangler login\n', /^R5\.89: runner add claude --count 4 --yes shows a Cloudflare login in the line "run wrangler login"; .*slots: 4 \| run wrangler login$/],
-    ['no record of runner add', (_h, o) => void (o.facts.commands as unknown[]).shift(), /R5\.89: the nibfin step recorded no output of runner add claude --count 4 --yes, so whether it needed a Cloudflare login is unknown; its first command: init --yes$/],
-    ['runner add failed', (_h, o) => (addRecord(o).code = 1), /R5\.89: runner add claude --count 4 --yes, run with no Cloudflare credential, exited 1: slots: 4$/],
+    ['another Worker', (_h, o) => (o.worker = 'https://nibfin-1.else.workers.dev'), /^R5\.29: nibfin-host uses the Worker https:\/\/nibfin-1\.else\.workers\.dev, but the owner profile's Worker is https:\/\/nibfin-worker-staging\.june-shoal\.workers\.dev$/],
     ['unit before runner add', (_h, o) => ((o.facts.hostBefore as { units: unknown }).units = [{ name: UNIT, state: 'generated' }]), /^R5\.29: the host already had nibfin-host-1-e2e\.service \(generated\) before runner add/],
     ['no directory', (_h, o) => delete o.facts.runnerAddDir, /^R5\.29: runner add exited 0 in a directory that was not recorded/],
     ['slots line', (_h, o) => addRecord(o).stdout = 'slots: 2\n', /^R5\.26: runner add claude --count 4 printed slots: 2, expected slots: 4$/],

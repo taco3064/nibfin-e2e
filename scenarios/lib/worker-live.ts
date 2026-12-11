@@ -1,6 +1,3 @@
-import { lowestCause } from './app-status.ts';
-import { isOwnWorkerUrl } from './worker-gist.ts';
-
 /*
  * Reads the Nibfin Worker's public `GET /live`: how many hosts it has registered, and the commit it
  * was built from. It needs no credential, so it still answers after `runner remove` revoked this
@@ -19,7 +16,6 @@ const isCount = (v: unknown): v is number => typeof v === 'number' && Number.isI
 
 interface LiveWorker {
   workerUrl: string;
-  ownerId: number;
 }
 
 interface LiveAnswer {
@@ -29,13 +25,28 @@ interface LiveAnswer {
   data: { build?: unknown; hosts?: { online?: unknown; total?: unknown } | null } | null;
 }
 
+/** The code, or else the message, of the innermost error in a chain of causes. */
+function lowestCause(error: unknown): string {
+  let e = error as { code?: unknown; message?: unknown; cause?: unknown };
+  while (e.cause !== null && typeof e.cause === 'object') e = e.cause;
+  // A timeout's `code` is a legacy number that says nothing; its message does.
+  return String(typeof e.code === 'string' ? e.code : (e.message ?? error));
+}
+
+/** Whether a URL is the bare origin of a `workers.dev` Worker, with at most a trailing slash. */
+function isWorkersDevOrigin(url: string): boolean {
+  if (!URL.canParse(url)) return false;
+  const u = new URL(url);
+  return u.protocol === 'https:' && u.port === '' && u.hostname.endsWith('.workers.dev') && u.origin === url.replace(/\/$/, '');
+}
+
 /**
- * Calls `GET /live` once, without any credential. Any URL but the owner's own Worker is refused
+ * Calls `GET /live` once, without any credential. Any URL but a bare `workers.dev` origin is refused
  * before the call, and redirects are not followed. Every failure names the URL and what came back.
  */
-async function getLive(fetchFn: typeof fetch, { workerUrl, ownerId }: LiveWorker, signal?: AbortSignal): Promise<LiveAnswer> {
-  if (!isOwnWorkerUrl(workerUrl, ownerId))
-    throw new Error(`"${workerUrl}" is not the Worker URL of the owner ${ownerId}; GET /live was not sent`);
+async function getLive(fetchFn: typeof fetch, { workerUrl }: LiveWorker, signal?: AbortSignal): Promise<LiveAnswer> {
+  if (!isWorkersDevOrigin(workerUrl))
+    throw new Error(`"${workerUrl}" is not the bare URL of a workers.dev Worker; GET /live was not sent`);
   const url = new URL('/live', workerUrl);
   const call = `GET ${url.href}`;
   const timeout = AbortSignal.timeout(TIMEOUT_MS);

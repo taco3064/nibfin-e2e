@@ -2,7 +2,9 @@ import { throwIfAborted } from '../../src/abort.ts';
 import type { ExecResult } from '../../src/host/exec.ts';
 import type { GitHub } from '../../src/host/github.ts';
 import { message, redact } from './check.ts';
+import type { Check } from './check.ts';
 import { LIGHT_STAGES } from './containers.ts';
+import type { HostSettings } from './runner-env.ts';
 
 /** An error object of `gh nibfin status --json`. */
 export interface StatusError {
@@ -529,3 +531,54 @@ export function otherHostsOnline(status: HostStatus, owner: string): string | un
   if (w.queueError || !w.queue) throw unread('the queue', w.queueError);
   return w.queue.hostsOnline ? queueText(w.queue, ` on ${w.url}`) : undefined;
 }
+
+/** The settings file as it was read: its content, undefined without a file, or why it could not be read. */
+export type SettingsRead = { value: HostSettings | undefined } | { error: string };
+
+/** The Worker URL in nibfin-host's settings, or why there is none to compare with. */
+export function settingsWorker(settings: SettingsRead): { url: string } | { error: string } {
+  if ('error' in settings) return { error: settings.error };
+  if (!settings.value) return { error: 'the file does not exist' };
+  const { worker } = settings.value;
+  return typeof worker === 'string' && worker ? { url: worker } : { error: 'it names no worker' };
+}
+
+/**
+ * Judges that one status read the Worker through this machine's nibfin-host (Proposal R5.90): the
+ * source is the host, every listed Worker is the one in the settings file, and the owner's
+ * installation is among them. The shared Worker is listed once for each installation.
+ */
+export function judgeHostSource(c: Check, command: string, status: HostStatus, settings: SettingsRead, owner: string): void {
+  const fail = (problem: string) => c.fail('R5.90', `${command}: ${problem}`);
+  const errors = [status.error, status.hostError].filter((e) => e !== undefined).map(errorLine);
+  if (status.source !== 'host')
+    fail(`nibfin.source is ${status.source ?? 'missing'}, expected host${errors.length ? ` (${errors.join(', ')})` : ''}`);
+  const want = settingsWorker(settings);
+  if ('error' in want) {
+    fail(`nibfin.workers was not compared with nibfin-host's settings.json: ${want.error}`);
+    return;
+  }
+  const listed = status.workers.map((w) => w.url).join(', ') || 'none';
+  if (status.workers.some((w) => !sameUrl(w.url, want.url)))
+    fail(`nibfin.workers lists ${listed}, expected only ${want.url}, the worker in nibfin-host's settings.json`);
+  if (!workerOfOwner(status, owner))
+    fail(`nibfin.workers lists ${listed} and no installation of ${owner}`);
+}
+
+/** Judges that one status read the Workers' job records, which need the host key (Proposal R5.90). */
+export function judgeRecordsRead(c: Check, command: string, status: HostStatus): void {
+  for (const w of status.workers) {
+    try {
+      workerRecords(status, w);
+    } catch (error) {
+      c.fail('R5.90', `${command}: ${message(error)}`);
+    }
+  }
+}
+
+/**
+ * The first line of a command's output that names Cloudflare or its wrangler tool, for the commands
+ * that must not log in there. No output of gh-nibfin names either unless something went wrong.
+ */
+export const cloudflareLine = (text: string): string | undefined =>
+  text.split(/\r?\n/).find((l) => /cloudflare|wrangler/i.test(l))?.trim();

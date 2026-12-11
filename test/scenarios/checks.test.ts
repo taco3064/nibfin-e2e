@@ -1,6 +1,7 @@
 import { deepEqual, equal, ok, throws } from 'node:assert/strict';
 import { test } from 'node:test';
 import { schemaHasField } from '../../scenarios/lib/schema.ts';
+import { Check, withNote } from '../../scenarios/lib/check.ts';
 import type { LiveMissReads, PauseView, ToggleMissReads } from '../../scenarios/dashboard/checks.ts';
 import {
   ALREADY_LOGGED_IN,
@@ -1448,4 +1449,13 @@ test('toggleMissDiagnosis: status text, dialog reads and the clicked control nev
       ok(r.text.includes('not a verdict): unreadable'), r.text);
     }
   }
+});
+
+test('withNote appends a note to a passed or failed reason and keeps the status', () => {
+  const c = new Check();
+  const passed = c.outcome('all held');
+  equal(withNote(passed, undefined), passed);
+  deepEqual(withNote(passed, 'x was not exercised'), { status: 'passed', reason: 'all held; note: x was not exercised' });
+  c.fail('R5.36', 'broke');
+  deepEqual(withNote(c.outcome('all held'), 'n'), { status: 'failed', reason: 'R5.36: broke; note: n' });
 });

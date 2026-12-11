@@ -71,3 +71,8 @@ export function outcomeOf(c: Check, notReached: string[], summary: string): Outc
     reason: `${c.problems.join('; ')}; precondition not reached: ${redact(notReached.join('; '))}`,
   };
 }
+
+/** `outcome` with the part this run did not exercise named at the end of its reason, without a rule verdict and without changing the status. */
+export function withNote(outcome: Outcome, note: string | undefined): Outcome {
+  return note === undefined ? outcome : { ...outcome, reason: `${outcome.reason}; note: ${note}` };
+}

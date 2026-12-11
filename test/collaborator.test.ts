@@ -1,9 +1,9 @@
 // The collaborator scenarios over both accounts' nibfin-hosts, a GitHub that knows who writes, and a
 // simulated Nibfin Worker of the collaborator.
-import { deepEqual, equal, match, rejects } from 'node:assert/strict';
+import { deepEqual, equal, match, ok, rejects } from 'node:assert/strict';
 import { test } from 'node:test';
 import { validateRegistry } from '../src/coverage.ts';
-import { PEER_USER } from '../src/host/config.ts';
+import { PEER_USER, STAGING_WORKER_URL } from '../src/host/config.ts';
 import { createGitHub } from '../src/host/github.ts';
 import { createServices } from '../src/host/services.ts';
 import { collaboratorStep, createProvisioning } from '../src/provisioning.ts';
@@ -27,7 +27,7 @@ import type { FakeContainer } from './scenarios/nibfin-host.ts';
 /** The collaborator's login in these tests. */
 const LOGIN = 'june-shoal';
 const ID = 2;
-const WORKER = `https://nibfin-${ID}-e2e.june.workers.dev`;
+const WORKER = STAGING_WORKER_URL;
 const SLUG = 'nibfin-june-shoal';
 const BOT = `${SLUG}[bot]`;
 const LINK = `https://github.com/apps/${SLUG}/installations/new`;
@@ -50,6 +50,16 @@ interface Options {
   installation?: string | null;
   /** Without it the Worker asks for consent first (Proposal R4.26). */
   noConsent?: boolean;
+}
+
+/**
+ * Puts the Owner's host on the staging Worker, where `register` expects every account's host. The
+ * `issue` scenario still requires the two accounts' Workers to differ, so its tests leave it elsewhere.
+ */
+function ownerOnStaging(w: World): World {
+  w.nibfin.worker = WORKER;
+  w.nibfin.install({ scripted: 4 });
+  return w;
 }
 
 /** One shared machine and GitHub. A test changes what the product does through the fields. */
@@ -302,7 +312,7 @@ test('install links are read once for each App, and no other link of an App coun
 });
 
 test('register: an init that only registers passes, the label is put back as it was, and the fallback then writes nothing', async () => {
-  const w = world();
+  const w = ownerOnStaging(world());
   await passes(w, 'register');
   deepEqual(w.labels.find((l) => l.name === 'request'), REQUEST);
   const writes = [`owner DELETE /repos/${PEER}/labels/request`, `owner POST /repos/${PEER}/labels`];
@@ -320,7 +330,7 @@ test('register: what an init without admin must not do, or must do and did not, 
     ['pull request', (w) => w.repo(PEER).pulls.push({ number: 9, state: 'open', head: { sha: 'x', ref: 'nibfin/init' } }), /R5\.87: .*opened pull request #9/],
   ];
   for (const [what, effect, want] of cases) {
-    const w = world();
+    const w = ownerOnStaging(world());
     const init = w.init;
     w.init = () => {
       effect(w);
@@ -329,37 +339,37 @@ test('register: what an init without admin must not do, or must do and did not, 
     match(await fails(w, 'register'), want, what);
     ended(w);
   }
-  const silent = world();
+  const silent = ownerOnStaging(world());
   silent.init = () => ({ code: 0, stdout: 'registered', stderr: '' });
   match(await fails(silent, 'register'), /R5\.87: gh nibfin init --yes as june-shoal printed no App install link, .*stdout: registered/);
-  const refused = world();
+  const refused = ownerOnStaging(world());
   refused.init = () => ({ code: 1, stdout: LINK, stderr: 'worker_missing: no record' });
   match(await fails(refused, 'register'), /R5\.87: gh nibfin init --yes as june-shoal exited 1: stderr: worker_missing: no record/);
-  const other = world();
+  const other = ownerOnStaging(world());
   (other.facts.commands ?? [])[0] = { args: ['init', '-R', PEER, '--yes'], code: 0, stdout: 'registered', stderr: '' };
   match(await fails(other, 'register'), /R5\.87: gh nibfin init -R o\/peer --yes as june-shoal in the collaborator step printed no App install link/);
 });
 
 test("register: another account's App, another Worker and an unregistered sandbox fail R5.57", async () => {
-  const app = world();
+  const app = ownerOnStaging(world());
   app.appOwner = { login: 'taco3064', id: 1 };
   match(await fails(app, 'register'), /R5\.57: GitHub GET \/apps\/nibfin-june-shoal names taco3064 \(id 1\) as the App's owner, expected june-shoal \(id 2\)/);
-  const gone = world();
+  const gone = ownerOnStaging(world());
   gone.mine.repos = [EXEC];
   match(await fails(gone, 'register'), /R5\.57: gh nibfin status -R o\/peer --json, run as the collaborator, reports it as not registered/);
-  const unread = world();
+  const unread = ownerOnStaging(world());
   unread.mine.repoStatus = () => ({ registeredError: { code: 'worker_unreachable', message: 'no answer' } });
   match(await fails(unread, 'register'), /R5\.57: .*could not tell whether it is registered: worker_unreachable: no answer/);
 });
 
 test('register: a host on the wrong Worker, a stopped one and a changed Owner host fail R5.75', async () => {
-  const wrong = world();
+  const wrong = ownerOnStaging(world());
   wrong.mine.install({ scripted: 1 }, { worker: 'https://nibfin-1.test.workers.dev' }).worker = 'https://nibfin-1.test.workers.dev';
-  match(await fails(wrong, 'register'), /R5\.75: the nibfin-host of june-shoal .*registered with the Worker https:\/\/nibfin-1\.test\.workers\.dev, not with nibfin-2-e2e/);
-  const down = world();
+  match(await fails(wrong, 'register'), /R5\.75: the nibfin-host of june-shoal .*registered with the Worker https:\/\/nibfin-1\.test\.workers\.dev, not with the staging Worker/);
+  const down = ownerOnStaging(world());
   down.mine.service = 'failed';
   match(await fails(down, 'register'), /R5\.75: .*is-active nibfin-host-2-e2e\.service says failed; its service is failed/);
-  const changed = world();
+  const changed = ownerOnStaging(world());
   const init = changed.init;
   changed.init = () => {
     changed.nibfin.install({ scripted: 3 });
@@ -370,7 +380,7 @@ test('register: a host on the wrong Worker, a stopped one and a changed Owner ho
 
 test('register: a failed restore fails the scenario with its cause, beside the problems found before it', async () => {
   const refuse = (w: World) => (w.intercept = (_, call) => (call === `POST /repos/${PEER}/labels` ? { status: 502, data: { message: 'bad gateway' } } : undefined));
-  const clean = world();
+  const clean = ownerOnStaging(world());
   refuse(clean);
   equal(await fails(clean, 'register'), `run state: restoring the label request of ${PEER} failed: GitHub POST /repos/${PEER}/labels returned 502: bad gateway`);
   // The fallback creates what the scenario could not.
@@ -378,11 +388,11 @@ test('register: a failed restore fails the scenario with its cause, beside the p
   await clean.cleanups();
   ended(clean);
 
-  const lost = world();
+  const lost = ownerOnStaging(world());
   lost.intercept = (_, call) => (call === `POST /repos/${PEER}/labels` ? { status: 201, data: {} } : undefined);
   equal(await fails(lost, 'register'), `run state: restoring the label request of ${PEER} failed: ${PEER}: the label request reads back missing after it was created again`);
 
-  const both = world();
+  const both = ownerOnStaging(world());
   refuse(both);
   both.init = () => ({ code: 0, stdout: '', stderr: '' });
   match(await fails(both, 'register'), /^R5\.87: .*printed no App install link.*; run state: restoring the label request .*502/);
@@ -466,14 +476,14 @@ test("issue: the Owner's status must not name the collaborator's job or Worker, 
   };
   const reason = await fails(named, 'issue');
   match(reason, new RegExp(`R5\\.60: the Owner's status names the collaborator's job ${jobId(2)}`));
-  match(reason, /R5\.60: the Owner's status names the collaborator's Worker https:\/\/nibfin-2-e2e\.june\.workers\.dev/);
+  ok(reason.includes(`R5.60: the Owner's status names the collaborator's Worker ${WORKER}`), reason);
 
   const unread = world();
   unread.nibfin.statusError = { code: 'worker_unreachable', message: 'no answer' };
   match(await fails(unread, 'issue'), /R5\.60: the job records of the Nibfin Worker .* could not be read: worker_unreachable: no answer/);
   const own = world();
   own.mine.statusError = { code: 'worker_unreachable', message: 'no answer' };
-  match(await fails(own, 'issue'), /R5\.58: as june-shoal \(e2epeer\): the job records of the Nibfin Worker https:\/\/nibfin-2.* could not be read: worker_unreachable/);
+  match(await fails(own, 'issue'), /R5\.58: as june-shoal \(e2epeer\): the job records of the Nibfin Worker https:\/\/nibfin-worker-staging.* could not be read: worker_unreachable/);
 });
 
 test('issue: a failed Shape record, a secret in the log, another volume and another commit are each named', async () => {

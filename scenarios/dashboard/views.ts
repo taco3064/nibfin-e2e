@@ -1,4 +1,4 @@
-// Proposal R9.14–R9.17, R9.19, R9.1–R9.5, R9.7, R9.8, R5.89, R5.90: the three views and what each shows.
+// Proposal R9.14–R9.17, R9.19, R9.1–R9.5, R9.7, R9.8, R5.90: the three views and what each shows.
 import type { CDPSession, Locator, Page } from 'playwright-core';
 import type { Outcome, RunContext } from '../../src/types.ts';
 import { Check, message } from '../lib/check.ts';
@@ -7,9 +7,8 @@ import { resolutionGate } from '../lib/resolution.ts';
 import { readSettings } from '../lib/runner-env.ts';
 import { runnerHostOf } from '../lib/runners.ts';
 import { errorLine, hostText, listsRepo, readHostStatus } from '../lib/host-status.ts';
+import type { SettingsRead } from '../lib/host-status.ts';
 import { readStatusSchema, schemaHasField, statusSchemaPath } from '../lib/schema.ts';
-import { noCloudflareEnv, readGistRecord } from '../lib/worker-source.ts';
-import type { SettingsRead } from '../lib/worker-source.ts';
 import {
   changingLightProblem,
   check,
@@ -92,7 +91,7 @@ import {
 } from './support.ts';
 import type { AutoShown, Dashboard, PageRead, Secrets, View } from './support.ts';
 import { repoOperation, RUNNER_ADD, RUNNER_LOGIN, RUNNER_REMOVE, RUNNER_SETUP, RUNNER_UPGRADE } from './operations.ts';
-import { judgeDashboardLogin, judgeViewWorker, runnerStatusOf, runnerViewProblems, slotRows } from './runner-checks.ts';
+import { judgeViewWorker, runnerStatusOf, runnerViewProblems, slotRows } from './runner-checks.ts';
 import type { RunnerStatus, RunnerViewRead } from './runner-checks.ts';
 import { inPage, pageReader, visibleText, visibleTexts } from './visible-text.ts';
 import type { ReadElement } from './visible-text.ts';
@@ -1601,34 +1600,25 @@ async function runnerView(page: Page, ctx: RunContext, notes: string[]): Promise
   return { view, reads };
 }
 
-/**
- * The Worker the Dashboard shows is the one in nibfin-host's settings and in the owner's gist, and the
- * Dashboard, started without a Cloudflare credential, began no Cloudflare login (Proposal R5.89, R5.90).
- * Called while the page still shows the Runner view.
- */
-async function workerWithoutLogin(
-  page: Page,
+/** The Worker the Runner view shows is the one in nibfin-host's settings (Proposal R5.90). */
+async function judgeShownWorker(
   ctx: RunContext,
-  dash: Dashboard,
   shown: { view: RunnerViewRead; reads: RunnerStatus[] },
   notes: string[],
 ) {
   const c = new Check();
-  const pieces = await textPieces(page.locator('body'));
-  const { rows } = await readRunnerView(page, []);
-  judgeDashboardLogin(c, { output: dash.child.output(), pieces, rows });
+  const me = await whoami(ctx.github);
   let settings: SettingsRead;
   try {
-    settings = { value: await readSettings(runnerHostOf(ctx), (await whoami(ctx.github)).id) };
+    settings = { value: await readSettings(runnerHostOf(ctx), me.id) };
   } catch (error) {
     if (ctx.signal.aborted) throw error;
     settings = { error: message(error) };
   }
-  const gist = await readGistRecord(ctx.github, ctx.signal);
-  judgeViewWorker(c, { text: shown.view.text, reads: shown.reads, settings, gist });
+  judgeViewWorker(c, { text: shown.view.text, reads: shown.reads, settings, owner: me.login });
   if (c.problems.length) throw new Error(c.problems.join('; '));
   notes.push(
-    "started without a Cloudflare credential, the Dashboard shows the Worker in nibfin-host's settings and in the owner's gist, its connection and queue, and in the run lists its job records, and began no Cloudflare login (R5.89, R5.90)",
+    "the Dashboard shows the Worker in nibfin-host's settings, its connection and queue, and in the run lists its job records (R5.90)",
   );
 }
 
@@ -1683,7 +1673,7 @@ async function datesAtOnce(
 
 export const dashboardViews = defineScenario({
   id: 'dashboard-views',
-  rules: ['R9.14', 'R9.15', 'R9.16', 'R9.17', 'R9.19', 'R9.1', 'R9.2', 'R9.3', 'R9.4', 'R9.5', 'R9.7', 'R9.8', 'R5.89', 'R5.90'],
+  rules: ['R9.14', 'R9.15', 'R9.16', 'R9.17', 'R9.19', 'R9.1', 'R9.2', 'R9.3', 'R9.4', 'R9.5', 'R9.7', 'R9.8', 'R5.90'],
   requires: ['nibfin'],
   async run(ctx, secrets) {
     const notes: string[] = [];
@@ -1706,8 +1696,7 @@ export const dashboardViews = defineScenario({
     await personSet(ctx, f);
     const finished = await fixtureJobs(ctx, f);
     // Every page needs its own server: a session proof is exchanged once (R9.26).
-    // It reads the Worker through nibfin-host, so it gets no Cloudflare credential (Proposal R5.90).
-    const dash = await startDashboard(ctx, secrets, { env: noCloudflareEnv() });
+    const dash = await startDashboard(ctx, secrets);
     try {
       const { page } = await openPage(ctx);
       await openDashboard(page, dash);
@@ -1727,7 +1716,7 @@ export const dashboardViews = defineScenario({
       );
       const shown = await runnerView(page, ctx, notes);
       markers.runner = await readUpdateMarker(page);
-      await workerWithoutLogin(page, ctx, dash, shown, notes);
+      await judgeShownWorker(ctx, shown, notes);
       notes.push(
         `update markers: ${Object.entries(markers)
           .map(([k, v]) => `${k} ${v}`)

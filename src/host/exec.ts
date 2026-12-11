@@ -35,9 +35,8 @@ export function envKey(env: Env, name: string, platform = process.platform): str
 }
 
 /**
- * The Cloudflare variables no child inherits. The harness reads none of them (its own Cloudflare
- * variables start with `E2E_`), but Actions Secrets of these names exist for other uses, and a
- * machine may set them.
+ * The Cloudflare variables no child inherits. The harness uses no Cloudflare credential, but
+ * Actions Secrets of these names exist for other uses, and a machine may set them.
  */
 const DROPPED_CLOUDFLARE: readonly string[] = ['CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ACCOUNT_ID', 'CLOUDFLARE_API_TOKEN_PEER'];
 
