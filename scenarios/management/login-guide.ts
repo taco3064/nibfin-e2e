@@ -1,4 +1,4 @@
-// Reading the CLI's login guide from streamed `gh nibfin runner add` output (Proposal R5.30).
+// Reading the CLI's login guide from streamed `gh nibfin station add` output (Proposal R5.30).
 // Without a terminal, gh-nibfin prints each login step as its own stderr line:
 // `open <URL>` for the sign-in URL and `enter code <CODE>` for a device code.
 // `gh nibfin login <provider>` (Proposal R5.34) prints the same step lines, and Claude's adds
@@ -160,15 +160,24 @@ export function providerSlots(status: HostStatus, provider: string): number | un
 /**
  * Reads `gh nibfin login <provider>` output for Proposal R5.34's refusal. `guide` is true when
  * a sign-in step line or the paste prompt appeared; `refused` when the command exited
- * non-zero, some line names the missing Runner of `provider` (or `runner add <provider>`)
- * and no guide appeared.
+ * non-zero, some line names the missing station of `provider` (`no_stations` with the provider, or
+ * `station add <provider>`) and no guide appeared. `code` is whether the error code
+ * `no_stations` (Proposal R5.103) appears on any line.
  */
-export function loginRefusal(code: number, output: string, provider: string): { refused: boolean; guide: boolean } {
+export function loginRefusal(
+  code: number,
+  output: string,
+  provider: string,
+): { refused: boolean; guide: boolean; code: boolean } {
   const all = lines(output);
   const guide = loginGuide(output).url !== undefined || all.some((l) => PASTE_PROMPT.test(l));
   const p = provider.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const names = new RegExp(`\\bno ${p} runners?\\b|\\brunner add ${p}\\b`, 'i');
-  return { refused: code !== 0 && !guide && all.some((l) => names.test(l)), guide };
+  const names = new RegExp(`\\bno_stations\\b.*\\b${p}\\b|\\bstation add ${p}\\b`, 'i');
+  return {
+    refused: code !== 0 && !guide && all.some((l) => names.test(l)),
+    guide,
+    code: all.some((l) => /\bno_stations\b/.test(l)),
+  };
 }
 
 /** `podman volume exists`: true, false, or throws on another error (exit 125). */

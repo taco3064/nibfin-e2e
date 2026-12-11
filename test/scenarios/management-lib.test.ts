@@ -596,34 +596,44 @@ test('loginGuide: a Claude re-login guide, with the paste prompt left without a 
   equal(guideTail(out).includes('claude.ai/oauth'), false);
 });
 
-test('loginRefusal: the no_runners refusal for the named provider, with a non-zero exit and no guide', () => {
-  const refusal = 'no_runners: no codex runners on gate-host; add runners first: gh nibfin runner add codex\n';
-  deepEqual(loginRefusal(1, refusal, 'codex'), { refused: true, guide: false });
-  deepEqual(loginRefusal(0, refusal, 'codex'), { refused: false, guide: false });
+test('loginRefusal: the no_stations refusal for the named provider, with a non-zero exit and no guide', () => {
+  const refusal = 'no_stations: no codex jobs for me on gate-host; add a station first: gh nibfin station add codex\n';
+  deepEqual(loginRefusal(1, refusal, 'codex'), { refused: true, guide: false, code: true });
+  deepEqual(loginRefusal(0, refusal, 'codex'), { refused: false, guide: false, code: true });
   deepEqual(loginRefusal(1, 'podman_failed: podman run exited 125: image not known\n', 'codex'), {
     refused: false,
     guide: false,
+    code: false,
   });
   deepEqual(loginRefusal(1, `${refusal}open https://auth.openai.com/codex/device\n`, 'codex'), {
     refused: false,
     guide: true,
+    code: true,
   });
   deepEqual(loginRefusal(1, `${refusal}paste the code shown in your browser: `, 'codex'), {
     refused: false,
     guide: true,
+    code: true,
   });
-  deepEqual(loginRefusal(1, `\x1b[31mno_runners: no codex runners on h;\x1b[0m\r\n`, 'codex'), {
+  deepEqual(loginRefusal(1, '\x1b[31mno_stations: no codex jobs on h;\x1b[0m\r\n', 'codex'), {
     refused: true,
     guide: false,
+    code: true,
   });
-  deepEqual(loginRefusal(1, 'see: gh nibfin runner add codex\r\n', 'codex'), { refused: true, guide: false });
+  // Named by the command alone: refused, but without the error code.
+  deepEqual(loginRefusal(1, 'see: gh nibfin station add codex\r\n', 'codex'), { refused: true, guide: false, code: false });
+  // The earlier runner wording names neither the code nor the station command.
+  deepEqual(
+    loginRefusal(1, 'no_runners: no codex runners on gate-host; add runners first: gh nibfin runner add codex\n', 'codex'),
+    { refused: false, guide: false, code: false },
+  );
   // The provider argument counts: a claude refusal is no codex refusal.
   deepEqual(
-    loginRefusal(1, 'no_runners: no claude runners on h; add runners first: gh nibfin runner add claude\n', 'codex'),
-    { refused: false, guide: false },
+    loginRefusal(1, 'no_stations: no claude jobs on h; add a station first: gh nibfin station add claude\n', 'codex'),
+    { refused: false, guide: false, code: true },
   );
   // "codexx" is another word.
-  deepEqual(loginRefusal(1, 'no codexx runners\n', 'codex'), { refused: false, guide: false });
+  deepEqual(loginRefusal(1, 'no_stations: no codexx jobs\n', 'codex'), { refused: false, guide: false, code: true });
 });
 
 test('volumeExists and volumeContainers read podman through exec', async () => {
@@ -881,10 +891,10 @@ test('login-command: start, window and read-back checks (Proposal R5.34, R8.27)'
   // 0 claude slots on a scripted host is the gate state, no longer a run-state failure.
   equal(startProblem(scripted, loggedIn), undefined);
   match(startProblem(scripted, loggedOut) ?? '', /not report claude logged in/);
-  match(startProblem(unreadable, loggedIn) ?? '', /no readable nibfin-host slots/);
+  match(startProblem(unreadable, loggedIn) ?? '', /no readable nibfin-host station/);
 
   equal(windowProblem(onClaude), undefined);
-  match(windowProblem(scripted) ?? '', /no claude slot/);
+  match(windowProblem(scripted) ?? '', /no claude on this host.s station/);
   match(
     windowProblem(
       status([
@@ -892,7 +902,7 @@ test('login-command: start, window and read-back checks (Proposal R5.34, R8.27)'
         { provider: 'codex', total: 1, busy: 0 },
       ]),
     ) ?? '',
-    /1 codex slot/,
+    /shows codex on this host.s station \(1 concurrent job/,
   );
 
   deepEqual(readBackProblems(scripted, loggedIn, true), []);

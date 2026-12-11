@@ -1,10 +1,10 @@
 // Proposal R5.34: `login [claude|codex]` logs in again through the CLI's own login (§6); the
-// first login is guided by `runner add` (checked by runner-add-login); `login` is not offered
-// when the host has no Runner of that provider. Claude is logged in on the gate host; the scenario
-// puts the Runner slots on claude itself for the checks and restores them afterwards (they
-// normally run on scripted, Proposal R8.27). Codex has no Runners: `login claude` must reach the
-// CLI's login guide (abandoned there, never authorized) and `login codex` must be refused without
-// starting anything.
+// first login is guided by `station add` (checked by runner-add-login); `login` is not offered
+// when the station has no job place of that provider. Claude is logged in on the gate host; the
+// scenario puts the station's jobs on claude itself for the checks and restores them afterwards
+// (they normally run on scripted, Proposal R8.27). The station has no codex: `login claude` must
+// reach the CLI's login guide (abandoned there, never authorized) and `login codex` must be
+// refused with the error code `no_stations` (Proposal R5.103) without starting anything.
 import { CLAUDE_VOLUME, CODEX_VOLUME } from '../../src/host/config.ts';
 import type { RunContext } from '../../src/types.ts';
 import { claudeLoggedIn, defineScenario } from '../dashboard/support.ts';
@@ -34,7 +34,7 @@ const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 interface Snapshot {
-  /** The claude slots nibfin-host reported inside the claude window, before the attempt. */
+  /** The claude concurrent jobs nibfin-host reported inside the claude window, before the attempt. */
   claudeSlots: number;
   codexVolume: boolean;
   claudeContainers: Set<string>;
@@ -52,29 +52,29 @@ async function readStatus(ctx: RunContext): Promise<{ status: HostStatus; raw: u
   return { status, raw: JSON.parse(stdout) };
 }
 
-/** Why the run cannot start: claude not logged in or nibfin-host's slots unreadable. Run state, never R5.34. */
+/** Why the run cannot start: claude not logged in or nibfin-host's station unreadable. Run state, never R5.34. */
 export function startProblem(status: HostStatus, raw: unknown): string | undefined {
   if (!claudeLoggedIn(raw))
     return 'gh nibfin status --json does not report claude logged in; expected the provisioned claude login';
   if (providerSlots(status, 'claude') === undefined || providerSlots(status, 'codex') === undefined)
-    return `gh nibfin status --json gives no readable nibfin-host slots; ${hostText(status)}`;
+    return `gh nibfin status --json gives no readable nibfin-host station; ${hostText(status)}`;
   return undefined;
 }
 
-/** Why the claude window is wrong: it needs at least one claude slot and no codex slot. */
+/** Why the claude window is wrong: it needs claude on the station and no codex. */
 export function windowProblem(status: HostStatus): string | undefined {
   const claude = providerSlots(status, 'claude');
   const codex = providerSlots(status, 'codex');
   if (claude === undefined || codex === undefined)
-    return `gh nibfin status --json gives no readable nibfin-host slots; ${hostText(status)}`;
+    return `gh nibfin status --json gives no readable nibfin-host station; ${hostText(status)}`;
   if (claude === 0)
-    return `gh nibfin status --json shows no claude slot on this host's nibfin-host inside the claude window; ${hostText(status)}`;
+    return `gh nibfin status --json shows no claude on this host's station inside the claude window; ${hostText(status)}`;
   if (codex > 0)
-    return `gh nibfin status --json shows ${codex} codex slot(s) on this host's nibfin-host; expected none; ${hostText(status)}`;
+    return `gh nibfin status --json shows codex on this host's station (${codex} concurrent job(s)); expected none; ${hostText(status)}`;
   return undefined;
 }
 
-/** What is wrong after the slots were restored; `serving` says whether nibfin-host served before. */
+/** What is wrong after the station was restored; `serving` says whether nibfin-host served before. */
 export function readBackProblems(status: HostStatus, raw: unknown, serving: boolean): string[] {
   const problems: string[] = [];
   if (!claudeLoggedIn(raw)) problems.push('claude is no longer logged in');
@@ -158,7 +158,7 @@ async function relogin(
   return `gh nibfin login claude went on to the CLI's own login and printed "open <URL>"${prompt.end === 'found' ? ' and the paste prompt' : ''} while claude was logged in${container}; abandoned`;
 }
 
-/** `login codex` with no codex Runner: refused, and nothing started. */
+/** `login codex` on a station without codex: refused with `no_stations`, and nothing started. */
 async function refusal(ctx: RunContext, snap: Snapshot, secrets: Secrets): Promise<string> {
   const r = await ctx.ghNibfin(['login', 'codex'], { input: '' });
   const out = `${r.stdout}\n${r.stderr}`;
@@ -166,9 +166,13 @@ async function refusal(ctx: RunContext, snap: Snapshot, secrets: Secrets): Promi
   const seen = loginRefusal(r.code, out, 'codex');
   if (!seen.refused) {
     throw new Error(
-      `R5.34: expected gh nibfin login codex to be refused (non-zero exit naming the missing codex Runner or runner add) on a host with no codex Runner; observed: exit ${r.code}${seen.guide ? ', a login guide' : ''}: ${guideTail(out) || '(no output)'}`,
+      `R5.34: expected gh nibfin login codex to be refused (non-zero exit naming no_stations or station add codex) on a station without codex; observed: exit ${r.code}${seen.guide ? ', a login guide' : ''}: ${guideTail(out) || '(no output)'}`,
     );
   }
+  if (!seen.code)
+    throw new Error(
+      `R5.103: expected the refusal of gh nibfin login codex to carry the error code no_stations; observed: exit ${r.code}: ${guideTail(out) || '(no output)'}`,
+    );
   const problems: string[] = [];
   if ((await volumeExists(ctx, CODEX_VOLUME)) !== snap.codexVolume)
     problems.push(`the Codex login volume ${CODEX_VOLUME} ${snap.codexVolume ? 'is gone' : 'was created'}`);
@@ -178,7 +182,7 @@ async function refusal(ctx: RunContext, snap: Snapshot, secrets: Secrets): Promi
     throw new Error(
       `R5.34: expected gh nibfin login codex to start no login, container or volume when refused; observed: ${problems.join('; ')}: ${guideTail(out) || '(no output)'}`,
     );
-  return `gh nibfin login codex was refused (exit ${r.code}, names the missing Runner) and started no login, container or volume`;
+  return `gh nibfin login codex was refused (exit ${r.code}, no_stations, names station add codex) and started no login, container or volume`;
 }
 
 /** Stops the login and removes containers the attempt left; returns the problems. */
@@ -220,14 +224,14 @@ async function readBack(ctx: RunContext, serving: boolean): Promise<string[]> {
 
 export const loginCommand = defineScenario({
   id: 'login-command',
-  rules: ['R5.34'],
+  rules: ['R5.34', 'R5.103'],
   requires: ['nibfin'],
   // A real-AI smoke scenario (Proposal R8.27): it drives the real CLI's login guide.
   realAi: true,
   async run(ctx, secrets) {
     const host = runnerHostOf(ctx);
-    // Slots start on scripted (Proposal R8.27); a failure here is run state and names an earlier
-    // scenario's Runner loss, so an R5.34 failure is never blamed on it.
+    // The station starts on scripted (Proposal R8.27); a failure here is run state and names an earlier
+    // scenario's station loss, so an R5.34 failure is never blamed on it.
     await withRunnerHistory(ctx.github, () => requireProvider(host, 'scripted'));
     let serving: boolean;
     try {
@@ -242,7 +246,7 @@ export const loginCommand = defineScenario({
     const problems: string[] = [];
     let failure: string | undefined;
     let claudeSlots = 0;
-    // `login` is not offered without a Runner of that provider (Proposal R5.34), so the slots are
+    // `login` is not offered for a provider the station lacks (Proposal R5.34), so the station is
     // put on claude for the checks; withClaudeSlots restores them afterwards.
     try {
       await withClaudeSlots(host, async () => {
@@ -262,7 +266,7 @@ export const loginCommand = defineScenario({
           passed.push(await refusal(ctx, snap, secrets));
         } catch (e) {
           failure = errorText(e);
-          if (!/^R5\.34: /.test(failure)) failure = `R5.34: the attempt failed: ${failure}`;
+          if (!/^R5\.(34|103): /.test(failure)) failure = `R5.34: the attempt failed: ${failure}`;
         } finally {
           loginGuide(child.output()).secrets.forEach((s) => secrets.add(s));
           problems.push(...(await cleanup(ctx, snap, () => child.stop())));
@@ -281,6 +285,6 @@ export const loginCommand = defineScenario({
     if (problems.length)
       throw new Error(`run state: after login-command: ${problems.join('; ')}${failure ? `; also ${failure}` : ''}`);
     if (failure !== undefined) throw new Error(failure);
-    return `${passed.join('; ')}; claude still logged in; the ${claudeSlots} Runner slot(s) were put on claude for the checks and restored`;
+    return `${passed.join('; ')}; claude still logged in; the station's ${claudeSlots} concurrent job(s) were put on claude for the checks and restored`;
   },
 });

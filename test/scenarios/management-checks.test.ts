@@ -1,4 +1,4 @@
-import { deepEqual, equal, match } from 'node:assert/strict';
+import { deepEqual, equal, match, ok } from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   describeError,
@@ -39,7 +39,9 @@ import {
   runnerNoPeriodic,
 } from '../../scenarios/management/runner-no-periodic.ts';
 import { changedKeys } from '../../scenarios/management/upgrade.ts';
-import { poolLines } from '../../scenarios/management/wording.ts';
+import { parseHostStatus } from '../../scenarios/lib/host-status.ts';
+import { judgeConfirmPreview } from '../../scenarios/management/labels.ts';
+import { commandTreeProblems, forbiddenLines } from '../../scenarios/management/wording.ts';
 import { context } from './fake.ts';
 import { setup } from './kit.ts';
 
@@ -266,11 +268,90 @@ test('upgrade helpers: settings changes name keys only', () => {
   deepEqual(changedKeys(undefined, undefined), []);
 });
 
-test('wording: Pool as a whole word, any case', () => {
-  deepEqual(poolLines('Add Runners\nmanage the Pool\npools of runners\nspool file\n'), [
+test('wording: Pool, Runner, slot and 工作槽 as words, any case; identifiers are not words', () => {
+  deepEqual(forbiddenLines('Add Runners\nmanage the Pool\npools of runners\nspool file\nthe slot is free\n工作槽已滿\nstation: 2 concurrent jobs\n'), [
+    'Add Runners',
     'manage the Pool',
     'pools of runners',
+    'the slot is free',
+    '工作槽已滿',
   ]);
+  deepEqual(forbiddenLines('verificationSlots: 1\nslotted\nrunnerless\n'), []);
+});
+
+const helpOf = (commands: string[], flags: string[] = []) =>
+  `${commands.length ? `Available Commands:\n${commands.map((x) => `  ${x}  does it`).join('\n')}\n\n` : ''}${flags.length ? `Flags:\n${flags.map((f) => `      --${f}   x`).join('\n')}\n` : ''}`;
+const tree = (over: Record<string, string> = {}) =>
+  new Map<string, string>(
+    Object.entries({
+      '': helpOf(['init', 'station', 'status']),
+      station: helpOf(['add', 'code', 'list', 'remove', 'revoke']),
+      'station add': helpOf([], ['jobs', 'memory', 'dedicated', 'verification-jobs', 'code', 'yes']),
+      'station remove': helpOf([], ['delete-login', 'yes']),
+      ...over,
+    }),
+  );
+
+test('wording R5.103: the command tree has station and no runner or host command', () => {
+  deepEqual(commandTreeProblems(tree()), []);
+  match(commandTreeProblems(tree({ '': helpOf(['init', 'runner', 'station', 'host']) })).join('; '), /still lists the runner command.*still lists the host command/);
+  match(commandTreeProblems(tree({ '': helpOf(['init', 'runner']) })).join('; '), /the root lists init, runner, expected station; the root still lists the runner command/);
+  match(commandTreeProblems(tree({ station: helpOf(['add', 'remove', 'list', 'revoke', 'sync']) })).join('; '), /station lists add, list, remove, revoke, sync; missing code; unexpected sync/);
+  match(commandTreeProblems(tree({ 'station add': helpOf([], ['jobs', 'yes']) })).join('; '), /station add --help lacks --memory, --dedicated, --verification-jobs, --code; it has --jobs, --yes/);
+  match(commandTreeProblems(tree({ 'station remove': helpOf([], ['yes']) })).join('; '), /station remove --help lacks --delete-login/);
+});
+
+// ---- confirm-preview (Proposal R5.21) -----------------------------------------
+
+const hostStatus = (jobs = 4, providers: string[] = ['scripted'], auto = false) =>
+  parseHostStatus(
+    JSON.stringify({
+      host: {
+        nibfinHost: {
+          installed: true,
+          name: 'desk-1',
+          shared: { total: jobs, busy: 0 },
+          jobsAuto: auto,
+          slots: providers.map((provider) => ({ provider, total: jobs, busy: 0 })),
+          jobs: [],
+        },
+      },
+      nibfin: { path: 'worker', host: 'present' },
+    }),
+  );
+const PIPE = { code: 1, stdout: '', stderr: 'confirmation_required: station add needs confirmation; rerun with --yes\n' };
+const NOT_EXERCISED = /^not exercised: the plan preview and the "n" answer need a terminal; without one gh refuses with confirmation_required and shows no plan/;
+
+test('confirm-preview: a pipe shows no plan, so the preview half is reported not exercised and nothing else', () => {
+  const problems = judgeConfirmPreview(PIPE, hostStatus(), hostStatus());
+  equal(problems.length, 1);
+  match(problems[0] as string, NOT_EXERCISED);
+  // The refusal alone never claims a plan was shown.
+  ok(!problems.some((p) => /showed its plan/.test(p)));
+});
+
+test('confirm-preview: a changed station is an R5.21 failure beside the not-exercised entry', () => {
+  const jobs = judgeConfirmPreview(PIPE, hostStatus(4), hostStatus(5));
+  equal(jobs.length, 2);
+  match(jobs[0] as string, /^station add claude without --yes changed the station from \{"jobs":4,"jobsAuto":false,"providers":\["scripted"\],"name":"desk-1"\} to \{"jobs":5,/);
+  match(jobs[1] as string, NOT_EXERCISED);
+  match(judgeConfirmPreview(PIPE, hostStatus(), hostStatus(4, ['scripted', 'claude']))[0] as string, /changed the station from .* to .*"providers":\["claude","scripted"\]/);
+  match(judgeConfirmPreview(PIPE, hostStatus(), hostStatus(4, ['scripted'], true))[0] as string, /"jobsAuto":false.* to .*"jobsAuto":true/);
+});
+
+test('confirm-preview: an exit 0 or another error is no confirmation', () => {
+  match(judgeConfirmPreview({ code: 0, stdout: 'jobs: 4\n', stderr: '' }, hostStatus(), hostStatus())[0] as string, /^station add claude without --yes exited 0 instead of waiting for a confirmation: /);
+  const other = judgeConfirmPreview({ code: 1, stdout: '', stderr: 'podman_missing: install Podman\n' }, hostStatus(), hostStatus());
+  equal(other.length, 1);
+  match(other[0] as string, /^station add claude without --yes failed with something other than the confirmation .*podman_missing/);
+});
+
+test('confirm-preview: a plan shown on a terminal counts as the preview when it names the command and ends cancelled', () => {
+  const plan = 'station add will:\n  install nibfin-host for claude\nApply this plan? (y/N) n\ncancelled: station add cancelled\n';
+  deepEqual(judgeConfirmPreview({ code: 1, stdout: '', stderr: plan }, hostStatus(), hostStatus()), []);
+  const notRefused = judgeConfirmPreview({ code: 1, stdout: '', stderr: 'station add will:\nApply this plan? (y/N) y\n' }, hostStatus(), hostStatus());
+  equal(notRefused.length, 1);
+  match(notRefused[0] as string, /^answering no to the plan did not end cancelled/);
 });
 
 // ---- runner-no-periodic (Proposal R5.17) ----------------------------------------

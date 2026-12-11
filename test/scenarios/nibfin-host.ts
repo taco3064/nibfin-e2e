@@ -183,8 +183,12 @@ export class FakeNibfinHost {
   private awaitingInit = false;
   /** Whether the job count is computed (`--jobs auto`). */
   jobsAuto = false;
-  /** The `host.memory` status prints; absent when the host's memory was not read. */
-  memory: Record<string, unknown> | undefined;
+  /** The `host.memory` status prints (totalKB, availableKB, budget {kind, limitKB, slice}); absent when the host's memory was not read, and the automatic job count is then 2. */
+  memory: Record<string, any> | undefined;
+  /** The verification positions status reports and `station add` prints; absent: neither does, and the automatic count takes 1. */
+  verification?: { total: number; busy: number };
+  /** Replaces the automatic job count. */
+  autoCount?: number;
   /** The slots the process had loaded at each `runner remove` or `station remove`. */
   readonly loadedAtRemove: Record<string, number>[] = [];
   private starts = 0;
@@ -330,6 +334,7 @@ export class FakeNibfinHost {
             name: this.name,
             shared: { total: this.total(), busy: running ? slots.reduce((n, s) => n + s.busy, 0) : 0 },
             jobsAuto: this.jobsAuto,
+            ...(this.verification ? { verification: this.verification } : {}),
           }
         : {}),
       ...(running && this.link ? { link: this.link } : {}),
@@ -371,6 +376,13 @@ export class FakeNibfinHost {
         workers: [worker],
       },
     };
+  }
+
+  /** The count `--jobs auto` computes: floor(limit / 2 GiB) less the verification positions, from 1 to 64; 2 without a memory budget. */
+  automaticJobs(): number {
+    if (this.autoCount !== undefined) return this.autoCount;
+    if (!this.memory) return 2;
+    return Math.min(64, Math.max(1, Math.floor(((this.memory.budget?.limitKB ?? 0) * 1024) / 2 ** 31) - (this.verification?.total ?? 1)));
   }
 
   /** The hosts the Worker has registered, this one first. */
@@ -436,9 +448,16 @@ export class FakeNibfinHost {
     }
     if (a === 'station' && b === 'add') {
       const provider = args[2] as string;
-      const jobs = args[args.indexOf('--jobs') + 1];
-      this.jobsAuto = jobs === 'auto';
-      const n = jobs === 'auto' ? 2 : Number(jobs);
+      const flag = (name: string) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+      const jobs = flag('--jobs');
+      if (jobs !== undefined && jobs !== 'auto' && !(/^\d+$/.test(jobs) && Number(jobs) >= 1 && Number(jobs) <= 64))
+        return { code: 1, stdout: '', stderr: `invalid_argument: --jobs must be 1 to 64 or auto, got "${jobs}"` };
+      if (args.includes('--memory') && args.includes('--dedicated'))
+        return { code: 1, stdout: '', stderr: 'invalid_argument: --memory and --dedicated cannot be used together' };
+      // Options not given keep their last value; a first add computes the count.
+      const keep = jobs === undefined && this.installed;
+      const n = jobs === 'auto' || (jobs === undefined && !keep) ? this.automaticJobs() : jobs === undefined ? this.total() : Number(jobs);
+      this.jobsAuto = jobs === undefined ? (keep ? this.jobsAuto : true) : jobs === 'auto';
       const old = this.installed ? this.settings() : { worker: this.worker, user: 1, name: this.name, image: this.image, providers: {} };
       const providers = Object.fromEntries(
         Object.entries(old.providers).filter(([, s]) => s.slots !== 0).map(([name, s]) => [name, { ...s, slots: undefined }]),
@@ -451,7 +470,7 @@ export class FakeNibfinHost {
         this.writeQuadlet(this.quadletText(this.image));
         this.reload();
       }
-      return ok(`jobs: ${n}\nworker: ${this.worker}\nname: ${this.name}\n`);
+      return ok(`jobs: ${n}\njobsAuto: ${this.jobsAuto}\nworker: ${this.worker}\nname: ${this.name}\n${this.verification ? `verificationSlots: ${this.verification.total}\n` : ''}`);
     }
     if (a === 'station' && b === 'list') {
       const own = this.installed && !this.revoked ? [{ userId: 1, name: this.name, online: this.service === 'active' }] : [];
