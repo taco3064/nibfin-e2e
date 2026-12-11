@@ -382,7 +382,7 @@ export class FakeNibfinHost {
   automaticJobs(): number {
     if (this.autoCount !== undefined) return this.autoCount;
     if (!this.memory) return 2;
-    return Math.min(64, Math.max(1, Math.floor(((this.memory.budget?.limitKB ?? 0) * 1024) / 2 ** 31) - (this.verification?.total ?? 1)));
+    return Math.min(64, Math.max(1, Math.floor(((((this.memory.budget as { limitKB?: number } | undefined)?.limitKB) ?? 0) * 1024) / 2 ** 31) - (this.verification?.total ?? 1)));
   }
 
   /** The hosts the Worker has registered, this one first. */
