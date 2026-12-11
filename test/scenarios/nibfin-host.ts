@@ -414,7 +414,7 @@ export class FakeNibfinHost {
     return { schemaVersion: 2, repo: `github.com/${repo}`, registered, ...(registered ? { registration: { repo, worker: this.worker } } : {}) };
   };
 
-  /** Answers `gh nibfin <args>` for status, station add and remove, runner add and remove, and init. */
+  /** Answers `gh nibfin <args>` for status, station add, list and remove, runner add and remove, and init. */
   ghNibfin(args: string[]): ExecResult {
     const ok = (stdout = '') => ({ code: 0, stdout, stderr: '' });
     const [a, b] = args;
@@ -450,6 +450,11 @@ export class FakeNibfinHost {
       }
       return ok(`jobs: ${n}\nworker: ${this.worker}\nname: ${this.name}\n`);
     }
+    if (a === 'station' && b === 'list') {
+      const own = this.installed && !this.revoked ? [{ userId: 1, name: this.name, online: this.service === 'active' }] : [];
+      const hosts = [...own, ...this.others.map((h, i) => ({ userId: 2 + i, name: h.name, online: h.online }))];
+      return ok(JSON.stringify({ worker: this.worker, hosts, items: [], notes: [] }));
+    }
     if (a === 'station' && b === 'remove') {
       this.loadedAtRemove.push({ ...this.loaded });
       const provider = args[2] as string;
@@ -462,7 +467,7 @@ export class FakeNibfinHost {
         return ok('removed\n');
       }
       this.endHost();
-      return ok(`[confirmed] stop nibfin-host: stopped\n[confirmed] revoke host key ${this.name}: revoked\n`);
+      return ok(`[confirmed] stop nibfin-host: stopped\n[confirmed] revoke host key ${this.name}: revoked\nremaining: map[]\n`);
     }
     if (a === 'runner' && b === 'add') {
       const n = Number(args[args.indexOf('--count') + 1]);

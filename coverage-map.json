@@ -190,7 +190,7 @@
   { "id": "R5.13", "platforms": ["windows"], "scenarios": ["runner-add-setup"] },
   { "id": "R5.14", "notE2e": "需要實體 Mac，雲端 macOS 主機無法執行 podman machine（R8.24）" },
   { "id": "R5.15", "platforms": ["linux"], "scenarios": ["runner-add-setup"] },
-  { "id": "R5.16", "platforms": ["windows"], "scenarios": ["runner-remove"] },
+  { "id": "R5.16", "platforms": ["windows", "linux"], "scenarios": ["runner-remove"] },
   { "id": "R5.17", "platforms": ["linux", "windows"], "scenarios": ["runner-no-periodic"] },
   { "id": "R5.70", "notE2e": "由 Nibfin 自我開發驗證（R8.15）" },
   { "id": "R5.71", "notE2e": "規則已刪除" },

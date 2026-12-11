@@ -1107,13 +1107,11 @@ on them through this kit:
 - A rule whose triggering situation did not happen is reported `failed` as
   "not exercised", never `passed`. The exceptions are situations the gate cannot make:
   - the busy cell of [`live-page`](#what-live-page-judges-about-stations);
-  - R5.32's busy wait in [`runner-remove`](#run-order), when `runner remove claude` could not see the
-    held Job's slot as busy, because no command takes `scripted` (R8.26, R8.27);
   - R5.36's install link in [`init-settings`](#the-init-settings-scenario), because the gate cannot
     uninstall the staging App.
 
-  The last two end their reason with `; note: <text>` (`withNote`, `scenarios/lib/check.ts`) and
-  pass when everything else passes.
+  The last one ends its reason with `; note: <text>` (`withNote`, `scenarios/lib/check.ts`) and
+  passes when everything else passes.
 
 ### The `status-views` scenario
 
@@ -1436,31 +1434,34 @@ wait with no command running (Proposal R5.11). Their fixture Issues are left pau
 Dashboard scenarios. `runner-add-login` runs alone after them: it starts a Codex
 login through `runner add codex`, abandons it at the guide (Proposal R5.30),
 removes what the attempt created and waits until nibfin-host serves the slots it had.
-`runner-remove` comes last because it removes every slot, nibfin-host's host key and the login volume.
+`runner-remove` comes last because it removes the station's last provider, nibfin-host's host key and the login volume,
+and then restores the Owner's station.
 
-`runner-remove` holds one slot busy for 300 s with the hold fixture and runs two removals meanwhile.
-`runner remove` takes only `claude` slots, as no option offers `scripted` (R8.26), so the scenario
-moves the idle slots to `claude` in the settings file, removes them, then does the same with the
-last slot. The first removal must leave one slot while the held Job runs on; slots are only counts, so
-which one of them was removed cannot be seen from outside. When nibfin-host counts the held Job under `claude`, the second removal must return only after that Job
-succeeded, with nibfin-host stopped, its container gone and one host fewer in the Worker's `GET /live`.
-Another host registered or revoked on the same Worker between the two `/live` reads would also change
-that count; the failure gives both totals.
+`runner-remove` holds one concurrent job busy for 300 s with the hold fixture and runs one
+`gh nibfin station remove claude --delete-login --yes` meanwhile (R5.31, R5.32, R5.16, R6.23, R6.33). The command takes only
+`claude`, as `scripted` is chosen only through the station's settings (R8.26), so the scenario first moves the station to
+`claude` in the settings file without a restart. The command restarts nibfin-host without providers, which takes the idle
+concurrent jobs off at once while the running ones finish, waits for every running job (the held `scripted` Job too), stops
+nibfin-host, revokes the host key and prints `remaining`. The scenario judges:
 
-Right before the last removal the scenario reads `status --json` and `settings.json`. If the held Job still runs and
-nibfin-host counts it under another provider than the `claude` that `settings.json` lists (the hold runs on `scripted`
-and R8.26 keeps `scripted` out of every command), `runner remove claude` could not count that slot as busy and would
-stop the Job. The scenario then waits for the hold Job to end first and runs the last removal afterwards. It records
-R5.32's busy wait ("the busy Job finishes before its slot is removed") as not exercised in a note at the end of the
-outcome's reason (`withNote`), with the Job and its host, the provider and slot counts nibfin-host reported, the slots `settings.json`
-listed and the R8.26 and R8.27 reason. The outcome passes when every other check passes; it is not a
-`precondition not reached`. A Job that does not end with `success`, or a wait that
-fails or times out, is reported as run state naming the Job's state, `started_at` and `completed_at`, not as an R5.32
-failure. The other checks of the last removal (remaining slots, nibfin-host stopped and its container gone, host key
-revoked, login volume deleted) are judged as usual.
+- **Idle first (R5.32):** while the command runs it reads `status --json` and the hold's Job every 5 s, until one read shows nibfin-host
+  active with a job count not above its busy jobs while the hold's Job is `in_progress`. Reads that all show idle capacity while the
+  Job runs are an R5.32 failure naming them; a status read that fails during the restart is kept as a fact, and if none succeeds, or
+  the hold was not running when the command started, the check is not reached (never a pass).
+- **Busy finishes first (R5.32):** the command returns only after the Job ended with `success`. A Job it stopped, or that still runs
+  when it returns, is an R5.32 failure carrying the command's output, the status and settings read before it, the Job's end and
+  when nibfin-host's container died.
+- **Read-back and stop (R5.31, R5.32):** `remaining` adds up to 0, status shows 0 concurrent jobs, the service is not active and the
+  container is gone.
+- **Key (R5.32, R6.33):** the output has `[confirmed] revoke host key <station>` and `gh nibfin station list --json` no longer lists the
+  station `<id>:<name>`, which it listed before. This is read from the owner's installation, so another host on the shared staging
+  Worker does not change it. A station not listed before, or a list that cannot be read, is not reached.
+- **Login (R6.23):** `nibfin-home-claude` is gone.
+- **Start items (R5.16):** on Windows the recorded start task is gone and `.wslconfig` is unchanged. On Linux `nibfin.slice` (the R6.2
+  limit) must be gone: its file under `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user` removed and `systemctl --user is-active` not
+  active. It is read before the hold, with the other stations on the host (the `nibfin-host-*.container` units in the quadlet
+  directory other than this scenario's own). With another station there, or no slice before, R5.16's removal is not exercised and the
+  scenario reports it as not reached, naming why. A stopped station with no unit is not seen, which is the way gh-nibfin sees it too.
 
-Only when nibfin-host counts the busy Job under `claude`, or the provider could not be read, does the last removal run
-against the running Job. If it then stops the Job or returns while it runs, the failure carries the command's output,
-the `status --json` and `settings.json` slots read right before it, the Job's end and when nibfin-host's
-container died, and stays an R5.32 failure; one whose deciding fact could not be read says which. A provider mismatch
-seen only after the command is still reported as run state, not as an R5.32 failure.
+Afterwards it restores the Owner's station with `restoreOwnerSlots` (the provisioned job count, on `scripted`), so the teardown after
+it finds the station as before. A restore that fails is reported as run state with gh's output; the rule verdicts stay as they were.
