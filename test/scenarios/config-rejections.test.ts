@@ -991,3 +991,38 @@ test("config-rejections: a job that ran no container is paired only while the at
   );
   match(containerlessUnsettled(undefined, 'a'.repeat(40)) ?? '', /main's last case commit is now unknown/);
 });
+
+/** The `checks` accepted case, which the simulations below target. */
+const CHECKS_ACCEPTED = ACCEPTED_CASES.find((k) => k.name === 'checks declared as commands') as (typeof ACCEPTED_CASES)[number];
+const CHECKS_REJECTED = 'checks not an array of commands';
+
+test('config-rejections: the rejected checks case passes R7.23 on a pending comment naming both items, and fails when checks is missing or an agent ran', async () => {
+  const pass = byAttempt(() => undefined, 1);
+  const good = await configRejections(() => pass.sim.kit).run(ctxOf(pass.sim));
+  equal(good.status, 'passed', good.reason);
+  ok(good.reason.includes(`R7.23: ${CHECKS_REJECTED}: the comment names .nibfin/settings.json, checks`));
+  const missing = byAttempt((name) => (name === CHECKS_REJECTED ? { labels: ['pending'], comments: [pendingText('.nibfin/settings.json is invalid')], log: '' } : undefined), 1);
+  const bad = await configRejections(() => missing.sim.kit).run(ctxOf(missing.sim));
+  equal(bad.status, 'failed');
+  match(bad.reason, new RegExp(`R7\\.23: ${CHECKS_REJECTED}: the comment names`));
+  const ran = byAttempt((name) => (name === CHECKS_REJECTED ? ACCEPTED : undefined), 1);
+  const out = await configRejections(() => ran.sim.kit).run(ctxOf(ran.sim));
+  equal(out.status, 'failed');
+  match(out.reason, /R7\.23: .*/);
+});
+
+test('config-rejections: the accepted checks case passes under R7.1 and R7.23, and a CONFIG_INVALID rejection of it fails both naming checks', async () => {
+  const pass = byAttempt(() => undefined, 1);
+  const good = await configRejections(() => pass.sim.kit).run(ctxOf(pass.sim));
+  equal(good.status, 'passed', good.reason);
+  for (const rule of ['R7.1', 'R7.23']) ok(good.reason.includes(`${rule}: ${CHECKS_ACCEPTED.name}: the Job went past the configuration check (an agent ran)`));
+  const { sim } = byAttempt((name) =>
+    name === CHECKS_ACCEPTED.name ? { labels: ['pending'], comments: [pendingText('.nibfin/settings.json is invalid:\n- $.checks: expected a non-empty array of commands')], log: '' } : undefined,
+  1);
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
+  equal(out.status, 'failed');
+  for (const rule of ['R7.1', 'R7.23']) {
+    match(out.reason, new RegExp(`${esc(rule)}: ${esc(CHECKS_ACCEPTED.name)}: the Issue does not get pending`));
+    match(out.reason, new RegExp(`${esc(rule)}: ${esc(CHECKS_ACCEPTED.name)}: no rejection comment names .*names \\.nibfin/settings\\.json, checks`));
+  }
+});

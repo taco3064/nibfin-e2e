@@ -340,6 +340,7 @@
   { "id": "R7.20", "notE2e": "Job 內的環境與建置，由 Nibfin 自我開發驗證（R8.15）" },
   { "id": "R7.21", "notE2e": "Job 內的環境與建置，由 Nibfin 自我開發驗證（R8.15）" },
   { "id": "R7.22", "notE2e": "Job 內的環境與建置，由 Nibfin 自我開發驗證（R8.15）" },
+  { "id": "R7.23", "platforms": ["linux"], "scenarios": ["config-rejections"] },
   { "id": "R8.1", "platforms": ["linux"], "scenarios": ["image-provenance"] },
   { "id": "R8.2", "notE2e": "由 Nibfin 自我開發驗證（R8.15）" },
   { "id": "R8.3", "notE2e": "需看內部" },

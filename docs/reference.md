@@ -1279,7 +1279,7 @@ its files to the execution sandbox's default branch, opens a fixture Issue and j
 that read them leaves on it. It goes on as soon as the Issue shows a rejection that can be paired
 with a Job, whether or not an agent-stage Job starts, and otherwise after the first agent Job.
 
-Every case but two must be rejected: the Issue gets `pending`, Nibfin's pending comment names the
+Every case but three must be rejected: the Issue gets `pending`, Nibfin's pending comment names the
 rejected item, and no agent runs.
 
 | Rule | Rejected |
@@ -1293,6 +1293,7 @@ rejected item, and no agent runs.
 | R7.10 | the removed `writerBackend` |
 | R7.13 | an unknown provider or item under `models` |
 | R7.18 | a `.nibfin/Containerfile` with `COPY`; with a second `FROM` (a multi-stage build); with `RUN --mount`; with an `ENV` other than `JAVA_HOME`, `RUSTUP_HOME`, `CARGO_HOME`, `GOPATH` or `PATH`; over 64 KiB |
+| R7.23 | `checks` that is not an array of command strings (a single string) |
 
 Each Containerfile case is valid except for the one thing under test. R7.18 sets no wording, so the
 comment must name only `.nibfin/Containerfile` and the instruction it breaks (`COPY`, `FROM`, `RUN` or
@@ -1330,6 +1331,13 @@ its cache, the environment inside the Job, image equality and build failure are 
 R8.15). So two outcomes are `run state`, not an R7.18 failure: the agent bound passes while nibfin-host
 still lists a job of the Issue that never had a container, and the Job stops with
 `STAGE_IMAGE_BUILD_FAILED`.
+
+**The accepted `checks` case** declares `{ "checks": ["true", "echo ok"] }`, one of the exceptions R7.1 names (R7.23).
+It passes, under R7.1 and R7.23, on the same terms as the other accepted cases: no `pending`, no
+rejection comment names `.nibfin/settings.json` or `checks`, and an agent ran. Its Issue is paused at
+its agent Job, so no later stage follows. The rejected `checks` case's comment must name only
+`.nibfin/settings.json` and `checks`, never Core's exact sentence. The commands running, their
+exit-code result and the pre-merge rerun are not tested (R3.59, R8.15).
 
 ### The `offline-requeue-setting` scenario
 
