@@ -198,6 +198,22 @@ export const CASES: ConfigCase[] = [
     files: [CF('FROM nibfin\nRUN true\n')],
     unnamed: [CONTAINERFILE, 'FROM', 'RUN'],
   },
+  {
+    name: 'checks not an array of commands',
+    rule: 'R7.23',
+    files: [{ path: SETTINGS_FILE, content: json({ checks: 'npm run lint' }) }],
+    names: ['.nibfin/settings.json', 'checks'],
+  },
+  {
+    // `checks` is one of the exceptions to "settings are not a script source" (R7.1, R7.23). The Issue is
+    // paused when its agent Job starts, so no Writer, Accept or pre-merge rerun follows; running the
+    // commands and their result are not judged here (R3.59, R8.15). The commands are harmless.
+    expect: 'accepted',
+    name: 'checks declared as commands',
+    rules: ['R7.1', 'R7.23'],
+    files: [{ path: SETTINGS_FILE, content: json({ checks: ['true', 'echo ok'] }) }],
+    unnamed: ['.nibfin/settings.json', 'checks'],
+  },
 ];
 
 /** Whether the text names the item as a whole word (`shap` inside `shape` does not count). */
@@ -1121,9 +1137,9 @@ export const containerlessUnsettled = (last: string | undefined, commit: string)
   last === commit ? undefined : `the job ran no container and main's last case commit is now ${last ?? 'unknown'}, not this case's`;
 
 /**
- * Proposal R7.1, R7.2, R7.4, R7.5, R7.7, R7.10, R7.13, R7.18: an invalid `.nibfin/settings.json` or `.nibfin/Containerfile`
- * rejects the Job with a readable diagnostic. R7.1, R7.15, R7.18: the case list also holds accepted cases, a `verify`
- * declaration and a `.nibfin/Containerfile` the user writes, which must not reject their Jobs; the `verify` Job's Issue is paused at start.
+ * Proposal R7.1, R7.2, R7.4, R7.5, R7.7, R7.10, R7.13, R7.18, R7.23: an invalid `.nibfin/settings.json` or `.nibfin/Containerfile`
+ * rejects the Job with a readable diagnostic. R7.1, R7.15, R7.18, R7.23: the case list also holds accepted cases, a `verify`
+ * declaration, a `.nibfin/Containerfile` and a `checks` declaration the user writes, which must not reject their Jobs; the `verify` Job's Issue is paused at start.
  * R7.2: the old root `.nibfin.json` alone is invalid too; its comment must name both paths, the old file and `.nibfin/settings.json`.
  * An attempt goes on at the first of two: a rejection that can be attributed, or the Issue's first
  * agent Job.
@@ -1142,7 +1158,7 @@ export const containerlessUnsettled = (last: string | undefined, commit: string)
 export function configRejections(kitFor: KitFor): Scenario {
   return {
     id: 'config-rejections',
-    rules: ['R7.1', 'R7.2', 'R7.4', 'R7.5', 'R7.7', 'R7.10', 'R7.13', 'R7.15', 'R7.18'],
+    rules: ['R7.1', 'R7.2', 'R7.4', 'R7.5', 'R7.7', 'R7.10', 'R7.13', 'R7.15', 'R7.18', 'R7.23'],
     platforms: ['linux'],
     requires: ['nibfin'],
     async run(ctx) {
