@@ -62,13 +62,14 @@ Every sandbox Runner normally runs the test-only `scripted` provider (Proposal R
 R8.27): no AI is called, and each agent role does what the fixture Issue's
 ` ```nibfin-script ` block says (`scenarios/lib/script.ts`, format per nibfin-core
 `src/stages/README.md`, "Scripted provider"), or its default, which completes the Issue.
-A Runner is an agent slot of nibfin-host (R5.79), and only nibfin-host's own settings select
-the provider (R4.17). gh-nibfin offers no `scripted` option, so the harness writes the slot
-counts (`providers.<p>.slots`) in the test owner's `settings.json` itself: all slots on one
-provider, 0 on every other, with each other setting kept. The file is
-`${XDG_DATA_HOME:-~/.local/share}/nibfin/host/<GitHub user id>/settings.json`, on Windows
+The harness's Runner names stand for the station's concurrent jobs (R5.79), and only nibfin-host's
+own settings select the provider (R4.17). gh-nibfin offers no `scripted` option, so the harness
+writes the test owner's `settings.json` itself, in the station form: the top-level `slots` (the job
+count) and a `providers` object that names the one provider, whose `model` is kept, with each other
+setting kept. The file is
+`${XDG_DATA_HOME:-~/.local/share}/nibfin/host/<GitHub user id>-e2e/settings.json`, on Windows
 inside the podman machine VM. nibfin-host reads it only at its start, so the harness then
-restarts `nibfin-host-<id>.service` and waits until `gh nibfin status --json` shows its link to
+restarts `nibfin-host-<id>-e2e.service` and waits until `gh nibfin status --json` shows its link to
 the Worker connected since another time than before. Two scenarios also change other fields of that
 file, with the same restart: model-choice removes and then sets `providers.claude.model` (the
 Runner's `NIBFIN_MODEL`, R6.26), and host-memory-check sets `limits.enabled` to `false` and
@@ -565,36 +566,48 @@ through another step), in this order:
 
 | Step           | What it does                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `gh-nibfin`    | Clones gh-nibfin at `--gh-nibfin-commit`, builds `dashboard/` then the binary, and installs it with `gh extension install .`                                                                                                                                                                                                                                                                                                     |
-| `podman`       | Linux: checks Podman. Windows: installs the pinned Podman MSI (sha256 checked) and runs `podman machine init`; `runner add` starts the machine                                                                                                                                                                                                                                                                                   |
+| `gh-nibfin`    | Needs `E2E_APP_USER_TOKEN`, read first. Clones gh-nibfin at `--gh-nibfin-commit`, builds `dashboard/` then the binary, installs it with `gh extension install .`, and writes the [App user token file](#the-owners-profile-and-app-user-token)                                                                                                                                                                                                                                                                                                     |
+| `podman`       | Linux: checks Podman. Windows: installs the pinned Podman MSI (sha256 checked) and runs `podman machine init`; `station add` starts the machine                                                                                                                                                                                                                                                                                   |
 | `claude-login` | Writes the Claude token into `env` of `settings.json` in the `nibfin-home-claude` volume, keeping every other key                                                                                                                                                                                                                                                                                                                |
-| `sandboxes`    | Needs `gh-nibfin`. Refuses, before any write, when `gh nibfin status --json` finds no Nibfin Worker of the sandbox owner or when another host stays online on it for 5 minutes; then resets both sandboxes and reads them back |
-| `nibfin`       | In a clone of the execution sandbox: records the host state (`hostBefore`; on Windows it first adds a `[wsl2]` section with the default `nestedVirtualization=true` when `.wslconfig` has none), then `gh nibfin runner add claude --count <n>` (4 on Linux, 2 on Windows, recorded as `runnerCount`), run in the host user's home directory (recorded as `runnerAddDir`) because registering the host must not depend on a Repository (R5.29; the step fails when git finds that directory in one, and writes nothing there) and with every Cloudflare variable empty (R5.89), which installs nibfin-host and registers it with the owner's Worker; reads the image digest from `status --json`; puts every slot on `scripted` (recorded as `provider` and `providerRestart`); `init` on execution then peer, both in the clone. It then checks that the Worker lists both sandboxes (`registered`) and that `init` left no pull request and no commit (R5.35), and records each sandbox's `main` head and tree as its baseline and the host as `nibfinHost` |
+| `sandboxes`    | Needs `gh-nibfin`. Refuses, before any write, when `gh nibfin status --json` lists no installation of the staging App on the sandbox owner or when another host stays online on the staging Worker for 5 minutes; then resets both sandboxes and reads them back. Without this machine's station the Worker lists no hosts, so none are counted (recorded as `hostsCounted: false`) |
+| `nibfin`       | In a clone of the execution sandbox: records the host state (`hostBefore`; on Windows it first adds a `[wsl2]` section with the default `nestedVirtualization=true` when `.wslconfig` has none), then `gh nibfin station add claude --jobs <n> --yes` (4 on Linux, 2 on Windows, recorded as `runnerCount`), run in the host user's home directory (recorded as `runnerAddDir`) because registering the host must not depend on a Repository (R5.29; the step fails when git finds that directory in one, and writes nothing there), which installs the station's nibfin-host; reads the image digest from `status --json`; puts the station on `scripted` (recorded as `provider`; with a restart, recorded as `providerRestart`, when nibfin-host is running, else written before it starts); `init` on execution then peer, both in the clone, which registers them and starts a nibfin-host not started yet. It then checks that the Worker lists both sandboxes (`registered`) and that `init` left no pull request and no commit (R5.35), and records each sandbox's `main` head and tree as its baseline and the station as `nibfinHost` |
 | `observed-job` | Runs one fixture on the execution sandbox through Shape, Deliver and Review (on the `scripted` defaults; with `--real-ai` on Claude) and records what its Jobs ran with (container projection, probe output, log facts, login volume facts, how the PR ended) for the scenarios that read it                                                                                                                                                                                        |
 
 After the scenarios, teardown runs for every step that ran, in reverse order:
-nibfin-host, then a second reset of both sandboxes, read back to show nothing is left.
-The nibfin-host teardown has three parts: the slots go back to `claude` in `settings.json` without a
-restart (`runner remove claude` answers `no_runners` for slots on `scripted` and would leave
+nibfin-host, then a second reset of both sandboxes, read back to show nothing is left, and last the
+removal of the App user token file.
+The nibfin-host teardown has three parts: the station goes back to `claude` in `settings.json` without a
+restart (`station remove claude` answers `no_stations` for a station on `scripted` alone and would leave
 nibfin-host and its key), the open Issues are closed and the work left on both sandboxes is
-ended (up to 5 minutes each), and `runner remove claude` stops nibfin-host and revokes its key.
+ended (up to 5 minutes each), and `station remove claude` stops nibfin-host and revokes its key.
 A problem in the first two is added to the reason and the removal still runs. The second reset
-first waits up to 6 minutes for this host's slots to be idle, and fails with the last state read
-when they are not. [Held jobs of deleted Issues](#held-jobs-of-deleted-issues) do not count.
+first waits up to 6 minutes for this host's station to be idle, and fails with the last state read
+when it is not. [Held jobs of deleted Issues](#held-jobs-of-deleted-issues) do not count.
 
 The gate's owner is the test account `june-shoal` (Proposal R8.19, R8.29). It owns both sandboxes
-and plays the owner role with its own App, `nibfin-june-shoal`, its own Worker,
-`https://nibfin-333159609.june-shoal.workers.dev`, and its own Cloudflare account. The gate
-registers no host and no Repository with the Worker of the account Nibfin is developed with.
+and plays the owner role on the staging Nibfin App and Worker. The gate registers no host and no
+Repository with the Worker of the account Nibfin is developed with.
 
-Provisioning never runs `gh nibfin setup`: it was run for `june-shoal` once, with a person, and that
-App and Worker cover the sandboxes. The harness needs these environment variables:
+### The owner's profile and App user token
 
-- `E2E_OWNER_TOKEN`: `june-shoal`'s classic token with the scopes `repo`, `gist` and `workflow`.
+Every child process the harness starts has `NIBFIN_PROFILE=e2e`, whatever the starting shell sets, so
+each of the owner's `gh nibfin` commands uses the staging App and Worker and its own nibfin-host,
+whose names end in `-e2e` (R8.30, R8.31).
+
+`gh nibfin` proves who it is with an App user token (R5.104). The `gh-nibfin` step writes the file
+gh-nibfin reads it from, `<config>/nibfin/auth/<june-shoal's user id>-e2e.json` with mode 0600, from
+`E2E_APP_USER_TOKEN`. `<config>` is `$XDG_CONFIG_HOME` or `~/.config` on Linux and `%AppData%` on
+Windows. The token does not expire, so the step's teardown removes the file.
+
+The harness needs these environment variables:
+
+- `E2E_APP_USER_TOKEN`: `june-shoal`'s user token of the staging App, from one authorization with
+  user-token expiry turned off. It reaches gh-nibfin only through the token file, never a child's
+  environment or arguments, and is redacted like the other tokens. Without it the `gh-nibfin` step
+  fails naming it.
+- `E2E_OWNER_TOKEN`: `june-shoal`'s classic token with the scopes `repo` and `workflow`, the `gh` login. It is never sent to the Worker.
   - `repo`: the sandbox reset, fixtures, Issues, settings and rulesets, in the public and the
     private sandbox.
-  - `gist`: gh-nibfin, and the harness, find the Worker through the record `setup` left in a
-    secret gist (Proposal R5.89). Without it the `sandboxes` step fails with `worker_missing`.
   - `workflow`: writes to `.github/workflows/` in the sandboxes. `init-files` adds old workflow
     files, `init-settings` removes `ci.yml` and puts it back, a reset restores the template, and
     `init` opens its cleanup pull request.
@@ -625,24 +638,15 @@ App and Worker cover the sandboxes. The harness needs these environment variable
   reads a private App too. Without a usable value these scenarios report `precondition not reached`
   naming the variable and do not run `setup`. It is redacted like the other tokens and reaches no
   child process. A used-up rate limit is never taken for a private App.
-- `E2E_CLOUDFLARE_API_TOKEN`: an API token that reaches only `june-shoal`'s Cloudflare account. It
-  signs in to Cloudflare for `gh nibfin upgrade` and for a `setup` rerun without a person
-  (Proposal R5.92), in the scenarios `setup`, `upgrade`, `image-switch` and `image-digest`, and the
-  harness's own Cloudflare reads in them use it. It is redacted like the other tokens.
-- `E2E_CLOUDFLARE_ACCOUNT_ID`: the id of `june-shoal`'s Cloudflare account, for the harness's own
-  reads in the same scenarios. No command gets it.
-
-`runner add`, `init` and `status` need neither Cloudflare variable (R5.36, R5.89, R5.90), so
-provisioning reads none. A scenario reads them with `cloudflareEnv()` (`src/host/services.ts`), which
-returns them under the names `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` and fails naming a
-missing variable only when it is called. A command that signs in to Cloudflare gets the token as
-`CLOUDFLARE_API_TOKEN`, for that one command only. Passing the Secrets to the gate's jobs changes
-`.github/workflows/`, which is a separate
-[maintenance change](#owner-maintenance-change-secrets-of-the-gates-run).
+- `E2E_CLOUDFLARE_API_TOKEN` and `E2E_CLOUDFLARE_ACCOUNT_ID`: provisioning needs neither. Only the
+  scenarios `setup`, `upgrade`, `image-switch` and `image-digest` read them, with `cloudflareEnv()`
+  (`scenarios/management/setup.ts`), which fails naming a missing one. The API token reaches only
+  `june-shoal`'s Cloudflare account and signs in to Cloudflare, as `CLOUDFLARE_API_TOKEN` for that
+  one command, for `gh nibfin upgrade` and a `setup` rerun (Proposal R5.92). The account id is for the
+  harness's own reads.
 
 No child process gets any `E2E_*` variable, and none inherits `CLOUDFLARE_API_TOKEN`,
-`CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN_PEER` or `NIBFIN_PROFILE` from the harness's
-environment, so the Owner's `gh nibfin` commands run without a profile (Proposal R8.29). Clones and
+`CLOUDFLARE_ACCOUNT_ID` or `CLOUDFLARE_API_TOKEN_PEER` from the harness's environment. Clones and
 builds go under `.e2e-work/`, which is deleted at the start of a run and ignored by Git and lint.
 
 The sandboxes are fixed: `june-shoal/nibfin-e2e-sandbox` (execution, public) and
@@ -660,6 +664,9 @@ Worker never delays or refuses the reset. The Worker may still count a host whos
 ended, until 100 s after its last sign of life, so the step reads again for up to 5 minutes. That
 wait must stay longer than the Worker's limit, so that such a host drops out of the count within it.
 
+If this machine has no station yet, the Worker lists no hosts for it, so the step cannot count other
+hosts and resets; the workflow's one-leg-at-a-time order is then what keeps hosts apart.
+
 If another host is still online then, the step refuses with nothing reset. The reason gives the
 Worker URL, the hosts online (by name when this machine has its own nibfin-host) and registered,
 the jobs queued and running, and how long it waited. `status` cannot prove which of two causes
@@ -667,8 +674,8 @@ applies, and running jobs do not either, since a vanished host's started jobs st
 
 - Another run or machine is using the sandboxes. Wait for it to end, then run again.
 - A host left by an interrupted leg is still counted as online. Check that the deployed Worker has
-  nibfin-core#882: `build` at `<Worker URL>/live` is the nibfin-core commit it was built from. If
-  that lacks the change, the Worker's owner runs `gh nibfin upgrade`. The limit also needs a
+  nibfin-core#882: `build` at `<Worker URL>/live` is the nibfin-core commit the staging Worker was
+  built from. The limit also needs a
   nibfin-host that has the change; an older one counts as online until its connection closes.
 
 A host list that cannot be read is an error, never taken for none; on a machine used before, that
@@ -727,7 +734,7 @@ the user who starts it:
   removes the private sandbox from the installation and adds it again (R5.61).
 - **The Owner's variables**, in the environment at run time (see
   [Host provisioning](#host-provisioning)): `E2E_OWNER_TOKEN`, `E2E_CLAUDE_TOKEN`,
-  `E2E_CLOUDFLARE_API_TOKEN` and `E2E_CLOUDFLARE_ACCOUNT_ID`. `E2E_APP_READ_TOKEN` is not needed.
+  `E2E_APP_USER_TOKEN`. `E2E_APP_READ_TOKEN` is not needed.
 
 ### The account and the profile
 
@@ -743,7 +750,8 @@ as an argument, and never stored in the repository, `.e2e-work/` or `e2epeer`'s 
 the private sandbox uses it too: for that one command git asks only `gh` for the credential.
 
 Every command that runs as `e2epeer`, so every `gh nibfin` command of the collaborator, has
-`NIBFIN_PROFILE=e2e`, and the Owner's never do, whatever the shell that starts the run sets. With the
+`NIBFIN_PROFILE=e2e`, as the Owner's have, whatever the shell that starts the run sets; the two sets
+belong to different OS users and GitHub accounts. With the
 profile gh-nibfin suffixes every name of the set (R8.30): the collaborator's nibfin-host container
 and unit are `nibfin-host-<id>-e2e`, its settings directory is `nibfin/host/<id>-e2e` and its Worker
 is `nibfin-<id>-e2e`. A Worker without the suffix is not taken for its own.
@@ -767,19 +775,24 @@ nibfin-hosts of this machine keep running with their slots on `scripted`, regist
 Workers. The `sandboxes` guard refuses neither: it does not count this machine's own host and does
 not read the collaborator's Worker. Remove both before you start again.
 
-In each host's `settings.json`, move the slots back to `claude` (give `providers.claude.slots` the
-total and every other provider `slots` 0), because `runner remove claude` answers `no_runners` for
-slots on `scripted`. Then:
+In each host's `settings.json`, move the station back to `claude` (give `providers` a `claude` entry
+alone and keep `slots`), because `station remove claude` answers `no_stations` for a station on
+`scripted` alone. Then:
 
 - The Owner's, as the user who started the run: the file is
-  `~/.local/share/nibfin/host/<test owner id>/settings.json`. With `NIBFIN_PROFILE` unset and
+  `~/.local/share/nibfin/host/<test owner id>-e2e/settings.json`. With `NIBFIN_PROFILE=e2e` and
   `GH_TOKEN` set to the value of `E2E_OWNER_TOKEN` in the environment (not as an argument), run
-  `gh nibfin runner remove claude --yes`.
+  `gh nibfin station remove claude --yes`. Then delete
+  `~/.config/nibfin/auth/<test owner id>-e2e.json`. The token in it does not expire; the Owner can
+  also revoke it.
 - The collaborator's, in a shell of `e2epeer` (`sudo -u e2epeer -H /bin/bash`): the file is
   `~/.local/share/nibfin/host/<development account id>-e2e/settings.json`. Then run
   `export XDG_RUNTIME_DIR=/run/user/$(id -u) NIBFIN_PROFILE=e2e`,
   `IFS= read -rs GH_TOKEN && export GH_TOKEN` (paste the development account's token) and
-  `cd ~/sandbox && gh nibfin runner remove claude --yes`.
+  `cd ~/sandbox && gh nibfin station remove claude --yes`.
+
+The same two steps for the Owner's station and token file apply after an interrupted automatic leg on
+a machine that keeps running.
 
 ### Steps and scenarios
 
@@ -1377,7 +1390,7 @@ account, approved permissions and events equal to those the App declares, and a 
 Both need a nibfin-host that is behind, and every product command installs the latest image. So the
 harness makes that state itself (`scenarios/lib/host-image.ts`, Linux): it finds the nearest earlier
 nibfin-core `main` image whose attestation verifies, pulls it, names it in the test owner's
-`settings.json` and in the quadlet `${XDG_CONFIG_HOME:-~/.config}/containers/systemd/nibfin-host-<id>.container`
+`settings.json` and in the quadlet `${XDG_CONFIG_HOME:-~/.config}/containers/systemd/nibfin-host-<id>-e2e.container`
 (with one comment line more, so the whole file has to be aligned), reloads systemd, restarts nibfin-host and
 reads the image of the running container back. The image `gh nibfin status` names comes from the
 settings file and does not show what runs. A step that fails is `precondition not reached`.
@@ -1447,6 +1460,7 @@ E2E_CLAUDE_TOKEN: ${{ secrets.E2E_CLAUDE_TOKEN }}
 E2E_CLOUDFLARE_API_TOKEN: ${{ secrets.E2E_CLOUDFLARE_API_TOKEN }}
 E2E_CLOUDFLARE_ACCOUNT_ID: ${{ secrets.E2E_CLOUDFLARE_ACCOUNT_ID }}
 E2E_APP_READ_TOKEN: ${{ github.token }}
+E2E_APP_USER_TOKEN: ${{ secrets.E2E_APP_USER_TOKEN }}
 COMMIT: ${{ needs.select.outputs.commit }}
 ```
 
@@ -1459,6 +1473,9 @@ The Owner's steps for the Secrets:
 3. After the workflow change, delete `E2E_SANDBOX_TOKEN`, `E2E_PEER_GITHUB_TOKEN` and
    `CLOUDFLARE_API_TOKEN_PEER`, and `E2E_COLLABORATOR_TOKEN` if it exists.
 4. No workflow uses `CLOUDFLARE_API_TOKEN` or `CLOUDFLARE_ACCOUNT_ID` any more.
+5. Install the staging App on `june-shoal`, authorize it once as that account with user-token
+   expiry turned off, and store the token as `E2E_APP_USER_TOKEN` (nibfin-core#974 step 2). Until
+   then the `gh-nibfin` step fails naming the variable.
 
 Until this is done, the gate stops with the name of the missing variable, `E2E_OWNER_TOKEN`, and
 resets nothing.
