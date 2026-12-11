@@ -6,7 +6,7 @@ import type { ContainerEvent, Projection } from '../../scenarios/lib/containers.
 import { LIGHT_STAGES } from '../../scenarios/lib/containers.ts';
 import type { CommitRead } from '../../scenarios/lib/single.ts';
 import { readCommit } from '../../scenarios/lib/single.ts';
-import { ACCEPTED_CASE, REJECTIONS, caseOf } from './config-cases.ts';
+import { REJECTIONS, caseOf, isAccepted } from './config-cases.ts';
 import { EXEC } from './kit.ts';
 import { ctxFor, simulate } from './sim.ts';
 import type { JobPlan } from './sim.ts';
@@ -63,7 +63,7 @@ test('real light stage: a run pairs and judges the case the recorded pending com
   const sim: ReturnType<typeof simulate> = simulate(
     (_repo, issue) => {
       const name = caseOf(sim, issue);
-      return name === target ? mineplan : name === ACCEPTED_CASE.name ? { labels: ['shaped'], comments: [], log: '' } : other;
+      return name === target ? mineplan : isAccepted(name) ? { labels: ['shaped'], comments: [], log: '' } : other;
     },
     { runners: 2 },
   );

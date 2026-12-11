@@ -37,7 +37,7 @@ export interface JobLog {
 const RECORD_AGE = 24 * 60 * 60_000;
 
 /** Why nibfin-host may still have the job, or undefined when it is readable and no longer lists it. */
-function stillListed(status: HostStatus, id: string): string | undefined {
+export function stillListed(status: HostStatus, id: string): string | undefined {
   // A list that is not complete may lack the job, so the job is not known to be gone.
   const problem = jobListProblem(status);
   if (problem !== undefined) return `its jobs could not be read: ${problem}`;

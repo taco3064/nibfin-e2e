@@ -335,6 +335,7 @@
   { "id": "R7.15", "platforms": ["linux"], "scenarios": ["config-rejections"] },
   { "id": "R7.16", "platforms": ["linux"], "scenarios": ["init-settings"] },
   { "id": "R7.17", "notE2e": "對使用者 workflow 的要求與 GitHub 行為的說明；驗證線由 Nibfin 自我開發驗證（R8.15）" },
+  { "id": "R7.18", "platforms": ["linux"], "scenarios": ["config-rejections"] },
   { "id": "R7.19", "notE2e": "Job 內的環境與建置，由 Nibfin 自我開發驗證（R8.15）" },
   { "id": "R7.20", "notE2e": "Job 內的環境與建置，由 Nibfin 自我開發驗證（R8.15）" },
   { "id": "R7.21", "notE2e": "Job 內的環境與建置，由 Nibfin 自我開發驗證（R8.15）" },
