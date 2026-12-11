@@ -894,8 +894,9 @@ text only, and the Dashboard's responses are never mocked or intercepted.
   `gh nibfin status --json`, read before and after the view; the view or tile passes when it agrees
   with one of the reads:
   - the Concurrent jobs card shows `<busy> busy of <total>` equal to `nibfinHost.shared`, Automatic or
-    Fixed as `jobsAuto` says, and `Offline` exactly when the Dashboard counts the station offline: its
-    service is `active`, `activating` or `reloading` and its link is `connected` (gh-nibfin's `hostOnline`).
+    Fixed as `jobsAuto` says, and `Offline` exactly when the Dashboard counts the station offline, that
+    is unless its service is `active`, `activating` or `reloading` and its link is `connected`
+    (gh-nibfin's `hostOnline`).
     That is looser than the harness's `downProblem`, which counts `activating` and `reloading` as down
     because it asks whether jobs can run now; the preconditions keep using `downProblem`;
   - the Running jobs list has one item for each running job outside `route`, `finish` and `verify`
