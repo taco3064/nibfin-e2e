@@ -260,7 +260,7 @@ test('host-requirements passes on a host with only Podman, nibfin-host and the l
   const { h, run } = scenario(host());
   const out = await run();
   equal(out.status, 'passed', out.reason);
-  match(out.reason, /nibfin-host nibfin-host-1\.service, container c10+; volume nibfin-home-claude \(claude\)/);
+  match(out.reason, /nibfin-host nibfin-host-1-e2e\.service, container c10+; volume nibfin-home-claude \(claude\)/);
   match(out.reason, /the login volume holds the Claude CLI login \(settings\.json exists, token set\)/);
   ok(!/not exercised/.test(out.reason), out.reason);
   // Only reads, none of which takes the container's environment.
@@ -318,8 +318,8 @@ async function failure(change: (s: ReturnType<typeof scenario>) => void, observe
 test('host-requirements fails under R5.9 when nibfin-host is stopped, missing or not the container of its service', async () => {
   const stopped = await failure(({ h }) => (h.nibfin.service = 'inactive'));
   match(stopped, /R5\.9: gh nibfin status reports nibfin-host installed with an active service \(observed: nibfin-host desk-1a2b3c4d: service inactive/);
-  match(stopped, /the user service nibfin-host-1\.service is active \(observed: ActiveState=inactive/);
-  match(stopped, /container can be read \(observed: podman container inspect nibfin-host-1 exited 125: .*no such container/);
+  match(stopped, /the user service nibfin-host-1-e2e\.service is active \(observed: ActiveState=inactive/);
+  match(stopped, /container can be read \(observed: podman container inspect nibfin-host-1-e2e exited 125: .*no such container/);
 
   const missing = await failure(({ h }) => {
     const { ghNibfin } = h.nibfin;
@@ -334,17 +334,17 @@ test('host-requirements fails under R5.9 when nibfin-host is stopped, missing or
   match(missing, /R5\.7: gh nibfin status reports the installed image \(observed: no image, expected/);
 
   const outside = await failure(({ h }) => (h.nibfin.cgroup = '0::/user.slice/user-1001.slice/session-3.scope\n'));
-  match(outside, /R5\.9: .*process 600 of the container nibfin-host-1 is in cgroup \/user\.slice\/user-1001\.slice\/session-3\.scope, expected one below \/user\.slice\/\S+nibfin-host-1\.service/);
+  match(outside, /R5\.9: .*process 600 of the container nibfin-host-1-e2e is in cgroup \/user\.slice\/user-1001\.slice\/session-3\.scope, expected one below \/user\.slice\/\S+nibfin-host-1-e2e\.service/);
 
   const other = await failure(({ h }) => (h.nibfin.inspected = { args: ['host', 'log'] }));
-  match(other, /^[^;]*; .*R5\.9: the container nibfin-host-1 runs nibfin host run \(observed: nibfin host log\)$/);
+  match(other, /^[^;]*; .*R5\.9: the container nibfin-host-1-e2e runs nibfin host run \(observed: nibfin host log\)$/);
 });
 
 test('host-requirements fails under R5.7 naming the container or stage and both images', async () => {
   const OTHER = `ghcr.io/taco3064/nibfin@sha256:${'e'.repeat(64)}`;
   const host7 = await failure(({ h }) => (h.nibfin.image = OTHER));
   match(host7, new RegExp(`R5\\.7: gh nibfin status reports the installed image \\(observed: ${OTHER}, expected ${REF}\\)`));
-  match(host7, new RegExp(`R5\\.7: the container nibfin-host-1 runs the installed image \\(observed: ${OTHER}, expected ${REF}\\)`));
+  match(host7, new RegExp(`R5\\.7: the container nibfin-host-1-e2e runs the installed image \\(observed: ${OTHER}, expected ${REF}\\)`));
   ok(!/R5\.9:/.test(host7.replace(/^.*?exercised[^;]*; /, '')), host7);
 
   const jobs = ['Shape', 'Deliver', 'Review'].map((stage) => ({ stage, id: stage }));

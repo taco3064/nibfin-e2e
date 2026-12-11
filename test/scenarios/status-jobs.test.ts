@@ -496,7 +496,7 @@ test('the scenario passes when all three jobs are listed, and leaves the host as
   equal(out.status, 'passed', out.reason);
   deepEqual(t.live.reads, []);
   deepEqual(t.commands().map((c) => c.split(' ')[2]), ['restart', 'stop', 'restart']);
-  deepEqual(t.n.restarts[0]?.providers, { scripted: { slots: 1 } });
+  deepEqual([t.n.restarts[0]?.slots, t.n.restarts[0]?.providers], [1, { scripted: {} }]);
   await t.clean();
   deepEqual(t.commands().map((c) => c.split(' ')[2]), ['restart', 'stop', 'restart', 'start']);
 });
@@ -641,8 +641,8 @@ test('a situation that was not created is reported and never passes', async () =
 
 test('a stop that fails or leaves the service active is not reached, and the host is restored', async () => {
   for (const [answer, why] of [
-    [{ code: 1, stdout: '', stderr: 'Unit is masked' }, /systemctl --user stop nibfin-host-1\.service exited 1: Unit is masked$/],
-    [{ code: 0, stdout: '', stderr: '' }, /after the stop, systemctl --user is-active nibfin-host-1\.service exited 0 with active$/],
+    [{ code: 1, stdout: '', stderr: 'Unit is masked' }, /systemctl --user stop nibfin-host-1-e2e\.service exited 1: Unit is masked$/],
+    [{ code: 0, stdout: '', stderr: '' }, /after the stop, systemctl --user is-active nibfin-host-1-e2e\.service exited 0 with active$/],
   ] as const) {
     const t = scenario();
     const exec = t.h.kit.exec;

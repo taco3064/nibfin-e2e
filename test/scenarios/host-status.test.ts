@@ -12,6 +12,8 @@ import {
   readRegistration,
   restProblem,
   sameUrl,
+  slotTotal,
+  stationProviders,
   withoutDeletedIssueJobs,
   workerRecords,
 } from '../../scenarios/lib/host-status.ts';
@@ -324,4 +326,47 @@ test('without a held job of a sandbox Issue GitHub is not read, and an abort dur
     throw new Error('socket hang up');
   });
   await rejects(withoutDeletedIssueJobs(aborting.github, SANDBOXES, withHost({ jobs: [HELD] }), stop.signal), /^Error: budget ran out$/);
+});
+
+/** HOST as a gh-nibfin with stations prints it: one shared job count, which every provider entry repeats. */
+const station = (providers: string[], total: number, busy: number, jobs: unknown[] = []) => {
+  const s = clone(HOST);
+  Object.assign(s.host.nibfinHost, {
+    shared: { total, busy },
+    jobsAuto: true,
+    slots: providers.map((provider) => ({ provider, total, busy })),
+    jobs,
+  });
+  return parseHostStatus(JSON.stringify(s));
+};
+
+test("a station's shared count is its job count, whatever the number of providers", () => {
+  const one = station(['scripted'], 4, 0);
+  deepEqual([one.nibfinHost?.shared, one.nibfinHost?.jobsAuto], [{ total: 4, busy: 0 }, true]);
+  deepEqual([slotTotal(one), stationProviders(one), idleProblem(one, 4), restProblem(one)], [4, ['scripted'], undefined, undefined]);
+  equal(providerProblem(one, 'scripted', 4), undefined);
+
+  const two = station(['claude', 'scripted'], 4, 0);
+  deepEqual([slotTotal(two), stationProviders(two), idleProblem(two, 4)], [4, ['claude', 'scripted'], undefined]);
+  equal(providerProblem(two, 'scripted', 4), 'the Runner slots are 4 claude, 4 scripted, not 4 scripted');
+  match(hostText(two), /concurrent jobs 4 \(0 busy\) on claude, scripted, /);
+  match(idleProblem(station(['scripted'], 4, 1), 4) ?? '', /^busy: 1 of 4 scripted$/);
+});
+
+test('an output without a shared count takes the sum of the providers, and a malformed one is named', () => {
+  const old = parseHostStatus(JSON.stringify(HOST));
+  deepEqual([old.nibfinHost?.shared, old.nibfinHost?.jobsAuto, slotTotal(old), stationProviders(old)], [undefined, undefined, 2, ['scripted']]);
+  for (const [extra, field] of [[{ shared: { total: 1 } }, 'shared\\.busy'], [{ jobsAuto: 'yes' }, 'jobsAuto']] as const) {
+    const s = clone(HOST);
+    Object.assign(s.host.nibfinHost, extra);
+    throws(() => parseHostStatus(JSON.stringify(s)), new RegExp(`host\\.nibfinHost\\.${field} is missing or not`));
+  }
+});
+
+test("a held job of a deleted Issue is taken off the station's busy count too, a light stage's is not", async () => {
+  const held = (id: string, issue: number, stage: string) => ({ id, repo: 'o/exec', issue, stage, provider: 'scripted', state: 'held', startedAt: '2026-12-01T10:00:00Z' });
+  const gone = createGitHub(() => 't', async () => new Response('{}', { status: 410 }));
+  const read = station(['claude', 'scripted'], 4, 1, [held('a', 1, 'shape'), held('b', 2, 'triage')]);
+  const { status, deleted } = await withoutDeletedIssueJobs(gone, { execution: 'o/exec', peer: 'o/peer' }, read);
+  deepEqual([deleted.length, status.nibfinHost?.shared], [2, { total: 4, busy: 0 }]);
 });

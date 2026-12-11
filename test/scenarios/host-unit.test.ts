@@ -40,7 +40,7 @@ test('a cgroup is placed under the user manager, not in a session', () => {
   equal(inUserManager(unit, 1002), false);
   equal(inUserManager(unit, undefined), false);
   equal(inUserManager('/user.slice/user-1001.slice/session-3.scope', 1001), false);
-  equal(inUserManager('/system.slice/nibfin-host-1.service', 1001), false);
+  equal(inUserManager('/system.slice/nibfin-host-1-e2e.service', 1001), false);
   equal(inUserManager(undefined, 1001), false);
 });
 
@@ -49,19 +49,19 @@ for (const platform of ['linux', 'windows'] as const) {
     const h = harness(platform);
     const unit = await readHostUnit(h.kit);
     deepEqual(unit, {
-      unit: 'nibfin-host-1.service',
+      unit: 'nibfin-host-1-e2e.service',
       ActiveState: 'active',
       SubState: 'running',
       UnitFileState: 'generated',
       ControlGroup: h.nibfin.controlGroup,
       MainPID: '500',
-      FragmentPath: '/run/user/1001/systemd/generator/nibfin-host-1.service',
-      SourcePath: '/h/.config/containers/systemd/nibfin-host-1.container',
+      FragmentPath: '/run/user/1001/systemd/generator/nibfin-host-1-e2e.service',
+      SourcePath: '/h/.config/containers/systemd/nibfin-host-1-e2e.container',
     });
-    const dir = `${h.nibfin.data}/nibfin/host/1`;
+    const dir = `${h.nibfin.data}/nibfin/host/1-e2e`;
     const container = await readHostContainer(h.kit);
     deepEqual(container, {
-      name: 'nibfin-host-1',
+      name: 'nibfin-host-1-e2e',
       id: h.nibfin.containerId,
       image: IMAGE,
       running: true,
@@ -91,26 +91,26 @@ for (const platform of ['linux', 'windows'] as const) {
     match(showText(unit), /ControlGroup=\(empty\)/);
     match(
       (await containerProblem(h.kit, unit, await readHostContainer(h.kit))) ?? '',
-      /expected one below \(no ControlGroup\) of nibfin-host-1\.service/,
+      /expected one below \(no ControlGroup\) of nibfin-host-1-e2e\.service/,
     );
     const silent = harness(platform, (argv) => (argv.join(' ').includes('--user') ? { stdout: 'banner\n' } : undefined));
-    await rejects(readHostUnit(silent.kit), /systemctl --user show nibfin-host-1\.service printed no property: banner/);
+    await rejects(readHostUnit(silent.kit), /systemctl --user show nibfin-host-1-e2e\.service printed no property: banner/);
   });
 }
 
 test('a container that is gone, or whose answer lacks a field, throws', async () => {
   const h = harness('linux');
   h.nibfin.inspected = { image: '' };
-  await rejects(readHostContainer(h.kit), /podman container inspect nibfin-host-1 did not print the id, image, state, command and mounts/);
+  await rejects(readHostContainer(h.kit), /podman container inspect nibfin-host-1-e2e did not print the id, image, state, command and mounts/);
   h.nibfin.service = 'inactive';
-  await rejects(readHostContainer(h.kit), /podman container inspect nibfin-host-1 exited 125: .*no such container/);
+  await rejects(readHostContainer(h.kit), /podman container inspect nibfin-host-1-e2e exited 125: .*no such container/);
 });
 
 test('each start of the service makes a new container', async () => {
   const h = harness('linux');
   const { id } = await readHostContainer(h.kit);
   equal((await readHostContainer(h.kit)).id, id);
-  await h.kit.exec(['systemctl', '--user', 'restart', 'nibfin-host-1.service']);
+  await h.kit.exec(['systemctl', '--user', 'restart', 'nibfin-host-1-e2e.service']);
   equal((await readHostContainer(h.kit)).id === id, false);
 });
 

@@ -75,7 +75,7 @@ function keyPaths(value: unknown, prefix = ''): string[] {
  * With a test profile, only the Worker of that profile's set, `nibfin-<owner id>-<profile>`
  * (Proposal R8.30).
  */
-export function isOwnWorkerUrl(url: string, ownerId: number, profile?: string): boolean {
+export function isOwnWorkerUrl(url: string, ownerId: number, profile = ''): boolean {
   const host = /^https:\/\/([^/?#@:\\]+)\/?$/.exec(url)?.[1];
   const name = `nibfin-${ownerId}${profileSuffix(profile)}`;
   return host !== undefined && new RegExp(`^${name}\\.[a-z0-9-]+\\.workers\\.dev$`).test(host);

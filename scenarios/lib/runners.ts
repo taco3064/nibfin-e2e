@@ -1,4 +1,5 @@
 import { untilAborted } from '../../src/abort.ts';
+import { OWNER_PROFILE } from '../../src/host/config.ts';
 import type { Env, ExecResult } from '../../src/host/exec.ts';
 import type { GitHub } from '../../src/host/github.ts';
 import { userRuntimeDir } from '../../src/host/hoststate.ts';
@@ -32,8 +33,8 @@ export function runnerSlot(registrationName: string): string | undefined {
 }
 
 /**
- * The names `claude-1` … `claude-<count>` for the Runner slots `runner add claude --count <count>`
- * gives nibfin-host. nibfin-host only counts its slots, so the names are ordinals for messages.
+ * The names `claude-1` … `claude-<count>` for the concurrent jobs `station add claude --jobs <count>`
+ * gives the station. nibfin-host only counts them, so the names are ordinals for messages.
  */
 export function slotsOf(count: number): string[] {
   return Array.from({ length: count }, (_, i) => `claude-${i + 1}`);
@@ -102,7 +103,7 @@ export interface RunnerHost {
   github: GitHub;
   sandbox: { execution: string; peer: string };
   platform: Platform;
-  /** The test profile whose set this nibfin-host belongs to (Proposal R8.30); none for the test owner's. */
+  /** The test profile whose set this nibfin-host belongs to (Proposal R8.30); the test owner's when absent. */
   profile?: string;
   facts(stepId: string): Record<string, unknown> | undefined;
   log(message: string): void;
@@ -175,8 +176,11 @@ export async function waitForIdleRunners(host: RunnerHost, count: number = runne
   }
 }
 
-/** What gh-nibfin appends to the names of a test profile's set (Proposal R8.30): `-<profile>`, nothing without one. */
-export const profileSuffix = (profile?: string): string => (profile ? `-${profile}` : '');
+/**
+ * What gh-nibfin appends to the names of a test profile's set (Proposal R8.30): `-<profile>`. Without
+ * an argument it is the test owner's profile (R8.29); an empty profile has no suffix.
+ */
+export const profileSuffix = (profile = OWNER_PROFILE): string => (profile ? `-${profile}` : '');
 
 /**
  * The container of a GitHub user's nibfin-host, of the test profile's set when one is given. The id

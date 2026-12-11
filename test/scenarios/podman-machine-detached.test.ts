@@ -244,7 +244,7 @@ test("podman-machine-detached on Linux judges nibfin-host's own unit", async () 
   equal(good.status, 'passed', good.reason);
   const t = detached('linux');
   t.h.nibfin.unitProps = { ControlGroup: '/user.slice/user-1001.slice/session-3.scope' };
-  match((await t.run()).reason, /^R5\.12: user unit nibfin-host-1\.service must be active under user@1001\.service and not in a login session; it is active in \S+session-3\.scope/);
+  match((await t.run()).reason, /^R5\.12: user unit nibfin-host-1-e2e\.service must be active under user@1001\.service and not in a login session; it is active in \S+session-3\.scope/);
 });
 
 test('podman-machine-detached on Windows passes when nibfin-host serves before the stop and after the task', async () => {

@@ -191,7 +191,7 @@ for (const platform of ['linux', 'windows'] as const) {
   test(`runner-always-on on ${platform} fails when nibfin-host was restarted during the wait, even if it serves again`, async () => {
     const out = await alwaysOn(platform, (h) => void h.nibfin.respond(['systemctl', '--user', 'restart', h.nibfin.unit])).run();
     equal(out.status, 'failed');
-    match(out.reason, /^R5\.11: the container nibfin-host-1 is c20+ after 300 s idle and was c10+ before, so nibfin-host stopped and started again during the wait$/);
+    match(out.reason, /^R5\.11: the container nibfin-host-1-e2e is c20+ after 300 s idle and was c10+ before, so nibfin-host stopped and started again during the wait$/);
   });
 
   test(`runner-always-on on ${platform} passes when a dropped link is back in time, and quotes the host when it is not`, async () => {
@@ -221,8 +221,8 @@ test('runner-always-on fails on the first read when the service is not active af
   const out = await t.run();
   equal(out.status, 'failed');
   match(out.reason, /nibfin-host's service is failed after 300 s idle, expected active; nibfin-host desk-1a2b3c4d: service failed/);
-  match(out.reason, /podman container inspect nibfin-host-1 exited 125/);
-  match(out.reason, /user unit nibfin-host-1\.service is not active after 300 s idle \(ActiveState=failed/);
+  match(out.reason, /podman container inspect nibfin-host-1-e2e exited 125/);
+  match(out.reason, /user unit nibfin-host-1-e2e\.service is not active after 300 s idle \(ActiveState=failed/);
   equal(t.h.kit.now(), ALWAYS_ON_WAIT_MS);
 });
 
@@ -255,6 +255,6 @@ test('runner-always-on on Linux fails for a unit in a login session and one with
   const noPid = alwaysOn('linux');
   noPid.h.nibfin.unitProps = { MainPID: undefined };
   const out = await noPid.run();
-  match(out.reason, /user unit nibfin-host-1\.service has no main process/);
+  match(out.reason, /user unit nibfin-host-1-e2e\.service has no main process/);
   ok(!noPid.h.calls.some((c) => c.argv.join(' ') === 'cat /proc/500/cgroup'));
 });

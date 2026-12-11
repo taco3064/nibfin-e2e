@@ -29,7 +29,7 @@ const DEVICE_LOGIN = [
   'cloudflare_login_failed: wrangler login: Device authorization timed out after 300 seconds',
 ];
 
-type Settings = Record<string, unknown> & { providers: Record<string, { slots: number }> };
+type Settings = Record<string, unknown> & { providers: Record<string, { slots?: number }> };
 
 /** How the simulated product, its Worker or its host deviates; with none of them it follows the rules. */
 export interface Deviations {

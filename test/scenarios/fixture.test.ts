@@ -184,7 +184,7 @@ test('beside a held job of a deleted Issue everything else still blocks, and the
     match(err, says);
     match(err, /last read: .*jobs shape of o\/exec#7 \(job j-1, /);
     // The last read is quoted whole, so it also counts the slot of the left-out job beside another busy one.
-    if (String(says).includes('busy: 1 of 2')) match(err, /last read: .*scripted 2 \(2 busy\)/);
+    if (String(says).includes('busy: 1 of 2')) match(err, /last read: .*concurrent jobs 2 \(2 busy\) on scripted/);
     equal(h.kit.now(), DEADLINE.quiesce);
     equal(notCounted(h.logs).length, 1);
   }

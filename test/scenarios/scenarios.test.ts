@@ -255,7 +255,7 @@ test('host-memory-check: on Windows the limits are set and restored inside the p
       const script = argv[4] as string;
       const written = /printf %s '([A-Za-z0-9+/=]+)' \| base64 -d/.exec(script)?.[1];
       if (written) writeFileSync(sim.nibfin.file, Buffer.from(written, 'base64'));
-      else if (script.includes('systemctl')) sim.nibfin.respond(['systemctl', '--user', 'restart', 'nibfin-host-1.service']);
+      else if (script.includes('systemctl')) sim.nibfin.respond(['systemctl', '--user', 'restart', 'nibfin-host-1-e2e.service']);
       else return { stdout: `nibfin-e2e-settings ${readFileSync(sim.nibfin.file).toString('base64')}\n` };
       return {};
     },
@@ -295,7 +295,7 @@ test('host-memory-check: a failed restore fails the pass as run state', async ()
   const out = await hostMemoryCheck(() => sim.kit).run(ctxFor());
   deepEqual([out.status, out.reason], [
     'failed',
-    "run state: restoring nibfin-host's settings failed: systemctl --user restart nibfin-host-1.service exited 5: Unit not found",
+    "run state: restoring nibfin-host's settings failed: systemctl --user restart nibfin-host-1-e2e.service exited 5: Unit not found",
   ]);
 });
 
@@ -429,21 +429,22 @@ for (const runners of [2, 4])
       for (const rule of rules) ok(out.reason.includes(`${rule}: ${name}: `), out.reason);
       ok(out.reason.includes(`(${model}, sources: ${sources})`), out.reason);
       // No pause while the Shape can still read it; pause only after the Shape was published.
-      const claude = { slots: runners, ...(key === 'runner' ? { model: 'sonnet' } : {}) };
+      // The station's entry for claude holds only the model: the job count is the station's.
+      const claude = key === 'runner' ? { model: 'sonnet' } : {};
       deepEqual(atJob[key], [claude, SITUATIONS[key].models, 'haiku', ['scope']]);
       equal(issueOf(key)?.labels?.includes('pause'), true);
     }
     // One Job at a time.
     deepEqual(sim.openAtStart, [1, 1, 1, 1]);
     // Every slot runs on Claude (R8.27), first without a model, then with one, and then as before.
-    deepEqual(sim.nibfin.restarts.map((s) => s.providers), [
-      { scripted: { slots: 0 }, claude: { slots: runners } },
-      { scripted: { slots: 0 }, claude: { slots: runners, model: 'sonnet' } },
-      before.providers,
+    deepEqual(sim.nibfin.restarts.map((s) => [s.slots, s.providers]), [
+      [runners, { claude: {} }],
+      [runners, { claude: { model: 'sonnet' } }],
+      [before.slots, before.providers],
     ]);
     deepEqual(
       sim.calls.filter((c) => c.argv[0] === 'systemctl').map((c) => c.argv.slice(2).join(' ')),
-      Array(3).fill('restart nibfin-host-1.service'),
+      Array(3).fill('restart nibfin-host-1-e2e.service'),
     );
     restored();
   });
@@ -456,7 +457,7 @@ test('model-choice: a model the Runner had before is removed for the situations 
   writeFileSync(sim.nibfin.file, JSON.stringify(before));
   const out = await modelChoice(() => sim.kit).run(ctxFor());
   equal(out.status, 'passed', out.reason);
-  deepEqual(atJob.repository?.[0], { slots: 2 });
+  deepEqual(atJob.repository?.[0], {});
   deepEqual(sim.nibfin.settings(), before);
 });
 
@@ -698,7 +699,7 @@ test('model-choice: a failed restore fails the scenario as run state, and the va
   const out = await modelChoice(() => sim.kit).run(ctxFor());
   deepEqual([out.status, out.reason], [
     'failed',
-    "run state: restoring nibfin-host's settings failed: systemctl --user restart nibfin-host-1.service exited 1: Unit not found",
+    "run state: restoring nibfin-host's settings failed: systemctl --user restart nibfin-host-1-e2e.service exited 1: Unit not found",
   ]);
   for (const r of [EXEC, PEER]) deepEqual(sim.repo(r).variables, []);
 });
@@ -848,5 +849,5 @@ test('runFirstJob: a host log that cannot be read gives a logError naming the co
   sim.nibfin.logs.set = () => sim.nibfin.logs;
   const job = await runFirstJob(sim.kit, EXEC, { title: 't', file: 'f', deadlineMs: 60_000, stage: 'Shape' });
   equal(job.log, undefined);
-  match(job.logError ?? '', /^podman exec nibfin-host-1 nibfin host log \S+ exited 1: nibfin host log: no log of job /);
+  match(job.logError ?? '', /^podman exec nibfin-host-1-e2e nibfin host log \S+ exited 1: nibfin host log: no log of job /);
 });

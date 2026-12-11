@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import type { ExecResult } from '../../src/host/exec.ts';
+import type { Env, ExecResult } from '../../src/host/exec.ts';
 import { GitHubError } from '../../src/host/github.ts';
 import type { GitHub } from '../../src/host/github.ts';
 import type { HostServices } from '../../src/host/services.ts';
@@ -401,7 +401,7 @@ export async function setupWithToken(
   return { code: r.code, stdout: hide(r.stdout), stderr: hide(r.stderr) };
 }
 
-type Services = Pick<HostServices, 'cloudflareEnv' | 'fetch' | 'appReadToken' | 'appGithub' | 'ownerToken'>;
+type Services = Pick<HostServices, 'env' | 'fetch' | 'appReadToken' | 'appGithub' | 'ownerToken'>;
 
 async function rerun(
   host: Services,
@@ -481,17 +481,33 @@ async function rerun(
 }
 
 /**
+ * The test owner's Cloudflare API token and account id, read from `E2E_CLOUDFLARE_API_TOKEN` and
+ * `E2E_CLOUDFLARE_ACCOUNT_ID` and returned under the names `CLOUDFLARE_API_TOKEN` and
+ * `CLOUDFLARE_ACCOUNT_ID`. A command that signs in to Cloudflare without a person (Proposal R5.92)
+ * gets only the token, for that one command; the account id is for the harness's own reads. A
+ * missing variable throws naming it. Only the scenarios that read Cloudflare need them.
+ */
+export function cloudflareEnv(env: Env): Record<string, string> {
+  const read = (name: string) => {
+    const value = env[name]?.trim();
+    if (!value) throw new Error(`missing environment variable ${name}`);
+    return value;
+  };
+  return { CLOUDFLARE_API_TOKEN: read('E2E_CLOUDFLARE_API_TOKEN'), CLOUDFLARE_ACCOUNT_ID: read('E2E_CLOUDFLARE_ACCOUNT_ID') };
+}
+
+/**
  * Runs a scenario that needs the test owner's Cloudflare variables. A missing one is a precondition
  * naming it, and `hide` (see `hider`) is applied to every reason and error.
  */
 export async function withCloudflare(
-  host: Pick<HostServices, 'cloudflareEnv'>,
+  host: Pick<HostServices, 'env'>,
   ctx: RunContext,
   run: (env: Record<string, string>, hide: (text: string) => string) => Promise<ScenarioOutcome>,
 ): Promise<ScenarioOutcome> {
   let env: Record<string, string>;
   try {
-    env = host.cloudflareEnv();
+    env = cloudflareEnv(host.env);
   } catch (error) {
     return precondition(message(error));
   }

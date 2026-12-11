@@ -36,7 +36,7 @@ test('a connection that never comes names nibfin-host, the hosts of the Worker a
   equal(
     none.problem,
     'nibfin-host is not connected to its Worker after 300 s: its link to the Worker is key-refused; ' +
-      'nibfin-host desk-1a2b3c4d: service active, link key-refused, slots scripted 2 (0 busy), jobs none; ' +
+      'nibfin-host desk-1a2b3c4d: service active, link key-refused, concurrent jobs 2 (0 busy) on scripted, jobs none; ' +
       `the Worker ${WORKER} lists as online the host desk-1a2b3c4d; its hosts: desk-1a2b3c4d (online), other (offline); ` +
       'no harness restart of nibfin-host was recorded before this check',
   );
@@ -73,7 +73,7 @@ test('the slot count is the value of the last slots: line', () => {
   equal(slotsLine('worker: w\n'), undefined);
 });
 
-const UNIT = 'nibfin-host-1.service';
+const UNIT = 'nibfin-host-1-e2e.service';
 const SHOWN = 'ActiveState=active\nUnitFileState=generated\nWantedBy=default.target\n';
 
 /** Runs the scenario on a correct Linux host with four slots, which `change` may alter; `gistWorker` null leaves the account without a gist. */
@@ -137,16 +137,16 @@ test('each difference fails its own rule and names what was read', async () => {
     ['login on stderr', (_h, o) => addRecord(o).stderr = 'run wrangler login\n', /^R5\.89: runner add claude --count 4 --yes shows a Cloudflare login in the line "run wrangler login"; .*slots: 4 \| run wrangler login$/],
     ['no record of runner add', (_h, o) => void (o.facts.commands as unknown[]).shift(), /R5\.89: the nibfin step recorded no output of runner add claude --count 4 --yes, so whether it needed a Cloudflare login is unknown; its first command: init --yes$/],
     ['runner add failed', (_h, o) => (addRecord(o).code = 1), /R5\.89: runner add claude --count 4 --yes, run with no Cloudflare credential, exited 1: slots: 4$/],
-    ['unit before runner add', (_h, o) => ((o.facts.hostBefore as { units: unknown }).units = [{ name: UNIT, state: 'generated' }]), /^R5\.29: the host already had nibfin-host-1\.service \(generated\) before runner add/],
+    ['unit before runner add', (_h, o) => ((o.facts.hostBefore as { units: unknown }).units = [{ name: UNIT, state: 'generated' }]), /^R5\.29: the host already had nibfin-host-1-e2e\.service \(generated\) before runner add/],
     ['no directory', (_h, o) => delete o.facts.runnerAddDir, /^R5\.29: runner add exited 0 in a directory that was not recorded/],
     ['slots line', (_h, o) => addRecord(o).stdout = 'slots: 2\n', /^R5\.26: runner add claude --count 4 printed slots: 2, expected slots: 4$/],
     ['slots in status', (h) => h.nibfin.install({ scripted: 3 }), /^R5\.26: status reports 3 slot\(s\) after runner add claude --count 4, expected 4; nibfin-host desk-/],
     ['slots without Podman', (h, o) => (o.noPodman = () => h.nibfin.install({ claude: 1, scripted: 4 })), /^R5\.27: runner add without Podman changed the slots from scripted 4 to claude 1, scripted 4; /],
-    ['unit state', (_h, o) => (o.show = 'ActiveState=failed\nUnitFileState=\nWantedBy=\n'), /^R5\.15: nibfin-host-1\.service has ActiveState=failed, expected active; R5\.15: .* has UnitFileState=\(empty\), expected generated; R5\.15: .* does not start at login: .*WantedBy=\(none\), expected default\.target$/],
-    ['published port', (h) => (h.nibfin.portBindings = { '80/tcp': [{ HostIp: '', HostPort: '8080' }] }), /^R6\.33: the container nibfin-host-1 publishes 80\/tcp on \*:8080;/],
-    ['listening port', (h) => (h.nibfin.sockets['/proc/net/tcp'] = `${TCP_HEADER}\n${socketRow('00000000:1F90', '0A')}\n`), /^R6\.33: the container nibfin-host-1 \(network mode slirp4netns\) listens on 0\.0\.0\.0:8080;/],
-    ['unreadable table', (h) => (h.nibfin.sockets['/proc/net/tcp'] = ''), /^R6\.33: podman exec nibfin-host-1 cat \/proc\/net\/tcp printed no table of sockets/],
-    ['host network', (h) => (h.nibfin.network = 'host'), /^precondition not reached: whether nibfin-host listens on a port \(R6\.33\): the container nibfin-host-1 has network mode host/],
+    ['unit state', (_h, o) => (o.show = 'ActiveState=failed\nUnitFileState=\nWantedBy=\n'), /^R5\.15: nibfin-host-1-e2e\.service has ActiveState=failed, expected active; R5\.15: .* has UnitFileState=\(empty\), expected generated; R5\.15: .* does not start at login: .*WantedBy=\(none\), expected default\.target$/],
+    ['published port', (h) => (h.nibfin.portBindings = { '80/tcp': [{ HostIp: '', HostPort: '8080' }] }), /^R6\.33: the container nibfin-host-1-e2e publishes 80\/tcp on \*:8080;/],
+    ['listening port', (h) => (h.nibfin.sockets['/proc/net/tcp'] = `${TCP_HEADER}\n${socketRow('00000000:1F90', '0A')}\n`), /^R6\.33: the container nibfin-host-1-e2e \(network mode slirp4netns\) listens on 0\.0\.0\.0:8080;/],
+    ['unreadable table', (h) => (h.nibfin.sockets['/proc/net/tcp'] = ''), /^R6\.33: podman exec nibfin-host-1-e2e cat \/proc\/net\/tcp printed no table of sockets/],
+    ['host network', (h) => (h.nibfin.network = 'host'), /^precondition not reached: whether nibfin-host listens on a port \(R6\.33\): the container nibfin-host-1-e2e has network mode host/],
   ];
   for (const [name, change, want] of cases) {
     const out = await run(change);

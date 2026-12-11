@@ -114,11 +114,11 @@ test('upgrade: a Worker that became current without a new deployment fails R5.93
 test('upgrade: a first run that deploys a Worker that is already current fails R5.93, also when the command failed', async () => {
   const wrong = `R5\\.93: gh nibfin upgrade --yes must not deploy a Worker that is already current, but its latest deployment changed: ${facts('a{40}', 'a{40}', 'd1', 'd2')}; a deploy made outside this run would look the same`;
   await fails(upgrade, { workerCurrent: true, firstDeploys: true }, new RegExp(`^${wrong}$`));
-  await fails(upgrade, { workerCurrent: true, firstDeploys: true, openItems: ['restart nibfin-host-1.service: inactive'] }, new RegExp(`^R5\\.38: [^]*inactive[^]*; ${wrong}$`));
+  await fails(upgrade, { workerCurrent: true, firstDeploys: true, openItems: ['restart nibfin-host-1-e2e.service: inactive'] }, new RegExp(`^R5\\.38: [^]*inactive[^]*; ${wrong}$`));
 });
 
 test('upgrade: a Worker that was not redeployed fails R5.93 only when the command reported success', async () => {
-  const failed = await fails(upgrade, { workerStaysBehind: true, openItems: ['restart nibfin-host-1.service: inactive'] }, /R5\.38: gh nibfin upgrade --yes exited 1/);
+  const failed = await fails(upgrade, { workerStaysBehind: true, openItems: ['restart nibfin-host-1-e2e.service: inactive'] }, /R5\.38: gh nibfin upgrade --yes exited 1/);
   deepEqual(problemsOf(failed.out.reason, 'R5.93'), []);
   const oldImage = await fails(upgrade, { workerStaysBehind: true, keepsOldImage: true }, /R5\.38: after gh nibfin upgrade --yes nibfin-host runs/);
   equal(problemsOf(oldImage.out.reason, 'R5.93').length, 1);
@@ -269,7 +269,7 @@ test('upgrade: missing App permissions alone are accepted with their link; any o
   const only = await run(upgrade, { openItems: [`add in the App settings ${LINK}: missing: checks`, APPROVE] });
   equal(only.out.status, 'passed', only.out.reason);
   match(only.out.reason, /not done by upgrade, with the link printed: add in the App settings https:\/\/github\.com\/settings\/apps\/nibfin-owner\/permissions: .* \| approve/);
-  const mixed = await fails(upgrade, { openItems: [APPROVE, 'restart nibfin-host-1.service: inactive'] }, /^R5\.38: the read-back .* has \[not confirmed\] restart nibfin-host-1\.service: inactive; R5\.38: gh nibfin upgrade --yes exited 1: /);
+  const mixed = await fails(upgrade, { openItems: [APPROVE, 'restart nibfin-host-1-e2e.service: inactive'] }, /^R5\.38: the read-back .* has \[not confirmed\] restart nibfin-host-1-e2e\.service: inactive; R5\.38: gh nibfin upgrade --yes exited 1: /);
   equal(mixed.upgrades.length, 1, 'no second run after one that did not apply');
 
   const c = new Check();
@@ -296,7 +296,7 @@ test('a starting state that is not reached is a precondition, not a product fail
     deepEqual(none.calls.filter((c) => c.argv[0] === 'systemctl'), []);
     // Each step of putting the earlier image there can fail; whatever was written is put back.
     for (const failsOnce of ['pull', 'daemon-reload', 'restart'] as const) {
-      const r = await fails(which, { failsOnce }, new RegExp(`^precondition not reached: R5\\.\\d+: nibfin-host-1 with a job on the earlier image ${OLD_REF}: .*${failsOnce} refused$`));
+      const r = await fails(which, { failsOnce }, new RegExp(`^precondition not reached: R5\\.\\d+: nibfin-host-1-e2e with a job on the earlier image ${OLD_REF}: .*${failsOnce} refused$`));
       equal(r.upgrades.length, 0);
     }
   }
@@ -305,7 +305,7 @@ test('a starting state that is not reached is a precondition, not a product fail
 test('a nibfin-host that never connects on the earlier image is a precondition, and the restore does not wait for its link', async () => {
   for (const which of [upgrade, imageSwitch])
     for (const downOnEarlier of ['link', 'service'] as const) {
-      const r = await fails(which, { downOnEarlier }, new RegExp(`^precondition not reached: R5\\.\\d+: nibfin-host-1 with a job on the earlier image ${OLD_REF}: .*to connect to the Worker after its restart`));
+      const r = await fails(which, { downOnEarlier }, new RegExp(`^precondition not reached: R5\\.\\d+: nibfin-host-1-e2e with a job on the earlier image ${OLD_REF}: .*to connect to the Worker after its restart`));
       doesNotMatch(r.out.reason, /run state/);
       equal(r.upgrades.length, 0);
       // Only the wait for the connection itself, which has 5 minutes.
@@ -351,7 +351,7 @@ test('image-switch: a hot swap, an old next job and a built image each fail R5.5
   await fails(imageSwitch, { nextOld: true }, new RegExp(`^R5\\.55: the next job after the upgrade, .* runs ${OLD_REF}, expected ${NEW_REF}; R5\\.55: the host log .* says "Nibfin image: ${OLD_REF}"`));
   await fails(imageSwitch, { builds: true }, /R5\.55: local .* images without a repo digest \(built, not pulled\): built-image/);
   await fails(imageSwitch, { nextSilent: true }, /^precondition not reached: R5\.55: the next job after the upgrade was not held: the hold job \S+ of \S+ on \S+ ended before its scripted Shape Author was seen under way: /);
-  await fails(imageSwitch, { openItems: ['restart nibfin-host-1.service: inactive'] }, /^precondition not reached: R5\.55: the upgrade did not finish: R5\.38: .*inactive/);
+  await fails(imageSwitch, { openItems: ['restart nibfin-host-1-e2e.service: inactive'] }, /^precondition not reached: R5\.55: the upgrade did not finish: R5\.38: .*inactive/);
 });
 
 test('no reason of the two scenarios names a deleted rule', async () => {
@@ -386,7 +386,7 @@ test('an upgrade that ended without naming the new image is reported with its el
 });
 
 test('a missed switch reason names how long upgrade ran, how far it got and the hold times', () => {
-  const hold = { repo: EXEC, issue: 5, jobId: 'job-1', container: 'c', host: 'nibfin-host-1', startedAt: '2026-12-06T02:00:00.000Z', seconds: 300, pausedAt: '2026-12-06T02:00:01.000Z' };
+  const hold = { repo: EXEC, issue: 5, jobId: 'job-1', container: 'c', host: 'nibfin-host-1-e2e', startedAt: '2026-12-06T02:00:00.000Z', seconds: 300, pausedAt: '2026-12-06T02:00:01.000Z' };
   const job = { status: 'completed' as const, conclusion: 'success', startedAt: hold.startedAt, completedAt: '2026-12-06T02:05:00.000Z' };
   const install = { userId: 1, settings: { image: OLD_REF }, unit: `[Container]\nImage=${OLD_REF}\n`, container: { image: OLD_REF } };
   const running = missedSwitchReason(hold, job, { startedAt: '2026-12-06T02:00:10.000Z' }, install, NEW_REF);

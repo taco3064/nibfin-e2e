@@ -376,7 +376,7 @@ async function run(
   const logs: string[] = [];
   const services = createServices('/none', (m) => logs.push(m), env);
   const scenario = setup({
-    cloudflareEnv: services.cloudflareEnv,
+    env: services.env,
     fetch: cloudflare.fetchFn,
     appReadToken: services.appReadToken,
     appGithub: app.github,

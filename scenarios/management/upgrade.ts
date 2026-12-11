@@ -519,7 +519,7 @@ async function upgradeScenario(
  * environment and no device login (R5.92). The first run gets the token. The second, with everything
  * current, gets no Cloudflare credential and must still work on the Worker the owner's gist names (R5.89).
  */
-export function upgrade(kitFor: KitFor, host: Pick<HostServices, 'cloudflareEnv'>): Scenario {
+export function upgrade(kitFor: KitFor, host: Pick<HostServices, 'env'>): Scenario {
   return {
     id: 'upgrade',
     rules: ['R5.38', 'R5.39', 'R5.40', 'R5.89', 'R5.92', 'R5.93', 'R6.22'],
