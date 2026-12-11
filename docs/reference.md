@@ -72,8 +72,8 @@ inside the podman machine VM. nibfin-host reads it only at its start, so the har
 restarts `nibfin-host-<id>-e2e.service` and waits until `gh nibfin status --json` shows its link to
 the Worker connected since another time than before. Two scenarios also change other fields of that
 file, with the same restart: model-choice removes and then sets `providers.claude.model` (the
-Runner's `NIBFIN_MODEL`, R6.26), and host-memory-check sets `limits.enabled` to `false` and
-`limits.memory` to `1024g` (R6.3). Both put `providers` and `limits` back as they were and restart nibfin-host
+station's `NIBFIN_MODEL`, R6.26), and host-memory-check sets `jobMemory`, the station's estimate of
+what one job needs, to `1024g` (R6.3). Both put `providers` and `jobMemory` back as they were and restart nibfin-host
 again, also when they fail or their time limit cuts them off. A harness that is killed leaves the
 changed file behind; on a reused machine, delete it before the next run. `prepareFixture`, dashboard-updates and
 dashboard-resolution check the provider of all slots before they file a fixture and stop with
@@ -102,15 +102,15 @@ still counts them. A selection whose rules are all real-AI-only runs nothing. An
 run without real AI fails the release check (R8.16) with `N real-AI smoke rules are not run
 without real AI; a release needs a full run with real AI`.
 
-model-choice runs four Shape Jobs one after the other, first without a model in the Runner's
+model-choice runs four Shape Jobs one after the other, first without a model in the station's
 provider setting and then with one. Both sandboxes have the Repository variable
 `NIBFIN_MODEL=haiku`, which must choose nothing (R6.28):
 
-| Runner's `NIBFIN_MODEL` | `models` in `.nibfin.json` | The Shape must run |
+| Station's `NIBFIN_MODEL` | `models` in `.nibfin/settings.json` | The Shape must run |
 | --- | --- | --- |
 | not set | `claude.shape: sonnet` | Sonnet (R7.11) |
 | not set | `claude.deliver: sonnet`, `codex.shape: fable` | Opus, Core's default (R6.27, R7.11) |
-| not set | no `.nibfin.json` | Opus, Core's default (R6.27) |
+| not set | no `.nibfin/settings.json` | Opus, Core's default (R6.27) |
 | `sonnet` | `claude.shape: opus` | Sonnet (R6.26) |
 
 It ends the work earlier scenarios left in both sandboxes before it switches the slots to
@@ -121,7 +121,7 @@ fails them as run state: model-choice (with its model) and
 dashboard-operations' runner cycle (it moves the slots to `claude` to remove them, and its new
 slots get `claude`; restored whether the cycle
 passed or failed, before its pause and resume part and the later Dashboard scenarios).
-host-memory-check changes no provider, but a failed restore of its limits fails it the same way.
+host-memory-check changes no provider, but a failed restore of its `jobMemory` fails it the same way.
 
 `.github/workflows/e2e.yml` is a protected path, so the workflow input that turns real AI on
 is applied by the Owner in a maintenance PR. Until then no workflow run uses real AI, and
@@ -613,9 +613,9 @@ The harness needs these environment variables:
     `init` opens its cleanup pull request.
 
     `init-settings` judges `init`'s default-branch ruleset by the sandbox's delivery mode
-    (Proposal R3.58, R5.76, R7.16). The template has no `.nibfin.json`, so the provisioning `init`
+    (Proposal R3.58, R5.76, R7.16). The template has no `.nibfin/settings.json`, so the provisioning `init`
     and the rerun over a seeded ruleset must add no required check. The scenario then writes
-    `.nibfin.json` with `{"waitForCi": true}` to the execution sandbox's `main`, where `init` must
+    `.nibfin/settings.json` with `{"waitForCi": true}` to the execution sandbox's `main`, where `init` must
     require the CI job, and, in that mode, also removes `ci.yml`, where `init` must require none
     (R5.77). Before each of these two steps it closes the execution sandbox's open Issues and ends
     the runs and Job containers earlier scenarios left, and the step does not start if an Issue is
@@ -1009,8 +1009,8 @@ Scenarios that run fixture Issues use the shared library in `scenarios/lib/`:
   provider, reads the settings back and restarts nibfin-host; a Kit is a host, and a scenario's
   `RunContext` becomes one through `runnerHostOf` (`runners.ts`).
 - `changeHostSettings(host, change)` (`runner-env.ts`) does the same for any change of nibfin-host's
-  settings, such as `withModel`, `withLimits` and `withImage`. Call it inside `withRestoredSettings(host, body)`,
-  which puts `providers` and `limits` back after the body however it ends. It writes them and
+  settings, such as `withModel`, `withJobMemory` and `withImage`. Call it inside `withRestoredSettings(host, body)`,
+  which puts `providers` and `jobMemory` back after the body however it ends. It writes them and
   issues the restart before it waits for anything, so a scenario that was cut off restores them too.
   A change of the image also needs the quadlet, so `host-image.ts` makes it inside `withRestoredHost`,
   which puts back the whole settings file, the quadlet and the running image.
@@ -1231,7 +1231,7 @@ Reasons and log lines name only the sandboxes. Taking work back after the offlin
 
 ### The `config-rejections` scenario
 
-`config-rejections` (Linux) checks what happens to a `.nibfin.json` the user writes. Each case writes
+`config-rejections` (Linux) checks what happens to a `.nibfin/settings.json` the user writes. Each case writes
 its files to the execution sandbox's default branch, opens a fixture Issue and judges what the Job
 that read them leaves on it. It goes on as soon as the Issue shows a rejection that can be paired
 with a Job, whether or not an agent-stage Job starts, and otherwise after the first agent Job.
@@ -1243,6 +1243,7 @@ rejected item, and no agent runs.
 | --- | --- |
 | R7.1 | top-level `provider`, `token`, `workflow` and `scripts` keys |
 | R7.2 | a JSON syntax error |
+| R7.2 | only the old root `.nibfin.json`, with no `.nibfin/settings.json`: its comment must name both paths, the old file and where to move it |
 | R7.4 | the removed `allowedDomains` |
 | R7.5 | a wrong role name under `skills` |
 | R7.7 | a skill path outside the workspace, a symlink escape, a missing file |
@@ -1271,7 +1272,7 @@ verification line itself is not tested (R3.61–R3.68, R8.15).
 
 ### The `offline-requeue-setting` scenario
 
-`offline-requeue-setting` checks what a user sees of `offlineRequeueMinutes` in `.nibfin.json`
+`offline-requeue-setting` checks what a user sees of `offlineRequeueMinutes` in `.nibfin/settings.json`
 (R7.14): `gh nibfin status` shows a diagnostic when the value is invalid. It writes three values to
 the execution sandbox's default branch, one after the other, each as the file's only setting:
 

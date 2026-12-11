@@ -23,7 +23,7 @@ export type SandboxProvider = 'scripted' | 'claude';
  * form: one top-level `slots`, the concurrent jobs every provider shares, and a `providers` object
  * that names the station's providers. It changes only `slots`, `providers`,
  * `providers.<p>.model` (the Runner's NIBFIN_MODEL, Proposal R6.26),
- * `limits` (R6.3) and `image` (the state before an upgrade, R5.38).
+ * `jobMemory` (the station's estimate of what one job needs, R6.3) and `image` (the state before an upgrade, R5.38).
  */
 export type HostSettings = Record<string, unknown>;
 
@@ -52,11 +52,12 @@ export function withModel(settings: HostSettings, provider: SandboxProvider, mod
   return { ...settings, providers: { ...providers, [provider]: next } };
 }
 
-/** The settings with the given container limit fields set; the other limits, everything else and the order kept. */
-export function withLimits(settings: HostSettings, fields: { enabled?: boolean; memory?: string }): HostSettings {
-  const limits = settings.limits ?? {};
-  if (!isObject(limits)) throw new Error("the limits in nibfin-host's settings.json are not an object");
-  return { ...settings, limits: { ...limits, ...fields } };
+/**
+ * The settings with `jobMemory` set: what one job is expected to need, which Core checks before it
+ * runs an agent (R6.3). Everything else and the order kept; the input is not changed.
+ */
+export function withJobMemory(settings: HostSettings, size: string): HostSettings {
+  return { ...settings, jobMemory: size };
 }
 
 /** The settings with another image in place of the one they name; everything else and the order kept. */
@@ -189,7 +190,7 @@ export async function changeHostSettings(
 
 /**
  * Runs a scenario body that may change nibfin-host's settings, and puts its `slots`, `providers` and
- * `limits` back as they were before it, whether it passed, failed or threw. The old values are
+ * `jobMemory` back as they were before it, whether it passed, failed or threw. The old values are
  * written and the restart is issued before anything is waited for, so a scenario cut off by its
  * time limit, whose waits all reject, restores them too. The restart is issued also when the file
  * already has the old values, because the running nibfin-host may have loaded others. Then it waits
@@ -207,13 +208,13 @@ export async function withRestoredSettings(host: RunnerHost, body: () => Promise
   let problem: string | undefined;
   try {
     const { id, settings: now } = await currentSettings(host);
-    const old: HostSettings = { ...now, slots: before.slots, providers: before.providers, limits: before.limits };
+    const old: HostSettings = { ...now, slots: before.slots, providers: before.providers, jobMemory: before.jobMemory };
     if (before.slots === undefined) delete old.slots;
-    if (before.limits === undefined) delete old.limits;
+    if (before.jobMemory === undefined) delete old.jobMemory;
     await writeSettings(host, id, old);
     const restart = await restartHost(host);
     await waitForIdleRunners(host);
-    host.log(`nibfin-host's job count, providers and limits are as before the scenario (restarted at ${restart.restartedAt}, connected at ${restart.settledAt})`);
+    host.log(`nibfin-host's job count, providers and job memory are as before the scenario (restarted at ${restart.restartedAt}, connected at ${restart.settledAt})`);
   } catch (error) {
     problem = `run state: restoring nibfin-host's settings failed: ${message(error).replace(/^run state: /, '')}`;
   }
@@ -262,7 +263,7 @@ export async function setRunnerProvider(
 /**
  * Runs `body` with every slot of this host's nibfin-host on `claude` (Proposal R8.27: real-AI smoke
  * scenarios such as login run on real Claude; R5.34: the CLI offers login only when the host has a
- * Runner of that provider) and puts the `providers` and `limits` back afterwards, whether the body
+ * Runner of that provider) and puts the `providers` and `jobMemory` back afterwards, whether the body
  * returned, failed or threw (see `withRestoredSettings`). The caller checks that the slots start on
  * the provider it expects to restore. When the claude slots cannot be put in place the body does not
  * run and the failure is run state naming what was read. The body's own error passes through

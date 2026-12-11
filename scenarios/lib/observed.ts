@@ -6,6 +6,7 @@ import {
   EXTEND_TEXT,
   PROBE_FILE,
   RULESYNC_FILES,
+  SETTINGS_FILE,
   TASK_BODY,
   TOOLS,
   json,
@@ -212,7 +213,7 @@ async function observe(kit: Kit, provider: SandboxProvider, afterPrepare: () => 
     await prepareFixture(kit, repo, {
       files: [
         {
-          path: '.nibfin.json',
+          path: SETTINGS_FILE,
           content: json({
             tools: TOOLS,
             skills: { shape: { mode: 'extend', path: '.nibfin/skills/shape-extend.md' } },

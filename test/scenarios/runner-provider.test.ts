@@ -11,7 +11,7 @@ import {
   setRunnerProvider,
   slotsToClaude,
   withClaudeSlots,
-  withLimits,
+  withJobMemory,
   withModel,
   withProviderSlots,
   withRestoredSettings,
@@ -49,15 +49,11 @@ test('withModel sets and removes one provider\'s model and keeps everything else
   throws(() => withModel(settings, 'scripted', 'x'), /settings\.json has no provider scripted/);
 });
 
-test('withLimits merges into the limits, or adds them, and keeps everything else and the order', () => {
-  const settings = { limits: { enabled: true, memory: '3g', pids: 4096 }, worker: 'w' };
-  equal(
-    JSON.stringify(withLimits(settings, { enabled: false, memory: '1024g' })),
-    '{"limits":{"enabled":false,"memory":"1024g","pids":4096},"worker":"w"}',
-  );
-  equal(JSON.stringify(withLimits({ worker: 'w' }, { enabled: false })), '{"worker":"w","limits":{"enabled":false}}');
-  equal(settings.limits.memory, '3g', 'the input is not changed');
-  throws(() => withLimits({ limits: 'off' }, { enabled: false }), /limits in nibfin-host's settings\.json are not an object/);
+test('withJobMemory sets jobMemory, or replaces it, and keeps everything else and the order', () => {
+  const settings = { slots: 2, jobMemory: '3g', worker: 'w' };
+  equal(JSON.stringify(withJobMemory(settings, '1024g')), '{"slots":2,"jobMemory":"1024g","worker":"w"}');
+  equal(JSON.stringify(withJobMemory({ worker: 'w' }, '1024g')), '{"worker":"w","jobMemory":"1024g"}');
+  equal(settings.jobMemory, '3g', 'the input is not changed');
 });
 
 test('the user id must be a positive integer before it forms a unit name or a path', () => {
@@ -187,7 +183,7 @@ test('on Windows the settings are read, written and loaded inside the podman mac
   equal(h.calls.some((c) => c.argv[0] === 'systemctl'), false);
 });
 
-const OFF = (s: Record<string, unknown>) => withLimits(s, { enabled: false, memory: '1024g' });
+const OFF = (s: Record<string, unknown>) => withJobMemory(s, '1024g');
 const passed = { status: 'passed', reason: 'ok' } as const;
 
 test('changeHostSettings waits for idle slots, writes the change and restarts once with it', async () => {
@@ -195,12 +191,12 @@ test('changeHostSettings waits for idle slots, writes the change and restarts on
   h.nibfin.busy = { scripted: 1 };
   const sleep = h.kit.sleep;
   h.kit.sleep = async (ms) => {
-    equal(h.nibfin.settings().limits, undefined);
+    equal(h.nibfin.settings().jobMemory, undefined);
     h.nibfin.busy = {};
     await sleep(ms);
   };
   await changeHostSettings(h.kit, OFF);
-  deepEqual(h.nibfin.restarts.map((s) => s.limits), [{ enabled: false, memory: '1024g' }]);
+  deepEqual(h.nibfin.restarts.map((s) => s.jobMemory), ['1024g']);
   deepEqual(h.nibfin.settings().providers, { scripted: { slots: 2 } });
 
   rmSync(h.nibfin.file);
@@ -208,11 +204,11 @@ test('changeHostSettings waits for idle slots, writes the change and restarts on
 });
 
 for (const [what, extra] of [
-  ['without limits', {}],
+  ['without a job memory', {}],
   ['with the limits a WSL machine has', { limits: { enabled: false } }],
-  ['with limits of its own', { limits: { enabled: true, memory: '4g' } }],
+  ['with a job memory of its own', { jobMemory: '4g' }],
 ] as const)
-  test(`withRestoredSettings puts providers and limits back ${what}, after a pass, a failure and a throw`, async () => {
+  test(`withRestoredSettings puts providers and jobMemory back ${what}, after a pass, a failure and a throw`, async () => {
     for (const end of ['pass', 'fail', 'throw'] as const) {
       const h = setup();
       h.nibfin.install({ scripted: 2 }, extra);

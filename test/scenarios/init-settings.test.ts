@@ -23,7 +23,7 @@ import { ctxFor } from './sim.ts';
 
 type Harness = ReturnType<typeof setup>;
 const CI = '.github/workflows/ci.yml';
-const CONFIG = '.nibfin.json';
+const CONFIG = '.nibfin/settings.json';
 
 /** init's rules for main (Proposal R5.76); `ci` adds the CI job's check, which only the traditional mode with a CI job has (R5.77). */
 const initRules = (ci: boolean): NonNullable<FakeRuleset['rules']> => [
@@ -202,7 +202,7 @@ test('a seeded-ruleset rerun that adds the CI job or drops the seeded check fail
   dropped.restored();
 });
 
-test('with waitForCi, an init that does not require the CI job fails R5.76 and R7.16, and .nibfin.json is removed', async () => {
+test('with waitForCi, an init that does not require the CI job fails R5.76 and R7.16, and .nibfin/settings.json is removed', async () => {
   const t = harness((h, n) => {
     if (n !== 1) return;
     equal(mainFiles(h, EXEC)?.get(CONFIG)?.content, '{"waitForCi": true}\n');
@@ -236,7 +236,7 @@ test('without a CI workflow in the traditional mode, a required check fails R5.7
   t.restored();
 });
 
-test('a waitForCi step that throws still removes .nibfin.json and restores the ruleset', async () => {
+test('a waitForCi step that throws still removes .nibfin/settings.json and restores the ruleset', async () => {
   const t = harness((h, n) => {
     if (n === 1) h.fake.failures.set(`GET /repos/${EXEC}/pulls`, 403);
   });

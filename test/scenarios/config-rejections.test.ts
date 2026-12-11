@@ -8,11 +8,11 @@ import { EXEC } from './kit.ts';
 import { ctxFor, simulate, until } from './sim.ts';
 import type { JobPlan } from './sim.ts';
 
-const ALL_NAMES = [...new Set(['.nibfin.json', ...REJECTIONS.flatMap((k) => k.names)])].join(', ');
+const ALL_NAMES = [...new Set(['.nibfin/settings.json', ...REJECTIONS.flatMap((k) => k.names)])].join(', ');
 /** Nibfin's marked pending comment, naming the Job that wrote it (`{job}` becomes the Job's id) and, in `text`, what the diagnostic says. */
 const pendingText = (text: string, code = 'CONFIG_INVALID') =>
   `<!-- nibfin:pending -->\n- Code: ${code}\n- Run: job {job}\n\n${text}`;
-const REJECTED: JobPlan = { labels: ['pending'], comments: [pendingText(`.nibfin.json ${ALL_NAMES}`)], log: '' };
+const REJECTED: JobPlan = { labels: ['pending'], comments: [pendingText(`.nibfin/settings.json ${ALL_NAMES}`)], log: '' };
 const tick = () => new Promise((r) => setImmediate(r));
 /** The scenario's context, whose commit reads are the simulation's stoppable children. */
 const ctxOf = (sim: ReturnType<typeof simulate>, workEndsAt?: number) => ({
@@ -81,8 +81,8 @@ test("config-rejections: each case is written in CASES order, after the previous
   equal(opens.length, CASES.length);
   CASES.forEach((k, i) => {
     const tree = sim.fake.trees.get(repo.commits.get(writes[i] as string)?.tree ?? '');
-    const config = k.files.find((f) => f.path === '.nibfin.json');
-    equal(tree?.get('.nibfin.json')?.content, config && 'content' in config ? config.content : undefined);
+    const config = k.files.find((f) => f.path === '.nibfin/settings.json');
+    equal(tree?.get('.nibfin/settings.json')?.content, config && 'content' in config ? config.content : undefined);
     const at = sim.timeline.indexOf(`main ${writes[i]}`);
     ok(at < sim.timeline.indexOf(`open ${opens[i]}`), `case ${i} was opened before its write`);
     if (i > 0) {
@@ -98,7 +98,7 @@ test('config-rejections: one case failing among the cases fails only that case, 
   const target = CASES.findIndex((k) => k.name === 'missing file');
   let n = 0;
   const sim = withAccepted(
-    () => (n++ === target ? { labels: ['pending'], comments: [pendingText('.nibfin.json has a bad path')], log: '' } : REJECTED),
+    () => (n++ === target ? { labels: ['pending'], comments: [pendingText('.nibfin/settings.json has a bad path')], log: '' } : REJECTED),
     { runners: 3 },
   );
   const out = await configRejections(() => sim.kit).run(ctxOf(sim));
@@ -106,7 +106,7 @@ test('config-rejections: one case failing among the cases fails only that case, 
   // The pending comment never names the path; it is the rejection, so the check did not wait for another.
   match(
     out.reason,
-    /^R7\.7: missing file: the comment names \.nibfin\/skills\/missing\.md \(observed: missing \.nibfin\/skills\/missing\.md; judged the pending comment of job [0-9a-f-]{36}: read 1 comment: #1 marker pending "\.nibfin\.json has a bad path"; read 0 s after the stage Job was seen completed \(waited up to 300 s\)\)$/,
+    /^R7\.7: missing file: the comment names \.nibfin\/skills\/missing\.md \(observed: missing \.nibfin\/skills\/missing\.md; judged the pending comment of job [0-9a-f-]{36}: read 1 comment: #1 marker pending "\.nibfin\/settings\.json has a bad path"; read 0 s after the stage Job was seen completed \(waited up to 300 s\)\)$/,
   );
   deepEqual(
     sim.repo(EXEC).issues.map((i) => i.state),
@@ -173,7 +173,7 @@ test("config-rejections: Jobs that ran on an already judged case's commit on eve
             a + 1,
             x.issue,
             esc(src),
-            `its commit holds the \\.nibfin\\.json of case 'wrong role name', which was already judged \\(this case's commit is ${esc(commitOf(sim, x.issue))}\\)`,
+            `its commit holds the \\.nibfin\\/settings\\.json of case 'wrong role name', which was already judged \\(this case's commit is ${esc(commitOf(sim, x.issue))}\\)`,
           ),
         ),
       ),
@@ -187,7 +187,7 @@ test("config-rejections: a rejection from a Job on an earlier, not yet judged ca
   const { sim, attempts } = byAttempt((name, attempt, sim) => {
     // A's first rejection cannot be attributed (its Job's container is gone), which releases the next case's write.
     if (name === a && attempt === 1) return { ...REJECTED, commitGone: true };
-    // B's first Job ran on A's commit, so it read A's .nibfin.json; its pending comment names A's items only.
+    // B's first Job ran on A's commit, so it read A's .nibfin/settings.json; its pending comment names A's items only.
     if (name === b && attempt === 1)
       return {
         labels: ['pending'],
@@ -530,7 +530,7 @@ test("config-rejections: a pending comment written by a Job on another case's co
           labels: [],
           comments: [],
           log: '',
-          later: [{ stage: 'finish', labels: ['pending'], comments: [pendingText('.nibfin.json is not valid JSON')], commit: of(sim.timeline, 'main')[0] }],
+          later: [{ stage: 'finish', labels: ['pending'], comments: [pendingText('.nibfin/settings.json is not valid JSON')], commit: of(sim.timeline, 'main')[0] }],
         }
       : undefined,
   );
@@ -545,7 +545,7 @@ test("config-rejections: a pending comment written by a Job on another case's co
   match(
     f,
     new RegExp(
-      `attempt 1: o/exec#\\d+ \\(job [0-9a-f-]{36}, commit ${src}\\): the pending comment \\(code CONFIG_INVALID\\) names this job; its commit holds the \\.nibfin\\.json of case '${other}', which was already judged`,
+      `attempt 1: o/exec#\\d+ \\(job [0-9a-f-]{36}, commit ${src}\\): the pending comment \\(code CONFIG_INVALID\\) names this job; its commit holds the \\.nibfin\\/settings\\.json of case '${other}', which was already judged`,
     ),
   );
   ok(!/R7\.\d+: missing file: the (Issue gets pending|comment names|no agent ran)/.test(out.reason), out.reason);
@@ -584,7 +584,7 @@ const labelsOf = (sim: Sim, issue: number) => sim.repo(EXEC).issues.find((i) => 
 
 test('config-rejections: the accepted case declares a verify workflow, a verify command and waitForCi, and no deploy', () => {
   const [file] = ACCEPTED_CASE.files;
-  equal(file?.path, '.nibfin.json');
+  equal(file?.path, '.nibfin/settings.json');
   deepEqual(JSON.parse(file && 'content' in file ? file.content : ''), {
     waitForCi: true,
     verify: { test: { workflow: 'ci.yml' }, e2e: { run: 'npm test' } },
@@ -610,7 +610,7 @@ test('config-rejections: the accepted case passes under R7.1 and R7.15 when the 
 test('config-rejections: the accepted case fails when its Job is rejected naming verify, naming the job, the commit and the comment', async () => {
   const { sim, attempts } = byAttempt((name) =>
     name === ACCEPTED_CASE.name
-      ? { labels: ['pending'], comments: [pendingText('.nibfin.json: $.verify: unknown key')], log: '' }
+      ? { labels: ['pending'], comments: [pendingText('.nibfin/settings.json: $.verify: unknown key')], log: '' }
       : undefined,
   );
   const out = await configRejections(() => sim.kit).run(ctxOf(sim));
@@ -664,7 +664,7 @@ test("config-rejections: a rejection case's Job on the accepted case's commit ju
   const { sim, attempts } = byAttempt((name, attempt, sim) => {
     // The accepted case's first Job cannot be attributed, which releases the next case's write.
     if (name === ACCEPTED_CASE.name && attempt === 1) return { ...ACCEPTED, commitGone: true };
-    // That next case's first Job ran on the accepted case's commit, so it read a valid .nibfin.json.
+    // That next case's first Job ran on the accepted case's commit, so it read a valid .nibfin/settings.json.
     if (name === other && attempt === 1)
       return { ...ACCEPTED, commit: commitOf(sim, attempts.find((x) => x.name === ACCEPTED_CASE.name)?.issue as number) };
     return undefined;
@@ -697,7 +697,7 @@ test('config-rejections: a rejection with no agent-stage container is judged on 
 test('config-rejections: a rejection written by the route Job is judged on that Job and its commit', async () => {
   const target = 'missing file';
   const { sim, attempts } = byAttempt((name) =>
-    name === target ? { route: { labels: ['pending'], comments: [pendingText('.nibfin.json has a bad path')] }, noAgent: true } : undefined,
+    name === target ? { route: { labels: ['pending'], comments: [pendingText('.nibfin/settings.json has a bad path')] }, noAgent: true } : undefined,
   1);
   const out = await configRejections(() => sim.kit).run(ctxOf(sim));
   equal(out.status, 'failed');
@@ -767,7 +767,7 @@ test('config-rejections: with neither a rejection nor an agent Job by the bound,
 });
 
 /** A light-stage container: it leaves the rejection and holds no git checkout. */
-const LIGHT = { labels: ['pending'], comments: [pendingText(`.nibfin.json ${ALL_NAMES}`)], noWorkspace: true };
+const LIGHT = { labels: ['pending'], comments: [pendingText(`.nibfin/settings.json ${ALL_NAMES}`)], noWorkspace: true };
 const NO_GIT = /exited 128: fatal: not a git repository/;
 
 test('config-rejections: a rejection written by a route Job without a git workspace is judged as its own case on the first attempt', async () => {
@@ -782,7 +782,7 @@ test('config-rejections: a failing check of a Job without a git workspace names 
   const target = 'missing file';
   const { sim, attempts } = byAttempt((name) =>
     name === target
-      ? { route: { ...LIGHT, comments: [pendingText('.nibfin.json has a bad path')] }, noAgent: true }
+      ? { route: { ...LIGHT, comments: [pendingText('.nibfin/settings.json has a bad path')] }, noAgent: true }
       : name === ACCEPTED_CASE.name
         ? { route: LIGHT, noAgent: true }
         : undefined,
@@ -790,7 +790,7 @@ test('config-rejections: a failing check of a Job without a git workspace names 
   const out = await configRejections(() => sim.kit).run(ctxOf(sim));
   equal(out.status, 'failed');
   equal(attempts.length, CASES.length);
-  // The rejected case is judged on its own .nibfin.json.
+  // The rejected case is judged on its own .nibfin/settings.json.
   match(out.reason, /R7\.7: missing file: the comment names \.nibfin\/skills\/missing\.md/);
   const issue = attempts.find((x) => x.name === ACCEPTED_CASE.name)?.issue as number;
   const job = [...sim.jobs.values()].find((r) => r.issue === issue)?.id as string;

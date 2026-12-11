@@ -6,6 +6,11 @@ const EXTEND_MARKER = 'E2E-EXTEND-MARKER-299: nibfin-e2e appended these Shape in
 /** The first line of the model-choice override file. */
 export const OVERRIDE_MARKER = 'E2E-OVERRIDE-MARKER-299: this file replaces the built-in Shape instructions.';
 
+/** The optional Repository settings file (Proposal R7.1): user settings live under `.nibfin/` (R5.4). */
+export const SETTINGS_FILE = '.nibfin/settings.json';
+/** The old root settings file. It is no longer read; with only this file the Repository is invalid and told to move it (R7.2). */
+export const OLD_SETTINGS_FILE = '.nibfin.json';
+
 export const json = (v: unknown) => JSON.stringify(v, null, 2) + '\n';
 
 const PROBE_INSTRUCTION =

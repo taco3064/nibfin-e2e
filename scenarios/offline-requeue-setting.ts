@@ -1,12 +1,12 @@
 // Proposal R7.14, the part a user sees: `gh nibfin status` shows a diagnostic when the
-// `offlineRequeueMinutes` they wrote in `.nibfin.json` is invalid. Taking work back from an offline
+// `offlineRequeueMinutes` they wrote in `.nibfin/settings.json` is invalid. Taking work back from an offline
 // host after that limit is Nibfin's automatic workflow, which e2e does not test (Proposal R8.15).
 import type { ExecResult } from '../src/host/exec.ts';
 import type { RunContext, Scenario, ScenarioOutcome } from '../src/types.ts';
 import { names as namesWord } from './config-rejections.ts';
 import { Check, message, outcomeOf, redact as redactTokens } from './lib/check.ts';
 import { excerpt, redact } from './lib/checks.ts';
-import { json } from './lib/files.ts';
+import { SETTINGS_FILE, json } from './lib/files.ts';
 import { close, prepareFixture, waitForIdleRunners, writeFixtureContent } from './lib/fixture.ts';
 import { createIssue } from './lib/github.ts';
 import { parseHostStatus, workerRecords } from './lib/host-status.ts';
@@ -21,7 +21,7 @@ import type { RepoNames } from './management/status-view-checks.ts';
 export const SETTING = 'offlineRequeueMinutes';
 
 export interface Phase {
-  /** What the sandbox's `.nibfin.json` gives the setting. */
+  /** What the sandbox's `.nibfin/settings.json` gives the setting. */
   value: number | string;
   /** Whether it is a positive integer, so `status` has nothing to say about it. */
   valid: boolean;
@@ -394,7 +394,7 @@ async function runPhase(
     return false;
   };
 
-  const files = [{ path: '.nibfin.json', content: json({ [SETTING]: phase.value }) }];
+  const files = [{ path: SETTINGS_FILE, content: json({ [SETTING]: phase.value }) }];
   let commit: string;
   try {
     commit = (index === 0 ? await prepareFixture(kit, repo, { files }) : await writeFixtureContent(kit, repo, files)).commit;
@@ -473,7 +473,7 @@ async function cleanUp(kit: Kit, opened: Set<number>): Promise<string[]> {
     }
   };
   for (const n of opened) await step(`closing ${repo}#${n}`, () => close(kit, repo, n));
-  await step(`putting main of ${repo}, with its .nibfin.json, back to the baseline`, () => writeFixtureContent(kit, repo, []));
+  await step(`putting main of ${repo}, with its .nibfin/settings.json, back to the baseline`, () => writeFixtureContent(kit, repo, []));
   await step('waiting for idle Runner slots', () => waitForIdleRunners(kit));
   return failures;
 }

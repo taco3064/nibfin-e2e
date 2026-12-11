@@ -261,7 +261,7 @@ test('a dirty main is rebuilt from the baseline tree, committed on the current h
     'dirty',
     new Map([
       ...(h.fake.trees.get(BASE_TREE) ?? []),
-      ['.nibfin.json', { mode: '100644', content: '{}' }],
+      ['.nibfin/settings.json', { mode: '100644', content: '{}' }],
       ['.rulesync/rules/x.md', { mode: '100644', content: 'x' }],
       ['e2e/probe.sh', { mode: '100644', content: 'x' }],
     ]),
@@ -433,7 +433,7 @@ test('open Issues are closed as not planned; running Job containers are waited f
 
 test('order independence: each fixture gets the same writes and tree whichever ran before it', async () => {
   const a: FixtureState = {
-    files: [{ path: '.nibfin.json', content: '{"tools":{}}\n' }],
+    files: [{ path: '.nibfin/settings.json', content: '{"tools":{}}\n' }],
     variables: { NIBFIN_MODEL: 'haiku' },
     ruleset: approvalRuleset(),
   };

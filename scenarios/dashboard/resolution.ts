@@ -2,7 +2,7 @@
 // Three fixtures reach real resolution states through public triggers, with the known results
 // their nibfin-script gives on the scripted provider (Proposal R8.26): two product-decision
 // fixtures (等你選擇; one decided by option, one in the person's own words, R4.51) and an Issue
-// whose Job Core refuses for an invalid `.nibfin.json` (需要你處理). 自動排除中 is watched for while each waits for its
+// whose Job Core refuses for an invalid `.nibfin/settings.json` (需要你處理). 自動排除中 is watched for while each waits for its
 // record. Reported `waiting` until the stage and its Dashboard are delivered (R8.20). R9.56 is
 // judged on the sandbox fixtures: 「排除」 is enabled wherever pause/resume is; its below-triage
 // side is the shared R9.20 rule, verified by dashboard-operations.
@@ -12,6 +12,7 @@ import type { RateLimitWaited } from '../../src/host/github.ts';
 import type { RateLimitTracker } from '../../src/host/ratelimit.ts';
 import type { RunContext } from '../../src/types.ts';
 import { writeMainFiles } from '../lib/fixture.ts';
+import { OLD_SETTINGS_FILE, SETTINGS_FILE } from '../lib/files.ts';
 import { whoami } from '../lib/github.ts';
 import {
   briefRecord,
@@ -545,8 +546,8 @@ const CORE_REPO = 'taco3064/nibfin-core';
 /** At most this many of the newest jobs, and of their host logs, are read for one failure. */
 const MAX_JOBS = 12;
 const MAX_LOGS = 6;
-/** A log line that explains a refused Job: a refusal, `CONFIG_INVALID` or a `.nibfin.json` diagnosis (R7.2). */
-const REFUSAL_LINE = /CONFIG_INVALID|refus|\.nibfin\.json/i;
+/** A log line that explains a refused Job: a refusal, `CONFIG_INVALID` or a `.nibfin/settings.json` diagnosis (R7.2). */
+const REFUSAL_LINE = /CONFIG_INVALID|refus|\.nibfin\/settings\.json|\.nibfin\.json/i;
 
 /**
  * The jobs of fixture `repo`#`n` that started at or after `since` (every job of it when `since` is
@@ -561,7 +562,7 @@ export function fixtureJobs(jobs: IssueJob[], repo: string, n: number, since: nu
 
 /**
  * At most two distinct lines of a Job log that explain a refusal (a refusal, `CONFIG_INVALID`
- * or a `.nibfin.json` diagnosis), with ANSI codes and the timestamp prefix stripped. Each line
+ * or a `.nibfin/settings.json` diagnosis), with ANSI codes and the timestamp prefix stripped. Each line
  * is redacted (the run's secret values, then token patterns) before it is cut to 200 characters.
  */
 export function logQuote(text: string, secrets: string[]): string[] {
@@ -1593,18 +1594,18 @@ function autoSeen(c: Checks, watchers: { f: Fixture; w: StateWatcher }[]): void 
  */
 export function invalidConfigBody(repo: string): string {
   return withScript(
-    'Fixture for the nibfin-e2e Dashboard resolution scenario. Its Job is refused for an invalid `.nibfin.json`; nothing is to be implemented.',
+    'Fixture for the nibfin-e2e Dashboard resolution scenario. Its Job is refused for an invalid `.nibfin/settings.json`; nothing is to be implemented.',
     {
       repair: {
         result: {
           outcome: 'FOLLOW_UP',
           class: 'F',
-          summary: 'The repository .nibfin.json is invalid, so Nibfin refused the Job; a person must fix it.',
-          evidence: ['Core refused the Job: .nibfin.json sets tools to a number instead of an object.'],
+          summary: 'The repository .nibfin/settings.json is invalid, so Nibfin refused the Job; a person must fix it.',
+          evidence: ['Core refused the Job: .nibfin/settings.json sets tools to a number instead of an object.'],
           steps: [
             {
-              text: 'Fix .nibfin.json so that tools is an object, or remove the file, then resume the Issue.',
-              link: `https://github.com/${repo}/blob/main/.nibfin.json`,
+              text: 'Fix .nibfin/settings.json so that tools is an object, or remove the file, then resume the Issue.',
+              link: `https://github.com/${repo}/blob/main/.nibfin/settings.json`,
             },
           ],
         },
@@ -1614,7 +1615,7 @@ export function invalidConfigBody(repo: string): string {
 }
 
 /**
- * Removes the invalid .nibfin.json from the sandbox's main past init's default-branch ruleset
+ * Removes the invalid .nibfin/settings.json, and any old root .nibfin.json an interrupted earlier run left (which would now reject every Job), from the sandbox's main past init's default-branch ruleset
  * (Proposal R5.76), which refuses a Contents API write. It writes nothing when the file is
  * already absent, and a failure says whether main was written. The caller has paused every
  * fixture that could run a stage able to merge.
@@ -1623,8 +1624,11 @@ async function removeInvalidConfig(k: Kit, exec: string): Promise<void> {
   await writeMainFiles(
     k.gh,
     exec,
-    [{ path: '.nibfin.json', delete: true }],
-    `nibfin-e2e ${SCENARIO}: remove the invalid .nibfin.json`,
+    [
+      { path: SETTINGS_FILE, delete: true },
+      { path: OLD_SETTINGS_FILE, delete: true },
+    ],
+    `nibfin-e2e ${SCENARIO}: remove the invalid .nibfin/settings.json`,
   );
 }
 
@@ -1739,7 +1743,7 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
     ] as const)
       await decisionRecord(f, w);
 
-    // 需要你處理: Core refuses the Job for an invalid .nibfin.json (R7.2). Not started, so neither
+    // 需要你處理: Core refuses the Job for an invalid .nibfin/settings.json (R7.2). Not started, so neither
     // the file is put nor the Issue filed, when the budget leaves no time to wait for its record.
     throwIfAborted(ctx.signal);
     const startC = waitBudget(15 * MIN, ctx.workEndsAt, Date.now(), by);
@@ -1752,13 +1756,13 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
       await writeMainFiles(
         k.gh,
         exec,
-        [{ path: '.nibfin.json', content: '{"tools": 1}\n' }],
-        `nibfin-e2e ${SCENARIO}: add an invalid .nibfin.json`,
+        [{ path: SETTINGS_FILE, content: '{"tools": 1}\n' }],
+        `nibfin-e2e ${SCENARIO}: add an invalid .nibfin/settings.json`,
       );
       throwIfAborted(ctx.signal);
       const issueC = await k.file(exec, {
         scenario: SCENARIO,
-        title: 'Refused for an invalid .nibfin.json',
+        title: 'Refused for an invalid .nibfin/settings.json',
         body: invalidConfigBody(exec),
         labels: ['scope'],
         assignees: [me],
@@ -1901,7 +1905,7 @@ async function run(ctx: RunContext, secrets: Secrets): Promise<string> {
       try {
         await removeInvalidConfig(k, exec);
       } catch (error) {
-        ctx.log(`${SCENARIO}: could not remove the invalid .nibfin.json: ${message(error)}`);
+        ctx.log(`${SCENARIO}: could not remove the invalid .nibfin/settings.json: ${message(error)}`);
       }
     }
     await dash.stop();

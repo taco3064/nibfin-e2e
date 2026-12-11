@@ -4,14 +4,15 @@ import { Checks, excerpt } from './lib/checks.ts';
 import { close, comments, labels, prepareFixture } from './lib/fixture.ts';
 import { agentRan } from './lib/analysis.ts';
 import { causeCodes } from './lib/joblog.ts';
-import { changeHostSettings, withLimits, withRestoredSettings } from './lib/runner-env.ts';
+import { changeHostSettings, withJobMemory, withRestoredSettings } from './lib/runner-env.ts';
 import { runFirstJob } from './lib/single.ts';
 import { DEADLINE } from './lib/waits.ts';
 
 /**
- * Proposal R6.3 (and R6.1 on Windows): with limits off, the host memory check sets pending when memory is short.
- * The limits and the memory a stage needs are nibfin-host's own settings. They are put back however
- * the scenario ends, so no later Job runs without limits or is stopped by the memory check; a failed
+ * Proposal R6.3 (and R6.1 on Windows): the host memory check sets pending when the host has
+ * less memory free than one job's estimate. The estimate is the station's `jobMemory`, which Core checks
+ * before it runs an agent (NIBFIN_MEMORY_REQUIRED). It is put back, and nibfin-host restarted, however
+ * the scenario ends, so no later Job is stopped by the memory check; a failed
  * restore fails this scenario and keeps any failure of its own.
  */
 export function hostMemoryCheck(kitFor: KitFor): Scenario {
@@ -25,12 +26,12 @@ export function hostMemoryCheck(kitFor: KitFor): Scenario {
       const repo = kit.sandbox.execution;
       const c = new Checks(kit.secrets());
       let n: number | undefined;
-      // No .nibfin.json, so no config or tool step can stop the Job first.
+      // No .nibfin/settings.json, so no config or tool step can stop the Job first.
       await prepareFixture(kit, repo, { files: [] });
       return withRestoredSettings(kit, async () => {
         try {
           // More memory than any host has, so the check before the agent must stop the stage.
-          await changeHostSettings(kit, (s) => withLimits(s, { enabled: false, memory: '1024g' }));
+          await changeHostSettings(kit, (s) => withJobMemory(s, '1024g'));
           const job = await runFirstJob(kit, repo, {
             title: 'e2e host memory check: add double(n)',
             file: 'host-memory-check',
@@ -49,7 +50,7 @@ export function hostMemoryCheck(kitFor: KitFor): Scenario {
           if (p)
             c.hold(
               'R6.3',
-              'with limits off the container has no memory or CPU limit',
+              'the container has no memory or CPU limit of its own (the station budget and the memory check protect the host)',
               p.memory === 0 && p.nanoCpus === 0 && p.cpuQuota === 0,
               JSON.stringify({ memory: p.memory, nanoCpus: p.nanoCpus, cpuQuota: p.cpuQuota }),
             );
