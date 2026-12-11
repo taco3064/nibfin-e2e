@@ -1,4 +1,4 @@
-import { deepEqual, equal, ok } from 'node:assert/strict';
+import { deepEqual, doesNotMatch, equal, match, ok } from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   buttonNamesFromAriaSnapshot,
@@ -9,37 +9,50 @@ import {
 } from '../../scenarios/dashboard/checks.ts';
 import {
   REPO_OPERATION,
-  RUNNER_ADD,
-  RUNNER_LOGIN,
-  RUNNER_REMOVE,
-  RUNNER_SETUP,
-  RUNNER_UPGRADE,
   repoViewOf,
+  STATION_ADD,
+  STATION_LOGIN,
+  STATION_REMOVE,
+  STATION_SETUP,
+  STATION_UPGRADE,
 } from '../../scenarios/dashboard/operations.ts';
+import { missingViewsMessage, VIEW_NAME } from '../../scenarios/dashboard/support.ts';
 
-test('the Runner add matcher accepts add as a whole word anywhere in the name', () => {
-  for (const name of ['Add', 'Runner add', 'Add runner', '+ Add runner', 'runner-add']) ok(RUNNER_ADD.test(name), name);
-  for (const name of ['Address', 'Padding', 'Added', 'Readd']) ok(!RUNNER_ADD.test(name), name);
+test('the station add matcher takes the add control of a provider, on or off the station, and the guide\'s', () => {
+  for (const name of ['Add to station…', 'Station options…', 'Add Claude…', 'Add', 'station add']) ok(STATION_ADD.test(name), name);
+  for (const name of ['Address', 'Padding', 'Added', 'Readd', 'Remove from station…']) ok(!STATION_ADD.test(name), name);
 });
 
-test('the Runner remove matcher accepts remove as a whole word anywhere in the name', () => {
-  for (const name of ['Remove', 'Runner remove', 'Remove runner', '− Remove runner'])
-    ok(RUNNER_REMOVE.test(name), name);
-  for (const name of ['Removed', 'Removal', 'Unremovable']) ok(!RUNNER_REMOVE.test(name), name);
+test('the station remove matcher accepts remove as a whole word anywhere in the name', () => {
+  for (const name of ['Remove from station…', 'Remove', 'station remove']) ok(STATION_REMOVE.test(name), name);
+  for (const name of ['Removed', 'Removal', 'Unremovable']) ok(!STATION_REMOVE.test(name), name);
 });
 
-test('the Runner login matcher accepts login or log in as a whole word anywhere in the name', () => {
-  for (const name of ['Login', 'Log in', 'Claude login', 'Re-login']) ok(RUNNER_LOGIN.test(name), name);
-  for (const name of ['Logged in', 'Blogin', 'Catalogin']) ok(!RUNNER_LOGIN.test(name), name);
+test('the station login matcher accepts login or log in as a whole word anywhere in the name', () => {
+  for (const name of ['Login', 'Log in', 'Claude login', 'Re-login']) ok(STATION_LOGIN.test(name), name);
+  for (const name of ['Logged in', 'Blogin', 'Catalogin']) ok(!STATION_LOGIN.test(name), name);
 });
 
 test('the repo-view operation matchers take Init and Upgrade at the start of the name', () => {
   for (const name of ['Init', 'init', 'Init repository']) ok(REPO_OPERATION.init.test(name), name);
   for (const name of ['Initialized', 'Re-init', 'Upgrade']) ok(!REPO_OPERATION.init.test(name), name);
-  for (const name of ['Upgrade', 'Upgrade…']) ok(RUNNER_UPGRADE.test(name), name);
-  for (const name of ['Upgraded', 'Init']) ok(!RUNNER_UPGRADE.test(name), name);
-  for (const name of ['Set up…', 'Setup', 'set up']) ok(RUNNER_SETUP.test(name), name);
-  for (const name of ['Settings', 'Sets upgrades', 'Upgrade…']) ok(!RUNNER_SETUP.test(name), name);
+  for (const name of ['Upgrade', 'Upgrade…']) ok(STATION_UPGRADE.test(name), name);
+  for (const name of ['Upgraded', 'Init']) ok(!STATION_UPGRADE.test(name), name);
+  for (const name of ['Set up…', 'Setup', 'set up']) ok(STATION_SETUP.test(name), name);
+  for (const name of ['Settings', 'Sets upgrades', 'Upgrade…']) ok(!STATION_SETUP.test(name), name);
+});
+
+test('the third view is the Station view: Runner or Runners fails R9.14 naming R5.103', () => {
+  for (const name of ['Station', 'station', ' Stations ']) ok(VIEW_NAME.station.test(name), name);
+  for (const name of ['Runner', 'Runners', 'Host', 'Stationary']) ok(!VIEW_NAME.station.test(name), name);
+  equal(
+    missingViewsMessage(2, ['Person', 'Repositories', 'Runner'], 'Person Repositories Runner'),
+    'R9.14 (R5.103): the third view is named "Runner", not Station; the page offers 2 of the three views (person, repo, Station): Person Repositories Runner',
+  );
+  match(missingViewsMessage(2, ['Person', 'Repositories', 'Runners'], ''), /^R9\.14 \(R5\.103\): the third view is named "Runners", not Station/);
+  equal(missingViewsMessage(2, ['Person', 'Repositories'], 'Person'), 'R9.14: expected three top-level views (person, repo, Station); the page offers 2: Person');
+  // A page that also offers Station is not blamed on the old name.
+  doesNotMatch(missingViewsMessage(2, ['Runner', 'Station'], ''), /R5\.103/);
 });
 
 test('a repo-view lookup names the repository selected', () => {
@@ -64,14 +77,14 @@ test('button names come from the button lines of an aria snapshot', () => {
 });
 
 test('the missing-button message keeps its prefix and lists the buttons shown', () => {
-  const prefix = 'R9.12: expected a /\\badd\\b/i button in the runner view; observed none';
+  const prefix = 'R9.12: expected a /\\badd\\b|\\bstation options\\b/i button in the Station view; observed none';
   equal(
-    missingButtonMessage('R9.12', RUNNER_ADD, 'the runner view', ['Refresh', 'Log in']),
+    missingButtonMessage('R9.12', STATION_ADD, 'the Station view', ['Refresh', 'Log in']),
     `${prefix}; buttons shown: "Refresh", "Log in"`,
   );
-  equal(missingButtonMessage('R9.12', RUNNER_ADD, 'the runner view', []), `${prefix}; no buttons shown`);
+  equal(missingButtonMessage('R9.12', STATION_ADD, 'the Station view', []), `${prefix}; no buttons shown`);
   equal(
-    missingButtonMessage('R9.12', RUNNER_ADD, 'the runner view', undefined),
+    missingButtonMessage('R9.12', STATION_ADD, 'the Station view', undefined),
     `${prefix}; the buttons shown could not be read`,
   );
 });
@@ -92,14 +105,14 @@ test('the missing-button message of a repo view names the open repository and it
   const prefix = 'R9.12: expected a /^upgrade\\b/i button in the repo view of o/sandbox; observed none';
   const where = repoViewOf('o/sandbox');
   equal(
-    missingButtonMessage('R9.12', RUNNER_UPGRADE, where, ['Init'], { open: 'o/new', notInNibfin: 'Not in Nibfin' }),
+    missingButtonMessage('R9.12', STATION_UPGRADE, where, ['Init'], { open: 'o/new', notInNibfin: 'Not in Nibfin' }),
     `${prefix}; the view shows o/new as the open repository, marked as not using Nibfin ("Not in Nibfin"); buttons shown: "Init"`,
   );
   equal(
-    missingButtonMessage('R9.12', RUNNER_UPGRADE, where, [], {}),
+    missingButtonMessage('R9.12', STATION_UPGRADE, where, [], {}),
     `${prefix}; no open repository could be read, with no not-using-Nibfin marker; no buttons shown`,
   );
-  equal(missingButtonMessage('R9.12', RUNNER_UPGRADE, where, []), `${prefix}; no buttons shown`);
+  equal(missingButtonMessage('R9.12', STATION_UPGRADE, where, []), `${prefix}; no buttons shown`);
 });
 
 test('the open repository is read from the collapsed picker text', () => {

@@ -183,6 +183,8 @@ export class FakeNibfinHost {
   private awaitingInit = false;
   /** Whether the job count is computed (`--jobs auto`). */
   jobsAuto = false;
+  /** The `host.memory` status prints; absent when the host's memory was not read. */
+  memory: Record<string, unknown> | undefined;
   /** The slots the process had loaded at each `runner remove` or `station remove`. */
   readonly loadedAtRemove: Record<string, number>[] = [];
   private starts = 0;
@@ -359,6 +361,7 @@ export class FakeNibfinHost {
           const error = this.loginErrors[provider];
           return { provider, loggedIn, ...(error ? { error } : {}) };
         }),
+        ...(this.memory ? { memory: this.memory } : {}),
         nibfinHost,
       },
       nibfin: {

@@ -26,7 +26,7 @@ import {
 } from './support.ts';
 import { requireProvider, withClaudeSlots } from '../lib/runner-env.ts';
 import { runnerHostOf, withRunnerHistory } from '../lib/runners.ts';
-import { RUNNER_LOGIN, setField } from './operations.ts';
+import { STATION_LOGIN, setField } from './operations.ts';
 import { inPage, visibleText } from './visible-text.ts';
 import type { ReadElement } from './visible-text.ts';
 
@@ -206,8 +206,8 @@ export const dashboardLoginRelay = defineScenario({
       try {
         const { page } = await openPage(ctx);
         await openDashboard(page, dash);
-        await gotoView(page, 'runner');
-        await (await mustButton(page, RUNNER_LOGIN, 'R6.16', 'the Runner view')).click();
+        await gotoView(page, 'station');
+        await (await mustButton(page, STATION_LOGIN, 'R6.16', 'the Station view')).click();
         const d = await dialog(page);
         const href = await relayedLoginUrl(d);
         secrets.add(href);

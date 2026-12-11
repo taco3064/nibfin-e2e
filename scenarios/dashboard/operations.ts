@@ -67,18 +67,22 @@ export const PREVIEW = /^(preview|next|continue|plan|check)\b/i;
 
 /** Open dialogs only, so controls elsewhere on the page (for example run strips) never count as a confirm step. */
 const openDialogs = (page: Page) => page.getByRole('dialog').or(page.getByRole('alertdialog'));
-/** The Runner view's add and remove controls: the whole word anywhere in the name, as in the R9.17 check. */
-export const RUNNER_ADD = /\badd\b/i;
-export const RUNNER_REMOVE = /\bremove\b/i;
-/** The Runner view's login control: the whole word `login` or `log in` anywhere in the name, also used by the login relay. */
-export const RUNNER_LOGIN = /\blog ?in\b/i;
+/**
+ * The Station view's add control: "Add to station…" on a provider that is not on the station, or
+ * "Station options…" on one that is; both open `station add`. The guide's "Add Claude…" matches too.
+ */
+export const STATION_ADD = /\badd\b|\bstation options\b/i;
+/** The Station view's remove control ("Remove from station…"), which opens `station remove`. */
+export const STATION_REMOVE = /\bremove\b/i;
+/** The Station view's login control: the whole word `login` or `log in` anywhere in the name, also used by the login relay. */
+export const STATION_LOGIN = /\blog ?in\b/i;
 
-/** The Runner view's setup control ("Set up…", "Setup"), as the whole words at the start of the name. */
-export const RUNNER_SETUP = /^set ?up\b/i;
-/** The Runner view's upgrade control. */
-export const RUNNER_UPGRADE = /^upgrade\b/i;
+/** The Station view's setup control ("Set up…", "Setup"), as the whole words at the start of the name. */
+export const STATION_SETUP = /^set ?up\b/i;
+/** The Station view's upgrade control. */
+export const STATION_UPGRADE = /^upgrade\b/i;
 
-/** The repo view's operation (R9.15): Init where Nibfin is not used yet. Upgrade belongs to the host, in the Runner view. */
+/** The repo view's operation (R9.15): Init where Nibfin is not used yet. Upgrade belongs to the host, in the Station view. */
 export const REPO_OPERATION = { init: /^init\b/i } as const;
 export { repoViewOf } from './support.ts';
 
@@ -676,13 +680,13 @@ async function commandSchema(ctx: RunContext, secrets: Secrets): Promise<Map<str
 /** Opens each operation's dialog and compares its fields with the schema (R9.12, R9.13). */
 async function commandDialogs(page: Page, schema: Map<string, SchemaInput[]>, notes: string[]) {
   const problems: string[] = [];
-  // Without `repo` the operation is opened from the Runner view. Init is opened in the repo view of a
+  // Without `repo` the operation is opened from the Station view. Init is opened in the repo view of a
   // repository not using Nibfin yet, where the Dashboard offers it.
   const open = async (name: RegExp, command: string, repo?: string) => {
-    await gotoView(page, repo === undefined ? 'runner' : 'repo');
+    await gotoView(page, repo === undefined ? 'station' : 'repo');
     if (repo !== undefined) await selectRepo(page, repo);
     const b =
-      repo === undefined ? await mustButton(page, name, 'R9.12', 'the Runner view') : await mustRepoButton(page, name, 'R9.12', repo);
+      repo === undefined ? await mustButton(page, name, 'R9.12', 'the Station view') : await mustRepoButton(page, name, 'R9.12', repo);
     await b.click();
     const d = await dialog(page);
     const inputs = schema.get(command);
@@ -691,11 +695,11 @@ async function commandDialogs(page: Page, schema: Map<string, SchemaInput[]>, no
     await closeDialog(page);
   };
   // Setup is only opened: its preview would already talk to Cloudflare and GitHub.
-  await open(RUNNER_SETUP, 'setup');
-  await open(RUNNER_ADD, 'runner add');
-  await open(RUNNER_REMOVE, 'runner remove');
-  await open(RUNNER_LOGIN, 'login');
-  await open(RUNNER_UPGRADE, 'upgrade');
+  await open(STATION_SETUP, 'setup');
+  await open(STATION_ADD, 'station add');
+  await open(STATION_REMOVE, 'station remove');
+  await open(STATION_LOGIN, 'login');
+  await open(STATION_UPGRADE, 'upgrade');
   await open(REPO_OPERATION.init, 'init', READ_ONLY_REPO);
   for (const c of ['pause', 'resume', 'status']) if (!schema.has(c)) problems.push(`${c}: not in /api/commands`);
   check(await button(page, /refresh/i), 'R9.12', 'a Refresh control for status', 'none');
@@ -709,14 +713,14 @@ async function commandDialogs(page: Page, schema: Map<string, SchemaInput[]>, no
 }
 
 /**
- * R9.21: Upgrade, opened from the Runner view, goes from Preview to its confirm step. A preview that
+ * R9.21: Upgrade, opened from the Station view, goes from Preview to its confirm step. A preview that
  * lists every item as No change needed, or only manual owner steps besides, and offers no confirm
  * step is noted as not judged, since R9.21 leaves that case open; see {@link upgradeConfirmOrNothingToChange}. The dialog is then
  * closed without confirming, so Upgrade is never applied; what the preview shows is not judged.
  */
 async function upgradeConfirmStep(page: Page, notes: string[]) {
-  await gotoView(page, 'runner');
-  await (await mustButton(page, RUNNER_UPGRADE, 'R9.21', 'the Runner view')).click();
+  await gotoView(page, 'station');
+  await (await mustButton(page, STATION_UPGRADE, 'R9.21', 'the Station view')).click();
   const d = await dialog(page);
   const clicked = await clickPreview(d, 'R9.21', 'the upgrade dialog');
   const note = await upgradeConfirmOrNothingToChange(page, d, { rule: 'R9.21', what: 'upgrade', ...clicked });
@@ -757,7 +761,7 @@ export async function readOnlyPrecondition(ctx: RunContext, opts: { openIssue?: 
 }
 
 /**
- * R9.21, R9.22: removes every local Runner through the Dashboard and adds as many back. Whether
+ * R9.21, R9.22: removes the local station through the Dashboard (`station remove`) and adds its concurrent jobs back (`station add`). Whether
  * the cycle passed or failed, the run's end state is restored for the later scenarios (see
  * `leaveOwnerSlots`). A failed restore fails the scenario as run state, naming the slots and
  * the cause, followed by the cycle's own failure if it had one.
@@ -768,7 +772,7 @@ export async function runnerCycle(
   notes: string[],
   cycle: (ctx: RunContext, secrets: Secrets, notes: string[], count: number) => Promise<void> = runnerCycleSteps,
 ) {
-  // As many Runners as the nibfin step added; the cycle removes them and adds the same number back.
+  // As many concurrent jobs as the nibfin step added; the cycle removes the station and adds the same number back.
   const count = nibfinFacts(ctx).runnerCount;
   let failure: { error: unknown } | undefined;
   try {
@@ -776,13 +780,13 @@ export async function runnerCycle(
   } catch (error) {
     failure = { error };
   }
-  await leaveOwnerSlots(ctx, count, notes, 'runner cycle', failure);
+  await leaveOwnerSlots(ctx, count, notes, 'station cycle', failure);
   if (failure) throw failure.error;
 }
 
 /**
- * Runs the part of dashboard-operations before its runner cycle (`early`). When it fails, the
- * Owner's Runner slots are still left restored for the later scenarios (see `leaveOwnerSlots`)
+ * Runs the part of dashboard-operations before its station cycle (`early`). When it fails, the
+ * Owner's station jobs are still left restored for the later scenarios (see `leaveOwnerSlots`)
  * and the scenario fails with that first failure, unchanged when the restore succeeded; a
  * failed restore is appended to it as run state.
  */
@@ -790,7 +794,7 @@ export async function beforeRunnerCycle<T>(ctx: RunContext, count: number, early
   try {
     return await early();
   } catch (error) {
-    await leaveOwnerSlots(ctx, count, [], 'before the runner cycle', { error });
+    await leaveOwnerSlots(ctx, count, [], 'before the station cycle', { error });
     throw error;
   }
 }
@@ -798,13 +802,13 @@ export async function beforeRunnerCycle<T>(ctx: RunContext, count: number, early
 const text = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /**
- * Leaves the run's end state for the later scenarios: exactly `count` Runner slots on a nibfin-host
+ * Leaves the run's end state for the later scenarios: exactly `count` concurrent jobs on a nibfin-host
  * that is running and connected to the Worker (re-added through the CLI when they are not, see
- * `restoreOwnerSlots`), all on the scripted provider (Proposal R8.27). After the runner cycle,
+ * `restoreOwnerSlots`), all on the scripted provider (Proposal R8.27). After the station cycle,
  * whose new slots get the provider of the command that created them, the provider is set on
  * every slot even when nothing was re-added; before it, no slot was created, so the provider is
  * only checked. Whether the restore succeeded is recorded for the later scenarios' Runner
- * precondition (`withRunnerHistory`). A failed restore throws: after the runner cycle as run
+ * precondition (`withRunnerHistory`). A failed restore throws: after the station cycle as run
  * state followed by the cycle's own failure, if any; before it, after the earlier failure,
  * which stays the scenario's reason and the error's cause.
  */
@@ -812,11 +816,11 @@ async function leaveOwnerSlots(
   ctx: RunContext,
   count: number,
   notes: string[],
-  after: 'runner cycle' | 'before the runner cycle',
+  after: 'station cycle' | 'before the station cycle',
   failure?: { error: unknown },
 ): Promise<void> {
-  const cycled = after === 'runner cycle';
-  const when = cycled ? "dashboard-operations' runner cycle" : 'dashboard-operations failed before its runner cycle';
+  const cycled = after === 'station cycle';
+  const when = cycled ? "dashboard-operations' station cycle" : 'dashboard-operations failed before its station cycle';
   let restored: Awaited<ReturnType<typeof restoreOwnerSlots>>;
   let failed: { error: unknown } | undefined;
   try {
@@ -833,31 +837,31 @@ async function leaveOwnerSlots(
   }
   if (failed) {
     const cause = text(failed.error).replace(/^run state: /, '');
-    const restore = `run state: restoring the Runners on the scripted provider after ${cycled ? 'the runner cycle' : when}: ${cause}`;
+    const restore = `run state: restoring the station on the scripted provider after ${cycled ? 'the station cycle' : when}: ${cause}`;
     recordRunnerEvent(ctx.github, { kind: 'restore-failed', text: restore });
-    // Before the runner cycle the earlier failure stays the scenario's reason and the cause.
+    // Before the station cycle the earlier failure stays the scenario's reason and the cause.
     if (!cycled && failure)
-      throw new Error(`${text(failure.error)}; run state: restoring the Owner's Runners after this failure also failed: ${cause}`, {
+      throw new Error(`${text(failure.error)}; run state: restoring the Owner's station after this failure also failed: ${cause}`, {
         cause: failure.error,
       });
-    const also = failure ? `; the runner cycle had also failed: ${text(failure.error)}` : '';
+    const also = failure ? `; the station cycle had also failed: ${text(failure.error)}` : '';
     throw new Error(restore + also, { cause: failed.error });
   }
   if (failure) return;
   notes.push(
     restored
-      ? `the Owner's Runner slots were re-added through the CLI after the runner cycle (${gapText(restored)}); the ${count} Runners are back on the scripted provider`
-      : `the ${count} Runners are back on the scripted provider`,
+      ? `the Owner's station jobs were re-added through the CLI after the station cycle (${gapText(restored)}); the ${count} concurrent jobs of the station are back on the scripted provider`
+      : `the ${count} concurrent jobs of the station are back on the scripted provider`,
   );
 }
 
-/** How long status may take to show that the Dashboard's runner remove took the last slot away. */
+/** How long status may take to show that the Dashboard's station remove took the last job away. */
 const REMOVED_WAIT_MS = 120_000;
 /** How long status may take to show the added slots on a nibfin-host connected to its Worker. */
 const ADDED_WAIT_MS = 180_000;
 
 /**
- * Prepares the slots for the Dashboard's `runner remove` (Proposal R9.21, R9.22): waits until every one
+ * Prepares the slots for the Dashboard's `station remove` (Proposal R9.21, R9.22): waits until every one
  * is idle, so no job is cut off, and moves them from `scripted` to `claude` in the settings, because
  * the command removes one named provider's slots and the Dashboard offers no `scripted`.
  */
@@ -877,6 +881,11 @@ export function removedProblem(status: HostStatus): string | undefined {
 export const addedProblem = (status: HostStatus, count: number): string | undefined =>
   providerProblem(status, 'claude', count) ?? downProblem(status);
 
+/** Sets a dialog field when it has one; a provider the Dashboard already filled in from the control that opened the dialog has none. */
+async function setFieldIfShown(d: Locator, label: RegExp, value: string): Promise<void> {
+  if (await d.getByLabel(label).count()) await setField(d, label, value);
+}
+
 async function runnerCycleSteps(ctx: RunContext, secrets: Secrets, notes: string[], count: number) {
   const host = runnerHostOf(ctx);
   const read = () => readHostStatus(host.ghNibfin);
@@ -885,18 +894,20 @@ async function runnerCycleSteps(ctx: RunContext, secrets: Secrets, notes: string
   try {
     const { page } = await openPage(ctx);
     await openDashboard(page, dash);
-    await gotoView(page, 'runner');
-    await (await mustButton(page, RUNNER_REMOVE, 'R9.21', 'the Runner view')).click();
+    await gotoView(page, 'station');
+    // The Claude section's own control, so another provider's section is never operated.
+    const claude = page.getByRole('region', { name: /^\s*claude\b/i });
+    await (await mustButton(claude, STATION_REMOVE, 'R9.21', 'the Claude section of the Station view')).click();
     const d = await dialog(page);
-    await setField(d, /provider/i, 'claude');
+    await setFieldIfShown(d, /provider/i, 'claude');
     const del = d.getByLabel(/delete.?login/i);
     if (await del.count()) await del.first().setChecked(false);
-    await confirmedRun(page, d, 'R9.21', 'runner remove');
+    await confirmedRun(page, d, 'R9.21', 'station remove');
   } finally {
     await dash.stop();
   }
   const removed = await until(read, (s) => removedProblem(s) === undefined, REMOVED_WAIT_MS);
-  check(removedProblem(removed) === undefined, 'R9.22', 'no Runner slot after the Dashboard removed them', () =>
+  check(removedProblem(removed) === undefined, 'R9.22', 'no concurrent job on the station after the Dashboard removed it', () =>
     `${removedProblem(removed)}; ${hostText(removed)}`,
   );
 
@@ -905,20 +916,25 @@ async function runnerCycleSteps(ctx: RunContext, secrets: Secrets, notes: string
     const { page } = await openPage(ctx);
     const openedAt = Date.now();
     await openDashboard(page, dash);
-    const v = await waitForEntryView(page, 'runner', { openedAt, status: hostText(removed) });
-    check(v.settled, 'R9.18', 'the Runner view first when the host has no Runner', v.observed);
+    const v = await waitForEntryView(page, 'station', { openedAt, status: hostText(removed) });
+    check(v.settled, 'R9.18', 'the Station view first when the host has no station', v.observed);
     const steps = guideSteps(await until(() => readLists(page), (lists) => guideInOrder(guideSteps(lists)), GUIDE_DRAW_MS, 500));
     if (!guideInOrder(steps))
       fail(
         'R9.18',
-        `a guide with the steps ${GUIDE.join(' → ')} when the host has no Runner`,
+        `a guide with the steps ${GUIDE.join(' → ')} when the host has no station`,
         `${guideText(steps)}; ${hostText(removed)}; page text: ${JSON.stringify((await bodyText(page)).slice(0, 300))}`,
       );
-    await (await mustButton(page, RUNNER_ADD, 'R9.21', 'the Runner view')).click();
+    // The guide's own "Add Claude…", else the Claude section's "Add to station…".
+    const guided = page.getByRole('button', { name: /^add claude\b/i });
+    const add = (await guided.count())
+      ? guided.first()
+      : await mustButton(page.getByRole('region', { name: /^\s*claude\b/i }), STATION_ADD, 'R9.21', 'the Station view');
+    await add.click();
     const d = await dialog(page);
-    await setField(d, /provider/i, 'claude');
-    await setField(d, /count/i, String(count));
-    await confirmedRun(page, d, 'R9.21', 'runner add');
+    await setFieldIfShown(d, /provider/i, 'claude');
+    await setField(d, (await d.getByLabel(/^\s*jobs\b/i).count()) ? /^\s*jobs\b/i : /jobs/i, String(count));
+    await confirmedRun(page, d, 'R9.21', 'station add');
   } finally {
     await dash.stop();
   }
@@ -926,7 +942,7 @@ async function runnerCycleSteps(ctx: RunContext, secrets: Secrets, notes: string
   check(
     addedProblem(added, count) === undefined,
     'R9.22',
-    `${count} claude slots on a connected nibfin-host after the Dashboard added them`,
+    `${count} concurrent jobs of claude on a connected nibfin-host after the Dashboard added them`,
     () => `${addedProblem(added, count)}; ${hostText(added)}`,
   );
 
@@ -936,12 +952,12 @@ async function runnerCycleSteps(ctx: RunContext, secrets: Secrets, notes: string
     const openedAt = Date.now();
     await openDashboard(page, dash);
     const v = await waitForEntryView(page, 'person', { openedAt, status: hostText(added) });
-    check(v.settled, 'R9.18', 'the person view first when the host has Runners', v.observed);
+    check(v.settled, 'R9.18', 'the person view first when the host has a station', v.observed);
   } finally {
     await dash.stop();
   }
   notes.push(
-    `runner remove and add went through preview, confirm, progress and read-back; without a Runner the guide shows ${GUIDE.join(' → ')}; entry view follows the Runners`,
+    `station remove and add went through preview, confirm, progress and read-back; without a station the guide shows ${GUIDE.join(' → ')}; entry view follows the station`,
   );
 }
 
@@ -955,7 +971,7 @@ const ISSUES_DRAW_MS = 60_000;
 const TOGGLE_WAIT_MS = 15_000;
 /** How many drawn Issue elements a missing-control failure reads for their buttons. */
 const ISSUES_READ_MAX = 5;
-/** How long the Runner view may take to draw the guide's steps. */
+/** How long the Station view may take to draw the guide's steps. */
 const GUIDE_DRAW_MS = 10_000;
 /** Bound on each read of the page for a failure's view state. */
 const VIEW_READ_MS = 2_000;
@@ -1169,7 +1185,7 @@ export const dashboardOperations = defineScenario({
   requires: ['nibfin'],
   async run(ctx, secrets) {
     const notes: string[] = [];
-    // A failure here, before the runner cycle, still leaves the Owner's Runners restored for the
+    // A failure here, before the station cycle, still leaves the Owner's station restored for the
     // later Dashboard scenarios.
     const f = await beforeRunnerCycle(ctx, nibfinFacts(ctx).runnerCount, async () => {
       const fixtures = await ensureFixtures(ctx.github, ctx.sandbox);

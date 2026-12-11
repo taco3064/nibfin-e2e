@@ -42,7 +42,7 @@ import type {
 } from './checks.ts';
 import { sleep, until } from './github.ts';
 import { guideSteps, guideText, RUNNER_ROW } from './runner-checks.ts';
-import type { RunnerRow, RunnerViewRead } from './runner-checks.ts';
+import type { MeterRead, RunnerRow, StationRead, StationViewRead } from './runner-checks.ts';
 import { inPage, visibleText, visibleTexts } from './visible-text.ts';
 import type { ReadElement } from './visible-text.ts';
 
@@ -258,12 +258,13 @@ export async function sameDocument(page: Page): Promise<boolean> {
 
 // ---- Views and elements ----------------------------------------------------------
 
-export type View = 'person' | 'repo' | 'runner';
+export type View = 'person' | 'repo' | 'station';
 
 export const VIEW_NAME: Record<View, RegExp> = {
   person: /^\s*(me|my\b.*|mine|people|person|assigned.*|for you|you)\s*$/i,
   repo: /^\s*(repo|repos|repository|repositories)\b/i,
-  runner: /^\s*(runner|runners)\s*$/i,
+  // The third view is the station view (Proposal R5.103, R5.19), never Runner.
+  station: /^\s*stations?\s*$/i,
 };
 
 /** Each kind of top-level control that may switch to a view, in the order `viewControl` prefers them. */
@@ -319,12 +320,34 @@ export async function gotoView(
 
 /** The view whose control is marked selected or current. */
 export async function activeView(page: Page): Promise<View | undefined> {
-  for (const v of ['person', 'repo', 'runner'] as View[]) {
+  for (const v of ['person', 'repo', 'station'] as View[]) {
     const c = await viewControl(page, v).catch(() => undefined);
     if (!c) continue;
     if (await c.evaluate((el, mark) => el.matches(mark), SELECTED_MARK)) return v;
   }
   return undefined;
+}
+
+/** The names of the controls that may switch a top-level view: tabs, navigation links and buttons. */
+async function viewNames(page: Page): Promise<string[]> {
+  const controls = page
+    .getByRole('tab')
+    .or(page.getByRole('navigation').getByRole('link'))
+    .or(page.getByRole('navigation').getByRole('button'));
+  return visibleTexts(controls).catch(() => []);
+}
+
+/**
+ * Why the Dashboard does not offer the three views: how many it offers and, when its third view is
+ * still named Runner or Runners, that Proposal R5.103 and R5.19 name it Station.
+ */
+export function missingViewsMessage(offered: number, names: string[], body: string): string {
+  const old = names.find((n) => /^\s*runners?\s*$/i.test(n));
+  const station = names.some((n) => VIEW_NAME.station.test(n));
+  const excerpt = body.slice(0, 300);
+  if (old !== undefined && !station)
+    return `R9.14 (R5.103): the third view is named "${old.trim()}", not Station; the page offers ${offered} of the three views (person, repo, Station): ${excerpt}`;
+  return `R9.14: expected three top-level views (person, repo, Station); the page offers ${offered}: ${excerpt}`;
 }
 
 /**
@@ -339,15 +362,13 @@ export async function openDashboard(
 ): Promise<void> {
   await page.goto(dash.sessionUrl, { waitUntil: 'domcontentloaded' });
   const found = await Promise.allSettled(
-    (['person', 'repo', 'runner'] as View[]).map((v) =>
+    (['person', 'repo', 'station'] as View[]).map((v) =>
       anyViewControl(page, v).waitFor({ state: 'attached', timeout: waitMs }),
     ),
   );
   const offered = found.filter((f) => f.status === 'fulfilled').length;
   if (offered < found.length)
-    throw new Error(
-      `R9.14: expected three top-level views (person, repo, Runner); the page offers ${offered}: ${(await bodyText(page)).slice(0, 300)}`,
-    );
+    throw new Error(missingViewsMessage(offered, await viewNames(page), await bodyText(page)));
   await markDocument(page);
 }
 
@@ -386,14 +407,81 @@ export function readRunnerRows(p: Page | Locator, issueUrl?: string): Promise<Ru
   );
 }
 
-/** Reads the Runner view once: its text, its rows and the section of each of `providers`, undefined when it has none. */
-export async function readRunnerView(p: Page, providers: string[]): Promise<RunnerViewRead> {
-  const sections: RunnerViewRead['sections'] = {};
-  for (const name of providers) {
-    const section = p.getByRole('region', { name: new RegExp(`^\\s*${escapeRe(name)}\\b`, 'i') });
-    sections[name] = (await section.count()) ? await visibleText(section) : undefined;
-  }
-  return { text: await bodyText(p), rows: await readRunnerRows(p), sections };
+/** The region of the Station view named `name` (its Concurrent jobs card, its Last 24 hours card): its text, undefined when there is none. */
+async function regionText(p: Page, name: RegExp): Promise<string | undefined> {
+  const region = p.getByRole('region', { name });
+  return (await region.count()) ? visibleText(region) : undefined;
+}
+
+/**
+ * The text of the Station view's Concurrent jobs card without its Running jobs list, which the card
+ * holds: the count, the Automatic or Fixed mark and Offline. An Issue title in the list that holds a
+ * word of those is no mark of the card. Undefined when the view draws no such card.
+ */
+async function countText(p: Page): Promise<string | undefined> {
+  const region = p.getByRole('region', { name: /^\s*concurrent jobs\b/i });
+  if (!(await region.count())) return undefined;
+  const all = await visibleText(region);
+  const list = region.getByRole('list', { name: RUNNING_JOBS });
+  const inside = (await list.count()) ? await visibleText(list) : '';
+  return (inside ? all.replace(inside, ' ') : all).replace(/\s+/g, ' ').trim();
+}
+
+/** The accessible name of the Station view's list of running jobs. */
+export const RUNNING_JOBS = /^\s*running jobs\s*$/i;
+
+/** The text of the Station view's Last 24 hours card; undefined when it draws none. */
+export const readChartText = (p: Page) => regionText(p, /^\s*last 24 hours\b/i);
+
+/** The items of the Station view's Running jobs list, read in one evaluation; with `issueUrl` each also says whether it links to that Issue. */
+export async function readRunningItems(p: Page, issueUrl?: string): Promise<RunnerRow[]> {
+  const list = p.getByRole('list', { name: RUNNING_JOBS });
+  if (!(await list.count())) return [];
+  const rows = await readRunnerRows(list.first(), issueUrl);
+  // An item nested in another one is part of it.
+  return rows.filter((r) => r.within === undefined || r.within < 0);
+}
+
+/** What the Station view shows now of its count and its running jobs; the part dashboard-updates polls. */
+export async function readStationNow(p: Page): Promise<StationRead> {
+  const count = await countText(p);
+  return { ...(count === undefined ? {} : { count }), running: await readRunningItems(p) };
+}
+
+/** The memory meter of the Station view (Memory budget, or Host memory without a budget); undefined when there is none. */
+async function readMeter(p: Page): Promise<MeterRead | undefined> {
+  const meter = p.getByRole('meter', { name: /^\s*(memory budget|host memory)\s*$/i });
+  if (!(await meter.count())) return undefined;
+  return meter.first().evaluate(
+    inPage((el, _a: unknown, read) => {
+      const e = el as unknown as ReadElement;
+      return {
+        label: e.getAttribute('aria-label') ?? '',
+        valueNow: e.getAttribute('aria-valuenow'),
+        valueText: e.getAttribute('aria-valuetext'),
+        text: `${read.text(e)} ${e.parentElement ? read.text(e.parentElement) : ''}`.trim(),
+      };
+    }),
+    null,
+  );
+}
+
+/**
+ * Reads the Station view once: its text, the section of each of `providers` (undefined when it has
+ * none), its Concurrent jobs and Last 24 hours cards, its Running jobs items and its memory meter.
+ */
+export async function readStationView(p: Page, providers: string[]): Promise<StationViewRead> {
+  const sections: StationViewRead['sections'] = {};
+  for (const name of providers) sections[name] = await regionText(p, new RegExp(`^\\s*${escapeRe(name)}\\b`, 'i'));
+  const [count, chart, meter] = [await countText(p), await readChartText(p), await readMeter(p)];
+  return {
+    text: await bodyText(p),
+    sections,
+    ...(count === undefined ? {} : { count }),
+    ...(chart === undefined ? {} : { chart }),
+    ...(meter === undefined ? {} : { meter }),
+    running: await readRunningItems(p),
+  };
 }
 
 /** The shown lists of a page, each as the texts of its own items. */
