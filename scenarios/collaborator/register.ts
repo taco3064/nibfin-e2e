@@ -60,7 +60,7 @@ export interface Settings {
 const readLabels = async (gh: GitHub, repo: string): Promise<Label[]> =>
   (await gh.list<Label>(`/repos/${repo}/labels`)).map(({ name, color, description }) => ({ name, color, description }));
 
-async function readSettings(gh: GitHub, repo: string): Promise<Settings> {
+export async function readSettings(gh: GitHub, repo: string): Promise<Settings> {
   const { data } = await gh.rest<Record<string, unknown>>('GET', `/repos/${repo}`);
   const details: RulesetDetail[] = [];
   for (const { id } of await rulesets(gh, repo))
