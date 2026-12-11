@@ -1620,7 +1620,7 @@ export function invalidConfigBody(repo: string): string {
  * already absent, and a failure says whether main was written. The caller has paused every
  * fixture that could run a stage able to merge.
  */
-async function removeInvalidConfig(k: Kit, exec: string): Promise<void> {
+export async function removeInvalidConfig(k: Kit, exec: string): Promise<void> {
   await writeMainFiles(
     k.gh,
     exec,

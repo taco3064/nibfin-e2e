@@ -134,6 +134,19 @@ test('config-rejections: the old-root-file case passes when the comment names bo
   match(onlyOld.reason, /R7\.2: only the old root file: the comment names \.nibfin\.json, \.nibfin\/settings\.json \(observed: missing \.nibfin\/settings\.json; /);
 });
 
+test('config-rejections: the old-root-file case fails R7.2 when its Job ran an agent, naming what was observed', async () => {
+  const old = caseIndex('only the old root file');
+  let n = 0;
+  const sim = withAccepted(() => {
+    const i = n++;
+    if (i === old) return { labels: ['shaped'], comments: [pend('.nibfin.json .nibfin/settings.json')], log: init('claude-opus-4-5') };
+    return { labels: ['pending'], comments: [pend(`.nibfin/settings.json ${ALL_NAMES}`)], log: '' };
+  });
+  const out = await configRejections(() => sim.kit).run({ ...ctxFor(), start: sim.start });
+  equal(out.status, 'failed');
+  match(out.reason, /R7\.2: only the old root file: no agent ran \(observed: an agent ran: /);
+});
+
 test('config-rejections: a non-R7.7 case whose comment lacks .nibfin/settings.json still fails', async () => {
   const syntax = caseIndex('JSON syntax error');
   const domains = caseIndex('removed allowedDomains');
