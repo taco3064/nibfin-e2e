@@ -40,6 +40,7 @@ import {
   failUnlessAborted,
   fixtureJobs,
   logQuote,
+  removeInvalidConfig,
   notReached,
   RECORD_RESERVE_MS,
   REPLY_CONFIRM_MS,
@@ -67,6 +68,10 @@ import { Checks } from '../../scenarios/lib/analysis.ts';
 import type { Comment } from '../../scenarios/lib/analysis.ts';
 import type { IssueJob } from '../../scenarios/lib/issue-jobs.ts';
 import { jobId } from './nibfin-host.ts';
+import { OLD_SETTINGS_FILE, SETTINGS_FILE } from '../../scenarios/lib/files.ts';
+import { writeMainFiles } from '../../scenarios/lib/fixture.ts';
+import { mainFiles, setup } from './kit.ts';
+import type { Kit as IssueKit } from '../../scenarios/lib/issue-kit.ts';
 import { parseRecord, resolutionRecord } from '../../scenarios/lib/resolution.ts';
 import type { RunContext } from '../../src/types.ts';
 
@@ -593,6 +598,33 @@ test('logQuote strips timestamps and ANSI codes, redacts secrets before the cut 
   match(q[1] as string, /^refused with \*\*\* and <token> y+$/);
   equal(q[1]?.length, 200);
   doesNotMatch(q.join(' '), /S3CRET|ghp_/);
+});
+
+test('logQuote keeps a line whose only refusal marker is the .nibfin/settings.json name', () => {
+  const q = logQuote('2026-11-28T10:00:01Z .nibfin/settings.json is invalid: "tools" must be an object\n2026-11-28T10:00:02Z unrelated line', []);
+  deepEqual(q, ['.nibfin/settings.json is invalid: "tools" must be an object']);
+});
+
+test('removing the invalid config deletes both .nibfin/settings.json and a stale root .nibfin.json from main', async () => {
+  const h = setup();
+  await writeMainFiles(
+    h.kit.github,
+    EXEC,
+    [
+      { path: SETTINGS_FILE, content: '{"tools": 1}\n' },
+      { path: OLD_SETTINGS_FILE, content: '{}\n' },
+    ],
+    'add',
+  );
+  ok(mainFiles(h, EXEC)?.has(SETTINGS_FILE));
+  ok(mainFiles(h, EXEC)?.has(OLD_SETTINGS_FILE));
+  await removeInvalidConfig({ gh: h.kit.github } as unknown as IssueKit, EXEC);
+  equal(mainFiles(h, EXEC)?.has(SETTINGS_FILE), false);
+  equal(mainFiles(h, EXEC)?.has(OLD_SETTINGS_FILE), false);
+  ok(mainFiles(h, EXEC)?.has('README.md'));
+  const before = h.fake.writes.length;
+  await removeInvalidConfig({ gh: h.kit.github } as unknown as IssueKit, EXEC);
+  equal(h.fake.writes.length, before);
 });
 
 test('with no repair job the text lists every job, says no repair Job was dispatched and names the Core next step', async () => {
