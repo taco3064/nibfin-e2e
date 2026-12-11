@@ -868,32 +868,40 @@ text only, and the Dashboard's responses are never mocked or intercepted.
   login (R5.89, R5.90). The Dashboard on a machine without nibfin-host is not exercised: a second one
   would disturb the shared host's Dashboard.
 
-### What `live-page` judges about Runners
+### What `live-page` judges about stations
 
-- **The data (R9.57).** Every snapshot message must say for each Runner slot entry how many slots it
-  has and how many are busy (the others are idle), give the numbers of queued and running jobs, and
-  give for each busy slot a job with its Repository, Issue number, Issue title and stage. A job of a
-  commit has no Issue, so it is judged for Repository and stage only. Only the content of the data is
-  tested, not that it comes from the Owner's Worker. A failure says whether the job list was missing
-  or null, empty, not a list (always a failure) or how many entries it had.
-- **No job list.** The Worker is redeployed only when it is behind the latest image (R5.93), so an
-  older build may send busy slots with a missing or null job list. Then, and only then, the Owner's
-  Worker URL is derived from the workers.dev subdomain of the Live socket's host and the Owner's
-  public account id, and the commit on that Worker's public `/live` (read without a credential) is
-  compared with the nibfin-core commit of GHCR `:main`. A Worker shown to be behind is reported as
-  `precondition not reached` instead of an R9.57 verdict on those slots; other failures of the run are
-  still reported before it. A current Worker, or one that cannot be placed (no commit, an unknown or
-  newer commit, a failed read, no URL derivable from the socket host), stays an R9.57 failure. Both
-  reasons name the `/live` commit, the latest image and its commit, the placement and the busy slots.
-- **The page (R9.11).** When the latest data has a job, the page has 10 seconds to show those facts in
-  one busy Runner row. A Runner that becomes idle or takes another Issue meanwhile is no failure. The
-  page draws one card per slot, so the jobs of a provider with more jobs than busy slots, with more
-  busy slots than slots or without a slot entry are not judged on the page.
-- **Names (R9.11).** No Runner or host name may be in the data or on the page. A name that is only
-  part of an Issue title or a job's Repository is no leak.
-- **No busy Runner.** This is an exception to the rule that
-  [an unexercised situation fails](#issue-fixture-kit-scenarioslibissue-kitts): e2e must not give the Owner's Runners
-  work (R8.29), so when none is busy while the scenario watches, it can pass, and its result says that
+- **The data (R9.57).** Every snapshot message must say how many concurrent jobs the station has and
+  how many are busy (`runners.shared`; the others are idle), give the numbers of queued and running
+  jobs, and give for each busy cell a job with its Repository, Issue number, Issue title and stage. A
+  job of a commit has no Issue, so it is judged for Repository and stage only. The per-provider
+  `runners.slots` repeat the shared count and are not judged or added up. A `busy` above `total`, or
+  more jobs than busy cells, is no failure. Only the content of the data is tested, not that it comes
+  from the Owner's installation. A failure says whether the job list was missing or null, empty, not a
+  list (always a failure) or how many entries it had.
+- **No shared count or job list.** The Worker is redeployed only when it is behind the latest image
+  (R5.93), so an older build may send no `runners.shared`, or busy cells with a missing or null job
+  list. Then, and only then, the Owner's Worker URL is derived from the workers.dev subdomain of the
+  Live socket's host and the Owner's public account id, and the commit on that Worker's public `/live`
+  (read without a credential) is compared with the nibfin-core commit of GHCR `:main`. A Worker shown
+  to be behind is reported as `precondition not reached` instead of an R9.57 verdict on what it did not
+  send; other failures of the run are still reported before it. A current Worker, or one that cannot be
+  placed (no commit, an unknown or newer commit, a failed read, no URL derivable from the socket host),
+  stays an R9.57 failure. Both reasons name the `/live` commit, the latest image and its commit, the
+  placement and what was missing.
+- **The grid (R9.57).** The page's "Capacity" region must show one cell for each concurrent job, as
+  many of them busy as the data says. It has 10 seconds a try to agree with the latest data, and passes
+  when any read agreed. A page without that region fails.
+- **The busy cells (R9.11).** When the latest data has a job, the Capacity region has 10 seconds to
+  show those facts in one busy cell. A job that leaves its cell or takes another stage meanwhile is no
+  failure. The page gives its busy cells the jobs in list order, so only the first jobs, as many as
+  there are busy cells, are judged on the page.
+- **Names (R9.11).** No station or host name may be in the data or on the page. The Owner's names are
+  not public, so what is checked is that no station, host or machine key of the data has a value and
+  that no self-hosted runner name of the Nibfin job records appears. An unknown station name in other
+  text would not be found. A name that is only part of an Issue title or a job's Repository is no leak.
+- **No busy cell.** This is an exception to the rule that
+  [an unexercised situation fails](#issue-fixture-kit-scenarioslibissue-kitts): e2e must not give the Owner's stations
+  work (R8.29), so when no cell is busy while the scenario watches, it can pass, and its result says that
   the busy part was not seen. The result also says when jobs were seen but the page was not judged.
 - A failure names the Repository, Issue number and title only of jobs of nibfin-core, gh-nibfin and
   nibfin-e2e.
@@ -1078,8 +1086,8 @@ on them through this kit:
 - A scenario pauses its open fixtures in `finally`, so a failure does not keep
   spending Runner time.
 - A rule whose triggering situation did not happen is reported `failed` as
-  "not exercised", never `passed`. The one exception is the busy Runner of
-  [`live-page`](#what-live-page-judges-about-runners).
+  "not exercised", never `passed`. The one exception is the busy cell of
+  [`live-page`](#what-live-page-judges-about-stations).
 
 ### The `status-views` scenario
 

@@ -1,7 +1,8 @@
-// Pure judgement of what the public Live page says about Runners: the data of a snapshot message
-// (Proposal R9.57) and the cards of busy Runners on the page (Proposal R9.11). No browser, no network.
-// The data's field names follow the `status --json` schema (Proposal R9.45).
-import { normalText } from '../dashboard/checks.ts';
+// Pure judgement of what the public Live page says about the Owner's station: the data of a snapshot
+// message and the page's grid of one cell per concurrent job (Proposal R9.57), and the cards of busy
+// cells (Proposal R9.11). No browser, no network. The data's field names follow the `status --json`
+// schema (Proposal R9.45).
+import { liveWorkNames, normalText } from '../dashboard/checks.ts';
 import { issueRef, slotRows } from '../dashboard/runner-checks.ts';
 import type { RunnerRow } from '../dashboard/runner-checks.ts';
 
@@ -17,16 +18,11 @@ export interface LiveJob {
   stage?: string;
 }
 
-/** One entry of `result.runners.slots`; a number that is no non-negative integer is absent. */
-interface LiveSlot {
-  provider?: string;
-  total?: number;
-  busy?: number;
-}
-
 export interface LiveRunners {
-  /** Absent when `slots` is not a list. */
-  slots?: LiveSlot[];
+  /** The station's concurrent jobs; a number that is no non-negative integer is absent. */
+  shared?: { total?: number; busy?: number };
+  /** Whether `shared` is missing or null, given as something other than an object, or an object. */
+  sharedForm: 'absent' | 'malformed' | 'object';
   /** Empty when `jobs` is absent or not a list. */
   jobs: LiveJob[];
   /** Whether `jobs` is missing or null, given as something other than a list, or a list. */
@@ -52,23 +48,30 @@ function liveJob(entry: unknown): LiveJob {
   };
 }
 
-/** The Runner data of a snapshot message, or undefined when it has no `result.runners`. */
+/** The station data of a snapshot message, or undefined when it has no `result.runners`. */
 export function liveRunners(snapshot: unknown): LiveRunners | undefined {
   const runners = object(object(object(snapshot)?.result)?.runners);
   if (!runners) return undefined;
-  const { slots, jobs } = runners;
+  const { jobs } = runners;
+  const shared = object(runners.shared);
   return {
-    slots: Array.isArray(slots)
-      ? slots.map((entry) => {
-          const o = object(entry) ?? {};
-          return { provider: filled(o.provider), total: count(o.total), busy: count(o.busy) };
-        })
-      : undefined,
+    shared: shared && { total: count(shared.total), busy: count(shared.busy) },
+    sharedForm: shared ? 'object' : runners.shared === undefined || runners.shared === null ? 'absent' : 'malformed',
     jobs: Array.isArray(jobs) ? jobs.map(liveJob) : [],
     jobsList: Array.isArray(jobs) ? 'list' : jobs === undefined || jobs === null ? 'absent' : 'malformed',
     queued: count(runners.queued),
     running: count(runners.running),
   };
+}
+
+/**
+ * The cells of the station: one for each concurrent job, `busy` of them busy. `busy` may be above
+ * `total` after a host lowers its count, so no more cells are busy than there are. Undefined when
+ * either count is missing.
+ */
+export function cells(r: LiveRunners | undefined): { total: number; busy: number } | undefined {
+  const { total, busy } = r?.shared ?? {};
+  return total === undefined || busy === undefined ? undefined : { total, busy: Math.min(busy, total) };
 }
 
 /** A job of a commit names no Issue, so it is not judged for an Issue number or title. */
@@ -100,73 +103,49 @@ export function jobName(job: LiveJob, allowed: string[]): string {
   return `the job of ${repo}${number}${job.title ? ` "${job.title}"` : ''}`;
 }
 
-/** A provider name as a failure may quote it: only a short plain word. */
-const providerName = (p: string | undefined) => (p && /^[\w-]{1,32}$/.test(p) ? p : 'a provider');
-
-interface Provider {
-  name: string | undefined;
-  /** Whether every slot entry of the provider gives both numbers. */
-  counted: boolean;
-  total: number;
-  busy: number;
-  jobs: number;
-}
-
-/** The slot entries of each provider summed up, with the number of `jobs` entries that name it. */
-function providers(r: LiveRunners): Provider[] {
-  const out = new Map<string | undefined, Provider>();
-  for (const s of r.slots ?? []) {
-    const p = out.get(s.provider) ?? { name: s.provider, counted: true, total: 0, busy: 0, jobs: 0 };
-    p.counted &&= s.total !== undefined && s.busy !== undefined;
-    p.total += s.total ?? 0;
-    p.busy += s.busy ?? 0;
-    p.jobs = r.jobs.filter((j) => j.provider === s.provider).length;
-    out.set(s.provider, p);
-  }
-  return [...out.values()];
-}
-
-/** What a busy slot without its job has, by the state of `runners.jobs`. */
-function listed(r: LiveRunners, jobsOfProvider: number): string {
+/** What busy cells without their jobs have, by the state of `runners.jobs`. */
+function listed(r: LiveRunners): string {
   if (r.jobsList === 'absent') return 'no job list (runners.jobs is absent)';
   if (r.jobsList === 'malformed') return 'no job list (runners.jobs is not a list)';
-  return r.jobs.length ? `${jobsOfProvider} jobs entry(s)` : 'an empty job list';
+  return r.jobs.length ? `${r.jobs.length} jobs entry(s)` : 'an empty job list';
 }
 
-/** What the Runner data of one snapshot lacks. */
+/** What the station data of one snapshot lacks. */
 export interface DataProblems {
   /** What is a failure of the data by itself. */
   problems: string[];
   /**
-   * The busy slots of a snapshot that has no job list at all. An older build of the Worker may send
-   * none, so these are judged only after the Worker's build is placed against the latest image.
+   * What a snapshot lacks that an older build of the Worker may not send: the station's concurrent
+   * jobs, or any job list for its busy cells. Judged only after the Worker's build is placed against
+   * the latest image.
    */
   unlisted: string[];
 }
 
 /**
- * What the Runner data of one snapshot lacks (Proposal R9.57). A slot entry gives `busy` of its
- * `total` slots as busy and the others as idle. More `jobs` entries than busy slots, or `busy` above
- * `total`, is no problem by itself: a host may stop declaring a provider while a job of it still runs.
+ * What the station data of one snapshot lacks (Proposal R9.57): the concurrent jobs and how many are
+ * busy, the queued and running counts, and a job for each busy cell. `busy` above `total`, or more
+ * `jobs` entries than busy cells, is no problem by itself: a host may lower its count while jobs still
+ * run. The per-provider `slots` are not judged: each provider repeats the station's shared count.
  */
 export function dataProblems(snapshot: unknown, allowed: string[]): DataProblems {
   const r = liveRunners(snapshot);
-  if (!r) return { problems: ['the Runner data (result.runners) is missing'], unlisted: [] };
+  if (!r) return { problems: ['the station data (result.runners) is missing'], unlisted: [] };
   const out: string[] = [];
   const unlisted: string[] = [];
-  if (!r.slots) out.push('the list of Runner slots (runners.slots) is missing');
-  for (const s of r.slots ?? [])
+  if (r.sharedForm === 'absent') unlisted.push("the station's concurrent jobs (runners.shared) are missing");
+  else if (r.sharedForm === 'malformed') out.push("the station's concurrent jobs (runners.shared) are not an object");
+  else
     for (const key of ['total', 'busy'] as const)
-      if (s[key] === undefined)
-        out.push(`a slot entry of ${providerName(s.provider)} has no ${key} that is a non-negative integer`);
+      if (r.shared?.[key] === undefined) out.push(`runners.shared has no ${key} that is a non-negative integer`);
   for (const key of ['queued', 'running'] as const)
     if (r[key] === undefined) out.push(`the number of ${key} jobs (runners.${key}) is missing or no non-negative integer`);
   if (r.jobsList === 'malformed') out.push('runners.jobs is not a list');
-  for (const p of providers(r))
-    if (p.jobs < p.busy)
-      (r.jobsList === 'absent' ? unlisted : out).push(
-        `${providerName(p.name)} has ${p.busy} busy slot(s) and ${listed(r, p.jobs)}, so the Repository, Issue number, Issue title and stage of a busy Runner are missing`,
-      );
+  const grid = cells(r);
+  if (grid && r.jobs.length < grid.busy)
+    (r.jobsList === 'absent' ? unlisted : out).push(
+      `${grid.busy} busy cell(s) and ${listed(r)}, so the Repository, Issue number, Issue title and stage of a busy cell are missing`,
+    );
   for (const job of r.jobs) {
     const missing = lacking(job);
     if (missing.length) out.push(`${jobName(job, allowed)} lacks its ${missing.join(', ')}`);
@@ -175,9 +154,9 @@ export function dataProblems(snapshot: unknown, allowed: string[]): DataProblems
 }
 
 /**
- * Judges the busy slots that came without a job list, given where the Owner's Worker stands against
- * the latest image. A Worker shown to be behind is run state, so R9.57 is not judged for them
- * (Proposal R5.93); otherwise each is a failure. Both name the facts of the placement.
+ * Judges what an older Worker build may not send, given where the Owner's Worker stands against the
+ * latest image. A Worker shown to be behind is run state, so R9.57 is not judged for it (Proposal
+ * R5.93); otherwise each is a failure. Both name the facts of the placement.
  */
 export function judgeUnlisted(
   unlisted: string[],
@@ -189,7 +168,7 @@ export function judgeUnlisted(
   return {
     problems: [],
     notReached: [
-      `R9.57 not judged: the Owner's Worker runs a build behind the latest image, so its Live data has no job list (run state, Proposal R5.93): ${place.text}; observed ${seen.join('; ')}`,
+      `R9.57 not judged: the Owner's Worker runs a build behind the latest image, so its Live data lacks part of what R9.57 asks (run state, Proposal R5.93): ${place.text}; observed ${seen.join('; ')}`,
     ],
   };
 }
@@ -205,19 +184,42 @@ export function workerUrlOf(socketUrl: string, ownerId: number): string | undefi
 }
 
 /**
- * The jobs of a snapshot the page can be judged for: those with all their facts whose provider has a
- * slot entry, no more busy slots than slots and no more `jobs` entries than busy slots. The page draws
- * one card per slot, so otherwise any job of that provider may be the one without a card.
+ * The jobs of a snapshot the page can be judged for: the page gives its busy cells the jobs in list
+ * order, so these are the first as many as there are busy cells, less those that lack a fact.
  */
 export function pageJobs(snapshot: unknown): LiveJob[] {
   const r = liveRunners(snapshot);
-  if (!r) return [];
-  const carded = new Set(
-    providers(r)
-      .filter((p) => p.name !== undefined && p.counted && p.busy <= p.total && p.jobs <= p.busy)
-      .map((p) => p.name),
-  );
-  return r.jobs.filter((j) => carded.has(j.provider) && !lacking(j).length);
+  const grid = cells(r);
+  return r && grid ? r.jobs.slice(0, grid.busy).filter((j) => !lacking(j).length) : [];
+}
+
+/** The page text without the Issue titles and Repositories the Live data names, which say nothing of their own. */
+export function withoutWork(text: string, messages: unknown[]): string {
+  const spaced = (s: string) => s.replace(/\s+/g, ' ').trim();
+  const names = [...new Set(messages.flatMap(liveWorkNames).map(spaced))].filter(Boolean);
+  // The longest first, so a title that holds another one is taken out whole.
+  return names.sort((a, b) => b.length - a.length).reduce((out, n) => out.split(n).join(' '), spaced(text));
+}
+
+/** What `gridMismatch` gives for data without the station's counts, which `dataProblems` reports. */
+export const GRID_NOT_JUDGED = 'the grid was not judged: the data has no concurrent job counts';
+
+/**
+ * How the page's grid, read as the rows of its capacity region, differs from the cells of the snapshot
+ * (Proposal R9.57), or undefined when they match. The snapshot's titles and Repositories are taken out
+ * of each row first, so a title holding "idle" or "busy" is no state.
+ */
+export function gridMismatch(rows: RunnerRow[], snapshot: unknown): string | undefined {
+  const grid = cells(liveRunners(snapshot));
+  if (!grid) return GRID_NOT_JUDGED;
+  const states = slotRows(rows.map((r) => ({ ...r, text: withoutWork(r.text, [snapshot]) }))).map((r) => r.state);
+  const of = (state: string) => states.filter((s) => s === state).length;
+  const busy = of('busy');
+  const offline = of('offline');
+  const shown = busy + of('idle') + offline;
+  if (shown === grid.total && busy === grid.busy && !offline) return undefined;
+  const also = offline ? `, ${offline} offline` : '';
+  return `the page shows ${shown} cell(s), ${busy} busy${also}; the data has ${grid.total}, ${grid.busy} busy`;
 }
 
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -236,7 +238,7 @@ const namesStage = (text: string, stage: string) =>
   new RegExp(`(?<![a-z0-9])${escapeRe(spaced(stage))}(?![a-z0-9])`).test(spaced(text));
 
 /**
- * What the page lacks of one job's facts (Proposal R9.11), or undefined when one busy Runner row
+ * What the page lacks of one job's facts (Proposal R9.11), or undefined when one busy cell
  * shows them all. An Issue title may hold state words, stage words and `#N`, so it is looked for in
  * the whole row and taken out of the row before anything else is read from it.
  */
@@ -259,7 +261,7 @@ export function pageMissing(job: LiveJob, rows: RunnerRow[]): string | undefined
     if (!missing.length) return undefined;
     if (!best || missing.length < best.length) best = missing;
   }
-  return best ? `the busy Runner row with the most of its facts lacks the ${best.join(', ')}` : 'no busy Runner row was found';
+  return best ? `the busy cell with the most of its facts lacks the ${best.join(', ')}` : 'no busy cell was found';
 }
 
 const sameJob = (a: LiveJob, b: LiveJob) =>
@@ -300,18 +302,22 @@ export function pageStep(watch: PageWatch, rows: RunnerRow[], latest: unknown): 
 export const pageProblems = (watch: PageWatch, allowed: string[]) =>
   watch.waiting.map((w) => `${jobName(w.job, allowed)}: ${w.missing}`);
 
-/** The part of the result about Runners: the latest counts, and whether a busy Runner was seen and judged. */
-export function runnerSummary(snapshots: unknown[], pageJudged: boolean): string {
+/**
+ * The part of the result about the station: the latest counts, whether the page's grid matched them,
+ * and whether a busy cell was seen and judged.
+ */
+export function runnerSummary(snapshots: unknown[], pageJudged: boolean, gridMatched: boolean): string {
   const latest = liveRunners(snapshots[snapshots.length - 1]);
-  const slots = (latest?.slots ?? []).reduce((sum, s) => sum + (s.total ?? 0), 0);
+  const grid = cells(latest);
   const busySeen = snapshots.some((s) => {
     const r = liveRunners(s);
-    return r !== undefined && (r.jobs.length > 0 || (r.slots ?? []).some((slot) => (slot.busy ?? 0) > 0));
+    return r !== undefined && (r.jobs.length > 0 || (r.shared?.busy ?? 0) > 0);
   });
   const busy = pageJudged
-    ? 'a busy Runner was judged in the data and on the page'
+    ? 'a busy cell was judged in the data and on the page'
     : busySeen
-      ? 'a job was seen in the data, but the page was not judged for a busy Runner, because no job both stayed long enough and was sure to have a card'
-      : 'no Runner was busy while the scenario watched, so the busy part was not seen';
-  return `${slots} Runner slot(s), ${latest?.queued} queued and ${latest?.running} running job(s); ${busy}`;
+      ? 'a job was seen in the data, but the page was not judged for a busy cell, because no job both stayed long enough and was sure to have a cell'
+      : 'no cell was busy while the scenario watched, so the busy part was not seen';
+  const page = gridMatched ? "the page's grid matched the data" : "the page's grid was not matched";
+  return `${grid?.total} concurrent job(s), ${grid?.busy} busy, ${latest?.queued} queued and ${latest?.running} running job(s); ${page}; ${busy}`;
 }
