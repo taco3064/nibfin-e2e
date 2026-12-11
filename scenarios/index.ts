@@ -43,7 +43,7 @@ export const OTHER_IDS = [
   'image-provenance',
 ];
 
-/** The login volume, model choice, `.nibfin/settings.json` (rejections and the offline limit), host memory and image scenarios. */
+/** The login volume, model choice, `.nibfin/settings.json` and `.nibfin/Containerfile` (rejections) and the offline limit, host memory and image scenarios. */
 export function createScenarios(host: HostServices): Scenario[] {
   const kitFor = (ctx: Parameters<typeof createKit>[1]) => createKit(host, ctx);
   return [

@@ -3,11 +3,13 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { DEADLINE } from '../../scenarios/lib/waits.ts';
 import { ATTEMPT_BOUND, CASES, MARGIN, MAX_ATTEMPTS, REJECTION_WAIT, configRejections } from '../../scenarios/config-rejections.ts';
-import { ACCEPTED, ACCEPTED_CASE, REJECTIONS, caseOf, withAccepted } from './config-cases.ts';
+import { ACCEPTED, ACCEPTED_CASE, ACCEPTED_CASES, ACCEPTED_CONTAINERFILE, REJECTIONS, caseOf, isAccepted, withAccepted } from './config-cases.ts';
 import { EXEC } from './kit.ts';
 import { ctxFor, simulate, until } from './sim.ts';
 import type { JobPlan } from './sim.ts';
 
+/** The last `.nibfin/settings.json` rejection case, which the tests that fail one case's pairing use. */
+const LAST_REJECTED = 'unknown models item';
 const ALL_NAMES = [...new Set(['.nibfin/settings.json', ...REJECTIONS.flatMap((k) => k.names)])].join(', ');
 /** Nibfin's marked pending comment, naming the Job that wrote it (`{job}` becomes the Job's id) and, in `text`, what the diagnostic says. */
 const pendingText = (text: string, code = 'CONFIG_INVALID') =>
@@ -126,7 +128,7 @@ function byAttempt(pick: (name: string, attempt: number, sim: Sim) => JobPlan | 
       const name = caseOf(sim, issue);
       const attempt = attempts.filter((x) => x.name === name).length + 1;
       attempts.push({ name, attempt, issue });
-      return pick(name, attempt, sim) ?? (name === ACCEPTED_CASE.name ? ACCEPTED : REJECTED);
+      return pick(name, attempt, sim) ?? (isAccepted(name) ? ACCEPTED : REJECTED);
     },
     { runners },
   );
@@ -173,7 +175,7 @@ test("config-rejections: Jobs that ran on an already judged case's commit on eve
             a + 1,
             x.issue,
             esc(src),
-            `its commit holds the \\.nibfin\\/settings\\.json of case 'wrong role name', which was already judged \\(this case's commit is ${esc(commitOf(sim, x.issue))}\\)`,
+            `its commit holds the files of case 'wrong role name', which was already judged \\(this case's commit is ${esc(commitOf(sim, x.issue))}\\)`,
           ),
         ),
       ),
@@ -304,7 +306,7 @@ test('config-rejections: with retries, no more attempts than Runners are in flig
 const limitWith = (spare: number) => ATTEMPT_BOUND + MARGIN + spare;
 
 test("config-rejections: an unattributed case gets no further attempt that could not end before the scenario's cutoff", async () => {
-  const target = CASES.at(-1)?.name as string;
+  const target = LAST_REJECTED;
   const { sim, attempts } = byAttempt((name) => (name === target ? { ...REJECTED, commitGone: true, resultsAfterMs: 60_000 } : undefined), 1);
   // The target's first attempt takes 60 s, after which another could not end before the cutoff.
   const out = await configRejections(() => sim.kit).run(ctxOf(sim, limitWith(30_000)));
@@ -545,19 +547,30 @@ test("config-rejections: a pending comment written by a Job on another case's co
   match(
     f,
     new RegExp(
-      `attempt 1: o/exec#\\d+ \\(job [0-9a-f-]{36}, commit ${src}\\): the pending comment \\(code CONFIG_INVALID\\) names this job; its commit holds the \\.nibfin\\/settings\\.json of case '${other}', which was already judged`,
+      `attempt 1: o/exec#\\d+ \\(job [0-9a-f-]{36}, commit ${src}\\): the pending comment \\(code CONFIG_INVALID\\) names this job; its commit holds the files of case '${other}', which was already judged`,
     ),
   );
   ok(!/R7\.\d+: missing file: the (Issue gets pending|comment names|no agent ran)/.test(out.reason), out.reason);
 });
 
-test('config-rejections: a pending comment that names no job, or a job never seen, is run state, not an R7 failure', async () => {
+/** A job nibfin-host still lists as running, which no container of the watch matches; a light stage, so it takes no Runner slot. */
+const LISTED = '11111111-2222-3333-4444-555555555555';
+/** Lists the job on nibfin-host until the Issue is closed, so the Runner-idle check of a later attempt does not see it. */
+function listJob(sim: Sim, issue: number, id = LISTED) {
+  const job = { id, repo: EXEC, issue, stage: 'route', state: 'running', startedAt: new Date(0).toISOString() };
+  sim.nibfin.jobs.push(job);
+  const closed = () => sim.repo(EXEC).issues.find((i) => i.number === issue)?.state === 'closed';
+  void until(closed, 'its Issue closed').then(() => sim.nibfin.jobs.splice(sim.nibfin.jobs.indexOf(job), 1));
+}
+
+test('config-rejections: a pending comment that names no job, or a job nibfin-host still lists but never seen, is run state, not an R7 failure', async () => {
   const lacking = new Map([
     ['missing file', '- Run: https://example.test/run/1'],
     ['symlink escape', '- Run: job 11111111-2222-3333-4444-555555555555'],
   ]);
-  const { sim } = byAttempt((name) => {
+  const { sim, attempts } = byAttempt((name) => {
     const run = lacking.get(name);
+    if (run?.includes(LISTED)) listJob(sim, attempts.at(-1)?.issue as number);
     return run
       ? { labels: ['pending'], comments: [`<!-- nibfin:pending -->\n- Code: CONFIG_INVALID\n${run}\n\n.nibfin/skills/escape.md`], log: '' }
       : undefined;
@@ -600,10 +613,10 @@ test('config-rejections: the accepted case passes under R7.1 and R7.15 when the 
   equal(mine.length, 1);
   const issue = mine[0]?.issue as number;
   equal([...sim.jobs.values()].find((r) => r.issue === issue)?.commit, commitOf(sim, issue));
-  // Only the accepted case's Issue is paused; no rejection case's attempt is.
+  // Only the accepted cases' Issues are paused; no rejection case's attempt is.
   deepEqual(
     attempts.filter((x) => labelsOf(sim, x.issue).includes('pause')).map((x) => x.name),
-    [ACCEPTED_CASE.name],
+    ACCEPTED_CASES.map((k) => k.name),
   );
 });
 
@@ -681,7 +694,7 @@ test("config-rejections: a rejection case's Job on the accepted case's commit ju
 const AT_ROUTE: JobPlan = { route: REJECTED, noAgent: true };
 
 test('config-rejections: a rejection with no agent-stage container is judged on its first attempt, long before the agent Job bound', async () => {
-  const { sim, attempts } = byAttempt((name) => (name === ACCEPTED_CASE.name ? undefined : AT_ROUTE), 1);
+  const { sim, attempts } = byAttempt((name) => (isAccepted(name) ? undefined : AT_ROUTE), 1);
   const began = sim.kit.now();
   const out = await configRejections(() => sim.kit).run(ctxOf(sim));
   equal(out.status, 'passed', out.reason);
@@ -730,14 +743,15 @@ test('config-rejections: the accepted case with an agent Job is paused at its st
   ok(labels.includes('pause') && labels.includes('shaped'), labels.join(', '));
 });
 
-test('config-rejections: a comment naming a job never seen, with no agent-stage container, is run state at the bound', async (t) => {
+test('config-rejections: a comment naming a job nibfin-host still lists but never seen, with no agent-stage container, is run state at the bound', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const target = CASES.at(-1)?.name as string;
-  const { sim, attempts } = byAttempt((name) =>
-    name === target
+  const target = LAST_REJECTED;
+  const { sim, attempts } = byAttempt((name) => {
+    if (name === target) listJob(sim, attempts.at(-1)?.issue as number);
+    return name === target
       ? { route: { labels: ['pending'], comments: ['<!-- nibfin:pending -->\n- Code: CONFIG_INVALID\n- Run: job 11111111-2222-3333-4444-555555555555'] }, noAgent: true }
-      : undefined,
-  1);
+      : undefined;
+  }, 1);
   const out = await pastBound(t, sim, configRejections(() => sim.kit).run(ctxOf(sim)));
   equal(out.status, 'failed');
   equal(attempts.filter((x) => x.name === target).length, MAX_ATTEMPTS);
@@ -747,7 +761,7 @@ test('config-rejections: a comment naming a job never seen, with no agent-stage 
 
 test('config-rejections: with neither a rejection nor an agent Job by the bound, the case fails naming the labels, the latest comment and the containers seen', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const target = CASES.at(-1)?.name as string;
+  const target = LAST_REJECTED;
   const { sim, attempts } = byAttempt((name) =>
     name === target ? { route: { comments: ['Routing the Issue.'] }, noAgent: true } : undefined,
   1);
@@ -771,7 +785,7 @@ const LIGHT = { labels: ['pending'], comments: [pendingText(`.nibfin/settings.js
 const NO_GIT = /exited 128: fatal: not a git repository/;
 
 test('config-rejections: a rejection written by a route Job without a git workspace is judged as its own case on the first attempt', async () => {
-  const { sim, attempts } = byAttempt((name) => (name === ACCEPTED_CASE.name ? undefined : { route: LIGHT, noAgent: true }), 2);
+  const { sim, attempts } = byAttempt((name) => (isAccepted(name) ? undefined : { route: LIGHT, noAgent: true }), 2);
   const out = await configRejections(() => sim.kit).run(ctxOf(sim));
   equal(out.status, 'passed', out.reason);
   deepEqual(listed(out.reason), SEQUENTIAL);
@@ -783,7 +797,7 @@ test('config-rejections: a failing check of a Job without a git workspace names 
   const { sim, attempts } = byAttempt((name) =>
     name === target
       ? { route: { ...LIGHT, comments: [pendingText('.nibfin/settings.json has a bad path')] }, noAgent: true }
-      : name === ACCEPTED_CASE.name
+      : isAccepted(name)
         ? { route: LIGHT, noAgent: true }
         : undefined,
   1);
@@ -814,7 +828,7 @@ test('config-rejections: a rejection written by a later light Job without a git 
 });
 
 test("config-rejections: another Issue's Job without a git workspace pairs nothing: retried, then run state naming both sources", async () => {
-  const target = CASES.at(-1)?.name as string;
+  const target = LAST_REJECTED;
   const { sim, attempts } = byAttempt((name, _a, sim) => {
     if (name === CASES[0]?.name) return { route: LIGHT, noAgent: true };
     if (name !== target) return undefined;
@@ -847,7 +861,7 @@ async function pastBound<T>(t: TestContext, sim: Sim, run: Promise<T>): Promise<
 }
 
 test('config-rejections: a light-stage Job that paired an attempt is kept as a light-stage-job sample, and the verdict is the same', async () => {
-  const pick = (name: string) => (name === ACCEPTED_CASE.name ? undefined : { route: LIGHT, noAgent: true });
+  const pick = (name: string) => (isAccepted(name) ? undefined : { route: LIGHT, noAgent: true });
   const samples: { name: string; source: string; text: string }[] = [];
   const plain = byAttempt(pick, 2);
   const without = await configRejections(() => plain.sim.kit).run(ctxOf(plain.sim));
@@ -869,4 +883,102 @@ test('config-rejections: a light-stage Job that paired an attempt is kept as a l
   ok((doc.projection as { imageName?: string }).imageName, 'the projection names its image');
   ok(doc.pendingComment && typeof doc.pendingComment === 'object', 'the pending comment is kept');
   equal((doc.pendingComment as { job?: string }).job, (doc.event as { labels?: { job?: string } }).labels?.job);
+});
+
+/** A rejection from a job nibfin-host ran with no container, as it does for an invalid Containerfile. */
+const BEFORE_CONTAINER: JobPlan = { noContainer: true, labels: ['pending'], comments: [pendingText(`.nibfin/Containerfile ${ALL_NAMES}`)] };
+
+test('config-rejections: a rejection from a job that ran no container is judged as its own case on the first attempt, long before the agent Job bound', async () => {
+  const { sim, attempts } = byAttempt((name) => (isAccepted(name) ? undefined : BEFORE_CONTAINER), 1);
+  const began = sim.kit.now();
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
+  equal(out.status, 'passed', out.reason);
+  equal(attempts.length, CASES.length);
+  deepEqual(listed(out.reason), SEQUENTIAL);
+  equal(of(sim.timeline, 'containerless').length, REJECTIONS.length);
+  ok(sim.kit.now() - began <= REJECTIONS.length * 30_000, `the run took ${sim.kit.now() - began} ms`);
+  ok(sim.repo(EXEC).issues.every((i) => i.state === 'closed'));
+});
+
+test('config-rejections: a failing check of a job that ran no container names the commit and where it came from', async () => {
+  const { sim, attempts } = byAttempt((name) =>
+    name === ACCEPTED_CONTAINERFILE.name
+      ? { ...BEFORE_CONTAINER, comments: [pendingText('.nibfin/Containerfile: line 2: RUN is wrong')] }
+      : isAccepted(name)
+        ? undefined
+        : BEFORE_CONTAINER,
+  1);
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
+  equal(out.status, 'failed');
+  const issue = attempts.find((x) => x.name === ACCEPTED_CONTAINERFILE.name)?.issue as number;
+  ok(out.reason.includes(`o/exec#${issue} (job `), out.reason);
+  ok(out.reason.includes(`, commit ${commitOf(sim, issue)}) [commit taken as main's only unpaired case commit: the job ran no container]: `), out.reason);
+  match(out.reason, /R7\.18: Containerfile FROM nibfin with a trivial RUN: the Issue does not get pending/);
+});
+
+test("config-rejections: a job that ran no container is not paired while nibfin-host's status cannot be read, and is once it can", async () => {
+  let failing = 0;
+  const target = 'Containerfile COPY';
+  const sim: Sim = simulate(
+    (_repo, issue) => {
+      const name = caseOf(sim, issue);
+      if (name === target) return { ...BEFORE_CONTAINER, during: () => (failing = 3) };
+      return isAccepted(name) ? ACCEPTED : REJECTED;
+    },
+    {
+      runners: 1,
+      respond: (argv) => (argv.join(' ').includes('status --json') && failing > 0 ? (failing--, { code: 1, stderr: 'status failed' }) : undefined),
+    },
+  );
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
+  equal(out.status, 'passed', out.reason);
+  equal(failing, 0);
+  ok(sim.logs.some((l) => /reading nibfin-host's status for job .* failed: gh nibfin status --json exited 1/.test(l)), sim.logs.join('\n'));
+});
+
+test('config-rejections: the accepted Containerfile case passes on a published Shape, and a CONFIG_INVALID rejection of it fails R7.18 naming the file', async () => {
+  const pass = byAttempt(() => undefined, 1);
+  const good = await configRejections(() => pass.sim.kit).run(ctxOf(pass.sim));
+  equal(good.status, 'passed', good.reason);
+  for (const rule of ['R7.1', 'R7.18']) ok(good.reason.includes(`${rule}: ${ACCEPTED_CONTAINERFILE.name}: the Job went past the configuration check (an agent ran)`));
+  const { sim } = byAttempt((name) =>
+    name === ACCEPTED_CONTAINERFILE.name ? { labels: ['pending'], comments: [pendingText('.nibfin/Containerfile: line 2: RUN is wrong')], log: '' } : undefined,
+  1);
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
+  equal(out.status, 'failed');
+  match(out.reason, /R7\.18: Containerfile FROM nibfin with a trivial RUN: the Issue does not get pending/);
+  match(out.reason, /R7\.18: Containerfile FROM nibfin with a trivial RUN: no rejection comment names .*names \.nibfin\/Containerfile, RUN/);
+});
+
+test('config-rejections: the accepted Containerfile case whose project environment did not build is run state, not an R7.18 failure', async () => {
+  const { sim } = byAttempt((name) =>
+    name === ACCEPTED_CONTAINERFILE.name
+      ? { labels: ['pending'], comments: [pendingText('building the project environment failed', 'STAGE_IMAGE_BUILD_FAILED')], log: '' }
+      : undefined,
+  1);
+  const out = await configRejections(() => sim.kit).run(ctxOf(sim));
+  equal(out.status, 'failed');
+  const fs = failures(out.reason);
+  equal(fs.length, 2, out.reason);
+  for (const [i, rule] of ['R7.1', 'R7.18'].entries())
+    match(fs[i] ?? '', new RegExp(`^${esc(rule)}: ${esc(ACCEPTED_CONTAINERFILE.name)}: the case ran \\(observed: run state: the project environment of job [0-9a-f-]{36} did not build \\(STAGE_IMAGE_BUILD_FAILED: R7\\.19-R7\\.22 are not judged here\\)`));
+  ok(!/the Issue does not get pending/.test(out.reason), out.reason);
+});
+
+test('config-rejections: the accepted Containerfile case whose job nibfin-host still runs with no container at the bound is run state naming the job', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { sim, attempts } = byAttempt((name) => {
+    if (name !== ACCEPTED_CONTAINERFILE.name) return undefined;
+    listJob(sim, attempts.at(-1)?.issue as number, 'aaaaaaaa-2222-3333-4444-555555555555');
+    return { route: { comments: ['Routing the Issue.'] }, noAgent: true };
+  }, 1);
+  const out = await pastBound(t, sim, configRejections(() => sim.kit).run(ctxOf(sim)));
+  equal(out.status, 'failed');
+  const fs = failures(out.reason);
+  equal(fs.length, 2, out.reason);
+  const issue = attempts.find((x) => x.name === ACCEPTED_CONTAINERFILE.name)?.issue as number;
+  for (const f of fs) {
+    ok(f.includes(`the case ran (observed: run state: job aaaaaaaa-2222-3333-4444-555555555555 (route) of o/exec#${issue} was still running on nibfin-host with no container after 900 s`), f);
+    ok(f.includes('R7.19 is not judged here'), f);
+  }
 });

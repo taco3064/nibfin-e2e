@@ -1273,12 +1273,13 @@ Reasons and log lines name only the sandboxes. Taking work back after the offlin
 
 ### The `config-rejections` scenario
 
-`config-rejections` (Linux) checks what happens to a `.nibfin/settings.json` the user writes. Each case writes
+`config-rejections` (Linux) checks what happens to the settings files the user writes, `.nibfin/settings.json` and
+`.nibfin/Containerfile`. Each case writes
 its files to the execution sandbox's default branch, opens a fixture Issue and judges what the Job
 that read them leaves on it. It goes on as soon as the Issue shows a rejection that can be paired
 with a Job, whether or not an agent-stage Job starts, and otherwise after the first agent Job.
 
-Every case but one must be rejected: the Issue gets `pending`, Nibfin's pending comment names the
+Every case but two must be rejected: the Issue gets `pending`, Nibfin's pending comment names the
 rejected item, and no agent runs.
 
 | Rule | Rejected |
@@ -1291,13 +1292,23 @@ rejected item, and no agent runs.
 | R7.7 | a skill path outside the workspace, a symlink escape, a missing file |
 | R7.10 | the removed `writerBackend` |
 | R7.13 | an unknown provider or item under `models` |
+| R7.18 | a `.nibfin/Containerfile` with `COPY`; with a second `FROM` (a multi-stage build); with `RUN --mount`; with an `ENV` other than `JAVA_HOME`, `RUSTUP_HOME`, `CARGO_HOME`, `GOPATH` or `PATH`; over 64 KiB |
+
+Each Containerfile case is valid except for the one thing under test. R7.18 sets no wording, so the
+comment must name only `.nibfin/Containerfile` and the instruction it breaks (`COPY`, `FROM`, `RUN` or
+`ENV`; for the oversize file, only the path), never Core's exact sentence.
 
 At most as many cases run at once as there are Owner Runners, and the next case is written only after
 the previous attempt's rejection was attributed, its wait for one ended or the attempt ended. A case
 is judged on the Job whose checked-out commit that case wrote, whichever case's Issue started it. A
 Job whose container has no git workspace (a light stage) is paired with main's only case commit not
 yet paired, which holds because the next case is written only after the previous attempt paired. A
-Job that cannot be paired this way is retried, up to three attempts, and then reported as
+Job that ran no container at all is paired the same way: nibfin-host rejects an invalid Containerfile
+before it starts any container, so there is no commit to read. Such a job is recognised when the
+pending comment names a job that `gh nibfin status --json` no longer lists and whose container the
+scenario never saw; the attempt's own commit is then used while it is still main's last written case
+commit, and the check detail says so. A failed status read is logged and pairs nothing; the next
+re-read tries again. A Job that cannot be paired this way is retried, up to three attempts, and then reported as
 `run state`, not as a failure of a rule.
 
 **The accepted case** is the one exception R7.1 names, `verify` (R7.15). It declares:
@@ -1311,6 +1322,14 @@ It passes, under R7.1 and R7.15, when the Issue has no `pending`, no pending com
 `workflow` or `run`, and an agent ran (`shaped` or a Shape comment). The Issue opened for it gets
 `pause` as soon as its agent Job starts, so the Shape finishes (R4.12) and no later stage follows. The
 verification line itself is not tested (R3.61–R3.68, R8.15).
+
+**The accepted Containerfile case** writes `FROM nibfin` and `RUN true` (R7.1, R7.18). It passes, under both
+rules, on the same terms: no `pending`, no rejection comment names `.nibfin/Containerfile`, `FROM` or
+`RUN`, and an agent ran. Its Job builds a project environment, which can take a while (R7.19); the build,
+its cache, the environment inside the Job, image equality and build failure are not tested (R7.19–R7.22,
+R8.15). So two outcomes are `run state`, not an R7.18 failure: the agent bound passes while nibfin-host
+still lists a job of the Issue that never had a container, and the Job stops with
+`STAGE_IMAGE_BUILD_FAILED`.
 
 ### The `offline-requeue-setting` scenario
 

@@ -13,12 +13,29 @@ import { PENDING_MARKER } from './lib/marks.ts';
 import { runnerCount } from './lib/github.ts';
 import { message } from './lib/kit.ts';
 import type { Kit } from './lib/kit.ts';
+import { readHostStatus } from './lib/host-status.ts';
+import { stillListed } from './lib/joblog.ts';
 import { readCommit, runFirstJob } from './lib/single.ts';
 import type { CommitRead, FirstJob } from './lib/single.ts';
 import { DEADLINE } from './lib/waits.ts';
 
 const SKILL = (path: string) => json({ skills: { shape: { mode: 'extend', path } } });
 const NOTE: FixtureFile = { path: '.nibfin/skills/note.md', content: 'Keep the Shape short.\n' };
+
+/** The Containerfile a Repository may add to describe its Job's project environment (Proposal R7.18). */
+export const CONTAINERFILE = '.nibfin/Containerfile';
+const CF = (text: string): FixtureFile => ({ path: CONTAINERFILE, content: text });
+
+/** The most a Containerfile may hold: 64 KiB (Proposal R7.18). */
+export const CONTAINERFILE_LIMIT = 64 * 1024;
+
+/** A valid Containerfile followed by comment lines until it is over the 64 KiB limit; ASCII only, so bytes equal characters. */
+const oversized = (): string => {
+  const line = `# ${'x'.repeat(78)}\n`;
+  let text = 'FROM nibfin\nRUN true\n';
+  while (text.length <= CONTAINERFILE_LIMIT + 4096) text += line;
+  return text;
+};
 
 export interface RejectionCase {
   expect?: 'rejected';
@@ -29,7 +46,7 @@ export interface RejectionCase {
   names: string[];
 }
 
-/** A `.nibfin/settings.json` that must not reject its Job. */
+/** A settings file or Containerfile that must not reject its Job. */
 export interface AcceptedCase {
   expect: 'accepted';
   name: string;
@@ -138,6 +155,48 @@ export const CASES: ConfigCase[] = [
     rule: 'R7.13',
     files: [{ path: SETTINGS_FILE, content: json({ models: { claude: { delivr: 'sonnet' } } }) }],
     names: ['.nibfin/settings.json', 'delivr'],
+  },
+  // Each Containerfile below is valid except for the one thing under test (Proposal R7.18, invalid
+  // settings under R7.2). R7.18 sets no wording, so a comment must name the file and, where there is
+  // one, the instruction it breaks.
+  {
+    name: 'Containerfile COPY',
+    rule: 'R7.18',
+    files: [CF('FROM nibfin\nCOPY README.md /tmp/README.md\n')],
+    names: [CONTAINERFILE, 'COPY'],
+  },
+  {
+    name: 'Containerfile second FROM',
+    rule: 'R7.18',
+    files: [CF('FROM nibfin\nRUN true\nFROM nibfin\nRUN true\n')],
+    names: [CONTAINERFILE, 'FROM'],
+  },
+  {
+    name: 'Containerfile RUN --mount',
+    rule: 'R7.18',
+    files: [CF('FROM nibfin\nRUN --mount=type=cache,target=/tmp/cache true\n')],
+    names: [CONTAINERFILE, 'RUN'],
+  },
+  {
+    name: 'Containerfile disallowed ENV',
+    rule: 'R7.18',
+    files: [CF('FROM nibfin\nENV NODE_OPTIONS=--max-old-space-size=4096\n')],
+    names: [CONTAINERFILE, 'ENV'],
+  },
+  {
+    name: 'Containerfile over 64 KiB',
+    rule: 'R7.18',
+    files: [CF(oversized())],
+    names: [CONTAINERFILE],
+  },
+  {
+    // A trivial `RUN` keeps the project environment's build short. The build itself is not judged here
+    // (R7.19-R7.22); only that the file is accepted and the Job runs an agent stage (R7.1, R7.18).
+    expect: 'accepted',
+    name: 'Containerfile FROM nibfin with a trivial RUN',
+    rules: ['R7.1', 'R7.18'],
+    files: [CF('FROM nibfin\nRUN true\n')],
+    unnamed: [CONTAINERFILE, 'FROM', 'RUN'],
   },
 ];
 
@@ -288,9 +347,11 @@ type Sampler = (name: string, source: string, text: string) => void;
 /**
  * Every Job container of the repository, light stages included, as the scenario's watch saw it
  * start: by job id, and in `agents` the id of each Issue's latest agent-stage container, which is
- * known also when its labels name no job.
+ * known also when its labels name no job. `containerless` holds the id of each job a pending comment
+ * named that nibfin-host no longer lists and whose container the watch never saw: nibfin-host
+ * rejects a Containerfile before it starts any container, so such a job has no commit to read.
  */
-type Registry = Map<string, SeenJob> & { agents: Map<number, string> };
+type Registry = Map<string, SeenJob> & { agents: Map<number, string>; containerless: Set<string> };
 
 /** Nibfin's marked pending comment of an Issue, as far as it names its run. */
 export interface PendingComment {
@@ -336,7 +397,7 @@ interface Judged {
   when: string;
 }
 
-/** The checks of a case whose `.nibfin/settings.json` must be rejected. */
+/** The checks of a case whose settings files must be rejected. */
 function rejectedHolds(o: RejectionCase, { labels: l, comments: cs, pending: rej, ran, when }: Judged): Hold[] {
   const pending = l.includes('pending');
   const missing = o.names.filter((s) => !names(rej?.body ?? '', s));
@@ -361,8 +422,8 @@ function rejectedHolds(o: RejectionCase, { labels: l, comments: cs, pending: rej
 }
 
 /**
- * The checks of a case whose `.nibfin/settings.json` must be accepted, each held under every rule of the
- * case. An agent having run is the positive sign: an invalid `.nibfin/settings.json` stops a Job before any
+ * The checks of a case whose settings files must be accepted, each held under every rule of the
+ * case. An agent having run is the positive sign: an invalid settings file or Containerfile stops a Job before any
  * agent. A failing check names the Issue, the job and the commit that job read.
  */
 function acceptedHolds(o: AcceptedCase, { at, labels: l, comments: cs, pending: rej, ran, when }: Judged): Hold[] {
@@ -510,8 +571,20 @@ async function runAttempt(
         unsettled = `its container has no git workspace and main's last case commit is now ${last ?? 'unknown'}, not this case's`;
       else fromMain = true;
     }
+    // A job that ran no container (nibfin-host rejected before starting one) is paired the same way,
+    // and the pending comment is on this attempt's own Issue.
+    const containerless = !seen && named !== undefined && jobs.containerless.has(named);
+    if (containerless) {
+      const last = latest();
+      if (last !== commit) unsettled = `the job ran no container and main's last case commit is now ${last ?? 'unknown'}, not this case's`;
+      else fromMain = true;
+    }
     const sha = fromMain ? commit : got?.commit;
-    const source = fromMain ? " [commit taken as main's only unpaired case commit: the job's container has no git workspace]" : '';
+    const source = fromMain
+      ? containerless
+        ? " [commit taken as main's only unpaired case commit: the job ran no container]"
+        : " [commit taken as main's only unpaired case commit: the job's container has no git workspace]"
+      : '';
     const at = `${where(repo, issue, named, sha)}${source}`;
     // What the comment says, then why no case can be judged on it.
     const cause = (why: string) => [pc && `${commentOf(pc)} ${named === undefined ? 'names no job' : 'names this job'}`, why].filter(Boolean).join('; ');
@@ -522,7 +595,9 @@ async function runAttempt(
           ? pc ? '' : 'the first Job container names no job id'
           : seen
             ? [got?.error ?? 'its commit was not read', unsettled].filter(Boolean).join('; ')
-            : "the job was not seen among the repository's Job containers";
+            : containerless
+              ? unsettled ?? ''
+              : "the job was not seen among the repository's Job containers";
       return { kind: 'unattributed', detail: `${at}: ${cause(why)} ${own}` };
     }
     // Claimed before any await after the commit read, so two attempts whose Jobs ran on one commit never both judge its case.
@@ -532,6 +607,15 @@ async function runAttempt(
     owner = { caseIndex: c, at };
     const o = CASES[c] as ConfigCase;
     const when = found.kind === 'job' ? readTime(read, completedAt) : openedReadTime(read, found.openedAt);
+    // A project environment that did not build stops the Job before any agent. The build is not judged here
+    // (R7.19-R7.22), so that is run state, not a verdict on the accepted Containerfile.
+    if (o.expect === 'accepted' && read.pending?.code === 'STAGE_IMAGE_BUILD_FAILED')
+      return {
+        kind: 'failed',
+        error: `run state: the project environment of job ${named ?? 'unknown'} did not build (STAGE_IMAGE_BUILD_FAILED: R7.19-R7.22 are not judged here): ${describeComments([{ body: diagnostic(read.pending.body) }])}; ${when}`,
+        caseIndex: c,
+        at,
+      };
     const judged: Judged = { at, labels: l, comments: cs, ran, when };
     if (read.pending) judged.pending = read.pending;
     const holds = o.expect === 'accepted' ? acceptedHolds(o, judged) : rejectedHolds(o, judged);
@@ -603,7 +687,8 @@ interface RejectionRead {
 }
 
 /** Whether the pairing of a job can be tried: no job is named, or its container's commit read has ended. */
-const settled = (jobs: Registry, id: string | undefined) => id === undefined || jobs.get(id)?.done !== undefined;
+const settled = (jobs: Registry, id: string | undefined) =>
+  id === undefined || jobs.get(id)?.done !== undefined || jobs.containerless.has(id);
 
 /** Whether the Issue shows `pending` with a pending comment that can be attributed. */
 const attributable = (l: string[], pending: PendingComment | undefined, jobs: Registry) =>
@@ -667,8 +752,14 @@ async function firstJobOrRejection(
       if (local.signal.aborted || kit.signal.aborted || !opened) throw error;
       const { issue, at } = opened;
       if (!agent()) {
-        const read = await readRejection(kit, repo, issue, at + DEADLINE.rejected).catch(() => undefined);
+        const read = await readRejection(kit, repo, issue, at + DEADLINE.rejected, jobs).catch(() => undefined);
         if (read?.pending && read.labels.includes('pending')) return { kind: 'rejection', issue, read, openedAt: at };
+        const running = await runningWithoutContainer(kit, repo, issue, jobs);
+        if (running)
+          throw new Error(
+            `run state: job ${running.id} (${running.stage}) of ${repo}#${issue} was still running on nibfin-host with no container after ${seconds(DEADLINE.rejected)} s (its project environment may still be building: R7.19 is not judged here); ${message(error)}; ${containersSeen(jobs, issue)}`,
+            { cause: error },
+          );
       }
       throw new Error(`${message(error)}; ${containersSeen(jobs, issue)}`, { cause: error });
     },
@@ -679,6 +770,17 @@ async function firstJobOrRejection(
     await ended.catch(() => {});
   }
   return step;
+}
+
+/** The job nibfin-host still lists for the Issue whose container the watch never saw, when one status read shows it. */
+async function runningWithoutContainer(kit: Kit, repo: string, n: number, jobs: Registry) {
+  try {
+    const status = await readHostStatus(kit.ghNibfin);
+    return status.nibfinHost?.jobs.find((j) => j.repo === repo && j.issue === n && !jobs.has(j.id));
+  } catch (error) {
+    kit.log(`config-rejections: reading nibfin-host's status for ${repo}#${n} failed: ${message(error)}`);
+    return undefined;
+  }
 }
 
 /** The Job containers the scenario's watch saw start for the Issue, for a failure message. */
@@ -694,13 +796,31 @@ function containersSeen(jobs: Registry, n: number): string {
 }
 
 /** One read of the Issue's labels and comments, as a wait that would end at `waitEnd` returns it. */
-async function readRejection(kit: Kit, repo: string, n: number, waitEnd: number): Promise<RejectionRead> {
+async function readRejection(kit: Kit, repo: string, n: number, waitEnd: number, jobs: Registry): Promise<RejectionRead> {
   const l = await labels(kit, repo, n);
   const cs = await comments(kit, repo, n);
   const out: RejectionRead = { labels: l, comments: cs, at: kit.now(), waitEnd, cut: false, early: false };
   const pending = pendingOf(cs);
   if (pending) out.pending = pending;
+  if (l.includes('pending')) await markContainerless(kit, jobs, pending?.job);
   return out;
+}
+
+/**
+ * Records `id` as a job that ran no container when the pending comment names it, the watch never saw
+ * its container and nibfin-host no longer lists it (a Containerfile is rejected before any container
+ * starts). A failed status read is logged and marks nothing; the next re-read tries again. A container
+ * seen later still wins, as `jobs` is checked first.
+ */
+async function markContainerless(kit: Kit, jobs: Registry, id: string | undefined): Promise<void> {
+  if (id === undefined || jobs.has(id) || jobs.containerless.has(id)) return;
+  try {
+    const status = await readHostStatus(kit.ghNibfin);
+    const why = stillListed(status, id);
+    if (why === undefined && !jobs.has(id)) jobs.containerless.add(id);
+  } catch (error) {
+    kit.log(`config-rejections: reading nibfin-host's status for job ${id} failed: ${message(error)}`);
+  }
 }
 
 /**
@@ -721,7 +841,7 @@ async function earlyRejection(
   const waitEnd = openedAt + DEADLINE.rejected;
   while (!decided() && !kit.signal.aborted) {
     try {
-      const read = await readRejection(kit, repo, n, waitEnd);
+      const read = await readRejection(kit, repo, n, waitEnd, jobs);
       if (decided()) break;
       if (attributable(read.labels, read.pending, jobs)) return { ...read, early: true };
     } catch (error) {
@@ -757,7 +877,7 @@ async function rejection(
   const waitEnd = cut ? cutoff : full;
   for (;;) {
     throwIfAborted(kit.signal);
-    const read = await readRejection(kit, repo, n, waitEnd);
+    const read = await readRejection(kit, repo, n, waitEnd, jobs);
     const { labels: l, comments: cs, pending, at } = read;
     const early = attributable(l, pending, jobs) || (agentRan(l, cs) !== undefined && settled(jobs, first));
     if (early || at >= waitEnd) return { ...read, cut, early };
@@ -858,7 +978,7 @@ async function runCases(
   /** Whether the cut, not the scenario's own abort, ended a wait. */
   const wasCut = () => limit.signal.aborted && !kit.signal.aborted;
   /** Every Job container of the repository seen start. */
-  const jobs: Registry = Object.assign(new Map<string, SeenJob>(), { agents: new Map<number, string>() });
+  const jobs: Registry = Object.assign(new Map<string, SeenJob>(), { agents: new Map<number, string>(), containerless: new Set<string>() });
   let watch: ReturnType<typeof watchJobContainers> | undefined;
   try {
     // An abort is reported by the fixture's own failure, as without a time limit.
@@ -898,7 +1018,7 @@ async function runCases(
     const claim: Claim = (sha) => {
       const j = written.get(sha);
       if (j === undefined) return 'no case wrote its commit';
-      const held = `its commit holds the .nibfin/settings.json of case '${(CASES[j] as ConfigCase).name}'`;
+      const held = `its commit holds the files of case '${(CASES[j] as ConfigCase).name}'`;
       if (done.has(j)) return `${held}, which was already judged`;
       if (claimed.has(j)) return `${held}, which another attempt is judging`;
       claimed.add(j);
@@ -994,8 +1114,8 @@ async function runCases(
 }
 
 /**
- * Proposal R7.1, R7.2, R7.4, R7.5, R7.7, R7.10, R7.13: an invalid `.nibfin/settings.json` rejects the Job
- * with a readable diagnostic. R7.1, R7.15: the case list also holds one accepted case, a `verify`
+ * Proposal R7.1, R7.2, R7.4, R7.5, R7.7, R7.10, R7.13, R7.18: an invalid `.nibfin/settings.json` or `.nibfin/Containerfile`
+ * rejects the Job with a readable diagnostic. R7.1, R7.15: the case list also holds one accepted case, a `verify`
  * declaration the user writes, which must not reject its Job; that Job's Issue is paused at start.
  * R7.2: the old root `.nibfin.json` alone is invalid too; its comment must name both paths, the old file and `.nibfin/settings.json`.
  * An attempt goes on at the first of two: a rejection that can be attributed, or the Issue's first
@@ -1007,12 +1127,15 @@ async function runCases(
  * without a git workspace is paired with main's only case commit not yet paired. A
  * rejection from another case's commit, or from a Job whose commit cannot be tied to a case, is
  * retried, then reported as run state, since which commit Nibfin's Job uses is not what these rules judge.
+ * A job that ran no container (nibfin-host rejects an invalid Containerfile before starting one) is paired the same way,
+ * once `gh nibfin status` no longer lists it. R7.1, R7.18: the accepted Containerfile case must run an agent; a build that
+ * does not finish or fails is run state (R7.19-R7.22 are not judged).
  * A case that cannot be judged before the scenario's time limit is reported as run state too.
  */
 export function configRejections(kitFor: KitFor): Scenario {
   return {
     id: 'config-rejections',
-    rules: ['R7.1', 'R7.2', 'R7.4', 'R7.5', 'R7.7', 'R7.10', 'R7.13', 'R7.15'],
+    rules: ['R7.1', 'R7.2', 'R7.4', 'R7.5', 'R7.7', 'R7.10', 'R7.13', 'R7.15', 'R7.18'],
     platforms: ['linux'],
     requires: ['nibfin'],
     async run(ctx) {

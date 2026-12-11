@@ -59,6 +59,12 @@ export interface JobPlan {
   route?: Omit<LaterJob, 'stage'>;
   /** No agent Job runs after the `route` container, nor any `later` Job. */
   noAgent?: boolean;
+  /**
+   * The Issue's Job runs no container, as nibfin-host rejects a bad Containerfile before it starts
+   * one: status lists the job as running until `hold` settles, and then its `labels` and
+   * `comments` are written and the job is no longer listed. `during` runs while it is listed.
+   */
+  noContainer?: boolean;
   /** `labels` and `comments` show on the Issue only this long (fake-clock ms) after the container died; Infinity for never. */
   resultsAfterMs?: number;
 }
@@ -213,6 +219,19 @@ export function simulate(
     }
     end(route);
     if (p.noAgent) return;
+    if (p.noContainer) {
+      const ghost = jobId(100 + ++next);
+      const listed = { id: ghost, repo, issue: number, stage: 'shape', state: 'running', startedAt: new Date(h.kit.now()).toISOString() };
+      h.nibfin.jobs.push(listed);
+      timeline.push(`containerless ${number}`);
+      await tick();
+      starting.delete(`${repo}#${number}`);
+      p.during?.();
+      await p.hold;
+      leave(repo, number, ghost, p);
+      h.nibfin.jobs.splice(h.nibfin.jobs.indexOf(listed), 1);
+      return;
+    }
     const id = String(100 + ++next);
     const job = jobId(100 + next);
     jobs.set(id, { repo, issue: number, plan: p, commit: p.commit ?? head, id: job });
