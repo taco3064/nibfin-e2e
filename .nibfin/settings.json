@@ -1,4 +1,5 @@
 {
+  "checks": ["npm run typecheck", "npm run lint"],
   "verify": { "test": { "workflow": "ci.yml" } },
   "skills": {
     "scope": { "mode": "extend", "path": ".nibfin/e2e-coverage-scope.md" }
