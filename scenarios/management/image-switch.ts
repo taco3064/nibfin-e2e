@@ -193,7 +193,7 @@ async function checks(
  * running job keeps its image and container, the next one runs the new image, and the host gets
  * nothing but the pulled image.
  */
-export function imageSwitch(kitFor: KitFor, host: Pick<HostServices, 'cloudflareEnv'>): Scenario {
+export function imageSwitch(kitFor: KitFor, host: Pick<HostServices, 'env'>): Scenario {
   return {
     id: 'image-switch',
     rules: [RULE],

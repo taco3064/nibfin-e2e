@@ -700,7 +700,7 @@ test('withdraw: an abort during the quiet time still puts the installation back'
 test("remove: the collaborator's host ends and the Owner's is as before", async () => {
   const w = world();
   await passes(w, 'remove');
-  deepEqual([w.mine.slots(), w.mine.service], [{ scripted: 0, claude: 0 }, 'inactive']);
+  deepEqual([w.mine.slots(), w.mine.service], [{}, 'inactive']);
   deepEqual([w.nibfin.slots(), w.nibfin.service], [{ scripted: 4 }, 'active']);
   deepEqual(w.mine.loadedAtRemove, [{ scripted: 1 }], 'no job could run on Claude before the removal');
   deepEqual(w.writes, []);
@@ -719,7 +719,7 @@ test('remove: a slot left, a changed Owner host, an unlisted sandbox and a chang
     };
     return fails(w, 'remove');
   };
-  match(await during((w) => w.mine.install({ claude: 1 })), /^R5\.61: after gh nibfin runner remove claude --yes as june-shoal the collaborator's nibfin-host must have no slot and not run; .*slots claude 1/);
+  match(await during((w) => w.mine.install({ claude: 1 })), /^R5\.61: after gh nibfin runner remove claude --yes as june-shoal the collaborator's nibfin-host must have no slot and not run; .*concurrent jobs 1 \(0 busy\) on claude/);
   match(await during((w) => w.nibfin.install({ scripted: 3 })), /^R5\.75: the Owner's nibfin-host changed during the collaborator's runner remove, .*slots was scripted 4 and is scripted 3/);
   match(await during((w) => (w.nibfin.repos = [EXEC])), /^R5\.61: after .* the Owner's Worker no longer lists o\/peer$/);
   match(await during((w) => w.repo(PEER).branches.set('main', 'e'.repeat(40))), /^R5\.61: .* changed the branches of o\/peer: lost main c{40}, gained main e{40}$/);

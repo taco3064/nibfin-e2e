@@ -20,7 +20,7 @@ import {
 import { hostContainer, hostUnit, recordRunnerEvent, restartHost, withRunnerHistory } from '../../scenarios/lib/runners.ts';
 import { EXEC, setup } from './kit.ts';
 
-test('withProviderSlots moves every slot to the provider and keeps the model, the limits, other fields and the order', () => {
+test('withProviderSlots writes the station form with that provider alone and keeps its model, the limits, other fields and the order', () => {
   const settings = {
     worker: 'https://w',
     providers: { codex: { slots: 1 }, claude: { slots: 2, model: 'haiku' } },
@@ -28,11 +28,11 @@ test('withProviderSlots moves every slot to the provider and keeps the model, th
     later: { added: true },
   };
   const next = withProviderSlots(settings, 'scripted', 2);
+  equal(JSON.stringify(next), '{"worker":"https://w","providers":{"scripted":{}},"limits":{"enabled":false},"later":{"added":true},"slots":2}');
   equal(
-    JSON.stringify(next),
-    '{"worker":"https://w","providers":{"codex":{"slots":0},"claude":{"slots":0,"model":"haiku"},"scripted":{"slots":2}},"limits":{"enabled":false},"later":{"added":true}}',
+    JSON.stringify(withProviderSlots(settings, 'claude', 4)),
+    '{"worker":"https://w","providers":{"claude":{"model":"haiku"}},"limits":{"enabled":false},"later":{"added":true},"slots":4}',
   );
-  equal(JSON.stringify(withProviderSlots(next, 'claude', 4).providers), '{"codex":{"slots":0},"claude":{"slots":4,"model":"haiku"},"scripted":{"slots":0}}');
   equal(settings.providers.claude.slots, 2, 'the input is not changed');
   throws(() => withProviderSlots({}, 'claude', 1), /settings\.json has no providers object/);
 });
@@ -61,11 +61,11 @@ test('withLimits merges into the limits, or adds them, and keeps everything else
 });
 
 test('the user id must be a positive integer before it forms a unit name or a path', () => {
-  equal(hostUnit(7), 'nibfin-host-7.service');
+  equal(hostUnit(7), 'nibfin-host-7-e2e.service');
   equal(hostUnit(7, 'e2e'), 'nibfin-host-7-e2e.service');
-  deepEqual([hostContainer(7), hostContainer(7, ''), hostContainer(7, 'e2e')], ['nibfin-host-7', 'nibfin-host-7', 'nibfin-host-7-e2e']);
+  deepEqual([hostContainer(7), hostContainer(7, ''), hostContainer(7, 'x')], ['nibfin-host-7-e2e', 'nibfin-host-7', 'nibfin-host-7-x']);
   const env = { XDG_DATA_HOME: '/d' };
-  deepEqual([hostDir(env, 7), hostDir(env, 7, 'e2e')], ['/d/nibfin/host/7', '/d/nibfin/host/7-e2e']);
+  deepEqual([hostDir(env, 7), hostDir(env, 7, '')], ['/d/nibfin/host/7-e2e', '/d/nibfin/host/7']);
   for (const id of [0, -1, 1.5, Number.NaN, '1; rm' as unknown as number]) throws(() => hostUnit(id), /is not a positive integer/);
 });
 
@@ -73,14 +73,14 @@ test('setRunnerProvider replaces the settings file whole, restarts nibfin-host o
   const h = setup({ provider: 'claude' });
   h.nibfin.install({ claude: 2 }, { limits: { enabled: false } });
   const restart = await setRunnerProvider(h.kit, 'scripted');
-  deepEqual(h.nibfin.slots(), { claude: 0, scripted: 2 });
+  deepEqual(h.nibfin.slots(), { scripted: 2 });
   deepEqual(h.nibfin.settings().limits, { enabled: false });
-  deepEqual(h.nibfin.loaded, { claude: 0, scripted: 2 });
+  deepEqual(h.nibfin.loaded, { scripted: 2 });
   equal(statSync(h.nibfin.file).mode & 0o777, 0o600);
   deepEqual(readdirSync(dirname(h.nibfin.file)), ['settings.json'], 'no temporary file is left');
   deepEqual(
     h.calls.filter((c) => c.argv[0] === 'systemctl').map((c) => c.argv.join(' ')),
-    ['systemctl --user restart nibfin-host-1.service'],
+    ['systemctl --user restart nibfin-host-1-e2e.service'],
   );
   deepEqual(restart, {
     provider: 'scripted',
@@ -91,7 +91,7 @@ test('setRunnerProvider replaces the settings file whole, restarts nibfin-host o
   // The file already has the split, but an earlier write may not have been loaded: it restarts again.
   h.nibfin.loaded = {};
   await setRunnerProvider(h.kit, 'scripted');
-  deepEqual(h.nibfin.loaded, { claude: 0, scripted: 2 });
+  deepEqual(h.nibfin.loaded, { scripted: 2 });
 });
 
 test('setRunnerProvider waits for the slots to be idle before it writes', async () => {
@@ -106,7 +106,7 @@ test('setRunnerProvider waits for the slots to be idle before it writes', async 
   };
   await setRunnerProvider(h.kit, 'scripted');
   equal(sleeps, 2);
-  deepEqual(h.nibfin.slots(), { claude: 0, scripted: 2 });
+  deepEqual(h.nibfin.slots(), { scripted: 2 });
 });
 
 test('a restart counts only once the link is connected since another time; the timeout names the last state', async () => {
@@ -126,11 +126,11 @@ test('a restart counts only once the link is connected since another time; the t
   never.nibfin.onRestart = () => {};
   await rejects(
     setRunnerProvider(never.kit, 'claude'),
-    /^Error: timed out after 300 s waiting for nibfin-host-1\.service to connect to the Worker after its restart: nibfin-host desk-1a2b3c4d: service active, link connected since 2026-11-30T03:00:01\.000Z, slots .*; restarted at 1970-01-01T00:00:00\.000Z, connected before it since 2026-11-30T03:00:01\.000Z$/,
+    /^Error: timed out after 300 s waiting for nibfin-host-1-e2e\.service to connect to the Worker after its restart: nibfin-host desk-1a2b3c4d: service active, link connected since 2026-11-30T03:00:01\.000Z, concurrent jobs .*; restarted at 1970-01-01T00:00:00\.000Z, connected before it since 2026-11-30T03:00:01\.000Z$/,
   );
 
   const failed = setup({ respond: (argv) => (argv[0] === 'systemctl' ? { code: 5, stderr: 'Unit not found' } : undefined) });
-  await rejects(restartHost(failed.kit), /^Error: systemctl --user restart nibfin-host-1\.service exited 5: Unit not found$/);
+  await rejects(restartHost(failed.kit), /^Error: systemctl --user restart nibfin-host-1-e2e\.service exited 5: Unit not found$/);
 });
 
 test('requireProvider names the slots found, the provider expected and the host state', async () => {
@@ -165,7 +165,7 @@ function windows() {
       scripts.push(script);
       const written = /printf %s '([A-Za-z0-9+/=]+)' \| base64 -d > "\$t" && mv -f "\$t" "\$f"/.exec(script)?.[1];
       if (written) writeFileSync(h.nibfin.file, Buffer.from(written, 'base64'));
-      else if (script.includes('systemctl')) h.nibfin.respond(['systemctl', '--user', 'restart', 'nibfin-host-1.service']);
+      else if (script.includes('systemctl')) h.nibfin.respond(['systemctl', '--user', 'restart', 'nibfin-host-1-e2e.service']);
       else return { stdout: `banner\r\nnibfin-e2e-settings ${readFileSync(h.nibfin.file).toString('base64')}\r\n` };
       return { stdout: '' };
     },
@@ -177,12 +177,12 @@ function windows() {
 test('on Windows the settings are read, written and loaded inside the podman machine VM', async () => {
   const { h, scripts } = windows();
   await setRunnerProvider(h.kit, 'scripted');
-  deepEqual(h.nibfin.slots(), { claude: 0, scripted: 2 });
-  deepEqual(h.nibfin.loaded, { claude: 0, scripted: 2 });
+  deepEqual(h.nibfin.slots(), { scripted: 2 });
+  deepEqual(h.nibfin.loaded, { scripted: 2 });
   equal(scripts.length, 4, 'read, write, read back, restart');
-  for (const s of scripts.slice(0, 3)) match(s, /f="\$\{XDG_DATA_HOME:-\$HOME\/\.local\/share\}\/nibfin\/host\/1\/settings\.json"/);
+  for (const s of scripts.slice(0, 3)) match(s, /f="\$\{XDG_DATA_HOME:-\$HOME\/\.local\/share\}\/nibfin\/host\/1-e2e\/settings\.json"/);
   match(scripts[1] ?? '', /^umask 077; /);
-  match(scripts[3] ?? '', /^export XDG_RUNTIME_DIR=.*; systemctl --user restart 'nibfin-host-1\.service'$/);
+  match(scripts[3] ?? '', /^export XDG_RUNTIME_DIR=.*; systemctl --user restart 'nibfin-host-1-e2e\.service'$/);
   equal(scripts.some((s) => s.includes('host-key')), false);
   equal(h.calls.some((c) => c.argv[0] === 'systemctl'), false);
 });
@@ -215,7 +215,7 @@ for (const [what, extra] of [
   test(`withRestoredSettings puts providers and limits back ${what}, after a pass, a failure and a throw`, async () => {
     for (const end of ['pass', 'fail', 'throw'] as const) {
       const h = setup();
-      h.nibfin.install({ claude: 0, scripted: 2 }, extra);
+      h.nibfin.install({ scripted: 2 }, extra);
       const before = h.nibfin.settings();
       const boom = new Error('boom');
       const run = withRestoredSettings(h.kit, async () => {
@@ -267,7 +267,7 @@ test('withRestoredSettings reports a failed restore as run state and keeps the b
     const h = setup({ respond: (argv) => (fail && argv[0] === 'systemctl' ? { code: 5, stderr: 'Unit not found' } : undefined) });
     return { h, breakIt: () => (fail = true) };
   };
-  const cause = "run state: restoring nibfin-host's settings failed: systemctl --user restart nibfin-host-1.service exited 5: Unit not found";
+  const cause = "run state: restoring nibfin-host's settings failed: systemctl --user restart nibfin-host-1-e2e.service exited 5: Unit not found";
   const a = broken();
   deepEqual(await withRestoredSettings(a.h.kit, async () => (a.breakIt(), passed)), { status: 'failed', reason: cause });
   const b = broken();
@@ -288,12 +288,12 @@ test('withRestoredSettings reports a failed restore as run state and keeps the b
   const none = setup();
   rmSync(none.nibfin.file);
   let ran = false;
-  await rejects(withRestoredSettings(none.kit, async () => ((ran = true), passed)), /^Error: run state: nibfin-host-1 has no settings\.json/);
+  await rejects(withRestoredSettings(none.kit, async () => ((ran = true), passed)), /^Error: run state: nibfin-host-1-e2e has no settings\.json/);
   equal(ran, false);
 });
 
 const cli = (h: ReturnType<typeof setup>) =>
-  h.calls.map((c) => c.argv.slice(2).join(' ')).filter((c) => c.startsWith('runner '));
+  h.calls.map((c) => c.argv.slice(2).join(' ')).filter((c) => c.startsWith('station '));
 
 test('restoreOwnerSlots does nothing for served slots, busy or not, and whatever their provider', async () => {
   for (const provider of ['scripted', 'claude']) {
@@ -317,9 +317,9 @@ test('restoreOwnerSlots ends nibfin-host and adds it again for each gap', async 
     make(h.nibfin);
     const gaps = await restoreOwnerSlots(h.kit, 2);
     match(JSON.stringify([gaps?.missing, gaps?.offline.map((o) => o.slot), gaps?.extra]), want, what);
-    deepEqual(cli(h), ['runner remove claude --yes', 'runner add claude --count 2 --yes'], what);
+    deepEqual(cli(h), ['station remove claude --yes', 'station add claude --jobs 2 --yes'], what);
     // Every old slot was found by the removal, so exactly the added ones are there, on scripted.
-    deepEqual([h.nibfin.slots().claude, h.nibfin.slots().scripted], [0, 2], what);
+    deepEqual(h.nibfin.slots(), { scripted: 2 }, what);
     equal(h.nibfin.service, 'active');
   }
 });
@@ -329,9 +329,9 @@ test('a restore that fails, or still leaves a gap, throws as run state with the 
   refused.nibfin.install({ scripted: 1 });
   await rejects(
     restoreOwnerSlots(refused.kit, 2),
-    /^Error: run state: restoring the Owner's 2 Runner slots \(missing: claude-2; offline: none; read: nibfin-host desk-1a2b3c4d: .*\): gh nibfin runner add claude --count 2 --yes exited 1: stderr: worker_missing: no record; stdout: no output$/,
+    /^Error: run state: restoring the Owner's 2 Runner slots \(missing: claude-2; offline: none; read: nibfin-host desk-1a2b3c4d: .*\): gh nibfin station add claude --jobs 2 --yes exited 1: stderr: worker_missing: no record; stdout: no output$/,
   );
-  const short = setup({ respond: (argv) => (argv[3] === 'add' ? short.nibfin.ghNibfin(['runner', 'add', 'claude', '--count', '1']) : undefined) });
+  const short = setup({ respond: (argv) => (argv[3] === 'add' ? short.nibfin.ghNibfin(['station', 'add', 'claude', '--jobs', '1', '--yes']) : undefined) });
   short.nibfin.install({ scripted: 1 });
   await rejects(
     restoreOwnerSlots(short.kit, 2),
@@ -339,27 +339,34 @@ test('a restore that fails, or still leaves a gap, throws as run state with the 
   );
 });
 
-test('slotsToClaude moves every slot by default, or keeps some on scripted, without a restart', async () => {
-  const h = setup({ runners: 4 });
-  h.nibfin.install({ codex: 0, claude: 0, scripted: 4 }, { limits: { enabled: false } });
-  const settings = h.nibfin.settings();
-  settings.providers.claude = { slots: 0, model: 'haiku' };
-  writeFileSync(h.nibfin.file, JSON.stringify(settings));
-  await slotsToClaude(h.kit, 1);
-  const split = { ...settings, providers: { codex: { slots: 0 }, claude: { slots: 3, model: 'haiku' }, scripted: { slots: 1 } } };
-  equal(JSON.stringify(h.nibfin.settings()), JSON.stringify(split), 'other fields and the order stay');
-  await slotsToClaude(h.kit);
-  deepEqual(h.nibfin.slots(), { codex: 0, claude: 4, scripted: 0 });
-  deepEqual(h.nibfin.loaded, { codex: 0, claude: 0, scripted: 4 });
-  equal(h.calls.some((c) => c.argv[0] === 'systemctl'), false);
+test('slotsToClaude moves the station to claude by default, or keeps scripted beside it, without a restart', async () => {
+  // From the earlier form, with a count per provider (Proposal R5.105), and from the station form.
+  for (const extra of [{}, { slots: 4 }]) {
+    const h = setup({ runners: 4 });
+    h.nibfin.install({ codex: 0, claude: 0, scripted: 4 }, { limits: { enabled: false } });
+    const settings = h.nibfin.settings();
+    settings.providers = { codex: { slots: 0 }, claude: { slots: 0, model: 'haiku' }, scripted: { slots: 4 } };
+    if (extra.slots) settings.providers = { claude: { model: 'haiku' }, scripted: {} };
+    writeFileSync(h.nibfin.file, JSON.stringify({ ...settings, ...extra }));
+    await slotsToClaude(h.kit, 1);
+    deepEqual(h.nibfin.settings(), { ...settings, slots: 4, providers: { claude: { model: 'haiku' }, scripted: {} } });
+    await slotsToClaude(h.kit);
+    deepEqual(h.nibfin.settings(), { ...settings, slots: 4, providers: { claude: { model: 'haiku' } } });
+    deepEqual(h.nibfin.loaded, { codex: 0, claude: 0, scripted: 4 });
+    equal(h.calls.some((c) => c.argv[0] === 'systemctl'), false);
 
-  const before = readFileSync(h.nibfin.file, 'utf8');
-  for (const n of [5, -1, 1.5])
-    await rejects(slotsToClaude(h.kit, n), new RegExp(`cannot keep ${n} slot\\(s\\) on scripted: the settings of nibfin-host-1 have 4 slot\\(s\\)`));
-  equal(readFileSync(h.nibfin.file, 'utf8'), before);
-  rmSync(h.nibfin.file);
-  await slotsToClaude(h.kit);
-  await rejects(slotsToClaude(h.kit, 1), /have 0 slot\(s\)/);
+    const before = readFileSync(h.nibfin.file, 'utf8');
+    for (const n of [5, -1, 1.5])
+      await rejects(slotsToClaude(h.kit, n), new RegExp(`cannot keep ${n} slot\\(s\\) on scripted: the settings of nibfin-host-1-e2e have 4 slot\\(s\\)`));
+    equal(readFileSync(h.nibfin.file, 'utf8'), before);
+    // A station whose last provider was removed has no job, whatever count the file still names.
+    writeFileSync(h.nibfin.file, JSON.stringify({ ...settings, slots: 4, providers: {} }));
+    await slotsToClaude(h.kit);
+    deepEqual(h.nibfin.settings().providers, {});
+    rmSync(h.nibfin.file);
+    await slotsToClaude(h.kit);
+    await rejects(slotsToClaude(h.kit, 1), /have 0 slot\(s\)/);
+  }
 });
 
 test('withClaudeSlots runs the body on claude slots and puts scripted back after a pass and after a throw', async () => {
@@ -368,8 +375,8 @@ test('withClaudeSlots runs the body on claude slots and puts scripted back after
     const before = h.nibfin.settings();
     const boom = new Error('R6.16: expected one field; observed a password field');
     const run = withClaudeSlots(h.kit, async () => {
-      deepEqual(h.nibfin.slots(), { claude: 2, scripted: 0 });
-      deepEqual(h.nibfin.loaded, { claude: 2, scripted: 0 });
+      deepEqual(h.nibfin.slots(), { claude: 2 });
+      deepEqual(h.nibfin.loaded, { claude: 2 });
       equal(h.nibfin.restarts.length, 1, 'the dialog opens only after the restart');
       if (end === 'throw') throw boom;
       return 'done';

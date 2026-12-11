@@ -71,6 +71,21 @@ export const INSTALLATION_VARIABLE = 'E2E_COLLABORATOR_INSTALLATION_ID';
  */
 export const PEER_PROFILE = 'e2e';
 
+/**
+ * The test profile of the test owner (Proposal R8.29, R8.30): every child the harness starts has
+ * `NIBFIN_PROFILE` set to it, so the owner's `gh nibfin` commands use the Owner's staging App and
+ * Worker and their own nibfin-host, whose names end in `-<profile>`. The collaborator's profile
+ * has the same name today; the two sets never meet, as they belong to different OS users.
+ */
+export const OWNER_PROFILE = 'e2e';
+
+/**
+ * The client id of the staging Nibfin App, which gh-nibfin uses under every profile (its
+ * `internal/nibfinapp/values.go`, where it is public). gh-nibfin ignores a token file written for
+ * another client id. No `gh nibfin` command prints it, so it is repeated here.
+ */
+export const STAGING_APP_CLIENT_ID = 'Iv23likNwY8F0czSQXUJ';
+
 /** How many Runner slots the collaborator's own nibfin-host gets on the shared machine. */
 export const PEER_RUNNER_COUNT = 1;
 
@@ -81,8 +96,7 @@ export type SecretName =
   | 'E2E_CLAUDE_TOKEN'
   | 'NIBFIN_GITHUB_TOKEN'
   | 'E2E_APP_READ_TOKEN'
-  | 'E2E_CLOUDFLARE_API_TOKEN'
-  | 'E2E_CLOUDFLARE_ACCOUNT_ID';
+  | 'E2E_APP_USER_TOKEN';
 
 /** Reads a required variable; the error names the variable, never a value. */
 export function requireEnv(env: Env, name: SecretName): string {

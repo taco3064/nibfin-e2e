@@ -55,7 +55,7 @@ async function run(o: Options = {}) {
     ...(o.env ?? { E2E_CLOUDFLARE_API_TOKEN: TOKEN, E2E_CLOUDFLARE_ACCOUNT_ID: ACCOUNT }),
     ...(appToken === null ? {} : { E2E_APP_READ_TOKEN: appToken }),
   };
-  const { cloudflareEnv, appReadToken } = createServices('/none', () => {}, env);
+  const { env: hostEnv, appReadToken } = createServices('/none', () => {}, env);
   const commands: { args: string[]; options?: GhNibfinOptions }[] = [];
   const verified: string[] = [];
   const mainAtInit = 'mainAtInit' in o ? o.mainAtInit : same(PIN);
@@ -72,7 +72,7 @@ async function run(o: Options = {}) {
       return o.gh ? o.gh(args, options) : { code: 0, stdout: '', stderr: '' };
     },
   });
-  const out = await imageDigest({ cloudflareEnv, fetch: web.fetchFn, appReadToken, appGithub: app.github }).run(ctx);
+  const out = await imageDigest({ env: hostEnv, fetch: web.fetchFn, appReadToken, appGithub: app.github }).run(ctx);
   ok(!out.reason.includes(TOKEN));
   return { out, ran: commands.map((c) => c.args.join(' ')), commands, verified, appCalls: app.calls };
 }

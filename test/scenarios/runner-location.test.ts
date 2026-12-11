@@ -65,10 +65,10 @@ test('runner location: nibfin-host on the Windows host is found by its name, its
     proc({ Name: null }),
     proc({ Name: 'Runner.Listener.exe', ExecutablePath: 'C:\\actions-runner\\bin\\Runner.Listener.exe' }),
     proc({ CommandLine: 'gh nibfin status --json' }),
-    proc({ CommandLine: 'podman exec nibfin-host-1 nibfin host log 5' }),
+    proc({ CommandLine: 'podman exec nibfin-host-1-e2e nibfin host log 5' }),
   ];
   deepEqual(winHostProblems(others, [service({}), service({ Name: 'actions.runner.o-r.h' }), service({ PathName: null })]), []);
-  equal(winHostProblems([], [service({ Name: 'nibfin-host-1' }), service({ PathName: '"C:\\x\\nibfin-host.exe" run' })]).length, 2);
+  equal(winHostProblems([], [service({ Name: 'nibfin-host-1-e2e' }), service({ PathName: '"C:\\x\\nibfin-host.exe" run' })]).length, 2);
 });
 
 test('runner location: machine reads and ssh fail loudly', async () => {
@@ -120,7 +120,7 @@ test('runner-location passes on Linux with nibfin-host as a quadlet user service
   equal(out.status, 'passed', out.reason);
   match(
     out.reason,
-    /nibfin-host-1\.service, generated from \/h\/\.config\/containers\/systemd\/nibfin-host-1\.container, runs the container nibfin-host-1 with \S+\/nibfin\/host\/1 under user@1001\.service on the Linux host/,
+    /nibfin-host-1-e2e\.service, generated from \/h\/\.config\/containers\/systemd\/nibfin-host-1-e2e\.container, runs the container nibfin-host-1-e2e with \S+\/nibfin\/host\/1-e2e under user@1001\.service on the Linux host/,
   );
   ok(!h.calls.some((c) => c.argv.includes('ssh') || c.argv[0] === 'powershell'));
   // No GitHub runner registration is read.
@@ -144,8 +144,8 @@ const WRONG: [string, (n: Host) => void, RegExp][] = [
   ['an enabled unit', (n) => (n.unitProps = { UnitFileState: 'enabled' }), /UnitFileState=enabled, expected active and generated/],
   [
     'another quadlet',
-    (n) => (n.unitProps = { SourcePath: '/etc/containers/systemd/nibfin-host-1.container' }),
-    /is generated from \/etc\/containers\/systemd\/nibfin-host-1\.container, expected \/h\/\.config\/containers\/systemd\/nibfin-host-1\.container/,
+    (n) => (n.unitProps = { SourcePath: '/etc/containers/systemd/nibfin-host-1-e2e.container' }),
+    /is generated from \/etc\/containers\/systemd\/nibfin-host-1-e2e\.container, expected \/h\/\.config\/containers\/systemd\/nibfin-host-1-e2e\.container/,
   ],
   ['no quadlet', (n) => (n.unitProps = { SourcePath: undefined }), /is generated from \(no SourcePath\)/],
   [
@@ -153,12 +153,12 @@ const WRONG: [string, (n: Host) => void, RegExp][] = [
     (n) => (n.unitProps = { ControlGroup: '/user.slice/user-1001.slice/session-3.scope' }),
     /runs in cgroup \/user\.slice\/user-1001\.slice\/session-3\.scope, expected one under user@1001\.service and in no login session/,
   ],
-  ['a stopped container', (n) => (n.inspected = { running: false }), /the container nibfin-host-1 \(c10+\) is not running/],
-  ['a container elsewhere', (n) => (n.cgroup = '0::/machine.slice/x\n'), /process 600 of the container nibfin-host-1 is in cgroup \/machine\.slice\/x, expected one below/],
+  ['a stopped container', (n) => (n.inspected = { running: false }), /the container nibfin-host-1-e2e \(c10+\) is not running/],
+  ['a container elsewhere', (n) => (n.cgroup = '0::/machine.slice/x\n'), /process 600 of the container nibfin-host-1-e2e is in cgroup \/machine\.slice\/x, expected one below/],
   [
     'another mount',
-    (n) => (n.inspected = { mounts: [{ Source: '/h/x', Destination: `${n.data}/nibfin/host/1` }] }),
-    /does not mount \S+\/nibfin\/host\/1 at the same path; its mounts: \/h\/x:/,
+    (n) => (n.inspected = { mounts: [{ Source: '/h/x', Destination: `${n.data}/nibfin/host/1-e2e` }] }),
+    /does not mount \S+\/nibfin\/host\/1-e2e at the same path; its mounts: \/h\/x:/,
   ],
 ];
 for (const platform of ['linux', 'windows'] as const)

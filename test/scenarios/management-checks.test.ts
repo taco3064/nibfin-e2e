@@ -314,7 +314,7 @@ test('newCronEntries: all four availability transitions', () => {
   );
 });
 
-const HOST_UNIT = 'nibfin-host-1.service';
+const HOST_UNIT = 'nibfin-host-1-e2e.service';
 
 test("hostUnitProblem: nibfin-host's own unit must be listed, and be new where a baseline is given", () => {
   const unit = u(HOST_UNIT, 'generated');
@@ -323,9 +323,9 @@ test("hostUnitProblem: nibfin-host's own unit must be listed, and be new where a
   // Another new unit is no proof.
   match(
     hostUnitProblem(HOST_UNIT, [u('a.service'), u('b.service')], [u('a.service')]) ?? '',
-    /do not list nibfin-host-1\.service.*listed: a\.service, b\.service/,
+    /do not list nibfin-host-1-e2e\.service.*listed: a\.service, b\.service/,
   );
-  match(hostUnitProblem(HOST_UNIT, [unit], [unit]) ?? '', /listed nibfin-host-1\.service already before runner add/);
+  match(hostUnitProblem(HOST_UNIT, [unit], [unit]) ?? '', /listed nibfin-host-1-e2e\.service already before runner add/);
 });
 
 /** runner-no-periodic on a host whose user manager now lists `units` and `timers`; on Windows the VM does. */
@@ -354,10 +354,10 @@ for (const platform of ['linux', 'windows'] as const)
   test(`runner-no-periodic on ${platform} needs nibfin-host's unit in the list and reports a new timer`, async () => {
     const passed = await noPeriodic(platform, ['a.service', HOST_UNIT]);
     equal(passed.status, 'passed', passed.reason);
-    match(passed.reason, /nibfin-host-1\.service/);
+    match(passed.reason, /nibfin-host-1-e2e\.service/);
     const missing = await noPeriodic(platform, ['a.service', 'other.service']);
     equal(missing.status, 'failed');
-    match(missing.reason, /R5\.17: .*do not list nibfin-host-1\.service.*listed: a\.service, other\.service/);
+    match(missing.reason, /R5\.17: .*do not list nibfin-host-1-e2e\.service.*listed: a\.service, other\.service/);
     const timer = await noPeriodic(platform, ['a.service', HOST_UNIT], ['0123abcd.timer']);
     equal(timer.status, 'failed');
     match(timer.reason, /lists the timer 0123abcd\.timer, which was not there before runner add/);

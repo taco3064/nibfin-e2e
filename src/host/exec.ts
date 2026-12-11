@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { join } from 'node:path';
+import { OWNER_PROFILE } from './config.ts';
 
 export type Env = Record<string, string | undefined>;
 
@@ -18,8 +19,8 @@ export interface ExecOptions {
   ghToken?: string;
   /**
    * Extra variables set after the filter (for example `PATH` or `XDG_DATA_HOME`). A key
-   * that is `GH_TOKEN` or `NIBFIN_PROFILE` or starts with `E2E_` throws, so no credential and
-   * no profile reaches a child this way.
+   * that is `GH_TOKEN` or `NIBFIN_PROFILE` or starts with `E2E_` throws, so no credential
+   * reaches a child this way and no caller can change its profile.
    */
   env?: Record<string, string>;
 }
@@ -44,9 +45,10 @@ const DROPPED_CLOUDFLARE: readonly string[] = ['CLOUDFLARE_API_TOKEN', 'CLOUDFLA
  * The environment a child gets: the host environment without any `E2E_*` secret, without
  * the Owner's `NIBFIN_GITHUB_TOKEN`, without inherited Cloudflare variables and
  * without an inherited `GH_TOKEN`. `GH_TOKEN` is set only when the caller passes one, and a
- * Cloudflare variable only when `extra` names it for this one command. No child gets a
- * `NIBFIN_PROFILE` either: the test owner's `gh nibfin` commands run without a profile
- * (Proposal R8.29), whatever the person's shell sets. Only the peer session sets one for itself.
+ * Cloudflare variable only when `extra` names it for this one command. Every child gets
+ * `NIBFIN_PROFILE` set to the test owner's profile, whatever the person's shell sets, so each of the
+ * owner's `gh nibfin` commands uses the staging App and Worker (Proposal R8.29, R8.30). A caller
+ * cannot set another; only the peer session exports its own.
  */
 export function childEnv(
   env: Env,
@@ -68,6 +70,7 @@ export function childEnv(
       throw new Error(`exec: the variable ${k} cannot be set for a child`);
     out[envKey(out, k, platform)] = v;
   }
+  out.NIBFIN_PROFILE = OWNER_PROFILE;
   if (ghToken !== undefined) out.GH_TOKEN = ghToken;
   return out;
 }

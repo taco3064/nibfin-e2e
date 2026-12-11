@@ -257,7 +257,8 @@ export function settingsSlots(s: HostSettings): Record<string, number> | undefin
   return Object.fromEntries(
     Object.entries(p).map(([name, v]) => {
       const slots = (v as { slots?: unknown } | null)?.slots;
-      return [name, typeof slots === 'number' ? slots : 0];
+      // An entry of the station form has no count of its own: every provider shares the station's.
+      return [name, typeof slots === 'number' ? slots : typeof s.slots === 'number' ? s.slots : 0];
     }),
   );
 }

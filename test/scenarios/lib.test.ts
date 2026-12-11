@@ -233,7 +233,7 @@ test('jobLog: waits until nibfin-host no longer lists the job, then reads its ho
   });
   deepEqual([got.text, got.secretFound, got.resultError], ['the log\n', false, undefined]);
   equal(saved('case-1'), 'the log\n');
-  deepEqual(h.calls.find((c) => c.argv[1] === 'exec')?.argv, ['podman', 'exec', 'nibfin-host-1', 'nibfin', 'host', 'log', ref.id]);
+  deepEqual(h.calls.find((c) => c.argv[1] === 'exec')?.argv, ['podman', 'exec', 'nibfin-host-1-e2e', 'nibfin', 'host', 'log', ref.id]);
   // A secret in the log is reported and never saved.
   h.nibfin.logs.set(ref.id, 'leaked claude-token-value here\n');
   equal((await jobLog(kit, ref, 'case-2')).secretFound, true);
@@ -423,12 +423,11 @@ test('the projection keeps the Issue label and the start time, and leaves them o
   equal(bare !== undefined && 'startedAt' in bare, false);
 });
 
-test("a kit redacts the owner, Claude, App read, Cloudflare and a handed-in collaborator's token, and leaves out what is not set", () => {
+test("a kit redacts the owner, Claude, App read, App user and a handed-in collaborator's token, and leaves out what is not set", () => {
   const env = {
     E2E_OWNER_TOKEN: 's',
     E2E_CLAUDE_TOKEN: ' ',
-    E2E_CLOUDFLARE_API_TOKEN: 'cf',
-    E2E_CLOUDFLARE_ACCOUNT_ID: 'account',
+    E2E_APP_USER_TOKEN: 'app-user',
     E2E_APP_READ_TOKEN: 'ghs_app-read',
     // None of these is read any more.
     E2E_SANDBOX_TOKEN: 'old-sandbox',
@@ -436,7 +435,7 @@ test("a kit redacts the owner, Claude, App read, Cloudflare and a handed-in coll
     CLOUDFLARE_API_TOKEN_PEER: 'cf-peer',
   };
   const host = { env, workDir: () => '/tmp/none' } as unknown as HostServices;
-  deepEqual(createKit(host, ctxFor()).secrets(), ['s', 'ghs_app-read', 'cf']);
+  deepEqual(createKit(host, ctxFor()).secrets(), ['s', 'ghs_app-read', 'app-user']);
   host.collaborator = { login: 'someone', token: 'handed-in', github: {} as HostServices['github'] };
-  deepEqual(createKit(host, ctxFor()).secrets(), ['s', 'ghs_app-read', 'cf', 'handed-in']);
+  deepEqual(createKit(host, ctxFor()).secrets(), ['s', 'ghs_app-read', 'app-user', 'handed-in']);
 });

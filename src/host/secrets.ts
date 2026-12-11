@@ -1,7 +1,7 @@
 import type { HostServices } from './services.ts';
 
 /** The variables whose values are credentials the harness holds. */
-const SECRET_VARIABLES = ['E2E_OWNER_TOKEN', 'E2E_CLAUDE_TOKEN', 'E2E_APP_READ_TOKEN', 'E2E_CLOUDFLARE_API_TOKEN'] as const;
+const SECRET_VARIABLES = ['E2E_OWNER_TOKEN', 'E2E_CLAUDE_TOKEN', 'E2E_APP_READ_TOKEN', 'E2E_APP_USER_TOKEN'] as const;
 
 /**
  * Every credential the harness holds: the set values of the secret variables and the token of a

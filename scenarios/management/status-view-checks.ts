@@ -275,7 +275,8 @@ export function judgeHost(c: Check, v: View, host: HostReads): void {
     }
     const providers = (set.providers ?? {}) as Record<string, { slots?: unknown } | null>;
     for (const p of new Set([...Object.keys(providers), ...h.slots.map((s) => s.provider)])) {
-      const want = providers[p]?.slots ?? 0;
+      const entry = providers[p];
+      const want = entry ? (entry.slots ?? set.slots ?? 0) : 0;
       const got = h.slots.find((s) => s.provider === p)?.total ?? 0;
       that(got === want, `host.nibfinHost.slots gives ${p} a total of ${got}, but settings.json has ${String(want)}`);
     }

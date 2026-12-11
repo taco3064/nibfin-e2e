@@ -19,20 +19,26 @@ const dataDir = (env: Env) =>
 export type SandboxProvider = 'scripted' | 'claude';
 
 /**
- * nibfin-host's `settings.json`, which it reads once at its start. The harness changes only
- * `providers.<p>.slots`, `providers.<p>.model` (the Runner's NIBFIN_MODEL, Proposal R6.26),
+ * nibfin-host's `settings.json`, which it reads once at its start. The harness writes the station
+ * form: one top-level `slots`, the concurrent jobs every provider shares, and a `providers` object
+ * that names the station's providers. It changes only `slots`, `providers`,
+ * `providers.<p>.model` (the Runner's NIBFIN_MODEL, Proposal R6.26),
  * `limits` (R6.3) and `image` (the state before an upgrade, R5.38).
  */
 export type HostSettings = Record<string, unknown>;
 
 const isObject = (v: unknown): v is HostSettings => typeof v === 'object' && v !== null && !Array.isArray(v);
 
-/** The settings with `count` slots for `provider` and 0 for every other one, everything else and the order kept. */
+/** A provider's entry without the job count of its own that the earlier form gave it (Proposal R5.105). */
+function entryOf(p: HostSettings | undefined): HostSettings {
+  const next = { ...p };
+  delete next.slots;
+  return next;
+}
+
+/** The settings of a station with `count` concurrent jobs on `provider` alone; every other key and the model are kept. */
 export function withProviderSlots(settings: HostSettings, provider: SandboxProvider, count: number): HostSettings {
-  const providers: Record<string, HostSettings> = {};
-  for (const [name, p] of Object.entries(providersOf(settings))) providers[name] = { ...p, slots: name === provider ? count : 0 };
-  providers[provider] ??= { slots: count };
-  return { ...settings, providers };
+  return { ...settings, slots: count, providers: { [provider]: entryOf(providersOf(settings)[provider]) } };
 }
 
 /** The settings with `model` as the provider's model, or without one when it is undefined; everything else and the order kept. */
@@ -182,7 +188,7 @@ export async function changeHostSettings(
 }
 
 /**
- * Runs a scenario body that may change nibfin-host's settings, and puts its `providers` and
+ * Runs a scenario body that may change nibfin-host's settings, and puts its `slots`, `providers` and
  * `limits` back as they were before it, whether it passed, failed or threw. The old values are
  * written and the restart is issued before anything is waited for, so a scenario cut off by its
  * time limit, whose waits all reject, restores them too. The restart is issued also when the file
@@ -201,12 +207,13 @@ export async function withRestoredSettings(host: RunnerHost, body: () => Promise
   let problem: string | undefined;
   try {
     const { id, settings: now } = await currentSettings(host);
-    const old: HostSettings = { ...now, providers: before.providers, limits: before.limits };
+    const old: HostSettings = { ...now, slots: before.slots, providers: before.providers, limits: before.limits };
+    if (before.slots === undefined) delete old.slots;
     if (before.limits === undefined) delete old.limits;
     await writeSettings(host, id, old);
     const restart = await restartHost(host);
     await waitForIdleRunners(host);
-    host.log(`nibfin-host's providers and limits are as before the scenario (restarted at ${restart.restartedAt}, connected at ${restart.settledAt})`);
+    host.log(`nibfin-host's job count, providers and limits are as before the scenario (restarted at ${restart.restartedAt}, connected at ${restart.settledAt})`);
   } catch (error) {
     problem = `run state: restoring nibfin-host's settings failed: ${message(error).replace(/^run state: /, '')}`;
   }
@@ -217,6 +224,19 @@ export async function withRestoredSettings(host: RunnerHost, body: () => Promise
   if (problem === undefined) return result.outcome;
   const { status, reason } = result.outcome;
   return { status: 'failed', reason: status === 'failed' ? `${problem}; the scenario had also failed: ${reason}` : problem };
+}
+
+/**
+ * Writes the station's provider setting without a restart, for a nibfin-host that is installed but
+ * not started yet: it loads the file when it starts.
+ */
+export async function writeStationProvider(
+  host: RunnerHost,
+  provider: SandboxProvider,
+  count: number = runnerCount(host.facts),
+): Promise<void> {
+  const { id, settings } = await currentSettings(host);
+  await writeSettings(host, id, withProviderSlots(settings, provider, count));
 }
 
 /**
@@ -279,39 +299,46 @@ export async function requireProvider(
     throw new Error(`run state: ${problem}; expected ${provider} (Proposal R8.27); ${hostText(status)}`);
 }
 
+/** The job count the settings give: the station's, or the sum of the providers' own (Proposal R5.105). */
+function jobCount(settings: HostSettings): number {
+  const providers = Object.values(providersOf(settings));
+  if (!providers.length) return 0;
+  if (typeof settings.slots === 'number') return settings.slots;
+  return providers.reduce((n, p) => n + (typeof p.slots === 'number' ? p.slots : 0), 0);
+}
+
 /**
- * Moves the slots in the settings file to `claude` without a restart, all but `keepScripted` of
- * them, which stay on `scripted`. A following `runner remove claude` then finds them: it answers
- * `no_runners` for slots on `scripted` and would leave nibfin-host and its key behind. The running
- * nibfin-host keeps its slots until `runner remove` restarts it. When that removes every `claude`
- * slot, no job runs on Claude in between. A missing file, or no slot, is skipped; more slots to
- * keep than the file has is an error.
+ * Moves the station in the settings file to `claude` without a restart, keeping `scripted` beside
+ * it when `keepScripted` is above 0. A following `station remove claude` then finds it: it answers
+ * `no_stations` for a station that has only `scripted` and would leave nibfin-host and its key behind.
+ * The running nibfin-host keeps its settings until `station remove` restarts it. When that removes the
+ * station's last provider, no job runs on Claude in between. A missing file, or no job count, is
+ * skipped; more jobs to keep than the file has is an error.
  */
 export async function slotsToClaude(host: RunnerHost, keepScripted = 0): Promise<void> {
   const { id } = await whoami(host.github);
   const settings = await readSettings(host, id);
-  const total = Object.values(settings ? providersOf(settings) : {}).reduce((n, p) => n + (typeof p.slots === 'number' ? p.slots : 0), 0);
+  const total = settings ? jobCount(settings) : 0;
   if (!Number.isInteger(keepScripted) || keepScripted < 0 || keepScripted > total)
     throw new Error(`cannot keep ${keepScripted} slot(s) on scripted: the settings of ${hostContainer(id, host.profile)} have ${total} slot(s)`);
   if (!settings || total === 0) return;
-  const next = withProviderSlots(settings, 'claude', total - keepScripted);
-  const providers = providersOf(next);
-  if (keepScripted > 0) providers.scripted = { ...providers.scripted, slots: keepScripted };
+  const next = withProviderSlots(settings, 'claude', total);
+  if (keepScripted > 0) providersOf(next).scripted = entryOf(providersOf(settings).scripted);
   await writeSettings(host, id, next);
 }
 
-/** Removes every `claude` slot with the Owner's own command; `no_runners` means there was none left. */
+/** Takes `claude` off the station with the Owner's own command; `no_stations` means there was none left. */
 export async function removeClaudeSlots(host: RunnerHost): Promise<void> {
-  const r = await host.ghNibfin(['runner', 'remove', 'claude', '--yes']);
-  if (r.code !== 0 && !/\bno_runners\b/.test(r.stdout + r.stderr))
-    throw new Error(`gh nibfin runner remove claude --yes exited ${r.code}: ${commandOutput(r)}`);
+  const r = await host.ghNibfin(['station', 'remove', 'claude', '--yes']);
+  if (r.code !== 0 && !/\bno_stations\b/.test(r.stdout + r.stderr))
+    throw new Error(`gh nibfin station remove claude --yes exited ${r.code}: ${commandOutput(r)}`);
 }
 
 /**
  * Restores the Owner's `count` Runner slots when nibfin-host has fewer or more of them, or its
- * service or link to the Worker is down. It uses the Owner's own commands: `runner remove claude` (after the slots were put
- * back on `claude`) ends nibfin-host and its key, `runner add claude --count <count>` installs and
- * registers it again, and the slots are put on the scripted provider (Proposal R8.27). Returns
+ * service or link to the Worker is down. It uses the Owner's own commands: `station remove claude` (after the station was put
+ * back on `claude`) ends nibfin-host and its key, `station add claude --jobs <count>` installs and
+ * registers it again, and the station is put on the scripted provider (Proposal R8.27). Returns
  * the gaps it found before the restore, or undefined when there were none and nothing ran. A
  * failed step, or a gap still found after the restore, throws as run state naming each gap, what
  * was read and the step's own cause.
@@ -323,9 +350,9 @@ export async function restoreOwnerSlots(host: RunnerHost, count: number): Promis
   try {
     await slotsToClaude(host);
     await removeClaudeSlots(host);
-    const added = await host.ghNibfin(['runner', 'add', 'claude', '--count', String(count), '--yes']);
+    const added = await host.ghNibfin(['station', 'add', 'claude', '--jobs', String(count), '--yes']);
     if (added.code !== 0)
-      throw new Error(`gh nibfin runner add claude --count ${count} --yes exited ${added.code}: ${commandOutput(added)}`);
+      throw new Error(`gh nibfin station add claude --jobs ${count} --yes exited ${added.code}: ${commandOutput(added)}`);
     await setRunnerProvider(host, 'scripted', count);
     const left = slotGaps(await readHostStatus(host.ghNibfin), count);
     if (left) throw new Error(`still after the restore: ${gapText(left)}`);

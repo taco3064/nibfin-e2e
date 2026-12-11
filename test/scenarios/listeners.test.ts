@@ -39,17 +39,17 @@ test('published ports of any protocol are named; a port without a binding is not
 test('the reads select two fields and both tables, and share no listener when the container has the host network', async () => {
   const h = setup();
   h.nibfin.sockets['/proc/net/tcp6'] = [TCP6_HEADER, socketRow('00000000000000000000000000000000:0BB8', '0A')].join('\n');
-  deepEqual(await readHostPorts(h.kit, 1), { container: 'nibfin-host-1', networkMode: 'slirp4netns', published: [], listening: ['[::]:3000'] });
+  deepEqual(await readHostPorts(h.kit, 1), { container: 'nibfin-host-1-e2e', networkMode: 'slirp4netns', published: [], listening: ['[::]:3000'] });
   deepEqual(h.calls.map((c) => c.argv.join(' ')), [
-    'podman container inspect --format [{{json .HostConfig.NetworkMode}},{{json .HostConfig.PortBindings}}] nibfin-host-1',
-    'podman exec nibfin-host-1 cat /proc/net/tcp',
-    'podman exec nibfin-host-1 cat /proc/net/tcp6',
+    'podman container inspect --format [{{json .HostConfig.NetworkMode}},{{json .HostConfig.PortBindings}}] nibfin-host-1-e2e',
+    'podman exec nibfin-host-1-e2e cat /proc/net/tcp',
+    'podman exec nibfin-host-1-e2e cat /proc/net/tcp6',
   ]);
   h.nibfin.network = 'host';
   equal((await readHostPorts(h.kit, 1)).listening, undefined);
   h.nibfin.network = 'pasta';
   delete h.nibfin.sockets['/proc/net/tcp6'];
-  await rejects(readHostPorts(h.kit, 1), /^Error: podman exec nibfin-host-1 cat \/proc\/net\/tcp6 exited 1: cat: \/proc\/net\/tcp6: No such file/);
+  await rejects(readHostPorts(h.kit, 1), /^Error: podman exec nibfin-host-1-e2e cat \/proc\/net\/tcp6 exited 1: cat: \/proc\/net\/tcp6: No such file/);
   await rejects(readHostPorts(h.kit, 0), /is not a positive integer/);
 });
 
@@ -65,6 +65,6 @@ test('on Windows the same commands run inside the podman machine, each word quot
   });
   h.kit.platform = 'windows';
   deepEqual((await readHostPorts(h.kit, 1)).listening, []);
-  equal(scripts[0], "m1 'podman' 'container' 'inspect' '--format' '[{{json .HostConfig.NetworkMode}},{{json .HostConfig.PortBindings}}]' 'nibfin-host-1'");
-  equal(scripts[2], "m1 'podman' 'exec' 'nibfin-host-1' 'cat' '/proc/net/tcp6'");
+  equal(scripts[0], "m1 'podman' 'container' 'inspect' '--format' '[{{json .HostConfig.NetworkMode}},{{json .HostConfig.PortBindings}}]' 'nibfin-host-1-e2e'");
+  equal(scripts[2], "m1 'podman' 'exec' 'nibfin-host-1-e2e' 'cat' '/proc/net/tcp6'");
 });

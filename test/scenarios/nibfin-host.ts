@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { takesSlot } from '../../scenarios/lib/host-status.ts';
+import { profileSuffix } from '../../scenarios/lib/runners.ts';
 import type { ExecResult } from '../../src/host/exec.ts';
 
 export const WORKER = 'https://nibfin-1.test.workers.dev';
@@ -18,7 +19,7 @@ export const socketRow = (local: string, state: string, remote = `${'0'.repeat(l
 export interface FakeHostOptions {
   /** The GitHub user id whose nibfin-host it is; the FakeGitHub's user is 1. */
   userId?: number;
-  /** The test profile whose set it is; every name then ends in `-<profile>`. */
+  /** The test profile whose set it is, the test owner's when absent; every name ends in `-<profile>`. */
   profile?: string;
   /** Where `nibfin/host/<id>/settings.json` lies. */
   dataHome: string;
@@ -172,7 +173,15 @@ export class FakeNibfinHost {
   network = 'slirp4netns';
   portBindings: Record<string, unknown> = {};
   sockets: Record<string, string> = { '/proc/net/tcp': `${TCP_HEADER}\n`, '/proc/net/tcp6': `${TCP6_HEADER}\n` };
-  /** The slots the process had loaded at each `runner remove`. */
+  /**
+   * Set to have `station add` install nibfin-host without starting it, as gh-nibfin does while no
+   * repository is registered yet; the next `init` starts it.
+   */
+  noRegistrationYet = false;
+  private awaitingInit = false;
+  /** Whether the job count is computed (`--jobs auto`). */
+  jobsAuto = false;
+  /** The slots the process had loaded at each `runner remove` or `station remove`. */
   readonly loadedAtRemove: Record<string, number>[] = [];
   private starts = 0;
   /** How often the service was started; each start makes a new container. */
@@ -192,7 +201,7 @@ export class FakeNibfinHost {
   machine = 'running';
 
   constructor(opts: FakeHostOptions) {
-    const set = `${opts.userId ?? 1}${opts.profile ? `-${opts.profile}` : ''}`;
+    const set = `${opts.userId ?? 1}${profileSuffix(opts.profile)}`;
     this.file = join(opts.dataHome, 'nibfin', 'host', set, 'settings.json');
     this.unit = `nibfin-host-${set}.service`;
     this.data = opts.dataHome;
@@ -208,17 +217,22 @@ export class FakeNibfinHost {
   }
 
   /** The settings file as it is now. */
-  settings(): { providers: Record<string, { slots: number; model?: string }>; [k: string]: unknown } {
+  settings(): { slots?: number; providers: Record<string, { slots?: number; model?: string }>; [k: string]: unknown } {
     return JSON.parse(readFileSync(this.file, 'utf8'));
   }
 
+  /** The station's concurrent jobs: the shared count, or the sum of the providers' own in the earlier form. */
   private total(): number {
-    return Object.values(this.slots()).reduce((n, s) => n + s, 0);
+    const { slots, providers } = this.settings();
+    const entries = Object.values(providers);
+    if (!entries.length) return 0;
+    return slots ?? entries.reduce((n, s) => n + (s.slots ?? 0), 0);
   }
 
-  /** Slots by provider in the settings file. */
+  /** Slots by provider in the settings file; an entry without its own count has the station's. */
   slots(): Record<string, number> {
-    return Object.fromEntries(Object.entries(this.settings().providers).map(([p, s]) => [p, s.slots]));
+    const { slots, providers } = this.settings();
+    return Object.fromEntries(Object.entries(providers).map(([p, s]) => [p, s.slots ?? slots ?? 0]));
   }
 
   private save(settings: unknown) {
@@ -304,7 +318,16 @@ export class FakeNibfinHost {
       installed: this.installed,
       slots,
       jobs: running ? this.jobs : [],
-      ...(this.installed ? { service: this.service, image: this.image, worker: this.worker, name: this.name } : {}),
+      ...(this.installed
+        ? {
+            service: this.service,
+            image: this.image,
+            worker: this.worker,
+            name: this.name,
+            shared: { total: this.total(), busy: running ? slots.reduce((n, s) => n + s.busy, 0) : 0 },
+            jobsAuto: this.jobsAuto,
+          }
+        : {}),
       ...(running && this.link ? { link: this.link } : {}),
       ...(this.error ? { error: this.error } : {}),
     };
@@ -388,7 +411,7 @@ export class FakeNibfinHost {
     return { schemaVersion: 2, repo: `github.com/${repo}`, registered, ...(registered ? { registration: { repo, worker: this.worker } } : {}) };
   };
 
-  /** Answers `gh nibfin <args>` for status, runner add, runner remove and init. */
+  /** Answers `gh nibfin <args>` for status, station add and remove, runner add and remove, and init. */
   ghNibfin(args: string[]): ExecResult {
     const ok = (stdout = '') => ({ code: 0, stdout, stderr: '' });
     const [a, b] = args;
@@ -398,14 +421,56 @@ export class FakeNibfinHost {
     if (a === 'init') {
       const repo = args.includes('-R') ? (args[args.indexOf('-R') + 1] as string) : this.execution;
       if (!this.repos.includes(repo)) this.repos.push(repo);
+      this.noRegistrationYet = false;
+      if (this.awaitingInit) {
+        this.awaitingInit = false;
+        this.start();
+      }
       return ok('registered');
+    }
+    if (a === 'station' && b === 'add') {
+      const provider = args[2] as string;
+      const jobs = args[args.indexOf('--jobs') + 1];
+      this.jobsAuto = jobs === 'auto';
+      const n = jobs === 'auto' ? 2 : Number(jobs);
+      const old = this.installed ? this.settings() : { worker: this.worker, user: 1, name: this.name, image: this.image, providers: {} };
+      const providers = Object.fromEntries(
+        Object.entries(old.providers).filter(([, s]) => s.slots !== 0).map(([name, s]) => [name, { ...s, slots: undefined }]),
+      );
+      this.save({ ...old, slots: n, providers: { ...providers, [provider]: providers[provider] ?? {} } });
+      this.revoked = false;
+      if (!this.noRegistrationYet) this.start();
+      else {
+        this.awaitingInit = true;
+        this.writeQuadlet(this.quadletText(this.image));
+        this.reload();
+      }
+      return ok(`jobs: ${n}\nworker: ${this.worker}\nname: ${this.name}\n`);
+    }
+    if (a === 'station' && b === 'remove') {
+      this.loadedAtRemove.push({ ...this.loaded });
+      const provider = args[2] as string;
+      if (!(this.installed && this.slots()[provider])) return { code: 1, stdout: '', stderr: `no_stations: no ${provider} on this station` };
+      const s = this.settings();
+      s.providers = Object.fromEntries(Object.entries(s.providers).filter(([p]) => p !== provider));
+      this.save(s);
+      if (this.total() > 0) {
+        this.start();
+        return ok('removed\n');
+      }
+      this.endHost();
+      return ok(`[confirmed] stop nibfin-host: stopped\n[confirmed] revoke host key ${this.name}: revoked\n`);
     }
     if (a === 'runner' && b === 'add') {
       const n = Number(args[args.indexOf('--count') + 1]);
       if (!this.installed) this.install({ claude: n });
       else {
         const s = this.settings();
-        s.providers.claude = { ...s.providers.claude, slots: (s.providers.claude?.slots ?? 0) + n };
+        if (s.slots === undefined) s.providers.claude = { ...s.providers.claude, slots: (s.providers.claude?.slots ?? 0) + n };
+        else {
+          s.slots = this.total() + n;
+          s.providers.claude ??= {};
+        }
         this.save(s);
         this.start();
       }
@@ -419,24 +484,33 @@ export class FakeNibfinHost {
       if (!have) return { code: 1, stdout: '', stderr: `no_runners: no ${provider} Runners` };
       const n = args.includes('--count') ? Number(args[args.indexOf('--count') + 1]) : have;
       const s = this.settings();
-      s.providers[provider] = { ...s.providers[provider], slots: Math.max(0, have - n) };
+      if (s.slots === undefined) s.providers[provider] = { ...s.providers[provider], slots: Math.max(0, have - n) };
+      else if (n < have) s.slots = have - n;
+      else s.providers = Object.fromEntries(Object.entries(s.providers).filter(([p]) => p !== provider));
       this.save(s);
-      const remaining = `remaining: map[${Object.entries(this.slots()).sort().map(([p, c]) => `${p}:${c}`).join(' ')}]\n`;
+      // A station's providers share one count, so it is listed once, under the removed provider.
+      const left = this.settings().slots === undefined ? this.slots() : Object.fromEntries(Object.keys({ ...this.slots(), [provider]: 0 }).map((x) => [x, x === provider ? this.total() : 0]));
+      const remaining = `remaining: map[${Object.entries(left).sort().map(([p, c]) => `${p}:${c}`).join(' ')}]\n`;
       if (this.total() > 0) {
         this.start();
         return ok(remaining);
       }
-      if (this.lastRemoval !== 'ignore')
-        for (const c of this.containers.filter((x) => x.endedAt === undefined))
-          Object.assign(c, { endedAt: Date.now(), exitCode: this.lastRemoval === 'stop' ? 137 : 0 });
-      this.jobs = [];
-      this.service = 'inactive';
-      this.link = undefined;
-      this.revoked = this.revokes;
+      this.endHost();
       return ok(`[confirmed] stop nibfin-host: stopped\n[confirmed] revoke host key ${this.name}: revoked\n${remaining}`);
     }
 
     return ok();
+  }
+
+  /** What the removal of the station's last job place does: the Jobs end, the service stops and the key is revoked. */
+  private endHost(): void {
+    if (this.lastRemoval !== 'ignore')
+      for (const c of this.containers.filter((x) => x.endedAt === undefined))
+        Object.assign(c, { endedAt: Date.now(), exitCode: this.lastRemoval === 'stop' ? 137 : 0 });
+    this.jobs = [];
+    this.service = 'inactive';
+    this.link = undefined;
+    this.revoked = this.revokes;
   }
 
   /** The execution sandbox `init` without `-R` registers. */

@@ -575,12 +575,12 @@ export async function teardownPeer(host: HostServices, kit: Kit, facts: PeerFact
   const owner = await attempt(() => readOwner(kit));
   await step("putting the slots back on claude in nibfin-host's settings", () => slotsToClaude(peerHost));
   await step(`ending the work left on ${SANDBOX.peer}`, () => quiesceSandbox(asPeer, SANDBOX.peer, TEARDOWN_QUIESCE_MS));
-  await step('removing the Runners', () => removeClaudeSlots(peerHost));
+  await step('removing the station', () => removeClaudeSlots(peerHost));
   await step('reading back the removal', async () => {
     const status = await readHostStatus(peerHost.ghNibfin);
     const h = status.nibfinHost;
     if (h?.installed === null || slotTotal(status) > 0 || h?.service === 'active')
-      throw new Error(`nibfin-host must have no slot and not run after runner remove; ${hostText(status)}`);
+      throw new Error(`nibfin-host must have no slot and not run after station remove; ${hostText(status)}`);
   });
   if (owner) await attempt(() => requireOwnerUnchanged(kit, owner.state, "the collaborator's cleanup"));
   return problems;

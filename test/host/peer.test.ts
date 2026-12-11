@@ -220,7 +220,6 @@ function world(options: Options = {}) {
     appReadToken: () => 'ghs_app-read',
     appGithub: github,
     collaborator,
-    cloudflareEnv: () => ({}),
     start: () => fakeRunning(),
     log: () => {},
   };
@@ -283,8 +282,8 @@ test('preparePeer: the collaborator signs in, adds its own nibfin-host on script
     at = i;
   }
   equal(lines.some((l) => l.includes('--add-subgids')), false, 'an existing subgid range is kept');
-  deepEqual(w.mine.slots(), { claude: 0, scripted: 1 });
-  deepEqual(w.mine.loaded, { claude: 0, scripted: 1 });
+  deepEqual(w.mine.slots(), { scripted: 1 });
+  deepEqual(w.mine.loaded, { scripted: 1 });
 
   const { commands, providerRestart, nibfinHost, ...facts } = w.facts;
   deepEqual(facts, {
@@ -568,16 +567,16 @@ test("teardownPeer: the slots go back to claude without a restart, the work is e
   equal(lines.every((l) => l.startsWith('peer: ')), true, lines.join('\n'));
   equal(lines.some((l) => l.includes('restart')), false);
   deepEqual(
-    lines.filter((l) => /podman ps|runner remove|status/.test(l)).map((l) => l.split(' ').slice(1, 4).join(' ')),
-    ['podman ps --quiet', 'gh nibfin runner', 'gh nibfin status'],
+    lines.filter((l) => /podman ps|station remove|status/.test(l)).map((l) => l.split(' ').slice(1, 4).join(' ')),
+    ['podman ps --quiet', 'gh nibfin station', 'gh nibfin status'],
   );
-  deepEqual(w.mine.loadedAtRemove, [{ claude: 0, scripted: 1 }], 'no job could run on Claude before the removal');
-  deepEqual([w.mine.slots(), w.mine.service], [{ claude: 0, scripted: 0 }, 'inactive']);
+  deepEqual(w.mine.loadedAtRemove, [{ scripted: 1 }], 'no job could run on Claude before the removal');
+  deepEqual([w.mine.slots(), w.mine.service], [{}, 'inactive']);
   deepEqual(w.mine.repos, [PRIVATE], 'the registration stays with the Worker');
   deepEqual([w.owner.slots(), w.owner.service], [{ scripted: 4 }, 'active']);
   equal(w.requests.some((r) => r.as === 'peer' && r.method !== 'GET'), false);
 
-  // A repeat finds no slot (no_runners), and the Owner's slots may already be gone.
+  // A repeat finds no slot (no_stations), and the Owner's slots may already be gone.
   w.owner.install({ claude: 0, scripted: 0 });
   deepEqual(await w.teardown(), []);
 });
@@ -619,9 +618,9 @@ test('teardownPeer: every problem is reported, the removal still runs, and a cha
   equal(w.mine.service, 'inactive');
 
   const stuck = world({
-    peerAnswer: (cmd) => (cmd.join(' ') === 'gh nibfin runner remove claude --yes' ? { code: 1, stderr: 'runner_remove_failed' } : undefined),
+    peerAnswer: (cmd) => (cmd.join(' ') === 'gh nibfin station remove claude --yes' ? { code: 1, stderr: 'runner_remove_failed' } : undefined),
   });
   await stuck.prepare();
   const left = await stuck.teardown();
-  match(left.join('\n'), /^as e2epeer: removing the Runners: gh nibfin runner remove claude --yes exited 1: stderr: runner_remove_failed; .*\nas e2epeer: reading back the removal: nibfin-host must have no slot and not run after runner remove; nibfin-host desk-peer: service active/);
+  match(left.join('\n'), /^as e2epeer: removing the station: gh nibfin station remove claude --yes exited 1: stderr: runner_remove_failed; .*\nas e2epeer: reading back the removal: nibfin-host must have no slot and not run after station remove; nibfin-host desk-peer: service active/);
 });

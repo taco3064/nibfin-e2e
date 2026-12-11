@@ -50,9 +50,9 @@ function cycleHost(slots: Record<string, number> = { claude: 2 }, opts: { failRe
   return { ctx, calls, nibfin };
 }
 
-const RESTART = 'systemctl --user restart nibfin-host-1.service';
-const READD = ['gh nibfin runner remove claude --yes', 'gh nibfin runner add claude --count 2 --yes', RESTART];
-const ONE_LEFT = /missing: claude-2; offline: none; read: nibfin-host desk-1a2b3c4d: service active, link connected since [^,]+, slots \w+ 1 \(0 busy\), jobs none/;
+const RESTART = 'systemctl --user restart nibfin-host-1-e2e.service';
+const READD = ['gh nibfin station remove claude --yes', 'gh nibfin station add claude --jobs 2 --yes', RESTART];
+const ONE_LEFT = /missing: claude-2; offline: none; read: nibfin-host desk-1a2b3c4d: service active, link connected since [^,]+, concurrent jobs 1 \(0 busy\) on \w+, jobs none/;
 
 test('a failed runner cycle still leaves every Runner on the scripted provider, then fails with its own cause', async () => {
   const h = cycleHost();
@@ -62,7 +62,7 @@ test('a failed runner cycle still leaves every Runner on the scripted provider, 
     }),
     /^Error: R9\.22: 2 slot\(s\) are left$/,
   );
-  deepEqual(h.nibfin.loaded, { claude: 0, scripted: 2 });
+  deepEqual(h.nibfin.loaded, { scripted: 2 });
   deepEqual(h.calls, [RESTART]);
 });
 
@@ -70,7 +70,7 @@ test('a passing runner cycle restores the scripted provider, notes it and record
   const h = cycleHost();
   const notes: string[] = [];
   await runnerCycle(h.ctx, { add: () => {} }, notes, async () => {});
-  deepEqual(h.nibfin.loaded, { claude: 0, scripted: 2 });
+  deepEqual(h.nibfin.loaded, { scripted: 2 });
   deepEqual(notes, ['the 2 Runners are back on the scripted provider']);
   deepEqual(runnerEvents(h.ctx.github), [
     { kind: 'restored', text: "the Owner's slots were restored after dashboard-operations' runner cycle (nothing was missing)" },
@@ -83,7 +83,7 @@ test('a restore that fails fails the scenario as run state, naming the cause and
     runnerCycle(h.ctx, { add: () => {} }, [], async () => {
       throw new Error('R9.21: no confirm step');
     }),
-    /^Error: run state: restoring the Runners on the scripted provider after the runner cycle: systemctl --user restart nibfin-host-1\.service exited 1: Unit not found; the runner cycle had also failed: R9\.21: no confirm step$/,
+    /^Error: run state: restoring the Runners on the scripted provider after the runner cycle: systemctl --user restart nibfin-host-1-e2e\.service exited 1: Unit not found; the runner cycle had also failed: R9\.21: no confirm step$/,
   );
 });
 
@@ -92,7 +92,7 @@ test('the runner cycle re-adds the slots through the CLI when one is missing, an
   const notes: string[] = [];
   await runnerCycle(h.ctx, { add: () => {} }, notes, async () => {});
   deepEqual(h.calls, READD);
-  deepEqual(h.nibfin.loaded, { claude: 0, scripted: 2 });
+  deepEqual(h.nibfin.loaded, { scripted: 2 });
   match(notes[0] ?? '', /^the Owner's Runner slots were re-added through the CLI after the runner cycle \(missing: claude-2; .*\); the 2 Runners are back on the scripted provider$/);
   match(notes[0] ?? '', ONE_LEFT);
   const [event, ...more] = runnerEvents(h.ctx.github);
@@ -106,7 +106,7 @@ test('a runner cycle whose restore fails records the failure with the message it
   const thrown = (await runnerCycle(h.ctx, { add: () => {} }, [], async () => {}).catch((e: Error) => e)) as Error;
   match(
     thrown.message,
-    /^run state: restoring the Runners on the scripted provider after the runner cycle: restoring the Owner's 2 Runner slots \(missing: claude-2; .*\): gh nibfin runner add claude --count 2 --yes exited 1: stderr: runner add refused; stdout: no output$/,
+    /^run state: restoring the Runners on the scripted provider after the runner cycle: restoring the Owner's 2 Runner slots \(missing: claude-2; .*\): gh nibfin station add claude --jobs 2 --yes exited 1: stderr: runner add refused; stdout: no output$/,
   );
   deepEqual(runnerEvents(h.ctx.github), [{ kind: 'restore-failed', text: thrown.message }]);
 });
@@ -140,7 +140,7 @@ test('a dashboard-operations failure before the runner cycle still restores a lo
   const original = dialogFailure();
   equal(await beforeRunnerCycle(h.ctx, 2, () => Promise.reject(original)).catch((e: unknown) => e), original);
   deepEqual(h.calls, READD);
-  deepEqual(h.nibfin.loaded, { scripted: 2, claude: 0 });
+  deepEqual(h.nibfin.loaded, { scripted: 2 });
   match(runnerEvents(h.ctx.github)[0]?.text ?? '', /^the Owner's slots were restored after dashboard-operations failed before its runner cycle: missing: claude-2;/);
 });
 

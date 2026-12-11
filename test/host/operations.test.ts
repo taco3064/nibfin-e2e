@@ -22,7 +22,6 @@ function services(
     start: () => fakeRunning(),
     appReadToken: () => 'ghs_app-read',
     appGithub: createGitHub(() => 'ghs_app-read', fetchFn),
-    cloudflareEnv: () => ({}),
     log: () => {},
   };
 }
@@ -37,7 +36,7 @@ test('secretValues returns the set tokens; ownerLogin and ownerId read GET /user
     E2E_OWNER_TOKEN: 'a',
     E2E_CLAUDE_TOKEN: ' ',
     E2E_APP_READ_TOKEN: ' ghs_c ',
-    E2E_CLOUDFLARE_API_TOKEN: 'cf',
+    E2E_APP_USER_TOKEN: 'app-user',
     // None of these is read any more.
     E2E_SANDBOX_TOKEN: 'old-sandbox',
     E2E_COLLABORATOR_TOKEN: 'old',
@@ -46,9 +45,9 @@ test('secretValues returns the set tokens; ownerLogin and ownerId read GET /user
   };
   const host = services(fakeExec().exec, env, fetchFn);
   const ops = createHostOperations(host);
-  deepEqual(ops.secretValues(), ['a', 'ghs_c', 'cf']);
+  deepEqual(ops.secretValues(), ['a', 'ghs_c', 'app-user']);
   host.collaborator = { login: 'someone', token: ' handed-in ', github: host.github };
-  deepEqual(ops.secretValues(), ['a', 'ghs_c', 'cf', 'handed-in']);
+  deepEqual(ops.secretValues(), ['a', 'ghs_c', 'app-user', 'handed-in']);
   deepEqual([await ops.ownerLogin(), await ops.ownerId(), calls], ['owner', 42, 1]);
 });
 

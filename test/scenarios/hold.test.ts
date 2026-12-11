@@ -249,7 +249,7 @@ test('removing a hold closes its Issue, and repeating it changes nothing', async
 
 test('a hold that ended before its scripted delay is described with its durations and pause time', () => {
   const hold: Hold = {
-    repo: EXEC, issue: 5, jobId: 'job-1', container: 'c', host: 'nibfin-host-1',
+    repo: EXEC, issue: 5, jobId: 'job-1', container: 'c', host: 'nibfin-host-1-e2e',
     startedAt: '2026-12-06T02:00:00.000Z', seconds: 300, pausedAt: '2026-12-06T02:00:01.000Z',
   };
   const job = { status: 'completed' as const, conclusion: 'success', startedAt: hold.startedAt, completedAt: '2026-12-06T02:00:03.000Z' };

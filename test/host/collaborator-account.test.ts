@@ -58,7 +58,7 @@ test("the account is the person's gh login: read without an inherited token, the
   const account = await w.read();
   deepEqual(w.calls.map((c) => c.argv), [['gh', 'auth', 'token', '--hostname', 'github.com']]);
   const child = childEnv(w.envs[0] ?? {});
-  deepEqual(child, { PATH: '/bin', HOME: '/home/dev' });
+  deepEqual(child, { PATH: '/bin', HOME: '/home/dev', NIBFIN_PROFILE: 'e2e' });
   deepEqual(w.requests, [{ url: 'https://api.github.com/user', authorization: `Bearer ${TOKEN}` }]);
   deepEqual([account.login, account.token], ['dev-account', TOKEN]);
   // Its client calls GitHub with that token, and the harness redacts it like its other secrets.

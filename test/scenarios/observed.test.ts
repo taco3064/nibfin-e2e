@@ -331,9 +331,9 @@ test('observed-job runs on the scripted provider; with real AI it switches every
 
   const real = await simulate(PROBE, { realAi: true });
   equal(real.out.status, 'passed', real.out.reason);
-  deepEqual(real.slotsAtOpen, { scripted: 0, claude: 2 });
+  deepEqual(real.slotsAtOpen, { claude: 2 });
   equal((real.out.facts as unknown as ObservedFacts).provider, 'claude');
-  deepEqual(real.h.nibfin.loaded, { scripted: 2, claude: 0 });
+  deepEqual(real.h.nibfin.loaded, { scripted: 2 });
   equal(real.h.calls.filter((c) => c.argv[0] === 'systemctl' && c.argv[2] === 'restart').length, 2);
   // The switch back to scripted is the harness's last Runner restart before the scenarios.
   const restart = (real.out.facts as unknown as ObservedFacts).providerRestart;
@@ -349,6 +349,6 @@ test('observed-job runs on the scripted provider; with real AI it switches every
 test('observed-job with real AI fails when the Runners cannot be put back on scripted', async () => {
   const { out } = await simulate(PROBE, { realAi: true, failRestartFrom: 2 });
   equal(out.status, 'failed');
-  match(out.reason, /^putting the Runners back on scripted failed: systemctl --user restart nibfin-host-1\.service exited 1: Unit not found$/);
+  match(out.reason, /^putting the Runners back on scripted failed: systemctl --user restart nibfin-host-1-e2e\.service exited 1: Unit not found$/);
   equal((out.facts as unknown as ObservedFacts | undefined)?.providerRestart, undefined);
 });

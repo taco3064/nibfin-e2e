@@ -31,7 +31,7 @@ export interface HostServices {
   repoRoot: string;
   /** `<repo root>/.e2e-work/`: deleted and recreated on first use in this process. */
   workDir(): string;
-  /** The test owner's token from `E2E_OWNER_TOKEN`, a classic token with the scopes `repo`, `gist` and `workflow`. */
+  /** The test owner's token from `E2E_OWNER_TOKEN`, a classic token with the scopes `repo` and `workflow`. */
   ownerToken(): string;
   /**
    * The run's own `github.token` from `E2E_APP_READ_TOKEN`, which only the read of the test owner's
@@ -41,14 +41,6 @@ export interface HostServices {
   appReadToken(): string;
   /** GitHub REST with `appReadToken()`, only for `GET /apps/{slug}`. */
   appGithub: GitHub;
-  /**
-   * The test owner's Cloudflare API token and account id, read from `E2E_CLOUDFLARE_API_TOKEN` and
-   * `E2E_CLOUDFLARE_ACCOUNT_ID` and returned under the names `CLOUDFLARE_API_TOKEN` and
-   * `CLOUDFLARE_ACCOUNT_ID`. A command that signs in to Cloudflare without a person (Proposal R5.92)
-   * gets only the token, for that one command; the account id is for the harness's own reads. No other
-   * child gets either. A missing variable throws naming it, and only when this is called.
-   */
-  cloudflareEnv(): Record<string, string>;
   /** The harness log (stderr): one line per message, never a credential. */
   log(message: string): void;
   /**
@@ -97,10 +89,6 @@ export function createServices(
     ownerToken,
     appReadToken,
     appGithub: createGitHub(appReadToken, fetch, undefined, { log }, { log }),
-    cloudflareEnv: () => ({
-      CLOUDFLARE_API_TOKEN: requireEnv(env, 'E2E_CLOUDFLARE_API_TOKEN'),
-      CLOUDFLARE_ACCOUNT_ID: requireEnv(env, 'E2E_CLOUDFLARE_ACCOUNT_ID'),
-    }),
     log,
   };
 }

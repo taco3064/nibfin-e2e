@@ -10,7 +10,11 @@ export interface StatusError {
   message: string;
 }
 
-/** One provider's agent slots: `total` from nibfin-host's settings file, `busy` from the running nibfin-host. */
+/**
+ * One provider's entry: `total` from nibfin-host's settings file, `busy` from the running nibfin-host.
+ * A station has one entry per provider, each with the station's whole job count as `total`
+ * (see `NibfinHost.shared`), so the totals of several providers must not be added up.
+ */
 export interface HostSlots {
   provider: string;
   total: number;
@@ -38,6 +42,10 @@ export interface NibfinHost {
   worker?: string;
   name?: string;
   link?: { state: string; since?: string };
+  /** The station's concurrent jobs, which all its providers share; absent from an older gh-nibfin. */
+  shared?: { total: number; busy: number };
+  /** Whether the station's job count is computed (`--jobs auto`) instead of fixed. */
+  jobsAuto?: boolean;
   slots: HostSlots[];
   jobs: HostJob[];
   error?: StatusError;
@@ -140,6 +148,15 @@ function nibfinHostOf(v: unknown): NibfinHost {
     link: optional(h, 'link', () => {
       const l = object(h.link, `${at}.link`);
       return { state: text(l, 'state', `${at}.link`), since: optionalText(l, 'since', `${at}.link`) };
+    }),
+    shared: optional(h, 'shared', () => {
+      const f = `${at}.shared`;
+      const s = object(h.shared, f);
+      return { total: count(s, 'total', f), busy: count(s, 'busy', f) };
+    }),
+    jobsAuto: optional(h, 'jobsAuto', () => {
+      if (typeof h.jobsAuto !== 'boolean') throw bad(`${at}.jobsAuto`, 'a boolean');
+      return h.jobsAuto;
     }),
     slots: list(h.slots, `${at}.slots`, (s, f) => ({
       provider: text(s, 'provider', f),
@@ -280,7 +297,7 @@ export const errorLine = (e: StatusError) => redact(`${e.code}: ${e.message}`);
 export const jobText = (j: HostJob) =>
   `${j.stage} of ${j.repo}${j.issue ? `#${j.issue}` : ''} (job ${j.id}, ${j.provider ?? 'no provider'}, ${j.state}${j.code ? ` with ${j.code}` : ''}, started ${j.startedAt})`;
 
-/** The nibfin-host part of a status in one line, as every Runner failure quotes it. */
+/** The nibfin-host part of a status in one line, as every station failure quotes it. */
 export function hostText(status: HostStatus): string {
   const h = status.nibfinHost;
   const why = [h?.error, status.hostError, status.error].filter((e) => e !== undefined).map(errorLine);
@@ -288,13 +305,25 @@ export function hostText(status: HostStatus): string {
   if (!h || h.installed === false) return `nibfin-host is not installed (path ${status.path}, host ${status.host})${errors}`;
   if (h.installed === null) return `nibfin-host could not be read (host ${status.host})${errors}`;
   const link = h.link ? `${h.link.state}${h.link.since ? ` since ${h.link.since}` : ''}` : 'none';
-  const slots = h.slots.map((s) => `${s.provider} ${s.total} (${s.busy} busy)`).join(', ') || 'none';
-  return `nibfin-host ${h.name ?? 'without a name'}: service ${h.service || 'unknown'}, link ${link}, slots ${slots}, jobs ${h.jobs.map(jobText).join(', ') || 'none'}${errors}`;
+  const slots = h.shared
+    ? `concurrent jobs ${h.shared.total} (${h.shared.busy} busy) on ${stationProviders(status).join(', ') || 'no provider'}`
+    : `slots ${h.slots.map((s) => `${s.provider} ${s.total} (${s.busy} busy)`).join(', ') || 'none'}`;
+  return `nibfin-host ${h.name ?? 'without a name'}: service ${h.service || 'unknown'}, link ${link}, ${slots}, jobs ${h.jobs.map(jobText).join(', ') || 'none'}${errors}`;
 }
 
-/** How many slots of all providers the settings give this host. */
+/** The providers on this machine's station. */
+export const stationProviders = (status: HostStatus): string[] =>
+  (status.nibfinHost?.slots ?? []).filter((s) => s.total > 0).map((s) => s.provider);
+
+/**
+ * The station's concurrent jobs. An older gh-nibfin reports no shared count and splits the jobs
+ * among the providers, so the count is then their sum.
+ */
 export const slotTotal = (status: HostStatus): number =>
-  (status.nibfinHost?.slots ?? []).reduce((n, s) => n + s.total, 0);
+  status.nibfinHost?.shared?.total ?? (status.nibfinHost?.slots ?? []).reduce((n, s) => n + s.total, 0);
+
+/** How many of the station's concurrent jobs are taken. */
+const busyTotal = (h: NibfinHost): number => h.shared?.busy ?? h.slots.reduce((n, s) => n + s.busy, 0);
 
 /** Whether this machine has nibfin-host settings for the user; an unreadable host counts as not known to be missing. */
 export const isInstalled = (status: HostStatus): boolean =>
@@ -323,19 +352,19 @@ export function idleProblem(status: HostStatus, count: number): string | undefin
   if (h.error) problems.push(`it reports ${errorLine(h.error)}`);
   const total = slotTotal(status);
   if (total !== count) problems.push(`it has ${total} slot(s), expected ${count}`);
-  const busy = h.slots.filter((s) => s.busy > 0);
-  if (busy.length) problems.push(`busy: ${busy.map((s) => `${s.busy} of ${s.total} ${s.provider}`).join(', ')}`);
+  const busy = h.slots.filter((s) => s.busy > 0).map((s) => `${s.busy} of ${s.total} ${s.provider}`);
+  if (busy.length || busyTotal(h) > 0) problems.push(`busy: ${busy.join(', ') || `${busyTotal(h)} of ${total}`}`);
   if (h.jobs.length) problems.push(`jobs: ${h.jobs.map(jobText).join(', ')}`);
   return problems.length ? problems.join('; ') : undefined;
 }
 
-/** Why the slots are not all `count` on `provider`, or undefined when they are. */
+/** Why the station does not run `count` concurrent jobs on `provider` alone, or undefined when it does. */
 export function providerProblem(status: HostStatus, provider: string, count: number): string | undefined {
-  const slots = status.nibfinHost?.slots ?? [];
-  const mine = slots.filter((s) => s.provider === provider).reduce((n, s) => n + s.total, 0);
-  const others = slots.filter((s) => s.provider !== provider && s.total > 0);
-  if (mine === count && !others.length) return undefined;
-  const have = slots.filter((s) => s.total > 0).map((s) => `${s.total} ${s.provider}`).join(', ') || 'none';
+  const providers = stationProviders(status);
+  const total = slotTotal(status);
+  if (total === count && providers.every((p) => p === provider) && (count === 0 || providers.length > 0)) return undefined;
+  const slots = (status.nibfinHost?.slots ?? []).filter((s) => s.total > 0);
+  const have = slots.map((s) => `${s.total} ${s.provider}`).join(', ') || 'none';
   return `the Runner slots are ${have}, not ${count} ${provider}`;
 }
 
@@ -363,7 +392,7 @@ const same = (a: string | undefined, b: string) => a?.toLowerCase() === b.toLowe
 
 /** A status without the held jobs whose sandbox Issue GitHub confirms as deleted. */
 export interface WithoutDeletedIssueJobs {
-  /** A copy of the status that lacks the jobs in `deleted` and the slots they take. */
+  /** A copy of the status that lacks the jobs in `deleted` and the busy places they take. */
   status: HostStatus;
   /** The jobs left out. */
   deleted: HostJob[];
@@ -372,8 +401,8 @@ export interface WithoutDeletedIssueJobs {
 }
 
 /**
- * Leaves out the jobs nibfin-host holds for an Issue that no longer exists, and takes the slot each
- * of them takes off the busy count of its provider; every other busy slot stays. The Worker keeps a
+ * Leaves out the jobs nibfin-host holds for an Issue that no longer exists, and takes the place each
+ * of them takes off the busy count of its provider and of the station; every other busy one stays. The Worker keeps a
  * job until a host reports it done, so a host can receive one whose Issue a sandbox reset deleted.
  * Only a 410 for the Issue confirms that; GitHub also answers 404 to a reader without access.
  * `github` must be the client of the account whose nibfin-host gave the status. A failed read keeps
@@ -415,7 +444,10 @@ export async function withoutDeletedIssueJobs(
     ...s,
     busy: Math.max(0, s.busy - deleted.filter((j) => takesSlot(j, s.provider)).length),
   }));
-  return { status: { ...status, nibfinHost: { ...status.nibfinHost, slots, jobs } }, deleted, unconfirmed };
+  const { shared } = status.nibfinHost;
+  const taken = deleted.filter((j) => !LIGHT_STAGES.includes(j.stage)).length;
+  const nibfinHost = { ...status.nibfinHost, slots, jobs, ...(shared ? { shared: { ...shared, busy: Math.max(0, shared.busy - taken) } } : {}) };
+  return { status: { ...status, nibfinHost }, deleted, unconfirmed };
 }
 
 /** Logs the jobs a wait or check left out as `withoutDeletedIssueJobs` found them; without one it logs nothing. */

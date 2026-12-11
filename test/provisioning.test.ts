@@ -1,8 +1,9 @@
-import { deepEqual, equal, match, rejects } from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { deepEqual, equal, match, rejects, throws } from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { appTokenFile } from '../src/host/app-token.ts';
 import { requireEnv } from '../src/host/config.ts';
 import { CRONTAB_PROBE } from '../src/host/hoststate.ts';
 import { createHostContext } from '../src/host/context.ts';
@@ -24,7 +25,6 @@ import {
 } from '../src/provisioning.ts';
 import type { Platform, RunContext, StepOutcome } from '../src/types.ts';
 import { FakeGitHub, cleanRepo, fakeExec, fakeStart, withFastClock } from './host/fakes.ts';
-import { CLOUDFLARE_ENV_BLANK } from '../scenarios/lib/worker-gist.ts';
 import { testDataHome } from './scenarios/kit.ts';
 import { FakeNibfinHost, IMAGE, WORKER } from './scenarios/nibfin-host.ts';
 
@@ -45,7 +45,10 @@ function harness(
   const env: Record<string, string | undefined> = opts.env ?? {
     E2E_OWNER_TOKEN: 'sbx-token',
     E2E_CLAUDE_TOKEN: 'claude-token',
+    E2E_APP_USER_TOKEN: 'app-user-token',
     XDG_DATA_HOME: dataHome,
+    XDG_CONFIG_HOME: join(dataHome, 'config'),
+    AppData: join(dataHome, 'appdata'),
   };
   const work = mkdtempSync(join(tmpdir(), 'e2e-work-'));
   const recorded = fakeExec();
@@ -61,6 +64,7 @@ function harness(
     if (argv[0] === 'git' && argv[1] === 'rev-parse') return { code: 128, stdout: '', stderr: 'fatal: not a git repository (or any of the parent directories): .git' };
     return nibfin.respond(argv) ?? r;
   };
+  const logs: string[] = [];
   const services: HostServices = {
     env,
     exec,
@@ -73,14 +77,12 @@ function harness(
     appReadToken: () => 'ghs_app-read',
     appGithub: createGitHub(() => 'ghs_app-read', fake.fetch),
     collaborator: opts.collaborator,
-    cloudflareEnv: () => ({}),
-    log: () => {},
+    log: (m) => void logs.push(m),
   };
   const steps = new Map(createProvisioning(services).map((s) => [s.id, s]));
   // The collaborator's step is not registered; its tests run it beside the registered ones.
   const runnable = new Map([...steps, ['collaborator', collaboratorStep(services)]]);
   const facts = new Map<string, Record<string, unknown> | undefined>();
-  const logs: string[] = [];
   const ctx: RunContext = {
     ...createHostContext(services),
     target: { ghNibfinCommit: COMMIT, platform: opts.platform ?? 'linux', realAi: false },
@@ -97,6 +99,7 @@ function harness(
   const teardown = (id: string) => withFastClock(async () => runnable.get(id)?.teardown?.(ctx));
   return {
     fake,
+    env,
     nibfin,
     facts,
     logs,
@@ -144,12 +147,13 @@ test('sandboxes: the guard reads status with the owner token outside any reposit
   deepEqual(lines(h.calls), [STATUS]);
 });
 
-test('sandboxes: without a Worker record nothing is written, and the reason names the product error, june-shoal, setup, the variable and the three scopes', async () => {
-  const error = { code: 'worker_missing', message: 'no Nibfin Worker record in your gists; run gh nibfin setup' };
+test('sandboxes: without an installation of june-shoal nothing is written, and the reason names the error, the Worker, the App and the token', async () => {
+  const error = { code: 'user_token_refused', message: 'the Worker refused the user token' };
+  const other = { url: WORKER, owner: 'someone-else', repos: [], reposError: { code: 'repos_unread', message: 'not read' } };
   const answers = [
     { path: 'earlier', host: 'absent', error },
     { path: 'worker', source: 'gist', host: 'absent', error, workers: [] },
-    { path: 'worker', source: 'gist', host: 'absent', error, workers: [{ url: WORKER, owner: 'someone-else', repos: [] }] },
+    { path: 'worker', source: 'gist', host: 'absent', error, workers: [other] },
   ];
   for (const nibfin of answers) {
     const { exec } = fakeExec((argv) => (argv[2] === 'status' ? { stdout: JSON.stringify({ host: {}, nibfin }) } : undefined));
@@ -159,14 +163,32 @@ test('sandboxes: without a Worker record nothing is written, and the reason name
     equal(out.status, 'failed');
     match(
       out.reason,
-      /^gh nibfin status --json finds no Nibfin Worker of june-shoal: worker_missing: no Nibfin Worker record in your gists; run gh nibfin setup \(path (earlier|worker), Workers listed: .*\); nothing was reset\. Check that june-shoal has run gh nibfin setup, and that E2E_OWNER_TOKEN is june-shoal's classic token with the scopes repo, gist and workflow; gh nibfin reads the Worker record setup left in a secret gist with the scope gist$/,
+      /^gh nibfin status --json lists no installation of june-shoal: user_token_refused: the Worker refused the user token(, repos_unread: not read)? \(path (earlier|worker), Worker URL (not named|https:\/\/nibfin-1\.test\.workers\.dev), installations listed: .*\); nothing was reset\. Check that the staging Nibfin App \(profile e2e\) is installed on june-shoal, and that E2E_APP_USER_TOKEN holds june-shoal's user token that does not expire, of the App with the client id Iv23likNwY8F0czSQXUJ$/,
     );
+    equal(out.reason.includes('app-user-token'), false);
     deepEqual(h.fake.writes, []);
     deepEqual(await h.teardown('sandboxes'), {
       status: 'passed',
       reason: 'this host did not reset the sandboxes; nothing to clean',
     });
   }
+});
+
+test('sandboxes: a status that exits non-zero resets nothing and names what to check', async () => {
+  const { exec } = fakeExec((argv) => (argv[2] === 'status' ? { code: 1, stderr: 'user_token_refused' } : undefined));
+  const h = harness({ exec });
+  await rejects(h.runStep('sandboxes'), /exited 1: stderr: user_token_refused; .*; nothing was reset\. Check that the staging Nibfin App .*E2E_APP_USER_TOKEN/);
+  deepEqual(h.fake.writes, []);
+});
+
+test("sandboxes: without this machine's station the Worker lists no hosts, so the reset runs and records that none were counted", async () => {
+  const h = harness();
+  h.nibfin.others = [{ name: 'other', online: true }];
+  const out = await h.runStep('sandboxes');
+  equal(out.status, 'passed', out.reason);
+  deepEqual(out.facts, { guard: 'passed', hostsCounted: false });
+  deepEqual(lines(h.calls), [STATUS]);
+  match(h.logs.join('\n'), /hosts cannot be counted before station add/);
 });
 
 test('sandboxes: another online host that leaves within the wait lets the reset run', async () => {
@@ -179,13 +201,14 @@ test('sandboxes: another online host that leaves within the wait lets the reset 
     return undefined;
   });
   const h = harness({ exec });
+  h.nibfin.install({ scripted: 1 });
   h.nibfin.others = [{ name: 'other', online: true }];
   h.repo(PEER).labels.push('scope');
   const out = await h.runStep('sandboxes');
   equal(out.status, 'passed', out.reason);
   equal(reads, 4);
   deepEqual(h.repo(PEER).labels, []);
-  deepEqual(out.facts, { guard: 'passed' });
+  deepEqual(out.facts, { guard: 'passed', hostsCounted: true });
 });
 
 /** The whole refusal for what status showed: the causes and next steps are the same whatever the counts are. */
@@ -194,27 +217,20 @@ const refusal = (seen: string) =>
   'gh nibfin status cannot tell which of two causes applies. ' +
   '(1) Another run or machine is using the sandboxes: wait for it to end, then run again. ' +
   '(2) A host left by an interrupted leg is still counted as online: check that the deployed Worker has nibfin-core#882, which stops counting silent hosts. ' +
-  `\`build\` at ${WORKER}/live is the nibfin-core commit it was built from; if that lacks the change, june-shoal runs gh nibfin upgrade`;
+  `The staging Worker's \`build\` at ${WORKER}/live is the nibfin-core commit it was built from`;
 
+const named = (queue: string, url = WORKER) => `host(s) other online on ${url}; 2 host(s) online of 3 registered, this machine's included; jobs: ${queue}`;
 const refusals: [string, (n: FakeNibfinHost) => void, string][] = [
-  ['an idle queue', () => {}, `1 host(s) online of 2 registered on ${WORKER}; jobs: 0 queued, 0 running`],
-  ['a busy queue', (n) => Object.assign(n, { queued: 3, running: 2 }), `1 host(s) online of 2 registered on ${WORKER}; jobs: 3 queued, 2 running`],
-  [
-    'a Worker URL with a final slash',
-    (n) => (n.worker = `${WORKER}/`),
-    `1 host(s) online of 2 registered on ${WORKER}/; jobs: 0 queued, 0 running`,
-  ],
-  [
-    'a nibfin-host of its own, which names the other host',
-    (n) => n.install({ claude: 1 }),
-    `host(s) other online on ${WORKER}; 2 host(s) online of 3 registered, this machine's included; jobs: 0 queued, 0 running`,
-  ],
+  ['an idle queue', () => {}, named('0 queued, 0 running')],
+  ['a busy queue', (n) => Object.assign(n, { queued: 3, running: 2 }), named('3 queued, 2 running')],
+  ['a Worker URL with a final slash', (n) => (n.worker = `${WORKER}/`), named('0 queued, 0 running', `${WORKER}/`)],
 ];
 for (const [name, change, seen] of refusals)
   test(`sandboxes: another host that stays online is refused after the bounded wait, with nothing written or cleaned: ${name}`, async () => {
     const h = harness();
     h.nibfin.others = [{ name: 'other', online: true }, { name: 'gone', online: false }];
     change(h.nibfin);
+    h.nibfin.install({ scripted: 1 });
     h.repo(PEER).labels.push('scope');
     const out = await h.runStep('sandboxes');
     equal(out.status, 'failed');
@@ -250,6 +266,7 @@ test("sandboxes: a host online on another owner's Worker neither delays nor refu
   const out = await h.runStep('sandboxes');
   equal(out.status, 'passed', out.reason);
   equal(reads, 1);
+  deepEqual(out.facts, { guard: 'passed', hostsCounted: false });
   deepEqual(h.repo(PEER).labels, []);
 });
 
@@ -257,33 +274,31 @@ test('nibfin: runner add, the switch to scripted, then init on both sandboxes, w
   const h = harness();
   const out = await h.runStep('nibfin');
   equal(out.status, 'passed', out.reason);
-  const ours = lines(h.calls).filter((c) => /^(git clone|gh nibfin (runner|init)|systemctl --user restart)/.test(c));
+  const ours = lines(h.calls).filter((c) => /^(git clone|gh nibfin (station|init)|systemctl --user restart)/.test(c));
   deepEqual(ours.map((c) => c.replace(/ \S*\.e2e-work\S*$/, '')), [
     `git clone --quiet https://github.com/${EXEC}.git`,
-    'gh nibfin runner add claude --count 4 --yes',
-    'systemctl --user restart nibfin-host-1.service',
+    'gh nibfin station add claude --jobs 4 --yes',
+    'systemctl --user restart nibfin-host-1-e2e.service',
     'gh nibfin init --yes',
     `gh nibfin init -R ${PEER} --yes`,
   ]);
-  // Only runner add runs outside the clone: registering the host must not depend on a Repository (R5.29).
+  // Only station add runs outside the clone: registering the host must not depend on a Repository (R5.29).
   for (const c of h.calls.filter((x) => x.argv[0] === 'gh')) {
     equal(c.options.ghToken, 'sbx-token');
     equal(c.options.cwd === homedir(), c.argv[3] === 'add', c.argv.join(' '));
+    equal(c.options.env, undefined, c.argv.join(' '));
     equal(c.options.cwd?.endsWith(join('.e2e-work', 'sandbox')), c.argv[3] !== 'add', c.argv.join(' '));
-    // Only runner add gets the empty Cloudflare variables here (R5.89); init-settings judges init itself.
-    const blank = Object.fromEntries(CLOUDFLARE_ENV_BLANK.map((k) => [k, '']));
-    deepEqual(c.options.env, c.argv[3] === 'add' ? blank : undefined, c.argv.join(' '));
   }
   const probe = h.calls.find((c) => c.argv.join(' ') === 'git rev-parse --git-dir');
   deepEqual([probe?.options.cwd, probe?.options.ghToken, out.facts?.runnerAddDir], [homedir(), undefined, homedir()]);
   equal(h.calls[0]?.options.ghToken, undefined);
-  deepEqual(h.nibfin.loaded, { claude: 0, scripted: 4 });
+  deepEqual(h.nibfin.loaded, { scripted: 4 });
 
   const f = out.facts ?? {};
   deepEqual(
     (f.commands as { args: string[]; code: number; stdout: string }[]).map((c) => [c.args.join(' '), c.code, c.stdout]),
     [
-      ['runner add claude --count 4 --yes', 0, `slots: 4\nworker: ${WORKER}\nname: ${h.nibfin.name}\nlink: connected\n`],
+      ['station add claude --jobs 4 --yes', 0, `jobs: 4\nworker: ${WORKER}\nname: ${h.nibfin.name}\n`],
       ['init --yes', 0, 'registered'],
       [`init -R ${PEER} --yes`, 0, 'registered'],
     ],
@@ -294,10 +309,9 @@ test('nibfin: runner add, the switch to scripted, then init on both sandboxes, w
     worker: WORKER,
     image: IMAGE,
     service: 'active',
-    slots: [
-      { provider: 'claude', total: 0, busy: 0 },
-      { provider: 'scripted', total: 4, busy: 0 },
-    ],
+    shared: { total: 4, busy: 0 },
+    jobsAuto: false,
+    slots: [{ provider: 'scripted', total: 4, busy: 0 }],
   });
   deepEqual(f.registered, [EXEC, PEER]);
   equal((f.providerRestart as { provider: string }).provider, 'scripted');
@@ -305,15 +319,28 @@ test('nibfin: runner add, the switch to scripted, then init on both sandboxes, w
   equal('executionPr' in f || 'peerPr' in f, false);
   equal(
     out.reason,
-    `4 Runners added on the scripted provider of nibfin-host ${h.nibfin.name}; ${EXEC} and ${PEER} registered with ${WORKER}; image ${DIGEST}`,
+    `station ${h.nibfin.name}: 4 concurrent jobs on scripted; ${EXEC} and ${PEER} registered with ${WORKER} (installation of june-shoal); image ${DIGEST}`,
   );
   // The harness itself writes nothing to either sandbox here.
   deepEqual(h.fake.writes, []);
 });
 
-test('nibfin: a home directory in a Repository, or one git cannot judge, fails the step before runner add naming it', async () => {
+test('nibfin: a station that station add did not start gets scripted written without a restart; init starts it', async () => {
+  const h = harness();
+  h.nibfin.noRegistrationYet = true;
+  const out = await h.runStep('nibfin');
+  equal(out.status, 'passed', out.reason);
+  const ours = lines(h.calls).filter((c) => /^(gh nibfin (station|init)|systemctl --user restart)/.test(c));
+  deepEqual(ours, ['gh nibfin station add claude --jobs 4 --yes', 'gh nibfin init --yes', `gh nibfin init -R ${PEER} --yes`]);
+  // The service started with the scripted setting, so no job could run on Claude.
+  deepEqual([h.nibfin.loaded, h.nibfin.service], [{ scripted: 4 }, 'active']);
+  deepEqual([out.facts?.provider, out.facts?.providerRestart], ['scripted', undefined]);
+  match(out.reason, /^station desk-1a2b3c4d: 4 concurrent jobs on scripted; /);
+});
+
+test('nibfin: a home directory in a Repository, or one git cannot judge, fails the step before station add naming it', async () => {
   const cases: [Partial<ExecResult>, RegExp][] = [
-    [{ stdout: '.git\n' }, /^runner add must run outside any Repository, but the home directory (.*) is in one \(git rev-parse --git-dir printed \.git\)$/],
+    [{ stdout: '.git\n' }, /^station add must run outside any Repository, but the home directory (.*) is in one \(git rev-parse --git-dir printed \.git\)$/],
     [
       { code: 128, stderr: "fatal: detected dubious ownership in repository at '/home'" },
       /^whether the home directory (.*) is in a Repository could not be read: git rev-parse --git-dir exited 128: fatal: detected dubious ownership/,
@@ -325,8 +352,8 @@ test('nibfin: a home directory in a Repository, or one git cannot judge, fails t
     const out = await h.runStep('nibfin');
     equal(out.status, 'failed');
     equal(want.exec(out.reason)?.[1], homedir(), out.reason);
-    equal(lines(calls).some((c) => c.startsWith('gh nibfin runner')), false);
-    equal((await h.teardown('nibfin'))?.reason, 'runner add did not run; nothing to remove');
+    equal(lines(calls).some((c) => c.startsWith('gh nibfin station')), false);
+    equal((await h.teardown('nibfin'))?.reason, 'station add did not run; nothing to remove');
   }
 });
 
@@ -384,7 +411,7 @@ function ghcrMain(heads: (string | number)[], calls: () => number) {
   return { fetchFn, at };
 }
 
-test('nibfin: GHCR :main is read right before and right after runner add, which chooses the image', async () => {
+test('nibfin: GHCR :main is read right before and right after station add, which chooses the image', async () => {
   const OTHER = 'sha256:' + 'e'.repeat(64);
   let calls: () => number = () => -1;
   const g = ghcrMain([DIGEST, OTHER], () => calls());
@@ -394,7 +421,7 @@ test('nibfin: GHCR :main is read right before and right after runner add, which 
   equal(out.status, 'passed', out.reason);
   equal(out.facts?.imageDigest, DIGEST);
   deepEqual(out.facts?.mainAtInit, { before: { digest: DIGEST }, after: { digest: OTHER } });
-  const add = lines(h.calls).indexOf('gh nibfin runner add claude --count 4 --yes');
+  const add = lines(h.calls).indexOf('gh nibfin station add claude --jobs 4 --yes');
   deepEqual(g.at, [add, add + 1]);
 });
 
@@ -418,29 +445,29 @@ test('nibfin: a failed GHCR reading is recorded as its error and the step still 
   });
 });
 
-test('nibfin: a failed runner add keeps the reading before it and records none after', async () => {
+test('nibfin: a failed station add keeps the reading before it and records none after', async () => {
   const { exec } = fakeExec((argv) => (argv[3] === 'add' ? { code: 1, stderr: 'add refused' } : undefined));
   const g = ghcrMain([DIGEST], () => 0);
   const out = await harness({ exec, fetch: g.fetchFn }).runStep('nibfin');
   equal(out.status, 'failed');
-  match(out.reason, /gh nibfin runner add claude --count 4 --yes exited 1: add refused/);
+  match(out.reason, /gh nibfin station add claude --jobs 4 --yes exited 1: add refused/);
   deepEqual(out.facts?.mainAtInit, { before: { digest: DIGEST } });
 });
 
-test('nibfin: the Linux leg adds four Runners and the Windows leg keeps two', () => {
+test('nibfin: the Linux leg runs four jobs at once and the Windows leg two', () => {
   deepEqual(RUNNER_COUNT, { linux: 4, macos: 2, windows: 2 });
 });
 
-test('nibfin: a failed runner add still records the Runner count it asked for', async () => {
+test('nibfin: a failed station add still records the job count it asked for', async () => {
   const { exec } = fakeExec((argv) =>
-    argv[2] === 'runner' && argv[3] === 'add' ? { code: 1, stderr: 'no podman machine exists' } : undefined,
+    argv[2] === 'station' && argv[3] === 'add' ? { code: 1, stderr: 'no podman machine exists' } : undefined,
   );
   const out = await harness({ exec }).runStep('nibfin');
   equal(out.status, 'failed');
   equal(out.facts?.runnerCount, 4);
 });
 
-test('nibfin: a failed init fails the step with its output, after the facts of runner add', async () => {
+test('nibfin: a failed init fails the step with its output, after the facts of station add', async () => {
   const { exec } = fakeExec((argv) => (argv[2] === 'init' ? { code: 1, stderr: 'worker_missing: no record' } : undefined));
   const out = await harness({ exec }).runStep('nibfin');
   equal(out.status, 'failed');
@@ -453,30 +480,30 @@ test('nibfin: an image that is not pinned by digest fails before the provider is
   h.nibfin.image = 'ghcr.io/taco3064/nibfin:main';
   const out = await h.runStep('nibfin');
   equal(out.status, 'failed');
-  match(out.reason, /^after runner add, nibfin-host runs the image ghcr\.io\/taco3064\/nibfin:main, expected ghcr\.io\/taco3064\/nibfin@sha256:<digest>; nibfin-host desk-1a2b3c4d: /);
+  match(out.reason, /^after station add, nibfin-host runs the image ghcr\.io\/taco3064\/nibfin:main, expected ghcr\.io\/taco3064\/nibfin@sha256:<digest>; nibfin-host desk-1a2b3c4d: /);
   equal(out.facts?.imageDigest, undefined);
   deepEqual(h.nibfin.slots(), { claude: 4 });
 });
 
-test('nibfin: a failed runner add keeps its output in the facts, and teardown still removes Runners', async () => {
+test('nibfin: a failed station add keeps its output in the facts, and teardown still removes the station', async () => {
   const { exec, calls } = fakeExec((argv) =>
-    argv[2] === 'runner' && argv[3] === 'add' ? { code: 1, stderr: 'no podman machine exists' } : undefined,
+    argv[2] === 'station' && argv[3] === 'add' ? { code: 1, stderr: 'no podman machine exists' } : undefined,
   );
   const h = harness({ exec });
   const out = await h.runStep('nibfin');
   equal(out.status, 'failed');
-  match(out.reason, /gh nibfin runner add claude --count 4 --yes exited 1: no podman machine exists/);
+  match(out.reason, /gh nibfin station add claude --jobs 4 --yes exited 1: no podman machine exists/);
   deepEqual(
     (out.facts?.commands as { code: number }[]).map((c) => c.code),
     [1],
   );
   equal((await h.teardown('nibfin'))?.status, 'passed');
-  deepEqual(calls.at(-1)?.argv.slice(2, 4), ['runner', 'remove']);
+  deepEqual(calls.at(-1)?.argv.slice(2, 4), ['station', 'remove']);
 });
 
-test('nibfin: a failed runner add with progress on stderr and the error on stdout keeps both in the reason (R1.14)', async () => {
+test('nibfin: a failed station add with progress on stderr and the error on stdout keeps both in the reason (R1.14)', async () => {
   const { exec } = fakeExec((argv) =>
-    argv[2] === 'runner' && argv[3] === 'add'
+    argv[2] === 'station' && argv[3] === 'add'
       ? {
           code: 1,
           stderr: 'pulling image\nstarting podman machine',
@@ -488,7 +515,7 @@ test('nibfin: a failed runner add with progress on stderr and the error on stdou
   equal(out.status, 'failed');
   match(
     out.reason,
-    /runner add claude --count 4 --yes exited 1: stderr: pulling image\nstarting podman machine\nstdout: runner_install_failed: configure claude-1: config\.sh: registration token expired$/,
+    /station add claude --jobs 4 --yes exited 1: stderr: pulling image\nstarting podman machine\nstdout: runner_install_failed: configure claude-1: config\.sh: registration token expired$/,
   );
 });
 
@@ -735,6 +762,44 @@ test('gh-nibfin: a checkout at another commit fails', async () => {
   await rejects(harness({ exec }).runStep('gh-nibfin'), /gh-nibfin checkout is at b{40}, expected a{40}/);
 });
 
+for (const platform of ['linux', 'windows'] as const)
+  test(`gh-nibfin on ${platform}: writes the staging App user token file for the gh account from the secret, and the teardown removes it`, async () => {
+    const { exec } = fakeExec((argv) => (argv[1] === 'rev-parse' ? { stdout: COMMIT + '\n' } : undefined));
+    const h = harness({ exec, platform });
+    const config = (platform === 'windows' ? h.env.AppData : h.env.XDG_CONFIG_HOME) as string;
+    const file = join(config, 'nibfin', 'auth', '1-e2e.json');
+    const out = await h.runStep('gh-nibfin');
+    equal(out.status, 'passed', out.reason);
+    const { login } = JSON.parse(readFileSync(file, 'utf8')) as { login: string };
+    deepEqual(JSON.parse(readFileSync(file, 'utf8')), { client_id: 'Iv23likNwY8F0czSQXUJ', user_id: 1, login, access_token: 'app-user-token' });
+    deepEqual([statSync(file).mode & 0o777, statSync(dirname(file)).mode & 0o777], [0o600, 0o700]);
+    deepEqual(readdirSync(dirname(file)), ['1-e2e.json']);
+    equal(out.reason, `gh-nibfin ${COMMIT} built and installed; App user token file written for ${login} (profile e2e)`);
+    deepEqual(out.facts, { tokenFile: file });
+    deepEqual(await h.teardown('gh-nibfin'), { status: 'passed', reason: 'the App user token file is removed' });
+    equal(existsSync(file), false);
+  });
+
+test('gh-nibfin: without E2E_APP_USER_TOKEN the step fails naming it before anything runs, and the teardown has nothing to remove', async () => {
+  for (const value of [undefined, ' ']) {
+    const h = harness();
+    h.env.E2E_APP_USER_TOKEN = value;
+    await rejects(h.runStep('gh-nibfin'), /^Error: missing environment variable E2E_APP_USER_TOKEN$/);
+    deepEqual(h.calls, []);
+    equal((await h.teardown('gh-nibfin'))?.reason, 'no App user token file was written');
+  }
+});
+
+test("the token file lies where Go's os.UserConfigDir puts gh-nibfin's configuration", () => {
+  equal(appTokenFile({ HOME: '/h' }, 'linux', 7), '/h/.config/nibfin/auth/7-e2e.json');
+  equal(appTokenFile({ HOME: '/h', XDG_CONFIG_HOME: '/c' }, 'linux', 7), '/c/nibfin/auth/7-e2e.json');
+  equal(appTokenFile({ HOME: '/h' }, 'macos', 7), '/h/Library/Application Support/nibfin/auth/7-e2e.json');
+  equal(appTokenFile({ AppData: '/a' }, 'windows', 7), '/a/nibfin/auth/7-e2e.json');
+  throws(() => appTokenFile({ HOME: '/h', XDG_CONFIG_HOME: 'c' }, 'linux', 7), /XDG_CONFIG_HOME is relative/);
+  throws(() => appTokenFile({}, 'linux', 7), /the environment variable HOME is not set/);
+  throws(() => appTokenFile({}, 'windows', 7), /the environment variable AppData is not set/);
+});
+
 test('podman: Linux checks podman runs; macOS is out of scope; a Windows MSI with the wrong checksum is not installed', async () => {
   const linux = harness();
   equal((await linux.runStep('podman')).status, 'passed');
@@ -751,29 +816,29 @@ test('podman: Linux checks podman runs; macOS is out of scope; a Windows MSI wit
   deepEqual(win.calls, []);
 });
 
-test('nibfin: teardown closes the Issues, stops the agent stages of both sandboxes and removes the slots, all found on claude', async () => {
+test('nibfin: teardown closes the Issues, stops the agent stages of both sandboxes and removes the station, found on claude', async () => {
   const h = harness();
   equal((await h.runStep('nibfin')).status, 'passed');
   h.repo(EXEC).issues.push({ number: 4, node_id: 'I4', state: 'open' });
   h.repo(PEER).issues.push({ number: 5, node_id: 'I5', state: 'open' });
   const from = h.calls.length;
-  deepEqual(await h.teardown('nibfin'), { status: 'passed', reason: 'local Runners removed' });
+  deepEqual(await h.teardown('nibfin'), { status: 'passed', reason: 'the local station is removed' });
   deepEqual([h.repo(EXEC).issues[0]?.state, h.repo(PEER).issues[0]?.state], ['closed', 'closed']);
   const after = lines(h.calls.slice(from));
-  deepEqual(after.map((c) => c.split(' ').slice(0, 3).join(' ')), ['podman ps --quiet', 'podman ps --quiet', 'gh nibfin runner']);
-  equal(after.at(-1), 'gh nibfin runner remove claude --yes');
+  deepEqual(after.map((c) => c.split(' ').slice(0, 3).join(' ')), ['podman ps --quiet', 'podman ps --quiet', 'gh nibfin station']);
+  equal(after.at(-1), 'gh nibfin station remove claude --yes');
   // The running process kept its scripted slots until the removal, so no job could run on Claude.
-  deepEqual(h.nibfin.loadedAtRemove, [{ claude: 0, scripted: 4 }]);
-  deepEqual(h.nibfin.slots(), { claude: 0, scripted: 0 });
+  deepEqual(h.nibfin.loadedAtRemove, [{ scripted: 4 }]);
+  deepEqual(h.nibfin.slots(), {});
   equal(h.nibfin.service, 'inactive');
 });
 
-test('nibfin: teardown after a scenario removed every slot passes with no_runners', async () => {
+test('nibfin: teardown after a scenario removed every slot passes with no_stations', async () => {
   const h = harness();
   equal((await h.runStep('nibfin')).status, 'passed');
   h.nibfin.install({ claude: 0, scripted: 0 });
   equal((await h.teardown('nibfin'))?.status, 'passed');
-  equal(lines(h.calls).at(-1), 'gh nibfin runner remove claude --yes');
+  equal(lines(h.calls).at(-1), 'gh nibfin station remove claude --yes');
 });
 
 test('nibfin: teardown problems before the removal are in the reason, and the removal still runs', async () => {
@@ -785,14 +850,14 @@ test('nibfin: teardown problems before the removal are in the reason, and the re
   equal((await h.runStep('nibfin')).status, 'passed');
   down = true;
   writeFileSync(h.nibfin.file, '{"providers":1}');
-  h.nibfin.ghNibfin = () => ({ code: 1, stdout: '', stderr: 'runner_remove_failed: settings.json' });
+  h.nibfin.ghNibfin = () => ({ code: 1, stdout: '', stderr: 'station_remove_failed: settings.json' });
   const out = await h.teardown('nibfin');
   equal(out?.status, 'failed');
   match(
     out?.reason ?? '',
-    /^putting the slots back on claude in nibfin-host's settings: .*has no providers object; ending the work left on june-shoal\/nibfin-e2e-sandbox: podman ps exited 125: cannot connect to Podman; ending the work left on june-shoal\/nibfin-e2e-sandbox-peer: podman ps exited 125: .*; removing the Runners: gh nibfin runner remove claude --yes exited 1: stderr: runner_remove_failed: settings\.json; stdout: no output$/,
+    /^putting the station back on claude in nibfin-host's settings: .*has no providers object; ending the work left on june-shoal\/nibfin-e2e-sandbox: podman ps exited 125: cannot connect to Podman; ending the work left on june-shoal\/nibfin-e2e-sandbox-peer: podman ps exited 125: .*; removing the station: gh nibfin station remove claude --yes exited 1: stderr: station_remove_failed: settings\.json; stdout: no output$/,
   );
-  equal(lines(calls).at(-1), 'gh nibfin runner remove claude --yes');
+  equal(lines(calls).at(-1), 'gh nibfin station remove claude --yes');
 });
 
 test('sandboxes: the teardown resets only once this host is at rest, and otherwise names its last state', async () => {
@@ -817,7 +882,7 @@ test('sandboxes: the teardown resets only once this host is at rest, and otherwi
     } else {
       match(
         String(out),
-        new RegExp(`^timed out after ${REST_WAIT_MS / 1000} s waiting for this host's Runner slots to be idle; the sandboxes were not reset: busy: 1 of 4 scripted; last read: nibfin-host desk-1a2b3c4d: `),
+        new RegExp(`^timed out after ${REST_WAIT_MS / 1000} s waiting for this host's station to be idle; the sandboxes were not reset: busy: 1 of 4 scripted; last read: nibfin-host desk-1a2b3c4d: `),
       );
       deepEqual(h.fake.writes, []);
     }
@@ -892,7 +957,7 @@ test('nibfin: the host state before runner add is a fact', async () => {
   equal(Array.isArray(before.pathDirs), true);
 });
 
-test('nibfin: the periodic baseline is part of the host state before runner add; a failed read is kept as an error and runner add still runs', async () => {
+test('nibfin: the periodic baseline is part of the host state before station add; a failed read is kept as an error and station add still runs', async () => {
   const { exec } = fakeExec((argv) => {
     const words = argv.join(' ');
     if (words === 'systemctl --user list-unit-files --no-legend --plain') return { stdout: 'a.timer static -\n' };
@@ -924,7 +989,7 @@ test('nibfin: the periodic baseline is part of the host state before runner add;
     /the crontab probe printed no single marker/,
   );
   equal(
-    failed.calls.some((c) => c.argv.slice(2, 4).join(' ') === 'runner add'),
+    failed.calls.some((c) => c.argv.slice(2, 4).join(' ') === 'station add'),
     true,
   );
 });
@@ -1053,7 +1118,7 @@ test('nibfin: a nibfin-host that cannot be restarted on the scripted provider fa
   );
   const out = await harness({ exec }).runStep('nibfin');
   equal(out.status, 'failed');
-  match(out.reason, /^systemctl --user restart nibfin-host-1\.service exited 5: Unit not found$/);
+  match(out.reason, /^systemctl --user restart nibfin-host-1-e2e\.service exited 5: Unit not found$/);
   equal(out.facts?.provider, undefined);
   equal(lines(calls).some((c) => c.startsWith('gh nibfin init')), false);
 });

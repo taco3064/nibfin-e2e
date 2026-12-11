@@ -26,16 +26,16 @@ test('a started child gets no E2E_* variable, GH_TOKEN only when asked, and the 
   const s = stubborn();
   const start = createStart({ PATH: '/bin', E2E_OWNER_TOKEN: 'x', GH_TOKEN: 'old' }, () => {}, s.spawnFn);
   start(['gh', 'nibfin', 'dashboard'], { ghToken: 'tok', path: '/only' });
-  deepEqual(s.seen()?.env, { PATH: '/only', GH_TOKEN: 'tok' });
+  deepEqual(s.seen()?.env, { PATH: '/only', NIBFIN_PROFILE: 'e2e', GH_TOKEN: 'tok' });
   start(['podman', 'events']);
-  deepEqual(s.seen()?.env, { PATH: '/bin' });
+  deepEqual(s.seen()?.env, { PATH: '/bin', NIBFIN_PROFILE: 'e2e' });
 });
 
 test('a started child gets the variables of env over the host\'s, never GH_TOKEN or E2E_*, and path still wins', () => {
   const s = stubborn();
   const start = createStart({ PATH: '/bin', CF_API_TOKEN: 'host', CLOUDFLARE_API_TOKEN: 'host' }, () => {}, s.spawnFn);
   start(['gh', 'nibfin', 'dashboard'], { ghToken: 'tok', env: { CF_API_TOKEN: '', CLOUDFLARE_API_TOKEN: '', PATH: '/env' }, path: '/only' });
-  deepEqual(s.seen()?.env, { PATH: '/only', GH_TOKEN: 'tok', CF_API_TOKEN: '', CLOUDFLARE_API_TOKEN: '' });
+  deepEqual(s.seen()?.env, { PATH: '/only', NIBFIN_PROFILE: 'e2e', GH_TOKEN: 'tok', CF_API_TOKEN: '', CLOUDFLARE_API_TOKEN: '' });
   for (const name of ['GH_TOKEN', 'E2E_OWNER_TOKEN'])
     throws(() => start(['gh'], { env: { [name]: 'x' } }), new RegExp(`the variable ${name} cannot be set`));
 });

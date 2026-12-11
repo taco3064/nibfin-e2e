@@ -337,7 +337,7 @@ test('R5.43: each wrong, missing or failed host field is named with what it was 
     ['name', host((v) => (v.host.nibfinHost.name = 'other')), /nibfinHost\.name is other, but settings\.json has desk-1a2b3c4d/],
     ['image', host((v) => delete v.host.nibfinHost.image), /nibfinHost\.image is missing, but settings\.json has ghcr\.io\/taco3064\/nibfin@sha256:d+/],
     ['slots', host((v) => (v.host.nibfinHost.slots[0].total = 5)), /slots total 5, expected the 2 .*gives scripted a total of 5, but settings\.json has 2/],
-    ['link', host((v) => (v.host.nibfinHost.link.since = iso(0))), /nibfinHost\.link is connected since 2026-12-01\S+, but podman exec nibfin-host-1 nibfin host status printed/],
+    ['link', host((v) => (v.host.nibfinHost.link.since = iso(0))), /nibfinHost\.link is connected since 2026-12-01\S+, but podman exec nibfin-host-1-e2e nibfin host status printed/],
     ['error', host((v) => (v.host.nibfinHost.error = { code: 'podman_failed', message: 'exit 125' })), /nibfinHost\.error is podman_failed: exit 125/],
     ['missing', host((v) => delete v.host.nibfinHost), /nibfin-host is not installed/],
     ['queue', host((v) => {
@@ -345,9 +345,9 @@ test('R5.43: each wrong, missing or failed host field is named with what it was 
       v.nibfin.workers[0].queueError = { code: 'worker_unreachable', message: 'HTTP 500' };
     }), /workers\[\]\.queue of \S+ is missing \(worker_unreachable: HTTP 500\)/],
     ['offline', host((v) => (v.nibfin.workers[0].hosts[0].online = false)), /hosts of \S+ shows desk-1a2b3c4d offline/],
-    ['service', (t) => (t.hooks.exec = (argv) => (argv.includes('is-active') ? { code: 3, stdout: 'failed\n' } : undefined)), /nibfinHost\.service is active, but systemctl --user is-active nibfin-host-1\.service printed failed/],
+    ['service', (t) => (t.hooks.exec = (argv) => (argv.includes('is-active') ? { code: 3, stdout: 'failed\n' } : undefined)), /nibfinHost\.service is active, but systemctl --user is-active nibfin-host-1-e2e\.service printed failed/],
     ['service unread', (t) => (t.hooks.exec = (argv) => (argv.includes('is-active') ? { code: 1, stderr: 'Failed to connect to bus' } : undefined)), /exited 1 without a state: Failed to connect to bus/],
-    ['feed unread', (t) => (t.hooks.exec = (argv) => (argv.at(-1) === 'status' ? { code: 125, stderr: 'no container' } : undefined)), /not compared with the host: podman exec nibfin-host-1 nibfin host status exited 125: no container/],
+    ['feed unread', (t) => (t.hooks.exec = (argv) => (argv.at(-1) === 'status' ? { code: 125, stderr: 'no container' } : undefined)), /not compared with the host: podman exec nibfin-host-1-e2e nibfin host status exited 125: no container/],
     ['text slots', (t) => (t.hooks.text = (x) => x.replace(/slots scripted: 2/, 'slots scripted: 3')), /text output has no slots line with the 2 scripted/],
     ['text queue', (t) => (t.hooks.text = (x) => x.replace('queue:', 'jobs:')), /text output has no queue: line under Worker https:\/\/nibfin-1/],
     ['text name', (t) => (t.hooks.text = (x) => x.replace('nibfin-host: desk-1a2b3c4d', 'nibfin-host:')), /text output has no nibfin-host line/],

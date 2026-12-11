@@ -421,10 +421,10 @@ test('hostStopOf reads the last died event of the container, none, or the error'
   const start = JSON.stringify({ ID: 'h1', Status: 'start', Time: '2026-11-28T05:00:00Z' });
   const seen: string[][] = [];
   const exec = async (argv: string[]) => (seen.push(argv), { code: 0, stdout: `${start}\n${died(2)}\n`, stderr: '' });
-  const r = await hostStopOf(exec, 'nibfin-host-1', '2026-11-28T05:00:00.000Z');
+  const r = await hostStopOf(exec, 'nibfin-host-1-e2e', '2026-11-28T05:00:00.000Z');
   match((r as { at: string }).at, /^\d{4}-\d\d-\d\dT/);
   equal((r as { exitCode: number }).exitCode, 2);
-  deepEqual(seen[0]?.slice(-4), ['--filter', 'type=container', '--filter', 'container=nibfin-host-1']);
+  deepEqual(seen[0]?.slice(-4), ['--filter', 'type=container', '--filter', 'container=nibfin-host-1-e2e']);
   deepEqual(await hostStopOf(ok(`${start}\n`), 'c', 'S'), { none: true });
   match((await hostStopOf(async () => ({ code: 125, stdout: '', stderr: 'no filter' }), 'c', 'S') as { error: string }).error, /exited 125: no filter/);
   const throws = async (): Promise<never> => Promise.reject(new Error('gone'));
@@ -439,7 +439,7 @@ test('busyLastReport: a mismatch is run state; a claude job and an unread fact s
     statusBefore,
     settingsBefore: REWRITTEN,
     jobEnd: { ...job('completed', '2026-11-28T05:18:30Z'), conclusion: 'exit code 137' },
-    container: 'nibfin-host-1',
+    container: 'nibfin-host-1-e2e',
     sinceIso: 'S',
   };
   const facts = (t: string) => {
@@ -449,7 +449,7 @@ test('busyLastReport: a mismatch is run state; a claude job and an unread fact s
   equal(mismatch.rule, 'run state');
   match(mismatch.text, /^CMD stopped the busy Job.*; this is not an R5\.32 verdict: .*without restarting nibfin-host .*R8\.26.*: M; /);
   facts(mismatch.text);
-  match(mismatch.text, /nibfin-host-1 died at 2026-11-28T05:18:31\.000Z with exit code 0$/);
+  match(mismatch.text, /nibfin-host-1-e2e died at 2026-11-28T05:18:31\.000Z with exit code 0$/);
   const claude = busyLastReport({ ...base, cause: { claude: 'reported claude' }, stop: { none: true } });
   equal(claude.rule, 'R5.32');
   match(claude.text, /^CMD stopped the busy Job.*; reported claude; /);
@@ -458,7 +458,7 @@ test('busyLastReport: a mismatch is run state; a claude job and an unread fact s
   const unread = busyLastReport({ ...base, cause: { unread: 'the cause cannot be told apart: X' }, stop: { error: 'podman broke' } });
   equal(unread.rule, 'R5.32');
   match(unread.text, /; the cause cannot be told apart: X; /);
-  match(unread.text, /when nibfin-host's container nibfin-host-1 stopped could not be read \(podman broke\)$/);
+  match(unread.text, /when nibfin-host's container nibfin-host-1-e2e stopped could not be read \(podman broke\)$/);
 });
 
 test('judgeRevoked: the Worker must have exactly this one host fewer; an unread or unlisted host is not reached', () => {
@@ -541,14 +541,14 @@ test('runner-remove lets a hold that nibfin-host counts under scripted finish fi
   const { h, out, removes, removeOptions } = await run(() => {}, endsWhileAwaited(0));
   equal(out.status, 'passed', out.reason);
   match(out.reason, /let the busy hold Job finish before the last removal/);
-  match(out.reason, /; note: R5\.32's busy wait \(the busy Job finishes before its slot is removed\) was not exercised: the hold job .* was let finish before runner remove claude --delete-login --yes \(completed with success \(started_at .*completed_at .*\)\) because right before the command nibfin-host reported the busy job .* under scripted .*scripted 0 \(1 busy\).*settings\.json slots scripted 0, claude 1.*; Proposal R8\.26 .*Proposal R8\.27 .*cannot name that slot or count it as busy$/);
+  match(out.reason, /; note: R5\.32's busy wait \(the busy Job finishes before its slot is removed\) was not exercised: the hold job .* was let finish before runner remove claude --delete-login --yes \(completed with success \(started_at .*completed_at .*\)\) because right before the command nibfin-host reported the busy job .* under scripted .*concurrent jobs 1 \(0 busy\) on claude.*settings\.json slots claude 1.*; Proposal R8\.26 .*Proposal R8\.27 .*cannot name that slot or count it as busy$/);
   doesNotMatch(out.reason, /precondition not reached|\bR5\.32:|run state|waited for the busy one/);
   const env = Object.fromEntries(CLOUDFLARE_ENV_BLANK.map((k) => [k, '']));
   deepEqual(removeOptions, [{ limitWaited: true, env }, { limitWaited: true, env }]);
   deepEqual(removes, [
     // The running nibfin-host still has the scripted slots it loaded; only the file was split.
-    { args: 'runner remove claude --count 3 --yes', loaded: { scripted: 4 }, slots: { scripted: 1, claude: 3 }, running: true },
-    { args: 'runner remove claude --delete-login --yes', loaded: { scripted: 1, claude: 0 }, slots: { scripted: 0, claude: 1 }, running: false },
+    { args: 'runner remove claude --count 3 --yes', loaded: { scripted: 4 }, slots: { claude: 4, scripted: 4 }, running: true },
+    { args: 'runner remove claude --delete-login --yes', loaded: { claude: 1, scripted: 1 }, slots: { claude: 1 }, running: false },
   ]);
   equal(h.repo(EXEC).issues[0]?.state, 'closed');
   equal((await readHostStatus(h.kit.ghNibfin)).source, 'gist', 'status can no longer read the Worker with the host key');
@@ -654,7 +654,7 @@ test('a nibfin-host that still runs after the last removal fails naming its serv
       if (n === 2) h.nibfin.service = 'active';
     }),
   );
-  match(out.reason, /^R5\.32: after the last slot was removed, nibfin-host-1\.service is active, expected it stopped; .*; R5\.32: after the last slot was removed, the container nibfin-host-1 still exists/);
+  match(out.reason, /^R5\.32: after the last slot was removed, nibfin-host-1-e2e\.service is active, expected it stopped; .*; R5\.32: after the last slot was removed, the container nibfin-host-1-e2e still exists/);
 });
 
 test('a hold that never shows its Shape Author is not reached, and no removal runs', async () => {

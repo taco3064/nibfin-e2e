@@ -130,7 +130,7 @@ test("a host log is read from the test owner's nibfin-host by job id only", asyn
   equal(await readHostLog(h.kit, jobId(1)), 'line one\n');
   await rejects(
     readHostLog(h.kit, jobId(2)),
-    new RegExp(`^Error: podman exec nibfin-host-1 nibfin host log ${jobId(2)} exited 1: .*no log of job`),
+    new RegExp(`^Error: podman exec nibfin-host-1-e2e nibfin host log ${jobId(2)} exited 1: .*no log of job`),
   );
   const before = h.calls.length;
   for (const id of ['--help', '', `${jobId(1)} x`]) await rejects(readHostLog(h.kit, id), /is not a UUID, so its host log is not read$/);
@@ -140,6 +140,6 @@ test("a host log is read from the test owner's nibfin-host by job id only", asyn
   await readHostLog({ ...h.kit, profile: 'e2e' }, jobId(1));
   deepEqual(h.calls.at(-1)?.argv.slice(0, 3), ['podman', 'exec', 'nibfin-host-1-e2e']);
 
-  const gone = setup({ respond: (argv) => (argv[1] === 'exec' ? { code: 125, stderr: 'no container with name or ID "nibfin-host-1" found' } : undefined) });
-  await rejects(readHostLog(gone.kit, jobId(1)), /exited 125: .*no container with name or ID "nibfin-host-1" found/);
+  const gone = setup({ respond: (argv) => (argv[1] === 'exec' ? { code: 125, stderr: 'no container with name or ID "nibfin-host-1-e2e" found' } : undefined) });
+  await rejects(readHostLog(gone.kit, jobId(1)), /exited 125: .*no container with name or ID "nibfin-host-1-e2e" found/);
 });

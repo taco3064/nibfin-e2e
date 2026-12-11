@@ -2,6 +2,7 @@ import { deepEqual, equal, rejects, throws } from 'node:assert/strict';
 import { test } from 'node:test';
 import { childEnv, createExec, mustRun, resolveArgv } from '../../src/host/exec.ts';
 import { createServices } from '../../src/host/services.ts';
+import { cloudflareEnv } from '../../scenarios/management/setup.ts';
 
 test('children get no E2E_* variable, no NIBFIN_GITHUB_TOKEN and no inherited GH_TOKEN; GH_TOKEN only when given', () => {
   const env = {
@@ -13,12 +14,13 @@ test('children get no E2E_* variable, no NIBFIN_GITHUB_TOKEN and no inherited GH
     NIBFIN_GITHUB_TOKEN: 'owner',
     nibfin_github_token: 'o2',
   };
-  deepEqual(childEnv(env), { PATH: '/bin' });
-  deepEqual(childEnv(env, 's'), { PATH: '/bin', GH_TOKEN: 's' });
+  deepEqual(childEnv(env), { PATH: '/bin', NIBFIN_PROFILE: 'e2e' });
+  deepEqual(childEnv(env, 's'), { PATH: '/bin', NIBFIN_PROFILE: 'e2e', GH_TOKEN: 's' });
 });
 
-test('no child inherits a NIBFIN_PROFILE, and no command can be given one', () => {
-  deepEqual(childEnv({ PATH: '/bin', NIBFIN_PROFILE: 'e2e', nibfin_profile: 'x' }), { PATH: '/bin' });
+test("every child gets the test owner's profile, in place of an inherited one, and no command can be given another", () => {
+  deepEqual(childEnv({ PATH: '/bin' }), { PATH: '/bin', NIBFIN_PROFILE: 'e2e' });
+  deepEqual(childEnv({ PATH: '/bin', NIBFIN_PROFILE: 'mine', nibfin_profile: 'x' }), { PATH: '/bin', NIBFIN_PROFILE: 'e2e' });
   for (const name of ['NIBFIN_PROFILE', 'Nibfin_Profile'])
     throws(() => childEnv({}, undefined, { [name]: 'e2e' }), /cannot be set for a child/);
 });
@@ -33,18 +35,17 @@ test('children inherit no Cloudflare credential and no owner token; one command 
     E2E_CLOUDFLARE_ACCOUNT_ID: 'owner-account',
     E2E_OWNER_TOKEN: 'owner-token',
   };
-  deepEqual(childEnv(env), { PATH: '/bin' });
-  deepEqual(childEnv(env, 's', { CLOUDFLARE_API_TOKEN: 'given' }), { PATH: '/bin', CLOUDFLARE_API_TOKEN: 'given', GH_TOKEN: 's' });
+  deepEqual(childEnv(env), { PATH: '/bin', NIBFIN_PROFILE: 'e2e' });
+  deepEqual(childEnv(env, 's', { CLOUDFLARE_API_TOKEN: 'given' }), { PATH: '/bin', CLOUDFLARE_API_TOKEN: 'given', NIBFIN_PROFILE: 'e2e', GH_TOKEN: 's' });
 });
 
 test("the test owner's Cloudflare variables are read only when asked for, and a missing one is named", () => {
   const old = { CLOUDFLARE_API_TOKEN: 'relay', CLOUDFLARE_ACCOUNT_ID: 'relay-account', CLOUDFLARE_API_TOKEN_PEER: 'peer' };
   const all = { ...old, E2E_CLOUDFLARE_API_TOKEN: 'owner', E2E_CLOUDFLARE_ACCOUNT_ID: 'account' };
-  const host = createServices('/tmp/none', () => {}, all);
-  deepEqual(host.cloudflareEnv(), { CLOUDFLARE_API_TOKEN: 'owner', CLOUDFLARE_ACCOUNT_ID: 'account' });
+  deepEqual(cloudflareEnv(all), { CLOUDFLARE_API_TOKEN: 'owner', CLOUDFLARE_ACCOUNT_ID: 'account' });
   const of = (env: Record<string, string>) => createServices('/tmp/none', () => {}, env);
-  throws(() => of(old).cloudflareEnv(), /^Error: missing environment variable E2E_CLOUDFLARE_API_TOKEN$/);
-  throws(() => of({ ...old, E2E_CLOUDFLARE_API_TOKEN: 'owner' }).cloudflareEnv(), /^Error: missing environment variable E2E_CLOUDFLARE_ACCOUNT_ID$/);
+  throws(() => cloudflareEnv(old), /^Error: missing environment variable E2E_CLOUDFLARE_API_TOKEN$/);
+  throws(() => cloudflareEnv({ ...old, E2E_CLOUDFLARE_API_TOKEN: 'owner' }), /^Error: missing environment variable E2E_CLOUDFLARE_ACCOUNT_ID$/);
   throws(() => of({ E2E_SANDBOX_TOKEN: 'old' }).ownerToken(), /^Error: missing environment variable E2E_OWNER_TOKEN$/);
   equal(of({ E2E_OWNER_TOKEN: ' new\n', E2E_SANDBOX_TOKEN: 'old' }).ownerToken(), 'new');
 });
@@ -120,8 +121,9 @@ test('extra child variables are set after the filter, but never GH_TOKEN or E2E_
   deepEqual(childEnv({ PATH: '/bin', E2E_X: 's' }, undefined, { PATH: '/only', XDG_DATA_HOME: '/d' }), {
     PATH: '/only',
     XDG_DATA_HOME: '/d',
+    NIBFIN_PROFILE: 'e2e',
   });
-  deepEqual(childEnv({ Path: 'C:\\bin' }, undefined, { PATH: 'C:\\only' }, 'win32'), { Path: 'C:\\only' });
+  deepEqual(childEnv({ Path: 'C:\\bin' }, undefined, { PATH: 'C:\\only' }, 'win32'), { Path: 'C:\\only', NIBFIN_PROFILE: 'e2e' });
   throws(() => childEnv({}, undefined, { GH_TOKEN: 'x' }), /GH_TOKEN cannot be set/);
   throws(() => childEnv({}, undefined, { e2e_sandbox_token: 'x' }), /e2e_sandbox_token cannot be set/);
   const exec = createExec({ ...process.env }, () => {});
