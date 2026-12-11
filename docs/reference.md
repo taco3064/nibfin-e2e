@@ -1311,7 +1311,7 @@ commit, and the check detail says so. A failed status read is logged and pairs n
 re-read tries again. A Job that cannot be paired this way is retried, up to three attempts, and then reported as
 `run state`, not as a failure of a rule.
 
-**The accepted case** is the one exception R7.1 names, `verify` (R7.15). It declares:
+**The `verify` accepted case** is one of the exceptions R7.1 names (R7.15); the Containerfile accepted case (R7.18) follows it. It declares:
 
 ```json
 { "waitForCi": true, "verify": { "test": { "workflow": "ci.yml" }, "e2e": { "run": "npm test" } } }
