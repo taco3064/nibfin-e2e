@@ -624,26 +624,16 @@ The harness needs these environment variables:
 
   A classic token reaches every Repository its account can access, which is accepted for a dedicated
   test account; the harness writes only to the two sandboxes. It sends the token only in its own
-  GitHub API calls, as `GH_TOKEN` to `gh` and `gh nibfin`, and in the `setup` scenario's one
-  `GET /app/status` call to `june-shoal`'s own Worker (Proposal R5.88). No other variable name is
+  GitHub API calls and as `GH_TOKEN` to `gh` and `gh nibfin`. No other variable name is
   read for it.
 - `E2E_CLAUDE_TOKEN`: the output of `claude setup-token`. It reaches the login
   volumes (the Owner's, and in the kept collaborator step `e2epeer`'s) only through a helper
   container's stdin.
-- `E2E_APP_READ_TOKEN`: the run's own `github.token`, an installation access token of GitHub
-  Actions. The scenarios `setup` and `image-digest` use it only to read the test owner's App
-  (`GET /apps/{slug}`), which it can read only while the App is public (Proposal R5.82). It is no
-  user's token, so `GET /user` cannot identify it; instead a value that does not start with `ghs_`
-  is refused before any read, without being shown, because a user's token such as the owner's own
-  reads a private App too. Without a usable value these scenarios report `precondition not reached`
-  naming the variable and do not run `setup`. It is redacted like the other tokens and reaches no
-  child process. A used-up rate limit is never taken for a private App.
-- `E2E_CLOUDFLARE_API_TOKEN` and `E2E_CLOUDFLARE_ACCOUNT_ID`: provisioning needs neither. Only the
-  scenarios `setup`, `upgrade`, `image-switch` and `image-digest` read them, with `cloudflareEnv()`
-  (`scenarios/management/setup.ts`), which fails naming a missing one. The API token reaches only
-  `june-shoal`'s Cloudflare account and signs in to Cloudflare, as `CLOUDFLARE_API_TOKEN` for that
-  one command, for `gh nibfin upgrade` and a `setup` rerun (Proposal R5.92). The account id is for the
-  harness's own reads.
+- `E2E_APP_READ_TOKEN`: the run's own `github.token`. No scenario reads it now; it is still redacted
+  like the other tokens and reaches no child process.
+
+The harness needs no Cloudflare Secret: the staging Worker is deployed by the Owner's release flow,
+and no scenario signs in to Cloudflare.
 
 No child process gets any `E2E_*` variable, and none inherits `CLOUDFLARE_API_TOKEN`,
 `CLOUDFLARE_ACCOUNT_ID` or `CLOUDFLARE_API_TOKEN_PEER` from the harness's environment. Clones and
@@ -719,11 +709,11 @@ the user who starts it:
 - **gh login:** `gh auth login` on this machine as the development account, with the scopes `repo`
   and `gist` (`gh auth refresh -h github.com -s repo,gist` adds them). The harness reads it with
   `gh auth token --hostname github.com`, ignoring an inherited `GH_TOKEN` or `GITHUB_TOKEN`, and asks
-  `GET /user` for its login and scopes. Without `gist`, gh-nibfin cannot find the account's Worker.
+  `GET /user` for its login and scopes. A token without one of them is refused.
 - **Access:** that account is a collaborator with the role Write, not Admin, on the private sandbox.
   The harness invites nobody and changes no access.
-- **The `e2e` profile set:** that account's set of the profile `e2e`, its own App and Worker
-  (Proposal R8.30), already set up, with that App installed on the private sandbox.
+- **The `e2e` profile:** it uses the staging App and Worker (Proposal R8.30), with that App
+  installed on the private sandbox for that account.
 - **`E2E_COLLABORATOR_INSTALLATION_ID`:** the id of that installation, the number at the end of the
   URL of the App's Configure page (GitHub Settings of the test owner, Applications, Installed GitHub
   Apps). It is not a secret. The installation must select its repositories ("Only select
@@ -753,8 +743,8 @@ Every command that runs as `e2epeer`, so every `gh nibfin` command of the collab
 `NIBFIN_PROFILE=e2e`, as the Owner's have, whatever the shell that starts the run sets; the two sets
 belong to different OS users and GitHub accounts. With the
 profile gh-nibfin suffixes every name of the set (R8.30): the collaborator's nibfin-host container
-and unit are `nibfin-host-<id>-e2e`, its settings directory is `nibfin/host/<id>-e2e` and its Worker
-is `nibfin-<id>-e2e`. A Worker without the suffix is not taken for its own.
+and unit are `nibfin-host-<id>-e2e` and its settings directory is `nibfin/host/<id>-e2e`. Its Worker
+is the staging Worker, as the Owner's is.
 
 ### Order and result
 
@@ -800,7 +790,7 @@ The `collaborator` step requires `gh-nibfin`, `podman` and `nibfin`:
 
 | Step | What it does |
 | --- | --- |
-| `collaborator` | Linux only. Before any write, checks that the token belongs to the given login and that this account has write (not admin) access to the private sandbox. Creates the OS user `e2epeer` (subordinate ids, linger and its user manager); installs the built gh-nibfin for it; clones the private sandbox into its home with the collaborator's token on stdin; writes its `nibfin-home-claude` volume; checks that its `gh` is signed in as that account. Then, as the collaborator, `runner add claude --count 1` installs its own nibfin-host (`nibfin-host-<id>-e2e`) beside the Owner's and registers it with its own Worker, `nibfin-<id>-e2e` (R5.57, R5.75, R8.30), the slot goes to `scripted`, and `init` registers the private sandbox with that Worker (R5.58). It reads back the collaborator's host, Worker and that registration, and that the Owner's nibfin-host is as before |
+| `collaborator` | Linux only. Before any write, checks that the token belongs to the given login and that this account has write (not admin) access to the private sandbox. Creates the OS user `e2epeer` (subordinate ids, linger and its user manager); installs the built gh-nibfin for it; clones the private sandbox into its home with the collaborator's token on stdin; writes its `nibfin-home-claude` volume; checks that its `gh` is signed in as that account. Then, as the collaborator, `runner add claude --count 1` installs its own nibfin-host (`nibfin-host-<id>-e2e`) beside the Owner's and registers it with the staging Worker (R5.57, R5.75, R8.30), the slot goes to `scripted`, and `init` registers the private sandbox with that Worker (R5.58). It reads back the collaborator's host, Worker and that registration, and that the Owner's nibfin-host is as before |
 
 Four scenarios judge the collaborator's side, in this order. Each can also run alone: it needs only
 the `collaborator` step. Each declares that it runs after the ones before it.
@@ -875,11 +865,9 @@ text only, and the Dashboard's responses are never mocked or intercepted.
   provider and the Dashboard offers no `scripted`. It removes them through the
   Dashboard, checks the setup guide, adds the provisioned count again and reads each
   step back from `gh nibfin status --json`. Then the slots go back to `scripted`.
-- `dashboard-views` starts its main Dashboard with every Cloudflare variable empty. The page must
-  show the Worker in nibfin-host's `settings.json`, which is also the one in the owner's gist, with
-  its connection, queue and job records, and neither the page nor the process may show a Cloudflare
-  login (R5.89, R5.90). The Dashboard on a machine without nibfin-host is not exercised: a second one
-  would disturb the shared host's Dashboard.
+- `dashboard-views` judges that the page shows the Worker in nibfin-host's `settings.json`, with its
+  connection, queue and job records, read through the station (R5.90). The Dashboard on a machine
+  without nibfin-host is not exercised: a second one would disturb the shared host's Dashboard.
 
 ### What `live-page` judges about stations
 
@@ -891,9 +879,8 @@ text only, and the Dashboard's responses are never mocked or intercepted.
   more jobs than busy cells, is no failure. Only the content of the data is tested, not that it comes
   from the Owner's installation. A failure says whether the job list was missing or null, empty, not a
   list (always a failure) or how many entries it had.
-- **No shared count or job list.** The Worker is redeployed only when it is behind the latest image
-  (R5.93), so an older build may send no `runners.shared`, or busy cells with a missing or null job
-  list. Then, and only then, the Owner's Worker URL is derived from the workers.dev subdomain of the
+- **No shared count or job list.** A Worker built from an older commit than the latest image's may send
+  no `runners.shared`, or busy cells with a missing or null job list. Then, and only then, the Owner's Worker URL is derived from the workers.dev subdomain of the
   Live socket's host and the Owner's public account id, and the commit on that Worker's public `/live`
   (read without a credential) is compared with the nibfin-core commit of GHCR `:main`. A Worker shown
   to be behind is reported as `precondition not reached` instead of an R9.57 verdict on what it did not
@@ -985,7 +972,9 @@ reused). A selected rule with no entry is a coverage gap that gets a `request`
    result from the container's `died` event and `removeHold` closes the Issue)
    and `--help` and read-back parsing (`parseRemaining` in `gh.ts` gives the slots left per provider).
    `outcomeOf` (`check.ts`) adds the checks whose condition could not be created or read to the
-   outcome as `precondition not reached`, so they never count as a pass.
+   outcome as `precondition not reached`, so they never count as a pass. `withNote` appends a
+   `; note: <text>` to a reason and keeps the status, for the few rules that are
+   [not exercised in a passing scenario](#issue-fixture-kit-scenarioslibissue-kitts).
 
 2. Import it in `scenarios/index.ts` and add it to the list `createScenarios`
    returns and its id to `OTHER_IDS` (a scenario that needs the host's processes takes the
@@ -1030,8 +1019,8 @@ Scenarios that run fixture Issues use the shared library in `scenarios/lib/`:
 - The helpers that read GitHub runner registrations or per-slot services serve only scenarios not yet
   rewritten for nibfin-host.
 - `readWorkerLive` (`worker-live.ts`) reads the Worker's public `GET /live` once and returns how many
-  hosts are online and registered. It sends no credential, refuses any URL but the account's own
-  Worker and follows no redirect. After `runner remove` has revoked the host key, status can no
+  hosts are online and registered. It sends no credential, refuses any URL but the bare origin of a
+  `workers.dev` Worker and follows no redirect. After `runner remove` has revoked the host key, status can no
   longer read the Worker's hosts; the registered count is then the independent read.
   `readLiveBuild` makes the same call and returns the commit the Worker was built from.
 - `readHostPorts` (`listeners.ts`) reads what nibfin-host's container publishes
@@ -1099,8 +1088,15 @@ on them through this kit:
 - A scenario pauses its open fixtures in `finally`, so a failure does not keep
   spending Runner time.
 - A rule whose triggering situation did not happen is reported `failed` as
-  "not exercised", never `passed`. The one exception is the busy cell of
-  [`live-page`](#what-live-page-judges-about-stations).
+  "not exercised", never `passed`. The exceptions are situations the gate cannot make:
+  - the busy cell of [`live-page`](#what-live-page-judges-about-stations);
+  - R5.32's busy wait in [`runner-remove`](#run-order), when `runner remove claude` could not see the
+    held Job's slot as busy, because no command takes `scripted` (R8.26, R8.27);
+  - R5.36's install link in [`init-settings`](#the-init-settings-scenario), because the gate cannot
+    uninstall the staging App.
+
+  The last two end their reason with `; note: <text>` (`withNote`, `scenarios/lib/check.ts`) and
+  pass when everything else passes.
 
 ### The `status-views` scenario
 
@@ -1115,8 +1111,8 @@ and as text, and compares them with what else shows the same facts:
 | R5.46 | The Worker's registrations in the same output, and `GET /repos/{owner}/{repo}` with the same login |
 | R5.49 | The fixture Issues, and the newest of the Worker's records of the Repository |
 | R5.50 | The sandboxes, registered without a Nibfin workflow file, and a public Repository that is not registered, chosen at run time: one of their owner, or, when the owner has none, `octocat/git-consortium` of another owner |
-| R5.89 | The Worker URL in the owner's gist, read from GitHub: with nibfin-host it is `host.nibfinHost.worker`, without one `nibfin.workers` lists it |
-| R5.90 | With nibfin-host, the Worker URL in `settings.json`, whose job records must be read. Without one, only data that needs no host key, and the guide to `runner add`. No output shows a Cloudflare login |
+| R5.90 | With nibfin-host, `nibfin.source` is `host`, every listed Worker is the one in `settings.json`, the owner's installation is among them and its job records are read. Without one, only data that needs no station key, and the guide to `station add` |
+| R5.93 | The commit the Worker reports on `GET /live`, read before and after `status -R` as JSON and as text: `nibfin.build` is one of the two, and the text's Worker line shows it |
 
 The person view lists what GitHub's issue search returns, and the search index lags behind new
 Issues. So before it measures, the scenario reads `is:issue is:open label:scope assignee:<login>`
@@ -1134,9 +1130,6 @@ numbers the view listed. In the person text the fixture counts only under the ex
 line, so an Issue of the same number in another repository is not taken for it. The `-R` view does not
 depend on search: a fixture it leaves out fails the rule. A listed fixture without a job line fails
 R5.44, and the reason quotes the lines under it.
-
-Every `status` of the scenario runs with each Cloudflare variable empty. The search for a Cloudflare
-login leaves out Issue titles, because a title may mention one and may be private.
 
 For the part without nibfin-host, two more `status` calls, JSON and text, and any re-reads of the JSON
 run with their own `XDG_DATA_HOME` under
@@ -1319,71 +1312,28 @@ Only the diagnostic is tested. Whether and when work is taken back from an offli
 limit is automatic workflow, which Nibfin's own development verifies (R8.15). The scenario closes
 its Issues, puts `main` back to the baseline and waits for idle slots, also after a failure.
 
+### The `init-settings` scenario
+
+`init-settings` (`scenarios/management/init-settings.ts`, Linux) reruns `gh nibfin init --yes` on the
+execution sandbox. Each of these runs must exit 0 and mention no Cloudflare (Proposal R5.36), and the
+scenario installs no station.
+
+The install link of R5.36, which `init` prints when the App does not cover the Repository, is not
+exercised: the gate cannot uninstall the staging App. When the owner's installation covers both
+sandboxes, the reason ends with a note that says so. A sandbox it does not cover is `run state`,
+because the provisioning `init` required it, and there is no note.
+
 ### The `setup` scenario
 
 `setup` (`scenarios/management/setup.ts`, Linux) reruns `gh nibfin setup --yes` for the test owner,
-whose App and Worker an attended first run created. The whole gate depends on this App, whose repair
-can need a person, so the scenario runs `setup` only when there is nothing to repair. It checks that
-everything is in place, that the rerun changed and created nothing (Proposal R5.80, R5.82–R5.85),
-that it did its Cloudflare steps with the API token and no device login (R5.92), that the test owner's
-secret gist names this Worker and this App and is still the same one (R5.89), and that the Worker's
-owner endpoint reports a usable App key, the App's slug, the App as installed on the test owner's
-account, approved permissions and events equal to those the App declares, and a matching webhook (R5.88).
+on whose account the staging App is already installed, from a directory outside any Repository
+(Proposal R5.80). It must exit 0, name the owner's account, say that the App is installed on it, leave
+nothing unconfirmed and, unless the installation covers all repositories, list both sandboxes. It must
+create and deploy nothing, open no install page and mention no Cloudflare. Then `status --json` must
+list the owner's installation with the staging Worker's URL (`STAGING_WORKER_URL`, `src/host/config.ts`).
 
-- **What it reads.** `setup`'s own read-back; the `workers.dev` subdomain and the Worker's owner and
-  App variables, secret names and latest deployment through the Cloudflare API
-  (`scenarios/lib/cloudflare.ts`, `GET` only, never a secret value); the App with the run's own token
-  (`E2E_APP_READ_TOKEN`), which can read it only while it is public; and the test owner's gist with the
-  Worker record, with the owner token (`readWorkerGist` in `scenarios/lib/worker-gist.ts`). Cloudflare, the App and the gist
-  are read before and after the command and compared.
-- **The guard.** `setup` runs only when `E2E_APP_READ_TOKEN` holds an installation token, and the
-  Worker, its variables, both secrets and the App are there and belong to the test owner, and the test owner's Worker record gist can be read. On a broken
-  account an unattended rerun could deploy to the test owner's Worker and wait for a click, and without the gist
-  "the same gist" could not be judged, so the scenario fails instead, naming the item and what was read.
-  Run `gh nibfin setup` by hand then.
-- **The Cloudflare login.** The command gets the value of `E2E_CLOUDFLARE_API_TOKEN` as
-  `CLOUDFLARE_API_TOKEN`, and every other Cloudflare variable empty
-  (`ghNibfinWithoutCloudflare` in `scenarios/lib/worker-gist.ts`). gh-nibfin runs wrangler only in
-  a fresh setup container, so no stored login exists. Any Cloudflare sign-in line in the output fails
-  R5.92 with that line quoted, and the subdomain and Worker items must be confirmed.
-  `E2E_CLOUDFLARE_ACCOUNT_ID` is only for the harness's own reads, so the token must give access to exactly
-  one account; with several, `setup` stops with `cloudflare_account_ambiguous` before it writes anything.
-- **The gist.** After the command, also a failed one, there must be exactly one Nibfin Worker record gist.
-  It must be secret, belong to the test owner and have the same id as before. In the test owner's record,
-  `workerUrl` must be the URL built from the owner id and the subdomain Cloudflare reports, and
-  `app.slug` and `app.clientId` what GitHub reports for the App (`GET /apps/{slug}`). A record without
-  `app.slug` fails as `not reachable`. The gist must have no field or file outside the documented record,
-  no key block, no field named like a secret and no file GitHub returns truncated. The record file of
-  another owner is allowed, because `setup --org` uses the same gist. A failure names a gist only by the
-  start of its id and its times, because the whole id is the link to a secret gist.
-- **The owner endpoint.** After the command, also a failed one, the scenario calls the Worker's
-  `GET /app/status` once with the test owner's `gh` login (`scenarios/lib/app-status.ts`). The Worker's
-  URL is built from the owner id and the subdomain Cloudflare reports, and redirects are not followed.
-  `key` must be `usable`, `app.slug` the slug GitHub reports for the App, `installed` `true` (the App is
-  installed on the test owner's account; the endpoint also reports a suspended installation this way),
-  `hook.url` this Worker's `/webhook`
-  URL, and `hook.secret` either `match` or `hidden` (GitHub does not show the secret; the result then
-  says that the match is not proven). The approved `permissions` (name and level) and `events` must equal
-  those the App declares, read with `GET /apps/{slug}`. An item that is missing or approved at a lower level
-  fails as waiting for the Owner's approval (R5.40), with every such item and the page
-  `https://github.com/settings/installations`. It reads the same when the endpoint reports too little,
-  because only the App's own key can read the installation on GitHub. An approved item or level the App
-  does not declare is a separate failure. A field of another form, on either side, is named and not
-  compared. The answer must have no key block and no field named like a
-  secret. A field the answer lacks fails as `not reachable`. The call only reads; the endpoint that
-  writes the webhook settings is never called.
-- **What it does not prove.** The repair of a wrong webhook URL or secret (R5.85, R5.88), because a
-  mismatch would break the App the whole gate depends on; that the webhook secret matches, when GitHub hides it;
-  that the reported installation matches GitHub, which shows it only to the App's own key, and that key
-  stays in the Worker; the installation's pending-approval state, which would need a version that asks for
-  a new permission and a manual click on GitHub (R5.40, R5.81); the endpoint's "not installed" answer and
-  the install page `setup` then reopens (R5.85), which would need the App uninstalled and a manual click to install it again (R5.81);
-  that the endpoint's answer has no secret value under an innocent name, because the harness does not
-  know the values; the device login and the creation of the subdomain, which happen only in
-  the first, attended run (R5.83); a rerun with neither a token nor a login, which needs a person; that a
-  rerun with something to update writes it into the same gist (R5.89), because nothing is out of date;
-  the gist of an organization, which the gate does not have (R5.86); and that the App private key and webhook secret are stored *only* in the Worker (R5.84).
-- **What it hides.** Secret values, Cloudflare account ids and email addresses, in every reason.
+It does not prove the first install, which needs a person on GitHub, because the gate cannot uninstall
+the App. Secret values are hidden in every reason.
 
 ### The `upgrade` and `image-switch` scenarios
 
@@ -1400,52 +1350,31 @@ settings and the unit first and restarts nibfin-host once it is idle, so the sce
 latest image while the hold still runs; when that was not seen, the rule is "not exercised" and fails. The reason names the hold's start and end, how long `upgrade` had run, whether and how it ended with its output tail, and what settings.json, the unit and the container named.
 
 - `upgrade` checks that the hold ended well and nibfin-host restarted only after it, that it runs
-  the latest image with its settings and unit as before, that the Worker's `GET /live` reports the
-  latest image's commit and its variables and secret names are kept, that the login settings are kept, and
-  that neither sandbox changed. A second `upgrade --yes` must change nothing.
-- **The redeploy decision (R5.93).** `upgrade` must redeploy the Worker exactly when the commit on its `GET /live` is
-  behind the latest image. The scenario reads that commit, without a credential, and Cloudflare's latest deployment before and after each
-  run; every deploy makes a new one. The starting commit is placed on the nibfin-core `main` commits that were
-  read to find the earlier image:
-  - current: the first run must keep the deployment and the commit. The redeploy of a Worker that is behind is then not exercised.
-  - behind: the first run must make a new deployment.
-  - not matched (no commit, a short SHA, a commit that is not among those read, or one newer than the latest image's): the
-    decision is named as not reachable in this run, and only a Worker that became current without a new deployment fails.
-
-  After the first run the Worker must name a commit, and the second run must keep the commit and the deployment. A deploy made outside the
-  run looks the same as one by `upgrade`. Not exercised: the note that asks an organization's admin
-  to run `upgrade`, because the gate has no organization (R5.86).
-- **The Cloudflare sign-in (R5.92).** The first `upgrade` gets the value of `E2E_CLOUDFLARE_API_TOKEN`, as
-  `CLOUDFLARE_API_TOKEN`, as its only Cloudflare variable, and any device-login line in its output
-  fails with that line quoted. When the Worker was not current, the read-back must
-  confirm the sign-in and the Worker's redeploy. When it was
-  current, a sign-in without any redeploy fails; the redeploy of an organization's Worker in the same gist is accepted.
-  The second `upgrade` runs only once everything is current, gets every Cloudflare variable empty and must show no sign-in at
-  all. A device login it starts by mistake ends by itself after about 5 minutes.
-- **The Worker of the gist (R5.89).** The test owner's Worker in the `workers:` line of the second `upgrade` must
-  be the one the owner's gist names, and the command must not print that it cannot read the gists or skips the owner's record.
-  When nibfin-host's settings and the gist name the same Worker, the output cannot prove which of them supplied the URL.
+  the latest image with its settings and unit as before, that the login settings are kept, and that
+  neither sandbox changed. A second `upgrade --yes` must change nothing and must not restart nibfin-host.
+- **The Worker (R5.38, R5.93).** The Owner's release flow deploys it, never `upgrade`. A progress or
+  read-back line of either run that speaks of the Worker, a deploy or a sign-in fails, and so does one
+  that mentions Cloudflare; notes are advice and are not judged. The commit on the Worker's `GET /live`
+  before and after is recorded in the reason and not judged, because a release can deploy while the
+  scenario runs.
 - `image-switch` checks that the running hold keeps its container and image, and that a
   second hold runs the latest image, with nothing built on or added to the host.
-- **The Worker is never put on an older version.** No `gh nibfin` command does that (R5.39), and every later
-  scenario and run uses the same Worker. When it is already current, the redeploy with the token is
-  not reached: `upgrade` can still pass, and says that this half (R5.92, R5.93) was not
-  exercised in this run. A redeploy with neither a token nor a login is never exercised, because it needs a person.
-- **Missing App permissions.** GitHub has no API for them, so `upgrade` ends with `not_applied` and
-  prints a link. That is accepted only when nothing else is unconfirmed and the link is there.
+- **Pending App permissions.** GitHub has no API to accept them, so `upgrade` prints a note with the
+  link to the page and may end with `not_applied`. That is accepted only when nothing is unconfirmed
+  and the link is there.
 - **Teardown.** Whatever happened, both scenarios end the command and the holds and put the two files and the running
   image back. Before that they wait up to 15 minutes for running jobs, but not for the link to the Worker or the
   slot count, which the restore itself repairs. A failed step is reported as `run state`; after a restore that
   worked, the scenario's own reason stays as it is. A scenario that was cut off writes the files and
   restarts nibfin-host without waiting for anything first.
 
-`image-digest` runs `setup --yes` (behind the guard of the `setup` scenario) and `upgrade --yes` once more and
-judges the digest each names in its output, and the one `runner add` took, against GHCR `:main` read right before and after
+`image-digest` runs `upgrade --yes` once more and
+judges the digest it names in its output, and the one `runner add` took, against GHCR `:main` read right before and after
 the command (Proposal R8.7).
 
 The gate's `gh nibfin` is built from source at the target commit without a pinned digest, so by R8.7 it takes the
 newest signed GHCR main digest; that is the part `image-digest` verifies. The part of R8.7 for a `gh nibfin`
-installed from a Release (only that Release's pinned digest, and a Worker deployed only from that image) is not
+installed from a Release (only that Release's pinned digest) is not
 tested by e2e: the pre-release full run must pass before that Release exists (R8.16, R8.33), so it cannot observe it.
 The coverage map has no field for partial coverage, so this is recorded here.
 
@@ -1457,8 +1386,6 @@ the `Run the harness` step, `env` becomes the following, with `COMMIT` as it is:
 ```yaml
 E2E_OWNER_TOKEN: ${{ secrets.E2E_OWNER_TOKEN }}
 E2E_CLAUDE_TOKEN: ${{ secrets.E2E_CLAUDE_TOKEN }}
-E2E_CLOUDFLARE_API_TOKEN: ${{ secrets.E2E_CLOUDFLARE_API_TOKEN }}
-E2E_CLOUDFLARE_ACCOUNT_ID: ${{ secrets.E2E_CLOUDFLARE_ACCOUNT_ID }}
 E2E_APP_READ_TOKEN: ${{ github.token }}
 E2E_APP_USER_TOKEN: ${{ secrets.E2E_APP_USER_TOKEN }}
 COMMIT: ${{ needs.select.outputs.commit }}
@@ -1466,14 +1393,13 @@ COMMIT: ${{ needs.select.outputs.commit }}
 
 The Owner's steps for the Secrets:
 
-1. Add the scope `workflow` to `june-shoal`'s classic token, which has `repo` and `gist`. Store it as
+1. Add the scope `workflow` to `june-shoal`'s classic token, which has `repo`. Store it as
    `E2E_OWNER_TOKEN`. Until now it is stored as `E2E_PEER_GITHUB_TOKEN`.
-2. Store the value of `CLOUDFLARE_API_TOKEN_PEER` as `E2E_CLOUDFLARE_API_TOKEN`, and `june-shoal`'s
-   Cloudflare account id as `E2E_CLOUDFLARE_ACCOUNT_ID`.
-3. After the workflow change, delete `E2E_SANDBOX_TOKEN`, `E2E_PEER_GITHUB_TOKEN` and
-   `CLOUDFLARE_API_TOKEN_PEER`, and `E2E_COLLABORATOR_TOKEN` if it exists.
-4. No workflow uses `CLOUDFLARE_API_TOKEN` or `CLOUDFLARE_ACCOUNT_ID` any more.
-5. Install the staging App on `june-shoal`, authorize it once as that account with user-token
+2. After the workflow change, delete `E2E_SANDBOX_TOKEN`, `E2E_PEER_GITHUB_TOKEN`,
+   `CLOUDFLARE_API_TOKEN_PEER`, `E2E_CLOUDFLARE_API_TOKEN` and `E2E_CLOUDFLARE_ACCOUNT_ID`, and
+   `E2E_COLLABORATOR_TOKEN` if it exists.
+3. No workflow needs a Cloudflare Secret.
+4. Install the staging App on `june-shoal`, authorize it once as that account with user-token
    expiry turned off, and store the token as `E2E_APP_USER_TOKEN` (nibfin-core#974 step 2). Until
    then the `gh-nibfin` step fails naming the variable.
 
@@ -1484,9 +1410,9 @@ resets nothing.
 
 The installation and management scenarios (`scenarios/management/`) run
 first, on the fresh host and the newly registered sandboxes; `upgrade` runs early so GHCR's main
-image has little time to move after `runner add`. `setup` comes before `upgrade`, which may redeploy the Worker; the two never overlap.
-`image-switch` runs right after `upgrade`, and `image-digest` after all three, because its own `upgrade --yes` would
-otherwise take the Worker's update away from `upgrade`. `status-jobs` runs alone, like every scenario that is not concurrent: it puts nibfin-host on one slot and
+image has little time to move after `runner add`. `setup` comes before `upgrade`.
+`image-switch` runs right after `upgrade`, and `image-digest` after all three, because it runs
+`upgrade --yes` again once everything is current. `status-jobs` runs alone, like every scenario that is not concurrent: it puts nibfin-host on one slot and
 stops it for a while, and ends only with a connected host and idle slots. `runner-always-on` follows `host-requirements`, `runner-location` and `runner-no-periodic` and adds a 5-minute idle
 wait with no command running (Proposal R5.11). Their fixture Issues are left paused or without `scope`. Then come the Issue #299, site and
 Dashboard scenarios. `runner-add-login` runs alone after them: it starts a Codex
@@ -1501,22 +1427,19 @@ last slot. The first removal must leave one slot while the held Job runs on; slo
 which one of them was removed cannot be seen from outside. When nibfin-host counts the held Job under `claude`, the second removal must return only after that Job
 succeeded, with nibfin-host stopped, its container gone and one host fewer in the Worker's `GET /live`.
 Another host registered or revoked on the same Worker between the two `/live` reads would also change
-that count; the failure gives both totals. Both removals run with every Cloudflare variable empty and
-must show no Cloudflare login, and before the last one the Worker that `status --json` reports for
-nibfin-host must be the one the owner's gist names (R5.89). This does not show which of the two places
-`runner remove` read the URL from.
+that count; the failure gives both totals.
 
 Right before the last removal the scenario reads `status --json` and `settings.json`. If the held Job still runs and
 nibfin-host counts it under another provider than the `claude` that `settings.json` lists (the hold runs on `scripted`
 and R8.26 keeps `scripted` out of every command), `runner remove claude` could not count that slot as busy and would
 stop the Job. The scenario then waits for the hold Job to end first and runs the last removal afterwards. It records
 R5.32's busy wait ("the busy Job finishes before its slot is removed") as not exercised in a note at the end of the
-outcome's reason, with the Job and its host, the provider and slot counts nibfin-host reported, the slots `settings.json`
+outcome's reason (`withNote`), with the Job and its host, the provider and slot counts nibfin-host reported, the slots `settings.json`
 listed and the R8.26 and R8.27 reason. The outcome passes when every other check passes; it is not a
 `precondition not reached`. A Job that does not end with `success`, or a wait that
 fails or times out, is reported as run state naming the Job's state, `started_at` and `completed_at`, not as an R5.32
 failure. The other checks of the last removal (remaining slots, nibfin-host stopped and its container gone, host key
-revoked, login volume deleted, no Cloudflare login) are judged as usual.
+revoked, login volume deleted) are judged as usual.
 
 Only when nibfin-host counts the busy Job under `claude`, or the provider could not be read, does the last removal run
 against the running Job. If it then stops the Job or returns while it runs, the failure carries the command's output,
