@@ -184,7 +184,7 @@ export class FakeNibfinHost {
   /** Whether the job count is computed (`--jobs auto`). */
   jobsAuto = false;
   /** The `host.memory` status prints (totalKB, availableKB, budget {kind, limitKB, slice}); absent when the host's memory was not read, and the automatic job count is then 2. */
-  memory: Record<string, any> | undefined;
+  memory: Record<string, unknown> | undefined;
   /** The verification positions status reports and `station add` prints; absent: neither does, and the automatic count takes 1. */
   verification?: { total: number; busy: number };
   /** Replaces the automatic job count. */
