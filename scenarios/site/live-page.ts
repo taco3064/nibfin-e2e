@@ -4,7 +4,6 @@ import {
   TOKEN_PATTERN,
   check,
   liveLeaks,
-  liveWorkNames,
   messageKind,
   snapshotOpenIssues,
   snapshotRepos,
@@ -16,13 +15,18 @@ import { latestImageCommit, mainDigest, placeBuild } from '../lib/image.ts';
 import type { BuildFact, ImageFact } from '../lib/image.ts';
 import { readLiveBuild } from '../lib/worker-live.ts';
 import {
+  GRID_NOT_JUDGED,
+  cells,
   dataProblems,
+  gridMismatch,
   judgeUnlisted,
+  liveRunners,
   pageJobs,
   pageProblems,
   pageStep,
   runnerSummary,
   watchJobs,
+  withoutWork,
   workerUrlOf,
 } from './live-runners.ts';
 import type { PageWatch } from './live-runners.ts';
@@ -30,7 +34,7 @@ import type { PageWatch } from './live-runners.ts';
 export const LIVE_URL = 'https://taco3064.github.io/gh-nibfin/live/';
 export const NIBFIN_REPOS = ['nibfin-core', 'gh-nibfin', 'nibfin-e2e'];
 const OWNER = 'taco3064';
-/** How long the page has to show a job of the latest data. */
+/** How long the page has to show the grid and a job of the latest data. */
 const PAGE_JOB_MS = 10_000;
 
 /** Self-hosted runner names from the three repositories' recent Nibfin job records. */
@@ -50,14 +54,6 @@ async function selfHostedRunnerNames(gh: GitHub): Promise<string[]> {
     }
   }
   return [...names];
-}
-
-/** The page text without the Issue titles and Repositories the Live data names, which are no Runner names. */
-export function withoutWork(text: string, messages: unknown[]): string {
-  const spaced = (s: string) => s.replace(/\s+/g, ' ').trim();
-  const names = [...new Set(messages.flatMap(liveWorkNames).map(spaced))].filter(Boolean);
-  // The longest first, so a title that holds another one is taken out whole.
-  return names.sort((a, b) => b.length - a.length).reduce((out, n) => out.split(n).join(' '), spaced(text));
 }
 
 export interface PlaceReads {
@@ -104,7 +100,8 @@ export async function placeOwnerWorker(
 
 /**
  * The R9.57 verdict on the data of every snapshot: what fails it, and what was not judged because the
- * Owner's Worker is behind. The Worker is placed once, and only when busy slots came without a job list.
+ * Owner's Worker is behind. The Worker is placed once, and only when a snapshot lacks the station's
+ * concurrent jobs or any job list for its busy cells.
  */
 export async function judgeData(
   snapshots: unknown[],
@@ -163,16 +160,37 @@ export const livePage = defineScenario({
     await page.goto(LIVE_URL, { waitUntil: 'networkidle' });
     const kinds = () => frames.map((f) => messageKind(f.data));
     const latest = () => [...frames].reverse().find((f) => messageKind(f.data) === 'snapshot')?.data;
-    // R9.11: a busy Runner on the page. Jobs come and go, so it is tried whenever the latest data has
-    // one the page can be judged for, until one try has judged a job.
+    // The station grid on the page, one cell per concurrent job (R9.57), is matched with the latest data
+    // until one read agrees; a busy cell's job (R9.11) is tried whenever the latest data has one the
+    // page can be judged for, until one try has judged a job. Jobs and counts change at any time.
+    const capacity = page.getByRole('region', { name: /^capacity$/i });
+    let gridMatched = false;
+    let gridMiss: string | undefined;
+    const judgeGrid = async () => {
+      if (gridMatched || !cells(liveRunners(latest()))) return;
+      const miss = await until(
+        async () => {
+          // A missing region reads as no rows, which would match a station with no cells.
+          if (!(await capacity.count())) return 'the Live page has no Capacity region';
+          const rows = await readRunnerRows(capacity);
+          return gridMismatch(rows, latest());
+        },
+        (m) => m === undefined || m === GRID_NOT_JUDGED,
+        PAGE_JOB_MS,
+        1000,
+      );
+      if (miss === undefined) gridMatched = true;
+      else if (miss !== GRID_NOT_JUDGED) gridMiss = miss;
+    };
     let judged: PageWatch | undefined;
     const judgePage = async () => {
+      await judgeGrid();
       const jobs = pageJobs(latest());
       if (judged || !jobs.length) return;
       let watch = watchJobs(jobs);
       await until(
         async () => {
-          const rows = await readRunnerRows(page);
+          const rows = await readRunnerRows(capacity);
           watch = pageStep(watch, rows, latest());
           return watch;
         },
@@ -273,8 +291,8 @@ export const livePage = defineScenario({
     const ops = page.getByRole('button', { name: /^(pause|resume|init|upgrade|(runner )?(add|remove)|log ?in)\b/i });
     check((await ops.count()) === 0, 'R9.40', 'no operation controls', `${await ops.count()} controls`);
     check((await page.getByRole('dialog').count()) === 0, 'R9.40', 'no dialog', 'a dialog');
-    // R9.57, R9.11: the Runner data of every snapshot, the busy Runner on the page, and no Runner or
-    // host name in either. All their failures are reported together.
+    // R9.57, R9.11: the station data of every snapshot, the grid and busy cells on the page, and no
+    // station or host name in either. All their failures are reported together.
     const failures: string[] = [];
     const failed = (rule: string, expected: string, observed: string[]) => {
       if (observed.length) failures.push(`${rule}: expected ${expected}; observed ${[...new Set(observed)].join('; ')}`);
@@ -283,12 +301,17 @@ export const livePage = defineScenario({
     const runnerData = await judgeData(received, sockets[0], { github: ctx.github, fetch, signal: ctx.signal });
     failed(
       'R9.57',
-      'busy or idle for each Runner slot, the queued and running counts, and the Repository, Issue number, Issue title and stage of a busy Runner in the Live data',
+      'busy or idle for each concurrent job of the station, the queued and running counts, and the Repository, Issue number, Issue title and stage of a busy cell in the Live data',
       runnerData.problems,
     );
     failed(
+      'R9.57',
+      "one cell on the Live page for each of the station's concurrent jobs, as many busy as the data says",
+      gridMatched || gridMiss === undefined ? [] : [gridMiss],
+    );
+    failed(
       'R9.11',
-      'the page to show the Repository, Issue number, Issue title and stage of a busy Runner',
+      'the page to show the Repository, Issue number, Issue title and stage of a busy cell',
       judged ? pageProblems(judged, NIBFIN_REPOS) : [],
     );
     const runnerNames = await selfHostedRunnerNames(ctx.github);
@@ -296,9 +319,9 @@ export const livePage = defineScenario({
     const leaks = messages.flatMap((m) => liveLeaks(m, runnerNames));
     const shownText = withoutWork(text, messages);
     for (const n of runnerNames) if (shownText.includes(n)) leaks.push(`Runner name ${n} on the page`);
-    failed('R9.11', 'no Runner name or host name in Live data', leaks);
+    failed('R9.11', 'no station or host name in the Live data or page', leaks);
     const reason = failureReason(failures, runnerData.notReached);
     if (reason !== undefined) throw new Error(reason);
-    return `Live page: ${frames.length} messages (${checked.length} checked) from ${new URL(sockets[0] as string).host}; three read-only repo views; open Issues match; no token, Runner or host names (${runnerNames.length} self-hosted names checked); ${runnerSummary(received, Boolean(judged))}`;
+    return `Live page: ${frames.length} messages (${checked.length} checked) from ${new URL(sockets[0] as string).host}; three read-only repo views; open Issues match; no token, station or host names (${runnerNames.length} self-hosted runner names checked); ${runnerSummary(received, Boolean(judged), gridMatched)}`;
   },
 });

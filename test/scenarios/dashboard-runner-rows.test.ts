@@ -148,6 +148,19 @@ test("given E's Issue URL, each row says whether it links to it, with a query or
   deepEqual((await readRunnerRows(p))[0], { text: 'a #967', stage: '' });
 });
 
+test('rows are read inside a given region only', async (t) => {
+  const p = await render(
+    t,
+    '<ul><li>o/r#1 busy</li></ul><section aria-labelledby="h"><h2 id="h">Capacity</h2>' +
+      '<ul><li>Job 1 Busy</li><li>Job 2 Idle</li></ul></section>',
+  );
+  if (!p) return;
+  deepEqual(await readRunnerRows(p.getByRole('region', { name: /^capacity$/i })), [
+    { text: 'Job 1 Busy', stage: '' },
+    { text: 'Job 2 Idle', stage: '' },
+  ]);
+});
+
 test('the Runner view is read with its slot rows, one section per provider and each label on its own', async (t) => {
   const p = await render(
     t,

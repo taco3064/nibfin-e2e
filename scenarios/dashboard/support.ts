@@ -357,14 +357,14 @@ export async function bodyText(page: Page): Promise<string> {
 }
 
 /**
- * Every element that may be a Runner row (`RUNNER_ROW`), in document order: its visible text, the
+ * Every element that may be a Runner row (`RUNNER_ROW`) in a page or inside a locator, in document order: its visible text, the
  * text of its first `aria-current` step ('' when it has none) and, when another row is around it,
  * the index of the nearest one. Given `issueUrl`, each row also says whether it holds an `a[href]`
  * whose absolute URL is `issueUrl`, optionally followed by a query or fragment, the URL rule of the
  * Issue selector engine. One `evaluateAll`, so it never waits for a row or a step element to appear;
  * it throws only when the page cannot be evaluated.
  */
-export function readRunnerRows(p: Page, issueUrl?: string): Promise<RunnerRow[]> {
+export function readRunnerRows(p: Page | Locator, issueUrl?: string): Promise<RunnerRow[]> {
   return p.locator(RUNNER_ROW).evaluateAll(
     inPage((els, arg: { url: string | null; rows: string }, read) => {
       const all = els as unknown as ReadElement[];

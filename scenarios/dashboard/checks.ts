@@ -819,7 +819,8 @@ export function noRelayedUrlObserved(o: {
 // ---- Live data ------------------------------------------------------------------
 
 export const TOKEN_PATTERN = /\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/;
-const HOST_KEY = /^(host|hostname|host_name|machine|machine_name|computer|computer_name|computername)$/i;
+// Keys that would hold the name of a station or of the machine it runs on.
+const HOST_KEY = /^(station|station_name|stationname|host|hostname|host_name|machine|machine_name|computer|computer_name|computername)$/i;
 
 /** Walks every value of a JSON document. */
 function walk(
@@ -864,7 +865,7 @@ export function liveWorkNames(message: unknown): string[] {
   );
 }
 
-/** Runner names and host names in one Live message (Proposal R9.11); messages are parsed JSON. */
+/** Runner, station and host names in one Live message (Proposal R9.11); messages are parsed JSON. */
 export function liveLeaks(message: unknown, runnerNames: string[]): string[] {
   const out: string[] = [];
   const work = liveWork(message);

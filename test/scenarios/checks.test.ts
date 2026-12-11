@@ -257,6 +257,10 @@ test('Live checks find runner names, host-name keys and token patterns, and igno
     ]),
     ['Runner name laptop-runner-1 appears', 'a runner entry has name', 'key machine has a value'],
   );
+  deepEqual(liveLeaks({ result: { runners: { shared: { total: 2, busy: 0 }, stationName: 'desk' } } }, []), [
+    'key stationName has a value',
+  ]);
+  deepEqual(liveLeaks({ result: { station: { total: 2 } } }, []), []);
   ok(TOKEN_PATTERN.test('x ghp_' + 'a'.repeat(36)));
   ok(TOKEN_PATTERN.test('github_pat_' + 'b'.repeat(40)));
   equal(TOKEN_PATTERN.test('ghost_writer'), false);
