@@ -301,7 +301,7 @@ test('preparePeer: the collaborator signs in, adds its own nibfin-host on script
     registered: [PRIVATE],
   });
   deepEqual(commands, [
-    { args: ['station', 'add', 'claude', '--jobs', '1', '--yes'], code: 0, stdout: `jobs: 1\nworker: ${PEER_WORKER}\nname: desk-peer\n`, stderr: '' },
+    { args: ['station', 'add', 'claude', '--jobs', '1', '--yes'], code: 0, stdout: `jobs: 1\njobsAuto: false\nworker: ${PEER_WORKER}\nname: desk-peer\n`, stderr: '' },
     { args: ['init', '-R', PRIVATE, '--yes'], code: 0, stdout: 'registered', stderr: '' },
   ]);
   equal(providerRestart?.provider, 'scripted');
