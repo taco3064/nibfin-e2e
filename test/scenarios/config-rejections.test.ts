@@ -2,7 +2,7 @@ import { deepEqual, equal, match, ok } from 'node:assert/strict';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { DEADLINE } from '../../scenarios/lib/waits.ts';
-import { ATTEMPT_BOUND, CASES, MARGIN, MAX_ATTEMPTS, REJECTION_WAIT, configRejections } from '../../scenarios/config-rejections.ts';
+import { ATTEMPT_BOUND, CASES, MARGIN, MAX_ATTEMPTS, REJECTION_WAIT, configRejections, containerlessUnsettled } from '../../scenarios/config-rejections.ts';
 import { ACCEPTED, ACCEPTED_CASE, ACCEPTED_CASES, ACCEPTED_CONTAINERFILE, REJECTIONS, caseOf, isAccepted, withAccepted } from './config-cases.ts';
 import { EXEC } from './kit.ts';
 import { ctxFor, simulate, until } from './sim.ts';
@@ -981,4 +981,13 @@ test('config-rejections: the accepted Containerfile case whose job nibfin-host s
     ok(f.includes(`the case ran (observed: run state: job aaaaaaaa-2222-3333-4444-555555555555 (route) of o/exec#${issue} was still running on nibfin-host with no container after 900 s`), f);
     ok(f.includes('R7.19 is not judged here'), f);
   }
+});
+
+test("config-rejections: a job that ran no container is paired only while the attempt's commit is main's last case commit", () => {
+  equal(containerlessUnsettled('a'.repeat(40), 'a'.repeat(40)), undefined);
+  equal(
+    containerlessUnsettled('b'.repeat(40), 'a'.repeat(40)),
+    `the job ran no container and main's last case commit is now ${'b'.repeat(40)}, not this case's`,
+  );
+  match(containerlessUnsettled(undefined, 'a'.repeat(40)) ?? '', /main's last case commit is now unknown/);
 });

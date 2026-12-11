@@ -576,8 +576,8 @@ async function runAttempt(
     const containerless = !seen && named !== undefined && jobs.containerless.has(named);
     if (containerless) {
       const last = latest();
-      if (last !== commit) unsettled = `the job ran no container and main's last case commit is now ${last ?? 'unknown'}, not this case's`;
-      else fromMain = true;
+      unsettled = containerlessUnsettled(last, commit);
+      if (unsettled === undefined) fromMain = true;
     }
     const sha = fromMain ? commit : got?.commit;
     const source = fromMain
@@ -1114,9 +1114,16 @@ async function runCases(
 }
 
 /**
+ * Why a job that ran no container cannot be paired with this attempt's commit: main's last case commit is no longer
+ * the attempt's own, so the job may have read another case's files. Undefined when the commit still is main's last write.
+ */
+export const containerlessUnsettled = (last: string | undefined, commit: string): string | undefined =>
+  last === commit ? undefined : `the job ran no container and main's last case commit is now ${last ?? 'unknown'}, not this case's`;
+
+/**
  * Proposal R7.1, R7.2, R7.4, R7.5, R7.7, R7.10, R7.13, R7.18: an invalid `.nibfin/settings.json` or `.nibfin/Containerfile`
- * rejects the Job with a readable diagnostic. R7.1, R7.15: the case list also holds one accepted case, a `verify`
- * declaration the user writes, which must not reject its Job; that Job's Issue is paused at start.
+ * rejects the Job with a readable diagnostic. R7.1, R7.15, R7.18: the case list also holds accepted cases, a `verify`
+ * declaration and a `.nibfin/Containerfile` the user writes, which must not reject their Jobs; the `verify` Job's Issue is paused at start.
  * R7.2: the old root `.nibfin.json` alone is invalid too; its comment must name both paths, the old file and `.nibfin/settings.json`.
  * An attempt goes on at the first of two: a rejection that can be attributed, or the Issue's first
  * agent Job.
