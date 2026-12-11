@@ -1,5 +1,4 @@
-// What the collaborator scenarios share: the collaborator's side of the machine, the App its `init`
-// names, a fixture Issue assigned to it, and the waits on that Issue.
+// What the collaborator scenarios share: the collaborator's side of the machine, a fixture Issue assigned to it, and the waits on that Issue.
 import type { PeerFacts, PeerHandle } from '../../src/host/peer.ts';
 import { PEER_RUNNER_COUNT, PEER_USER } from '../../src/host/config.ts';
 import type { GitHub } from '../../src/host/github.ts';
@@ -9,7 +8,7 @@ import type { Check } from '../lib/check.ts';
 import { redact } from '../lib/checks.ts';
 import { TASK_BODY } from '../lib/files.ts';
 import { issueState, openFixture, quiesceSandbox } from '../lib/fixture.ts';
-import { hostText, readHostStatus } from '../lib/host-status.ts';
+import { hostText, readHostStatus, workerOfOwner } from '../lib/host-status.ts';
 import type { HostJob, HostStatus } from '../lib/host-status.ts';
 import type { Kit } from '../lib/kit.ts';
 import { requireProvider } from '../lib/runner-env.ts';
@@ -20,7 +19,7 @@ import { remoteWait } from '../lib/waits.ts';
 
 const MIN = 60_000;
 
-/** How long the collaborator's Worker may take to act on an Issue: the consent comment, or the published Shape. */
+/** How long the staging Worker may take to act on an Issue: the consent comment, or the published Shape. */
 export const PICKUP_MS = 20 * MIN;
 /** How often an Issue and the collaborator's host are read again. */
 export const INTERVAL_MS = 10_000;
@@ -88,31 +87,16 @@ export function installSlugs(text: string): string[] {
 }
 
 /**
- * Requires GitHub to name the collaborator as the owner of the App. Its own account reads the App,
- * so an App that is not public is readable too.
+ * The id of the staging App's installation on the Owner's account, read from the Owner's `gh nibfin
+ * status --json`; it throws naming what was read when status lists none.
  */
-export async function requireOwnApp(who: Collaborator, slug: string): Promise<void> {
-  const path = `/apps/${slug}`;
-  const { data } = await asPeer(who, () =>
-    who.peer.github.rest<{ owner?: { id?: unknown; login?: unknown } | null }>('GET', path),
-  );
-  if (data.owner?.id !== who.peer.id)
-    throw new Error(
-      `GitHub GET ${path} names ${String(data.owner?.login ?? 'no owner')} (id ${String(data.owner?.id ?? 'none')}) as the App's owner, expected ${who.peer.login} (id ${who.peer.id})`,
-    );
-}
-
-/** The collaborator's App, from the install link its `init` printed during the `collaborator` step. */
-export async function ownApp(who: Collaborator): Promise<string> {
-  const inits = (who.facts.commands ?? []).filter((x) => x.args[0] === 'init');
-  const slugs = installSlugs(inits.map((x) => `${x.stdout}\n${x.stderr}`).join('\n'));
-  const [slug] = slugs;
-  if (slug === undefined || slugs.length > 1)
-    throw new Error(
-      `the collaborator's App is not known: its init commands in the collaborator step printed ${slugs.length ? `install links of ${slugs.join(', ')}` : 'no App install link'}, expected one App`,
-    );
-  await requireOwnApp(who, slug);
-  return slug;
+export async function ownerInstallation(kit: Kit, owner: string): Promise<number> {
+  const status = await readHostStatus(kit.ghNibfin);
+  const w = workerOfOwner(status, owner);
+  if (!w) throw new Error(`gh nibfin status --json lists no Nibfin Worker of ${owner}`);
+  if (w.installation === undefined)
+    throw new Error(`gh nibfin status --json lists the Worker ${w.url} of ${owner} without an installation id`);
+  return w.installation;
 }
 
 /** The GitHub login an App writes with. */

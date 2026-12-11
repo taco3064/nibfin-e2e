@@ -1,9 +1,9 @@
 // The collaborator's own `init` on a repository it does not administer (Proposal R5.87), what it
-// registered (R5.57), and both accounts' hosts side by side on one machine (R5.75). A registration
+// registered with the staging Worker (R5.57), and both accounts' hosts side by side on one machine (R5.75). A registration
 // cannot be taken back by a command, so a run shows that the private sandbox is registered, not that
 // it was new.
 import { isDeepStrictEqual } from 'node:util';
-import { PEER_PROFILE, STAGING_WORKER_URL } from '../../src/host/config.ts';
+import { OWNER_PROFILE, PEER_PROFILE, STAGING_WORKER_URL } from '../../src/host/config.ts';
 import { readOwner, requireOwnerUnchanged } from '../../src/host/peer.ts';
 import type { ExecResult } from '../../src/host/exec.ts';
 import type { GitHub } from '../../src/host/github.ts';
@@ -22,7 +22,7 @@ import { hostUnit } from '../lib/runners.ts';
 import type { RunnerHost } from '../lib/runners.ts';
 import { actionsConfig, actionsConfigChanges } from '../management/init-settings.ts';
 import type { ActionsConfig } from '../management/init-settings.ts';
-import { asPeer, collaboratorOf, installSlugs, redactedOutcome, requireOwnApp, restore } from './support.ts';
+import { asPeer, collaboratorOf, redactedOutcome, restore } from './support.ts';
 
 /** The label the scenario takes away: an account with write access could create it again, so a wrong `init` would show. */
 const LABEL = 'request';
@@ -113,16 +113,12 @@ export function settingsChanges(before: Settings, after: Settings): string[] {
   ];
 }
 
-/** Judges one `init` of the collaborator by its exit and output; returns the App whose install link it printed. */
-export function judgeInit(c: Check, command: string, r: ExecResult): string | undefined {
+/**
+ * Judges one `init` of the collaborator by its exit. The staging App is installed on the private
+ * sandbox, so a non-admin's `init` registers it and prints no install link (Proposal R5.87).
+ */
+export function judgeInit(c: Check, command: string, r: ExecResult): void {
   c.that(r.code === 0, 'R5.87', `${command} exited ${r.code}: ${commandOutput(r)}`);
-  const slugs = installSlugs(`${r.stdout}\n${r.stderr}`);
-  c.that(
-    slugs.length === 1,
-    'R5.87',
-    `${command} printed ${slugs.length ? `the install links of ${slugs.length} Apps (${slugs.join(', ')})` : 'no App install link'}, expected one https://github.com/apps/<slug>/installations/new: ${commandOutput(r)}`,
-  );
-  return slugs.length === 1 ? slugs[0] : undefined;
 }
 
 /** Judges that a sandbox is registered with the staging Worker, which every test profile uses. */
@@ -215,7 +211,7 @@ async function run(ctx: RunContext, kit: Kit): Promise<ScenarioOutcome> {
 
     const command = `gh nibfin init --yes as ${who.peer.login}`;
     const { result, changes } = await initWrites(gh, peer, refs, () => asPeer(who, () => who.kit.ghNibfin(['init', '--yes'])));
-    const slug = judgeInit(c, command, result);
+    judgeInit(c, command, result);
     await c.part('R5.87', async () => {
       const changed = [...settingsChanges({ ...before, labels }, await readSettings(gh, peer)), ...changes];
       c.that(!changed.length, 'R5.87', `${command} ${changed.join('; ')} on ${peer}; without admin it only registers the Repository`);
@@ -225,7 +221,6 @@ async function run(ctx: RunContext, kit: Kit): Promise<ScenarioOutcome> {
     if (recorded) judgeInit(c, `gh nibfin ${recorded.args.join(' ')} as ${who.peer.login} in the collaborator step`, recorded);
     else c.fail('R5.87', `the collaborator step recorded no init on ${peer}`);
 
-    if (slug !== undefined) await c.part('R5.57', () => requireOwnApp(who, slug));
     await c.part('R5.57', async () =>
       judgeRegistration(c, peer, await asPeer(who, () => readRegistration(who.kit.ghNibfin, peer))),
     );
@@ -238,7 +233,7 @@ async function run(ctx: RunContext, kit: Kit): Promise<ScenarioOutcome> {
         serviceState(kit, id),
         asPeer(who, () => serviceState(who.host, who.peer.id)),
       ]);
-      judgeHost(c, { login, id, status: ownerStatus, service: ownerService });
+      judgeHost(c, { login, id, profile: OWNER_PROFILE, status: ownerStatus, service: ownerService });
       judgeHost(c, { login: who.peer.login, id: who.peer.id, profile: PEER_PROFILE, status: peerStatus, service: peerService });
     });
     await c.part('R5.75', async () => void (await requireOwnerUnchanged(kit, owner.state, "the collaborator's init")));
@@ -250,6 +245,6 @@ async function run(ctx: RunContext, kit: Kit): Promise<ScenarioOutcome> {
   return redactedOutcome(
     c,
     kit,
-    `the collaborator's init left every setting of ${peer} as it was, the missing label ${LABEL} included, opened no pull request and printed the install link of its own App; the private sandbox is registered with its own Worker; its nibfin-host and the Owner's are connected at the same time, each to its own account's Worker, and the Owner's is unchanged`,
+    `the collaborator's init left every setting of ${peer} as it was, the missing label ${LABEL} included, opened no pull request and printed no install link, as the staging App is installed there; the private sandbox is registered with the staging Worker; its nibfin-host and the Owner's are connected to it at the same time, side by side, and the Owner's is unchanged`,
   );
 }

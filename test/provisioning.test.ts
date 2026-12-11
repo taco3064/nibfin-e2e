@@ -1131,7 +1131,7 @@ test("collaborator: without the collaborator's account the step fails saying wha
   deepEqual(out.facts, {});
   deepEqual(await h.teardown('collaborator'), {
     status: 'passed',
-    reason: 'runner add did not run as the collaborator; nothing to remove',
+    reason: 'station add did not run as the collaborator; nothing to remove',
   });
   deepEqual(h.calls, []);
 });

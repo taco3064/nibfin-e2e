@@ -28,7 +28,7 @@ function world(options: Options = {}) {
   const fetch: typeof globalThis.fetch = async (input, init) => {
     requests.push({ url: String(input), authorization: new Headers(init?.headers).get('authorization') });
     if (options.fetchError) throw options.fetchError;
-    const scopes = options.scopes === undefined ? 'gist, read:org, repo' : options.scopes;
+    const scopes = options.scopes === undefined ? 'read:org, repo' : options.scopes;
     return Response.json(options.user ?? { login: 'dev-account', id: 7 }, {
       status: options.status ?? 200,
       headers: scopes === null ? {} : { 'X-OAuth-Scopes': scopes },
@@ -86,13 +86,12 @@ test('a token GitHub rejects or does not answer for names the status or cause an
   );
 });
 
-test('a token without repo or gist, or without readable scopes, names what is missing and gh auth refresh', async () => {
-  const refresh = /next step: run `gh auth refresh -h github\.com -s repo,gist`/;
+test('a token without repo, or without readable scopes, names what is missing and gh auth refresh', async () => {
+  const refresh = /next step: run `gh auth refresh -h github\.com -s repo`/;
   for (const [scopes, missing] of [
-    ['repo, read:org', /lacks the scope gist;/],
-    ['gist, public_repo', /lacks the scope repo;/],
-    ['', /lacks the scope repo and gist;/],
-    [null, /lacks the scope repo and gist \(GitHub reported no OAuth scopes for it\)/],
+    ['public_repo', /lacks the scope repo;/],
+    ['', /lacks the scope repo;/],
+    [null, /lacks the scope repo \(GitHub reported no OAuth scopes for it\)/],
   ] as const) {
     const reason = await failure({ scopes });
     match(reason, missing);

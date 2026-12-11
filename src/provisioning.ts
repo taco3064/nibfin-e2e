@@ -542,8 +542,8 @@ export function collaboratorStep(host: HostServices): ProvisioningStep {
     },
     async teardown(ctx) {
       const facts = ctx.facts('collaborator') as PeerFacts | undefined;
-      if (facts?.runnerAdd !== true)
-        return { status: 'passed', reason: 'runner add did not run as the collaborator; nothing to remove' };
+      if (facts?.stationAdd !== true)
+        return { status: 'passed', reason: 'station add did not run as the collaborator; nothing to remove' };
       const kit = createKit(host, ctx);
       const problems = await teardownPeer(host, kit, facts);
       if (problems.length) return { status: 'failed', reason: redact(problems.join('; '), kit.secrets()) };

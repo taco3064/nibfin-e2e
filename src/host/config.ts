@@ -58,16 +58,10 @@ export const SCRIPTED_VOLUME = 'nibfin-home-scripted';
 export const PEER_USER = 'e2epeer';
 
 /**
- * The variable with the id of the installation of the collaborator's App on the Owner's account: the
- * number in the URL of its Configure page. It is no secret, and no call the gate's tokens can make
- * returns it. Only the scenarios that change the installation read it.
- */
-export const INSTALLATION_VARIABLE = 'E2E_COLLABORATOR_INSTALLATION_ID';
-
-/**
  * The test profile of the collaborator (Proposal R8.32): with `NIBFIN_PROFILE` set to it, every
- * `gh nibfin` command uses that account's own set of App, Worker, gist record and nibfin-host, whose
- * names end in `-<profile>` (R8.30). Only the environment variable selects it (R8.31).
+ * `gh nibfin` command uses the staging App and Worker (the same ones as the Owner's) and the
+ * collaborator's own nibfin-host, whose name ends in `-<profile>` (R8.30). Only the environment
+ * variable selects it (R8.31).
  */
 export const PEER_PROFILE = 'e2e';
 
@@ -85,6 +79,14 @@ export const OWNER_PROFILE = 'e2e';
  * another client id. No `gh nibfin` command prints it, so it is repeated here.
  */
 export const STAGING_APP_CLIENT_ID = 'Iv23likNwY8F0czSQXUJ';
+
+/**
+ * The slug of the staging Nibfin App (gh-nibfin's `internal/nibfinapp/values.go`, where it is
+ * public): its bot is `<slug>[bot]` and its install link is
+ * `https://github.com/apps/<slug>/installations/new`. No command prints it while the App is
+ * installed, so it is repeated here.
+ */
+export const STAGING_APP_SLUG = 'nibfin-staging';
 
 /**
  * The staging Nibfin Worker, which every `gh nibfin` command uses under a test profile (gh-nibfin's

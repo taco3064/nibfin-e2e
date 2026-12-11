@@ -7,7 +7,7 @@ import { createExec, createStream } from '../../src/host/exec.ts';
 import type { Exec, ExecResult } from '../../src/host/exec.ts';
 import { STAGING_WORKER_URL } from '../../src/host/config.ts';
 import { createGitHub } from '../../src/host/github.ts';
-import { freeRange, peerArgv, peerFiles, peerStream, preparePeer, teardownPeer } from '../../src/host/peer.ts';
+import { deviceFlowLines, freeRange, peerArgv, peerFiles, peerStream, preparePeer, teardownPeer } from '../../src/host/peer.ts';
 import type { PeerFacts } from '../../src/host/peer.ts';
 import type { CollaboratorAccount, HostServices } from '../../src/host/services.ts';
 import { collaboratorStep } from '../../src/provisioning.ts';
@@ -182,6 +182,7 @@ function world(options: Options = {}) {
       if (line === 'printenv HOME XDG_CONFIG_HOME') return { stdout: `${home}\n${home}/.config\n` };
       if (line === 'gh api user') return { stdout: JSON.stringify(me) };
       if (line === 'gh extension remove nibfin') return { code: 1 };
+      if (line.endsWith('git rev-parse --git-dir')) return { code: 128, stderr: 'fatal: not a git repository (or any of the parent directories): .git' };
       if (cmd[0] === 'podman' && cmd.includes('-i')) {
         written = true;
         return {};
@@ -258,7 +259,7 @@ const failure = async (p: Promise<unknown>): Promise<string> => {
   return reason;
 };
 
-test('preparePeer: the collaborator signs in, adds its own nibfin-host on scripted and registers the private sandbox with its own Worker', async () => {
+test('preparePeer: the collaborator signs in, adds its own nibfin-host on scripted and registers the private sandbox with the staging Worker', async () => {
   const w = world();
   match(await w.prepare(), /is signed in as peer-dev \(write\); its nibfin-host desk-peer has 1 Runner on scripted; /);
   const lines = w.lines();
@@ -274,7 +275,7 @@ test('preparePeer: the collaborator signs in, adds its own nibfin-host on script
     CLONE(w.home),
     'peer: podman volume create --ignore nibfin-home-claude',
     'peer: gh api user',
-    'peer: gh nibfin runner add claude --count 1 --yes',
+    'peer: gh nibfin station add claude --jobs 1 --yes',
     `peer: systemctl --user restart nibfin-host-${ID}-e2e.service`,
     `peer: gh nibfin init -R ${PRIVATE} --yes`,
   ]) {
@@ -295,12 +296,12 @@ test('preparePeer: the collaborator signs in, adds its own nibfin-host on script
     installed: true,
     cloned: true,
     runnerCount: 1,
-    runnerAdd: true,
+    stationAdd: true,
     provider: 'scripted',
     registered: [PRIVATE],
   });
   deepEqual(commands, [
-    { args: ['runner', 'add', 'claude', '--count', '1', '--yes'], code: 0, stdout: `slots: 1\nworker: ${PEER_WORKER}\nname: desk-peer\nlink: connected\n`, stderr: '' },
+    { args: ['station', 'add', 'claude', '--jobs', '1', '--yes'], code: 0, stdout: `jobs: 1\nworker: ${PEER_WORKER}\nname: desk-peer\n`, stderr: '' },
     { args: ['init', '-R', PRIVATE, '--yes'], code: 0, stdout: 'registered', stderr: '' },
   ]);
   equal(providerRestart?.provider, 'scripted');
@@ -402,12 +403,12 @@ test('teardownPeer: without the account nothing runs, and the problem says what 
 
 test('collaboratorStep: a handed-in token the product prints reaches no reason and no fact', async () => {
   const w = world({
-    peerAnswer: (cmd) => (cmd.includes('add') && cmd.includes('--count') ? { code: 1, stdout: `token ${TOKEN}`, stderr: `bad ${TOKEN}` } : undefined),
+    peerAnswer: (cmd) => (cmd.includes('add') && cmd.includes('--jobs') ? { code: 1, stdout: `token ${TOKEN}`, stderr: `bad ${TOKEN}` } : undefined),
   });
   const ctx = context(w.kit.github, { ghNibfin: w.kit.ghNibfin });
   const out = await collaboratorStep(w.host).run(ctx);
   equal(out.status, 'failed');
-  match(out.reason, /runner add claude --count 1 --yes exited 1: .*\[secret value removed by nibfin-e2e\]/s);
+  match(out.reason, /station add claude --jobs 1 --yes exited 1: .*\[secret value removed by nibfin-e2e\]/s);
   match(JSON.stringify(out.facts?.commands), /bad \[secret value removed by nibfin-e2e\]/);
   equal(JSON.stringify(out).includes(TOKEN), false);
 });
@@ -418,7 +419,7 @@ test('preparePeer: a failed command names the user, its HOME, the whole command 
   for (const line of [
     'gh extension install .',
     'gh api user',
-    'gh nibfin runner add claude --count 1 --yes',
+    'gh nibfin station add claude --jobs 1 --yes',
     `systemctl --user restart nibfin-host-${ID}-e2e.service`,
     `gh nibfin init -R ${PRIVATE} --yes`,
   ]) {
@@ -432,7 +433,7 @@ test('preparePeer: a failed command names the user, its HOME, the whole command 
     equal(reason.split('peer session HOME').length, 2, 'the session is named once');
     equal(/secret/.test(reason), false, reason);
     equal(w.host.peer, undefined);
-    if (line.includes('runner add')) deepEqual([w.facts.runnerAdd, w.facts.commands?.map((c) => c.code)], [true, [1]]);
+    if (line.includes('station add')) deepEqual([w.facts.stationAdd, w.facts.commands?.map((c) => c.code)], [true, [1]]);
   }
   // Podman's stdout can hold the Claude login, so only its stderr is shown.
   const w = world({ peerAnswer: (cmd) => (cmd[0] === 'podman' ? { code: 125, stdout: CLAUDE, stderr: 'no storage' } : undefined) });
@@ -448,7 +449,7 @@ test('preparePeer: a failed command names the user, its HOME, the whole command 
 test('preparePeer: the read-back names another login, a wrong Worker, a sandbox not listed and a changed Owner host', async () => {
   const login = world({ peerAnswer: (cmd) => (cmd.join(' ') === 'gh api user' ? { stdout: '{"login":"taco3064","id":1}' } : undefined) });
   match(await failure(login.prepare()), /^as e2epeer: checking the GitHub login: gh api user is taco3064 \(id 1\), expected peer-dev \(id 333159609\); peer session HOME=/);
-  equal(login.facts.runnerAdd, undefined);
+  equal(login.facts.stationAdd, undefined);
 
   const wrong = world();
   wrong.mine.worker = 'https://nibfin-1.test.workers.dev';
@@ -513,7 +514,7 @@ test("peerFiles: the collaborator's settings are read and replaced whole; absent
 test('preparePeer: the provider switch keeps the other settings; a failed write names the file', async () => {
   const w = world({
     peerAnswer: (cmd) => {
-      if (cmd.join(' ') === 'gh nibfin runner add claude --count 1 --yes') w.mine.install({ claude: 1 }, { limits: { enabled: false } });
+      if (cmd.join(' ') === 'gh nibfin station add claude --jobs 1 --yes') w.mine.install({ claude: 1 }, { limits: { enabled: false } });
       return cmd.includes('add') ? { stdout: 'added' } : undefined;
     },
   });
@@ -624,4 +625,67 @@ test('teardownPeer: every problem is reported, the removal still runs, and a cha
   await stuck.prepare();
   const left = await stuck.teardown();
   match(left.join('\n'), /^as e2epeer: removing the station: gh nibfin station remove claude --yes exited 1: stderr: runner_remove_failed; .*\nas e2epeer: reading back the removal: nibfin-host must have no slot and not run after station remove; nibfin-host desk-peer: service active/);
+});
+
+test('preparePeer: station add runs in the collaborator home, outside any Repository, before the clone is used for init', async () => {
+  const w = world();
+  await w.prepare();
+  const add = w.calls.find((c) => inner(c.argv)?.join(' ') === 'gh nibfin station add claude --jobs 1 --yes');
+  equal(add?.argv[7 + 1], 'sh');
+  equal(add?.argv[9], w.home, 'the working directory is the home');
+  const init = w.calls.find((c) => inner(c.argv)?.join(' ') === `gh nibfin init -R ${PRIVATE} --yes`);
+  equal(init?.argv[9], join(w.home, 'sandbox'));
+  equal(w.lines().some((l) => /\brunner (add|remove)\b/.test(l)), false);
+
+  // A home inside a Repository stops the step before station add runs.
+  const inRepo = world({ peerAnswer: (cmd) => (cmd.join(' ').endsWith('git rev-parse --git-dir') ? { code: 0, stdout: '.git\n' } : undefined) });
+  match(await failure(inRepo.prepare()), /station add must run outside any Repository/);
+  equal(inRepo.facts.stationAdd, undefined);
+});
+
+test('preparePeer: a station that is not started yet gets the scripted provider by file, and init starts it', async () => {
+  const w = world();
+  w.mine.noRegistrationYet = true;
+  await w.prepare();
+  deepEqual(w.mine.slots(), { scripted: 1 });
+  equal(w.mine.service, 'active');
+  equal(w.facts.providerRestart, undefined);
+  equal(w.lines().some((l) => l.includes('systemctl --user restart')), false);
+});
+
+test('deviceFlowLines: only the two prompt lines of the device flow reach the log', () => {
+  const log: string[] = [];
+  const forward = deviceFlowLines((m) => log.push(m), 'peer-dev');
+  for (const line of ['open https://github.com/login/device', 'enter code ABCD-1234', 'polling GitHub', 'error: enter code later', ' open https://github.com/login/device']) forward(line);
+  deepEqual(log, [
+    'as e2epeer (peer-dev): authorize the staging Nibfin App: open https://github.com/login/device',
+    'as e2epeer (peer-dev): authorize the staging Nibfin App: enter code ABCD-1234',
+  ]);
+});
+
+test('preparePeer: the device-flow prompt of station add is logged live and nothing else of its stderr', async () => {
+  const w = world();
+  const logged: string[] = [];
+  w.host.log = (m) => void logged.push(m);
+  const exec = w.host.exec;
+  w.host.exec = async (argv, o) => {
+    if (inner(argv)?.join(' ') === 'gh nibfin station add claude --jobs 1 --yes') {
+      for (const line of ['open https://github.com/login/device', 'enter code WXYZ-9876', 'token stored']) o?.onStderrLine?.(line);
+    }
+    return exec(argv, o);
+  };
+  await w.prepare();
+  deepEqual(logged.filter((l) => l.includes('authorize')), [
+    'as e2epeer (peer-dev): authorize the staging Nibfin App: open https://github.com/login/device',
+    'as e2epeer (peer-dev): authorize the staging Nibfin App: enter code WXYZ-9876',
+  ]);
+});
+
+test('preparePeer: station add that cannot get an App user token names the account to authorize', async () => {
+  const w = world({
+    peerAnswer: (cmd) => (cmd.join(' ') === 'gh nibfin station add claude --jobs 1 --yes' ? { code: 1, stderr: 'auth_unavailable: no user token' } : undefined),
+  });
+  const reason = await failure(w.prepare());
+  match(reason, /station add claude --jobs 1 --yes exited 1: .*auth_unavailable: no user token; stdout: no output; next step: when the code is shown, authorize the staging Nibfin App as peer-dev, the account of the gh login/);
+  deepEqual([w.facts.stationAdd, w.host.peer], [true, undefined]);
 });

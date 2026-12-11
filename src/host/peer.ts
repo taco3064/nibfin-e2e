@@ -1,5 +1,6 @@
 import { join } from 'node:path';
 import { PEER_PROFILE, PEER_RUNNER_COUNT, PEER_USER, SANDBOX, STAGING_WORKER_URL, requireEnv } from './config.ts';
+import { outsideRepository } from '../provisioning.ts';
 import { mustRun } from './exec.ts';
 import type { Exec, ExecResult, Stream } from './exec.ts';
 import type { GitHub } from './github.ts';
@@ -18,8 +19,14 @@ import {
 } from '../../scenarios/lib/host-status.ts';
 import type { HostSlots, HostStatus } from '../../scenarios/lib/host-status.ts';
 import type { Kit } from '../../scenarios/lib/kit.ts';
-import { removeClaudeSlots, setRunnerProvider, slotsToClaude } from '../../scenarios/lib/runner-env.ts';
-import { hostUnit } from '../../scenarios/lib/runners.ts';
+import {
+  removeClaudeSlots,
+  requireProvider,
+  setRunnerProvider,
+  slotsToClaude,
+  writeStationProvider,
+} from '../../scenarios/lib/runner-env.ts';
+import { hostUnit, waitForIdleRunners } from '../../scenarios/lib/runners.ts';
 import { sameUrl } from '../../scenarios/lib/host-status.ts';
 import type { HostFiles, ProviderRestart, RunnerHost } from '../../scenarios/lib/runners.ts';
 
@@ -60,6 +67,8 @@ export interface PeerExecOptions {
   /** Passed as the peer's GH_TOKEN through the first stdin line. */
   token?: string;
   input?: string;
+  /** Each complete stderr line of the command, as it arrives (see `ExecOptions.onStderrLine`). */
+  onStderrLine?: (line: string) => void;
 }
 
 /**
@@ -78,7 +87,19 @@ export function peerArgv(argv: string[], options: PeerExecOptions = {}): { argv:
 
 export function peerExec(exec: Exec, argv: string[], options: PeerExecOptions = {}): Promise<ExecResult> {
   const p = peerArgv(argv, options);
-  return exec(p.argv, { input: p.input });
+  return exec(p.argv, { input: p.input, onStderrLine: options.onStderrLine });
+}
+
+/**
+ * Forwards only the two lines gh-nibfin's device-flow prompt prints on stderr (Proposal R5.104),
+ * so the person running the collaborator scenarios sees the code to authorize; every other
+ * line of stderr stays in the command's result. No token is ever on these lines.
+ */
+export function deviceFlowLines(log: (message: string) => void, login: string): (line: string) => void {
+  return (line) => {
+    if (/^open https:\/\/github\.com\/login\/device/.test(line) || /^enter code /.test(line))
+      log(`as ${PEER_USER} (${login}): authorize the staging Nibfin App: ${line.trim()}`);
+  };
 }
 
 /** The first range of 65536 ids at or above 100000 that no line of /etc/subuid or /etc/subgid uses. */
@@ -259,7 +280,12 @@ export function peerRunnerHost(host: HostServices, home: string, run: HostRun): 
   const account = accountOf(host);
   return {
     exec: (argv) => peerExec(exec, argv),
-    ghNibfin: (args) => peerExec(exec, ['gh', 'nibfin', ...args], { cwd: cloneDir(home), token: account.token }),
+    ghNibfin: (args) =>
+      peerExec(exec, ['gh', 'nibfin', ...args], {
+        cwd: cloneDir(home),
+        token: account.token,
+        onStderrLine: deviceFlowLines(run.log, account.login),
+      }),
     files: peerFiles(exec),
     env: { HOME: home, XDG_DATA_HOME: dataHomeOf(home) },
     github: account.github,
@@ -284,6 +310,11 @@ export function peerKit(host: HostServices, home: string, kit: Kit): Kit {
   return { ...kit, exec, ghNibfin, stream: peerStream(host.exec, kit.stream, kit.log) };
 }
 
+/** One `gh nibfin` command as the collaborator in `cwd`, with the device-flow prompt forwarded to the log. */
+function peerGhNibfin(host: HostServices, args: string[], cwd: string, token: string, login: string): Promise<ExecResult> {
+  return peerExec(host.exec, ['gh', 'nibfin', ...args], { cwd, token, onStderrLine: deviceFlowLines(host.log, login) });
+}
+
 export function createPeerHandle(host: HostServices, who: { id: number; home: string }): PeerHandle {
   const { exec } = host;
   const account = accountOf(host);
@@ -292,7 +323,12 @@ export function createPeerHandle(host: HostServices, who: { id: number; home: st
     ...who,
     login: account.login,
     dir,
-    ghNibfin: (args) => peerExec(exec, ['gh', 'nibfin', ...args], { cwd: dir, token: account.token }),
+    ghNibfin: (args) =>
+      peerExec(exec, ['gh', 'nibfin', ...args], {
+        cwd: dir,
+        token: account.token,
+        onStderrLine: deviceFlowLines(host.log, account.login),
+      }),
     github: account.github,
     runnerHost: (r) => peerRunnerHost(host, who.home, r),
     kit: (kit) => peerKit(host, who.home, kit),
@@ -315,15 +351,15 @@ export interface PeerFacts {
   userReady?: boolean;
   installed?: boolean;
   cloned?: boolean;
-  /** Set right before `runner add` runs, so a failed one is cleaned up too. */
-  runnerAdd?: boolean;
+  /** Set right before `station add` runs, so a failed one is cleaned up too. */
+  stationAdd?: boolean;
   runnerCount?: number;
-  /** `runner add` and each `init`, in order; a non-admin's `init` prints the App's install link (Proposal R5.87). */
+  /** `station add` and each `init`, in order; with the App installed on the Repository a non-admin's `init` prints no install link (Proposal R5.87). */
   commands?: PeerCommand[];
   provider?: string;
   providerRestart?: ProviderRestart;
   nibfinHost?: { name?: string; worker?: string; image?: string; service?: string; slots: HostSlots[] };
-  /** The private sandbox, once the collaborator's own Worker lists it. */
+  /** The private sandbox, once the staging Worker lists it for the collaborator's nibfin-host. */
   registered?: string[];
 }
 
@@ -401,7 +437,7 @@ async function preflight(host: HostServices): Promise<{ login: string; id: numbe
   return { login: me.login, id: me.id };
 }
 
-/** Checks what `runner add`, the provider switch and `init` left as the collaborator; returns the private sandbox, which its Worker must list. */
+/** Checks what `station add`, the provider switch and `init` left as the collaborator; returns the private sandbox, which its Worker must list. */
 function readBack(status: HostStatus): string[] {
   const down = downProblem(status);
   if (down !== undefined) throw new Error(`nibfin-host does not serve its slots: ${down}; ${hostText(status)}`);
@@ -424,10 +460,10 @@ function readBack(status: HostStatus): string[] {
 /**
  * Prepares the collaborator on the Owner's Linux host the way a real one works (Proposal R5.57,
  * R5.58, R5.75): a separate OS user with gh-nibfin, a clone of the private sandbox and a Claude
- * login volume, signed in to GitHub as the collaborator; its own nibfin-host, registered with its
- * own Worker and put on the scripted provider; and the private sandbox, the only one the
+ * login volume, signed in to GitHub as the collaborator; its own nibfin-host, added by `station add` and registered
+ * with the staging Worker and put on the scripted provider; and the private sandbox, the only one the
  * collaborator flow is verified on (Proposal R8.32), registered with that Worker by its own
- * `init`. It checks that the Owner's nibfin-host stayed as it was. Fills `facts` as it goes
+ * `init` (Proposal R5.87). It checks that the Owner's nibfin-host stayed as it was. Fills `facts` as it goes
  * and sets `host.peer`.
  */
 export async function preparePeer(host: HostServices, kit: Kit, facts: PeerFacts): Promise<string> {
@@ -488,7 +524,7 @@ export async function preparePeer(host: HostServices, kit: Kit, facts: PeerFacts
   await peerMust(exec, ['git', ...askGh, 'clone', '--quiet', `https://github.com/${SANDBOX.peer}.git`, dir], { token });
   facts.cloned = true;
 
-  // The Claude login volume of the peer's rootless Podman, which `runner add claude` needs; it gets
+  // The Claude login volume of the peer's rootless Podman, which `station add claude` needs; it gets
   // the Owner's Claude token, and the slots never run on it (they are put on `scripted` below).
   const podman: Exec = (argv, options) => peerMust(exec, argv, { input: options?.input, hideStdout: true });
   await inSession(exec, 'writing the Claude login volume', () =>
@@ -512,21 +548,47 @@ export async function preparePeer(host: HostServices, kit: Kit, facts: PeerFacts
   const { state: owner } = await readOwner(kit);
   const peerHost = peerRunnerHost(host, home, kit);
   const commands: PeerCommand[] = (facts.commands = []);
-  const nibfin = async (args: string[]) => {
-    const r = await peerHost.ghNibfin(args);
+  const nibfin = async (args: string[], cwd?: string) => {
+    const r = cwd === undefined ? await peerHost.ghNibfin(args) : await peerGhNibfin(host, args, cwd, token, me.login);
     commands.push({ args, ...r });
-    if (r.code !== 0)
-      throw new PeerError(`as ${PEER_USER}: ${exitText(['gh', 'nibfin', ...args], r)}; ${await peerSession(exec)}`);
+    if (r.code !== 0) {
+      const authorize = /auth_unavailable|does not match|different account|mismatch/i.test(commandOutput(r))
+        ? `; next step: when the code is shown, authorize the staging Nibfin App as ${me.login}, the account of the gh login (Proposal R5.104)`
+        : '';
+      throw new PeerError(`as ${PEER_USER}: ${exitText(['gh', 'nibfin', ...args], r)}${authorize}; ${await peerSession(exec)}`);
+    }
   };
   facts.runnerCount = PEER_RUNNER_COUNT;
-  facts.runnerAdd = true;
-  await nibfin(['runner', 'add', 'claude', '--count', String(PEER_RUNNER_COUNT), '--yes']);
-  // Sandbox Runners run on the test-only scripted provider, which only nibfin-host's settings select (Proposal R8.26, R8.27).
-  facts.providerRestart = await inSession(exec, 'putting the Runner slots on scripted', () =>
-    setRunnerProvider(peerHost, 'scripted', PEER_RUNNER_COUNT),
+  // station add runs in the collaborator's home, outside any Repository (Proposal R5.29). Without an
+  // App user token yet, gh-nibfin starts its device flow and its prompt reaches the log (R5.104).
+  const addDir = await outsideRepository(
+    (argv, o) =>
+      peerExec(exec, o?.env ? ['env', ...Object.entries(o.env).map(([k, v]) => `${k}=${v}`), ...argv] : argv, {
+        cwd: o?.cwd,
+      }),
+    home,
   );
+  facts.stationAdd = true;
+  await nibfin(['station', 'add', 'claude', '--jobs', String(PEER_RUNNER_COUNT), '--yes'], addDir);
+  // Sandbox Runners run on the test-only scripted provider, which only nibfin-host's settings select (Proposal R8.26, R8.27).
+  // With no Repository registered yet, station add installs nibfin-host without starting it, and init starts it.
+  const started = (await readHostStatus(peerHost.ghNibfin)).nibfinHost?.service === 'active';
+  if (started) {
+    facts.providerRestart = await inSession(exec, 'putting the Runner slots on scripted', () =>
+      setRunnerProvider(peerHost, 'scripted', PEER_RUNNER_COUNT),
+    );
+  } else {
+    await inSession(exec, 'putting the Runner slots on scripted', () =>
+      writeStationProvider(peerHost, 'scripted', PEER_RUNNER_COUNT),
+    );
+  }
   facts.provider = 'scripted';
   await nibfin(['init', '-R', SANDBOX.peer, '--yes']);
+  if (!started)
+    await inSession(exec, 'waiting for the scripted Runner to be idle', async () => {
+      await waitForIdleRunners(peerHost, PEER_RUNNER_COUNT);
+      await requireProvider(peerHost, 'scripted', PEER_RUNNER_COUNT);
+    });
 
   facts.registered = await inSession(exec, "reading back the collaborator's nibfin-host and Worker", async () => {
     const status = await readHostStatus(peerHost.ghNibfin);
@@ -540,18 +602,18 @@ export async function preparePeer(host: HostServices, kit: Kit, facts: PeerFacts
   return `${PEER_USER} (uid ${uid}) is signed in as ${me.login} (write); its nibfin-host ${facts.nibfinHost?.name ?? ''} has ${PEER_RUNNER_COUNT} Runner on scripted; ${facts.registered.join(' and ')} registered with ${facts.nibfinHost?.worker ?? ''}; the Owner's nibfin-host is unchanged`;
 }
 
-/** How long the teardown waits for the private sandbox's Job containers of the collaborator: `runner remove` waits without a limit. */
+/** How long the teardown waits for the private sandbox's Job containers of the collaborator: `station remove` waits without a limit. */
 const TEARDOWN_QUIESCE_MS = 2 * 60_000;
 
 /**
- * Ends the collaborator's nibfin-host and its key with the collaborator's own `runner remove`, and
+ * Ends the collaborator's nibfin-host and its key with the collaborator's own `station remove`, and
  * checks that the Owner's is as it was right before: an earlier scenario may have removed the
  * Owner's slots already. Every problem is returned, and the removal runs whatever failed before
- * it. The private sandbox stays registered with the collaborator's Worker, as the sandboxes do with
- * the Owner's.
+ * it. The private sandbox stays registered with the staging Worker, as the sandboxes do for
+ * the Owner.
  */
 export async function teardownPeer(host: HostServices, kit: Kit, facts: PeerFacts | undefined): Promise<string[]> {
-  if (facts?.runnerAdd !== true || facts.home === undefined) return [];
+  if (facts?.stationAdd !== true || facts.home === undefined) return [];
   // Without the collaborator's account nothing can run as it, so nothing is touched.
   try {
     accountOf(host);
