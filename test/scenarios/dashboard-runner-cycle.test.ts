@@ -1,6 +1,6 @@
-// dashboard-operations' runner cycle (Proposal R9.21, R9.22) leaves the Runners on the scripted
-// provider for the later scenarios (Proposal R8.27), whether the cycle passed or failed, and so
-// does a failure of dashboard-operations before its runner cycle (Proposal R8.19).
+// dashboard-operations' station cycle (Proposal R9.21, R9.22) leaves the station's concurrent jobs on the
+// scripted provider for the later scenarios (Proposal R8.27), whether the cycle passed or failed, and so
+// does a failure of dashboard-operations before its station cycle (Proposal R8.19).
 import { deepEqual, equal, match, rejects } from 'node:assert/strict';
 import { afterEach, beforeEach, test } from 'node:test';
 import { addedProblem, beforeRunnerCycle, removedProblem, runnerCycle, slotsForRemoval } from '../../scenarios/dashboard/operations.ts';
@@ -54,7 +54,7 @@ const RESTART = 'systemctl --user restart nibfin-host-1-e2e.service';
 const READD = ['gh nibfin station remove claude --yes', 'gh nibfin station add claude --jobs 2 --yes', RESTART];
 const ONE_LEFT = /missing: claude-2; offline: none; read: nibfin-host desk-1a2b3c4d: service active, link connected since [^,]+, concurrent jobs 1 \(0 busy\) on \w+, jobs none/;
 
-test('a failed runner cycle still leaves every Runner on the scripted provider, then fails with its own cause', async () => {
+test('a failed station cycle still leaves every Runner on the scripted provider, then fails with its own cause', async () => {
   const h = cycleHost();
   await rejects(
     runnerCycle(h.ctx, { add: () => {} }, [], async () => {
@@ -66,14 +66,14 @@ test('a failed runner cycle still leaves every Runner on the scripted provider, 
   deepEqual(h.calls, [RESTART]);
 });
 
-test('a passing runner cycle restores the scripted provider, notes it and records that nothing was missing', async () => {
+test('a passing station cycle restores the scripted provider, notes it and records that nothing was missing', async () => {
   const h = cycleHost();
   const notes: string[] = [];
   await runnerCycle(h.ctx, { add: () => {} }, notes, async () => {});
   deepEqual(h.nibfin.loaded, { scripted: 2 });
-  deepEqual(notes, ['the 2 Runners are back on the scripted provider']);
+  deepEqual(notes, ['the 2 concurrent jobs of the station are back on the scripted provider']);
   deepEqual(runnerEvents(h.ctx.github), [
-    { kind: 'restored', text: "the Owner's slots were restored after dashboard-operations' runner cycle (nothing was missing)" },
+    { kind: 'restored', text: "the Owner's slots were restored after dashboard-operations' station cycle (nothing was missing)" },
   ]);
 });
 
@@ -83,17 +83,17 @@ test('a restore that fails fails the scenario as run state, naming the cause and
     runnerCycle(h.ctx, { add: () => {} }, [], async () => {
       throw new Error('R9.21: no confirm step');
     }),
-    /^Error: run state: restoring the Runners on the scripted provider after the runner cycle: systemctl --user restart nibfin-host-1-e2e\.service exited 1: Unit not found; the runner cycle had also failed: R9\.21: no confirm step$/,
+    /^Error: run state: restoring the station on the scripted provider after the station cycle: systemctl --user restart nibfin-host-1-e2e\.service exited 1: Unit not found; the station cycle had also failed: R9\.21: no confirm step$/,
   );
 });
 
-test('the runner cycle re-adds the slots through the CLI when one is missing, and notes and records it', async () => {
+test('the station cycle re-adds the slots through the CLI when one is missing, and notes and records it', async () => {
   const h = cycleHost({ claude: 1 });
   const notes: string[] = [];
   await runnerCycle(h.ctx, { add: () => {} }, notes, async () => {});
   deepEqual(h.calls, READD);
   deepEqual(h.nibfin.loaded, { scripted: 2 });
-  match(notes[0] ?? '', /^the Owner's Runner slots were re-added through the CLI after the runner cycle \(missing: claude-2; .*\); the 2 Runners are back on the scripted provider$/);
+  match(notes[0] ?? '', /^the Owner's station jobs were re-added through the CLI after the station cycle \(missing: claude-2; .*\); the 2 concurrent jobs of the station are back on the scripted provider$/);
   match(notes[0] ?? '', ONE_LEFT);
   const [event, ...more] = runnerEvents(h.ctx.github);
   equal(more.length, 0);
@@ -101,25 +101,25 @@ test('the runner cycle re-adds the slots through the CLI when one is missing, an
   match(event?.text ?? '', ONE_LEFT);
 });
 
-test('a runner cycle whose restore fails records the failure with the message it throws', async () => {
+test('a station cycle whose restore fails records the failure with the message it throws', async () => {
   const h = cycleHost({ claude: 1 }, { failAdd: true });
   const thrown = (await runnerCycle(h.ctx, { add: () => {} }, [], async () => {}).catch((e: Error) => e)) as Error;
   match(
     thrown.message,
-    /^run state: restoring the Runners on the scripted provider after the runner cycle: restoring the Owner's 2 Runner slots \(missing: claude-2; .*\): gh nibfin station add claude --jobs 2 --yes exited 1: stderr: runner add refused; stdout: no output$/,
+    /^run state: restoring the station on the scripted provider after the station cycle: restoring the Owner's 2 Runner slots \(missing: claude-2; .*\): gh nibfin station add claude --jobs 2 --yes exited 1: stderr: runner add refused; stdout: no output$/,
   );
   deepEqual(runnerEvents(h.ctx.github), [{ kind: 'restore-failed', text: thrown.message }]);
 });
 
-test('the cycle moves idle scripted slots to claude without a restart, so runner remove claude leaves no slot', async () => {
+test('the cycle moves idle scripted slots to claude without a restart, so station remove claude leaves no job', async () => {
   const h = cycleHost({ scripted: 2 });
   await slotsForRemoval(runnerHostOf(h.ctx), 2);
-  deepEqual(h.calls, [], 'no restart: runner remove itself makes nibfin-host read its settings');
+  deepEqual(h.calls, [], 'no restart: station remove itself makes nibfin-host read its settings');
   equal(removedProblem(parseHostStatus(JSON.stringify(h.nibfin.status()))), '2 slot(s) are left');
-  await h.ctx.ghNibfin(['runner', 'remove', 'claude', '--yes']);
+  await h.ctx.ghNibfin(['station', 'remove', 'claude', '--yes']);
   equal(removedProblem(parseHostStatus(JSON.stringify(h.nibfin.status()))), undefined);
   match(addedProblem(parseHostStatus(JSON.stringify(h.nibfin.status())), 2) ?? '', /not 2 claude/);
-  await h.ctx.ghNibfin(['runner', 'add', 'claude', '--count', '2', '--yes']);
+  await h.ctx.ghNibfin(['station', 'add', 'claude', '--jobs', '2', '--yes']);
   equal(addedProblem(parseHostStatus(JSON.stringify(h.nibfin.status())), 2), undefined);
   h.nibfin.link = { state: 'connecting' };
   match(addedProblem(parseHostStatus(JSON.stringify(h.nibfin.status())), 2) ?? '', /connecting/);
@@ -135,20 +135,20 @@ test('slots status could not read are never taken for removed ones', () => {
 
 const dialogFailure = () => new Error('R9.21: the preview shows no transition for item 2');
 
-test('a dashboard-operations failure before the runner cycle still restores a lost slot and fails with its own error unchanged', async () => {
+test('a dashboard-operations failure before the station cycle still restores a lost slot and fails with its own error unchanged', async () => {
   const h = cycleHost({ scripted: 1 });
   const original = dialogFailure();
   equal(await beforeRunnerCycle(h.ctx, 2, () => Promise.reject(original)).catch((e: unknown) => e), original);
   deepEqual(h.calls, READD);
   deepEqual(h.nibfin.loaded, { scripted: 2 });
-  match(runnerEvents(h.ctx.github)[0]?.text ?? '', /^the Owner's slots were restored after dashboard-operations failed before its runner cycle: missing: claude-2;/);
+  match(runnerEvents(h.ctx.github)[0]?.text ?? '', /^the Owner's slots were restored after dashboard-operations failed before its station cycle: missing: claude-2;/);
 });
 
-test('a dashboard-operations failure before the runner cycle with healthy slots only checks the scripted provider', async () => {
+test('a dashboard-operations failure before the station cycle with healthy slots only checks the scripted provider', async () => {
   const h = cycleHost({ scripted: 2 });
   const original = dialogFailure();
   equal(await beforeRunnerCycle(h.ctx, 2, () => Promise.reject(original)).catch((e: unknown) => e), original);
-  // No slot was created before the runner cycle, so nothing is removed, re-added or restarted.
+  // No slot was created before the station cycle, so nothing is removed, re-added or restarted.
   deepEqual(h.calls, []);
 
   // Slots on another provider are a failed restore: the provider is checked, not rewritten here.
@@ -156,7 +156,7 @@ test('a dashboard-operations failure before the runner cycle with healthy slots 
   const e = (await beforeRunnerCycle(other.ctx, 2, () => Promise.reject(dialogFailure())).catch((x: unknown) => x)) as Error;
   match(
     e.message,
-    /^R9\.21: the preview shows no transition for item 2; run state: restoring the Owner's Runners after this failure also failed: the Runner slots are 2 claude, not 2 scripted; expected scripted/,
+    /^R9\.21: the preview shows no transition for item 2; run state: restoring the Owner's station after this failure also failed: the Runner slots are 2 claude, not 2 scripted; expected scripted/,
   );
 });
 
@@ -166,15 +166,15 @@ test('a failed restore after an early dashboard-operations failure is appended t
   const thrown = (await beforeRunnerCycle(h.ctx, 2, () => Promise.reject(original)).catch((e: unknown) => e)) as Error;
   match(
     thrown.message,
-    /^R9\.21: the preview shows no transition for item 2; run state: restoring the Owner's Runners after this failure also failed: restoring the Owner's 2 Runner slots \(missing: claude-2; /,
+    /^R9\.21: the preview shows no transition for item 2; run state: restoring the Owner's station after this failure also failed: restoring the Owner's 2 Runner slots \(missing: claude-2; /,
   );
   equal(thrown.cause, original);
   const events = runnerEvents(h.ctx.github);
   deepEqual(events.map((x) => x.kind), ['restore-failed']);
-  match(events[0]?.text ?? '', /^run state: restoring the Runners on the scripted provider after dashboard-operations failed before its runner cycle: restoring the Owner's 2 Runner slots /);
+  match(events[0]?.text ?? '', /^run state: restoring the station on the scripted provider after dashboard-operations failed before its station cycle: restoring the Owner's 2 Runner slots /);
 });
 
-test('a dashboard-operations part before the runner cycle that passes returns its value and restores nothing', async () => {
+test('a dashboard-operations part before the station cycle that passes returns its value and restores nothing', async () => {
   const h = cycleHost();
   equal(await beforeRunnerCycle(h.ctx, 2, async () => 'fixtures'), 'fixtures');
   deepEqual(h.calls, []);

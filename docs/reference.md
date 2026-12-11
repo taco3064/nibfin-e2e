@@ -118,7 +118,7 @@ It ends the work earlier scenarios left in both sandboxes before it switches the
 
 Scenarios that change a Runner's provider put it back on `scripted`, and a failed restore
 fails them as run state: model-choice (with its model) and
-dashboard-operations' runner cycle (it moves the slots to `claude` to remove them, and its new
+dashboard-operations' station cycle (it moves the slots to `claude` to remove them, and its new
 slots get `claude`; restored whether the cycle
 passed or failed, before its pause and resume part and the later Dashboard scenarios).
 host-memory-check changes no provider, but a failed restore of its `jobMemory` fails it the same way.
@@ -873,18 +873,44 @@ text only, and the Dashboard's responses are never mocked or intercepted.
   open pull request in the execution sandbox. nibfin-host's own container always runs and does not count. A source that cannot be read is not quiet.
   Otherwise it fails with a precondition reason naming what is still active, and
   asserts nothing about the product.
-- `dashboard-updates` creates fixture E only when every Runner slot is idle on
+- `dashboard-updates` creates fixture E only when every concurrent job of the station is idle on
   `scripted`. The start and end of E's job are those of its container in Podman's
-  events. If the job ends before the checks of a busy Runner are done, the scenario
+  events. If the job ends before the checks of a busy station are done, the scenario
   fails as a harness failure with both times and asserts nothing about the product.
-- `dashboard-operations` starts its runner cycle from the idle `scripted` slots. It
-  moves them to `claude` in `settings.json`, because `runner remove` takes one named
-  provider and the Dashboard offers no `scripted`. It removes them through the
-  Dashboard, checks the setup guide, adds the provisioned count again and reads each
-  step back from `gh nibfin status --json`. Then the slots go back to `scripted`.
-- `dashboard-views` judges that the page shows the Worker in nibfin-host's `settings.json`, with its
-  connection, queue and job records, read through the station (R5.90). The Dashboard on a machine
-  without nibfin-host is not exercised: a second one would disturb the shared host's Dashboard.
+  While E runs, the Station view, marked Live, shows without reload or navigation at least 1 busy in
+  its Concurrent jobs card, a Running jobs item for E with its Shape stage and a time, the item's
+  local log and a Last 24 hours peak of at least 1 (R9.5, R9.23); afterwards it shows `0 busy of
+  <total>` and no item for E. R9.24's "other people's stations" is not exercised in the gate, which
+  has no second person's station: R9.24 is judged on the GitHub-side change of the fixtures.
+- `dashboard-operations` starts its station cycle from the idle `scripted` jobs. It
+  moves them to `claude` in `settings.json`, because `station remove` takes one named
+  provider and the Dashboard offers no `scripted`. It runs `station remove` in the Claude
+  section of the Station view through preview, confirm, progress and read-back, checks that the
+  Dashboard then opens on the Station view with the guide `setup → station add → init`, adds the
+  provisioned job count again with `station add` (the guide's "Add Claude…") and reads each step
+  back from `gh nibfin status --json`; with a station it opens on the person view again. Then the
+  station goes back to `scripted`.
+- `dashboard-views` judges the Station view (R9.5, R9.17) and the Station summary tile (R9.1) against
+  `gh nibfin status --json`, read before and after the view; the view or tile passes when it agrees
+  with one of the reads:
+  - the Concurrent jobs card shows `<busy> busy of <total>` equal to `nibfinHost.shared`, Automatic or
+    Fixed as `jobsAuto` says, and `Offline` exactly when the Dashboard counts the station offline: its
+    service is `active`, `activating` or `reloading` and its link is `connected` (gh-nibfin's `hostOnline`).
+    That is looser than the harness's `downProblem`, which counts `activating` and `reloading` as down
+    because it asks whether jobs can run now; the preconditions keep using `downProblem`;
+  - the Running jobs list has one item for each running job outside `route`, `finish` and `verify`
+    (R5.94), with its Issue, stage and a time, and no other;
+  - the memory meter is labelled Memory budget, shows the budget's limit at one decimal and names its
+    kind (the slice, dedicated host, podman machine or not limited), or is labelled Host memory with the
+    total when status has no budget; a failed read shows its code and no meter (R6.2, R9.34);
+  - the Last 24 hours card states the peak of the first Worker's records of this station plus the
+    running jobs (R4.58), or says why the records are unread; the peak is recomputed from status;
+  - the Station tile shows `<total> concurrent jobs · <busy> busy`, `· offline` by the same rule, and the
+    limit of the memory budget (or `No station on this machine` without a station).
+  It also judges that the page shows the Worker in nibfin-host's `settings.json`, with its connection,
+  queue and job records, read through the station (R5.90).
+  The third view is judged by its name Station (R5.103, R5.19); R9.14 itself only by the three views
+  existing. The Dashboard on a machine without nibfin-host is not exercised: a second one would disturb the shared host's Dashboard.
 
 ### What `live-page` judges about stations
 

@@ -66,10 +66,10 @@ const sessionUrl = (body: string, script = '') =>
   `data:text/html,${encodeURIComponent(`<!doctype html><html><body>${body}<script>${script}</script></body></html>`)}`;
 
 const TWO_VIEWS = '<div role="tablist"><button role="tab">Me</button><button role="tab">Repos</button></div>';
-const ADD_RUNNER_TAB = `setTimeout(() => {
+const ADD_STATION_TAB = `setTimeout(() => {
   const t = document.createElement('button');
   t.setAttribute('role', 'tab');
-  t.textContent = 'Runners';
+  t.textContent = 'Station';
   document.querySelector('[role=tablist]').append(t);
 }, 300);`;
 
@@ -87,7 +87,7 @@ async function timed(fn: () => Promise<unknown>): Promise<{ ms: number; error?: 
 test('openDashboard accepts a view control drawn after the page loads', async (t) => {
   const p = browserPage(t);
   if (!p) return;
-  const r = await timed(() => openDashboard(p, { sessionUrl: sessionUrl(TWO_VIEWS, ADD_RUNNER_TAB) }, { waitMs: 5_000 }));
+  const r = await timed(() => openDashboard(p, { sessionUrl: sessionUrl(TWO_VIEWS, ADD_STATION_TAB) }, { waitMs: 5_000 }));
   equal(r.error, undefined);
   ok(r.ms >= 250, `resolved after ${r.ms} ms, before the third view was drawn`);
 });
@@ -99,7 +99,7 @@ test('openDashboard fails within its limit when a view never appears, naming the
     openDashboard(p, { sessionUrl: sessionUrl(`${TWO_VIEWS}<p>Starting up</p>`) }, { waitMs: WAIT_MS }),
   );
   ok(r.error, 'expected openDashboard to fail');
-  match(r.error.message, /^R9\.14: expected three top-level views \(person, repo, Runner\); the page offers 2: /);
+  match(r.error.message, /^R9\.14: expected three top-level views \(person, repo, Station\); the page offers 2: /);
   match(r.error.message, /Starting up/);
   ok(r.ms >= WAIT_MS && r.ms < WAIT_MS + SLACK_MS, `settled after ${r.ms} ms`);
 });
@@ -107,8 +107,18 @@ test('openDashboard fails within its limit when a view never appears, naming the
 const VIEWS = `<div role="tablist">
   <button role="tab" aria-selected="true">Me</button>
   <button role="tab" aria-selected="false" id="repo">Repos</button>
-  <button role="tab" aria-selected="false">Runners</button>
+  <button role="tab" aria-selected="false">Station</button>
 </div>`;
+
+test('openDashboard names Proposal R5.103 when the third view is still called Runners', async (t) => {
+  const p = browserPage(t);
+  if (!p) return;
+  const r = await timed(() =>
+    openDashboard(p, { sessionUrl: sessionUrl(`${TWO_VIEWS.replace('</div>', '<button role="tab">Runners</button></div>')}`) }, { waitMs: WAIT_MS }),
+  );
+  ok(r.error, 'expected openDashboard to fail');
+  match(r.error.message, /^R9\.14 \(R5\.103\): the third view is named "Runners", not Station; the page offers 2 of the three views/);
+});
 
 test('gotoView waits until the clicked view control is marked selected', async (t) => {
   const p = browserPage(t);
@@ -148,7 +158,7 @@ test('mustButton finds a button drawn after a delay', async (t) => {
       }, 400);`,
     ),
   );
-  const b = await mustButton(p, /add/i, 'R9.17', 'the Runner view');
+  const b = await mustButton(p, /add/i, 'R9.17', 'the Station view');
   equal(await b.innerText(), 'Add runner');
 });
 
@@ -157,7 +167,7 @@ test('mustButton fails after its 15 s limit when the button never appears, namin
   if (!p) return;
   await p.goto(sessionUrl('<main><button>Refresh</button><button>Log in</button></main>'));
   const start = Date.now();
-  await rejects(mustButton(p, /add/i, 'R9.17', 'the Runner view'), (error: Error) => {
+  await rejects(mustButton(p, /add/i, 'R9.17', 'the Station view'), (error: Error) => {
     match(error.message, /^R9\.17: /);
     match(error.message, /Refresh/);
     match(error.message, /Log in/);

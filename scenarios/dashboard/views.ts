@@ -78,7 +78,7 @@ import {
   reaches,
   readAutoShown,
   readRepoShown,
-  readRunnerView,
+  readStationView,
   readsEnded,
   readUpdateMarker,
   repoImageRead,
@@ -90,9 +90,9 @@ import {
   watchStatusReads,
 } from './support.ts';
 import type { AutoShown, Dashboard, PageRead, Secrets, View } from './support.ts';
-import { repoOperation, RUNNER_ADD, RUNNER_LOGIN, RUNNER_REMOVE, RUNNER_SETUP, RUNNER_UPGRADE } from './operations.ts';
-import { judgeViewWorker, runnerStatusOf, runnerViewProblems, slotRows } from './runner-checks.ts';
-import type { RunnerStatus, RunnerViewRead } from './runner-checks.ts';
+import { repoOperation, STATION_ADD, STATION_LOGIN, STATION_REMOVE, STATION_SETUP, STATION_UPGRADE } from './operations.ts';
+import { judgeViewWorker, peakOf, runnerViewProblems, stationStatusOf, stationTileProblems } from './runner-checks.ts';
+import type { StationStatus, StationViewRead } from './runner-checks.ts';
 import { inPage, pageReader, visibleText, visibleTexts } from './visible-text.ts';
 import type { ReadElement } from './visible-text.ts';
 
@@ -676,18 +676,21 @@ async function personView(
     () => readStrips(page, listed),
   );
   checkRunStats(reads, tile);
-  const runnersTile = await summaryTile(page, 'Runners', /^runners?\b/i);
-  check(
-    countNear(runnersTile, /online/) !== undefined && countNear(runnersTile, /busy/) !== undefined,
-    'R9.1',
-    'local Runner online and busy counts',
-    () => `tile: ${quote(runnersTile)}`,
+  // The Station tile (R9.1): the station's concurrent jobs, busy count and use of the R6.2 memory budget,
+  // against the status reads before and after the tile is read.
+  const tileBefore = await stationStatus(ctx);
+  const stationTile = await until(
+    async () => visibleText(await tileRegion(page, 'Station', /^station\b/i)).catch(() => ''),
+    (t) => /\d|no station on this machine/i.test(t),
+    30_000,
+    1000,
   );
+  const tileProblems = stationTileProblems(stationTile, [tileBefore, await stationStatus(ctx)]);
   check(
-    /\d+(?:\.\d+)?\s*(?:[KMG]i?B|%)/i.test(runnersTile),
+    !tileProblems.length,
     'R9.1',
-    'the podman machine memory use',
-    () => `tile: ${quote(runnersTile)}`,
+    "the Station tile's concurrent jobs, busy count and memory budget as status reports them",
+    () => `${tileProblems.join('; ')}; tile: ${quote(stationTile)}; status: ${hostText(tileBefore.status)}`,
   );
   notes.push(
     `person view: ${listed.length} open, ${mustIn.length} need intervention${autoHeld.length ? ` (${autoHeld.length} more shown as 自動排除中)` : ''}, tiles agree`,
@@ -1559,51 +1562,52 @@ async function phoneGraph(ctx: RunContext, dash2: Dashboard, f: Fixtures, notes:
   notes.push('390 px: top-down, no horizontal scroll');
 }
 
-const runnerStatus = async (ctx: RunContext) => runnerStatusOf(await statusJson(ctx));
+const stationStatus = async (ctx: RunContext) => stationStatusOf(await statusJson(ctx));
 
 /**
- * The Runner view against status (Proposal R9.5, R9.17), read before the view and again after it. The
+ * The Station view against status (Proposal R9.5, R9.17), read before the view and again after it. The
  * view loads its data after it is opened, so it is read again until it agrees or the draw budget ends.
  * Returns the view and the status reads it was judged by.
  */
-async function runnerView(page: Page, ctx: RunContext, notes: string[]): Promise<{ view: RunnerViewRead; reads: RunnerStatus[] }> {
-  const before = await runnerStatus(ctx);
-  await gotoView(page, 'runner');
+async function stationView(page: Page, ctx: RunContext, notes: string[]): Promise<{ view: StationViewRead; reads: StationStatus[] }> {
+  const before = await stationStatus(ctx);
+  await gotoView(page, 'station');
   const providers = before.providers.map((p) => p.provider);
   const view = await until(
-    () => readRunnerView(page, providers),
+    () => readStationView(page, providers),
     (v) => !runnerViewProblems(v, [before]).length,
     DRAW_WAIT_MS,
     500,
   );
-  const reads = [before, await runnerStatus(ctx)];
+  const reads = [before, await stationStatus(ctx)];
   const problems = runnerViewProblems(view, reads);
   if (problems.length) {
     const said = [...new Set(reads.map((r) => hostText(r.status)))].join(' | later: ');
     throw new Error(
-      `${problems.join('; ')}; expected the Runner view to show what status --json reports: ${said}; view text: ${quote(view.text, 1500)}`,
+      `${problems.join('; ')}; expected the Station view to show what status --json reports: ${said}; view text: ${quote(view.text, 1500)}`,
     );
   }
-  for (const op of [RUNNER_SETUP, RUNNER_ADD, RUNNER_REMOVE, RUNNER_LOGIN, RUNNER_UPGRADE])
-    await mustButton(page, op, 'R9.17', 'the Runner view');
-  const gauge = page
-    .getByRole('meter')
-    .or(page.getByRole('progressbar'))
-    .or(page.getByRole('img', { name: /memory/i }));
-  await reaches(gauge.first(), 'attached', DRAW_WAIT_MS);
-  check(await gauge.count(), 'R9.5', 'a memory gauge', 'none');
-  const gaugeText = `${(await gauge.first().getAttribute('aria-valuenow')) ?? ''} ${(await gauge.first().getAttribute('aria-label')) ?? ''} ${await visibleText(gauge.first()).catch(() => '')}`;
-  check(/\d/.test(gaugeText) || /memory[^.]{0,30}\d/i.test(view.text), 'R9.5', 'a memory value on the gauge', gaugeText);
+  for (const op of [STATION_SETUP, STATION_ADD, STATION_REMOVE, STATION_LOGIN, STATION_UPGRADE])
+    await mustButton(page, op, 'R9.17', 'the Station view');
+  const shared = before.status.nibfinHost?.shared;
+  const kind = before.memory?.budget?.kind ?? (before.memory ? 'host memory' : 'no memory read');
+  const peak = (() => {
+    try {
+      return `${peakOf(before.status, before.at)}`;
+    } catch {
+      return 'unread';
+    }
+  })();
   notes.push(
-    `Runner view: ${slotRows(view.rows).length} Runner(s), the host and Worker, ${providers.length} login(s), gauge and timeline area as status reports them; setup, runner add, runner remove, login and upgrade are offered`,
+    `Station view: ${shared ? `${shared.busy} busy of ${shared.total} concurrent jobs` : 'no count'}, ${view.running.length} running job(s), memory budget ${kind}, 24-hour peak ${peak}, the host and Worker and ${providers.length} login(s) as status reports them; setup, station add, station remove, login and upgrade are offered`,
   );
   return { view, reads };
 }
 
-/** The Worker the Runner view shows is the one in nibfin-host's settings (Proposal R5.90). */
+/** The Worker the Station view shows is the one in nibfin-host's settings (Proposal R5.90). */
 async function judgeShownWorker(
   ctx: RunContext,
-  shown: { view: RunnerViewRead; reads: RunnerStatus[] },
+  shown: { view: StationViewRead; reads: StationStatus[] },
   notes: string[],
 ) {
   const c = new Check();
@@ -1649,7 +1653,7 @@ async function datesAtOnce(
       pages.push(page);
     }
     const out: string[][] = pages.map(() => []);
-    for (const v of ['person', 'runner'] as View[]) {
+    for (const v of ['person', 'station'] as View[]) {
       await Promise.all(pages.map((p) => gotoView(p, v)));
       // Each page is read once its newly selected view shows its update marker: a view with a
       // marker has finished its first read, so its dates are drawn. A missing marker is judged
@@ -1705,7 +1709,7 @@ export const dashboardViews = defineScenario({
       markers.person = await readUpdateMarker(page);
       await repoView(page, ctx, f, notes);
       markers.repo = await readUpdateMarker(page);
-      // The Runner view shows an Issue only while a Runner is busy with it; dashboard-updates (also R9.2) compares it there.
+      // The Station view shows an Issue only while the station is busy with it; dashboard-updates (also R9.2) compares it there.
       const repoEl = await repoIssue(page, f.A, ctx.sandbox.execution, notes);
       const repoFeatures = await issueFeatures(repoEl, f.A);
       check(
@@ -1714,8 +1718,8 @@ export const dashboardViews = defineScenario({
         'the same Issue element in the person and repo views',
         JSON.stringify({ personFeatures, repoFeatures }),
       );
-      const shown = await runnerView(page, ctx, notes);
-      markers.runner = await readUpdateMarker(page);
+      const shown = await stationView(page, ctx, notes);
+      markers.station = await readUpdateMarker(page);
       await judgeShownWorker(ctx, shown, notes);
       notes.push(
         `update markers: ${Object.entries(markers)

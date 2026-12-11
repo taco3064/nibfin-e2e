@@ -3,7 +3,6 @@ import type { Page } from 'playwright-core';
 import type { RunContext } from '../../src/types.ts';
 import {
   afterManualRefresh,
-  clockValues,
   FIXTURE_E,
   check,
   describePauseView,
@@ -26,14 +25,11 @@ import {
 import type { ManualRefresh, LiveMissReads, PauseView, Read, ShownIssue, StatusIssueRead } from './checks.ts';
 import {
   agentContainers,
-  busyRow,
-  busySlot,
   describeContainer,
   describeContainers,
-  describeEJobs,
   endedEarly,
   firstLogLines,
-  idleRows,
+  issueRef,
   jobStartMissing,
   logProblem,
   rowsWithin,
@@ -41,8 +37,9 @@ import {
   runnerExcerpt,
   runnerIssueMissing,
   runnerPushMissed,
-  slotRows,
-  timelineBar,
+  shownPeak,
+  stationBusy,
+  stationIdle,
 } from './runner-checks.ts';
 import type { EJobs, JudgeRead, RunnerRead } from './runner-checks.ts';
 import {
@@ -62,7 +59,7 @@ import { containerHistory } from '../lib/containers.ts';
 import type { JobContainer } from '../lib/containers.ts';
 import { json, labelsOf, runnerCount } from '../lib/github.ts';
 import { hostText, jobListProblem, readHostStatus } from '../lib/host-status.ts';
-import { describeJob, readFinishedJobs, readHostLog, readIssueJobs } from '../lib/issue-jobs.ts';
+import { readHostLog, readIssueJobs } from '../lib/issue-jobs.ts';
 import { requireProvider } from '../lib/runner-env.ts';
 import { runnerHostOf, waitForIdleRunners, withRunnerHistory } from '../lib/runners.ts';
 import type { RunnerHost } from '../lib/runners.ts';
@@ -78,12 +75,15 @@ import {
   defineScenario,
   gotoView,
   issueElement,
-  labelTexts,
   openDashboard,
   openPage,
   reaches,
+  readChartText,
   readRunnerRows,
+  readRunningItems,
+  readStationNow,
   readUpdateMarker,
+  RUNNING_JOBS,
   sameDocument,
   selectRepo,
   startDashboard,
@@ -224,15 +224,17 @@ async function freshView(ctx: RunContext, secrets: Secrets, view: View, repo?: s
 }
 
 /**
- * One read of the Runner view for a failed Runner check: each element that may be a Runner row (with
- * `issueUrl`, whether it links to that Issue) and, when none is the row of one slot, the part of the
- * view's text around `#n` and the state words; or the reason it could not be read. Never throws.
+ * One read of the Station view for a failed check: its Concurrent jobs card and the items of its
+ * Running jobs list (with `issueUrl`, whether each links to that Issue) and, when there is no item, the
+ * part of the view's text around `#n` and the busy count; or the reason it could not be read. Never throws.
  */
 async function runnerRead(p: Page, n: number, issueUrl?: string): Promise<RunnerRead> {
   const at = Date.now();
   try {
-    const rows = await readRunnerRows(p, issueUrl);
-    return slotRows(rows).length ? { at, rows } : { at, rows, excerpt: runnerExcerpt(await bodyText(p), n) };
+    const rows = await readRunningItems(p, issueUrl);
+    const { count } = await readStationNow(p);
+    const shown = count === undefined ? {} : { count };
+    return rows.length ? { at, ...shown, rows } : { at, ...shown, rows, excerpt: runnerExcerpt(await bodyText(p), n) };
   } catch (e) {
     return { at, rows: undefined, error: (e as Error).message };
   }
@@ -516,14 +518,12 @@ async function remoteChange(ctx: RunContext, secrets: Secrets, markers: Record<s
   }
 }
 
-/** How long fixture E's Shape delays: long enough for the checks of a busy Runner, after which the job ends by itself. */
+/** How long fixture E's Shape delays: long enough for the checks of a busy station, after which the job ends by itself. */
 const E_DELAY_S = 8 * 60;
 /** How long E's container may take to end, from its start: the delay and what the stage does around it. */
 const E_END_MS = E_DELAY_S * 1000 + 10 * 60_000;
 /** How long E's job may take to start: the Issue's route job runs first. */
 const E_START_MS = 20 * 60_000;
-/** How long the Worker may take to have the record of E's ended job. */
-const E_RECORD_MS = 5 * 60_000;
 /** The Dashboard shows a change nibfin-host pushes within 20 s of the container event (Proposal R9.23). */
 const PUSH_MS = 20_000;
 
@@ -590,9 +590,9 @@ async function waitForEEnd(host: RunnerHost, c: JobContainer, since: number): Pr
 type Late = string[];
 
 /**
- * The single local Job for fixture E, pushed by nibfin-host to the Runner view without navigation
- * (Proposal R9.23, R9.5): busy with its local log, back to idle once the job ended by itself, then its
- * bar on the 24-hour timeline.
+ * The single local Job for fixture E, pushed by nibfin-host to the Station view without navigation
+ * (Proposal R9.23, R9.5): busy with its local log and a 24-hour peak of at least 1, then back to
+ * 0 busy once the job ended by itself.
  */
 async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<string, string>, notes: string[], late: Late) {
   const gh = ctx.github;
@@ -625,13 +625,13 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
     markers.repoLocal = await readUpdateMarker(repoPage);
     const runner = (await openPage(ctx)).page;
     await openDashboard(runner, dashR);
-    await gotoView(runner, 'runner');
-    markers.runner = await readUpdateMarker(runner);
+    await gotoView(runner, 'station');
+    markers.station = await readUpdateMarker(runner);
     check(
-      markers.runner === 'live',
+      markers.station === 'live',
       'R9.23',
-      'the Runner view marked Live, because nibfin-host pushes its changes',
-      `marked ${markers.runner}; header: "${(await headerText(runner)).slice(0, 200)}"; status: ${await hostNow(host)}`,
+      'the Station view marked Live, because nibfin-host pushes its changes',
+      `marked ${markers.station}; header: "${(await headerText(runner)).slice(0, 200)}"; status: ${await hostNow(host)}`,
     );
 
     // A minute earlier, so a small difference between this clock and Podman's loses no event.
@@ -643,7 +643,7 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
     const start = await waitForEStart(host, n, since);
     const jobStart = start.startedAt;
     endBy = jobStart + E_END_MS;
-    const readRows = () => readRunnerRows(runner);
+    const readStation = () => readStationNow(runner);
     const runnerDiagnosis = async () => ({
       last: await runnerRead(runner, n),
       jobs: await readEJobs(host, n, since),
@@ -671,13 +671,13 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
       return value;
     };
 
-    // The 20 s count from the container start alone, so the Runner view is watched while the repo view
+    // The 20 s count from the container start alone, so the Station view is watched while the repo view
     // waits for E to be listed. When the window ends unseen, the view, E's jobs and status are read at
     // once, so a failure shows what the page held then and not after the repo-view checks (R1.14).
     const busyReads: JudgeRead[] = [];
     const busySeen = rowsWithin({
-      read: readRows,
-      judge: (rows) => busyRow(rows, n),
+      read: readStation,
+      judge: (read) => stationBusy(read, n),
       deadline: jobStart + PUSH_MS,
       everyMs: 1000,
       reads: busyReads,
@@ -696,7 +696,7 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
       if (busy.at === undefined || reloaded)
         fail(
           'R9.23',
-          `a Runner row busy with #${n}, its stage and a time within ${PUSH_MS / 1000} s of the Job container start, without navigation`,
+          `a Running jobs item for #${n} with its stage and a time, and at least 1 busy in the count, within ${PUSH_MS / 1000} s of the Job container start, without navigation`,
           runnerPushMissed({
             issue: n,
             container: start,
@@ -713,11 +713,12 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
       check(
         job?.state === 'running' && job.issue === n && job.repo === exec,
         'R9.5',
-        `status to list the job the Runner row shows as running (job ${start.job ?? 'unknown'} of #${n})`,
+        `status to list the job the Running jobs item shows (job ${start.job ?? 'unknown'} of #${n})`,
         () => hostText(status),
       );
       await localLog(host, runner, n, start.job as string, ctx.secretValues());
-      check(await sameDocument(runner), 'R9.23', 'no reload of the Runner view', 'the document was reloaded');
+      await peakWhileRunning(runner);
+      check(await sameDocument(runner), 'R9.23', 'no reload of the Station view', 'the document was reloaded');
     });
 
     // R9.2 is judged last and reported last: its failure must not keep the checks after it from running.
@@ -735,8 +736,8 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
     ended = true;
     const idleReads: JudgeRead[] = [];
     const idleAt = await rowsWithin({
-      read: readRows,
-      judge: (rows) => idleRows(rows, n, total),
+      read: readStation,
+      judge: (read) => stationIdle(read, n, total),
       deadline: end.endedAt + PUSH_MS,
       everyMs: 1000,
       reads: idleReads,
@@ -747,7 +748,7 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
     if (idleAt === undefined || reloaded)
       fail(
         'R9.23',
-        `every one of the ${total} Runner rows idle and none with #${n} within ${PUSH_MS / 1000} s of the Job container end, without navigation`,
+        `0 busy of ${total} concurrent jobs and no Running jobs item with #${n} within ${PUSH_MS / 1000} s of the Job container end, without navigation`,
         runnerPushMissed({
           issue: n,
           container: end,
@@ -770,9 +771,8 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
       );
     }
     notes.push(
-      `E's Job: run strip in progress after ${Math.round(stripMs / 1000)} s${repoLive ? '' : ' (manual repo view, after a refresh)'}, Runner busy with its local log, then idle ${Math.round((idleAt - end.endedAt) / 1000)} s after the job ended, one local Job`,
+      `E's Job: run strip in progress after ${Math.round(stripMs / 1000)} s${repoLive ? '' : ' (manual repo view, after a refresh)'}, station busy with its local log and a 24-hour peak of at least 1, then 0 busy ${Math.round((idleAt - end.endedAt) / 1000)} s after the job ended, one local Job`,
     );
-    await timelineOfE(ctx, secrets, host, n, since, notes);
   } finally {
     await dashP.stop();
     await dashR.stop();
@@ -909,9 +909,9 @@ async function eInRepoView(
 const LOG_MS = 30_000;
 
 /**
- * The local log of a running job (Proposal R9.5, R4.59), opened from the job's own Runner row: the
- * dialog must show the first lines nibfin-host's log command returned for the same job id just before.
- * `secrets` are removed from what a failure quotes of either log.
+ * The local log of a running job (Proposal R9.5, R4.59), opened from the job's own item of the Running
+ * jobs list: the dialog must show the first lines nibfin-host's log command returned for the same job
+ * id just before. `secrets` are removed from what a failure quotes of either log.
  */
 export async function localLog(
   host: Pick<RunnerHost, 'exec' | 'github'>,
@@ -927,22 +927,23 @@ export async function localLog(
       `R9.5: the local log of job ${jobId} could not be judged: nibfin-host's log command returned no whole line in ${logMs / 1000} s`,
     );
   const find = async () => {
-    const rows = await readRunnerRows(page);
-    const slot = busySlot(rows, n);
-    if (!slot) return { rows };
-    const row = page.locator(RUNNER_ROW).nth(slot.at);
+    const list = page.getByRole('list', { name: RUNNING_JOBS }).first();
+    const all = (await list.count()) ? await readRunnerRows(list) : [];
+    const at = all.findIndex((r) => (r.within === undefined || r.within < 0) && issueRef(n).test(r.text));
+    if (at < 0) return { rows: all };
+    // The item is found by its position among the list's items: Playwright's own text filter joins
+    // adjacent elements without a space ("Scripted 1Busyo/r#7"), so a word is not found in it.
+    const row = list.locator(RUNNER_ROW).nth(at);
     const open = row.getByRole('button', { name: /\blog\b/i }).or(row.getByRole('link', { name: /\blog\b/i })).first();
-    return { rows, slot, open: (await open.isVisible()) ? open : undefined };
+    return { rows: all, slot: all[at], open: (await open.isVisible()) ? open : undefined };
   };
-  // The row is the one `busyRow` judges, read anew each time: Playwright's own text filter joins adjacent
-  // elements without a space ("Scripted 1Busyo/r#7"), so a word is not found in it.
   const { rows, slot, open } = await until(find, (f) => f.open !== undefined, drawMs, 250);
   if (!open) {
-    const shown = slotRows(rows).map((r) => quote(r.text)).join(' | ') || 'none';
+    const shown = rows.filter((r) => r.within === undefined || r.within < 0).map((r) => quote(r.text)).join(' | ') || 'none';
     return fail(
       'R9.5',
-      `a control that opens the local log on the Runner row busy with #${n}`,
-      slot ? `none; the row: ${quote(slot.text)}` : `no such row; the Runner rows: ${shown}`,
+      `a control that opens the local log on the Running jobs item of #${n}`,
+      slot ? `none; the item: ${quote(slot.text)}` : `no such item; the Running jobs items: ${shown}`,
     );
   }
   await open.click();
@@ -958,7 +959,18 @@ export async function localLog(
   await closeDialog(page);
 }
 
-/** The same Issue element for E in the Runner view, while a Runner is busy with it, as in the repo view (Proposal R9.2). */
+/**
+ * That the Last 24 hours card of the Station view counts the running job: a peak of at least 1 job at
+ * once while E's job runs (Proposal R9.5). The card is drawn from the Worker's records and the running
+ * jobs, so a card that says its records are unavailable is only the local state and is not judged here.
+ */
+async function peakWhileRunning(page: Page): Promise<void> {
+  const chart = await until(() => readChartText(page), (t) => (shownPeak(t) ?? 0) >= 1 || /not available/i.test(t ?? ''), DRAW_MS, 500);
+  if ((shownPeak(chart) ?? 0) >= 1 || /not available/i.test(chart ?? '')) return;
+  fail('R9.5', "a Last 24 hours peak of at least 1 job at once while E's job runs", chart === undefined ? 'no Last 24 hours card' : quote(chart));
+}
+
+/** The same Issue element for E in the Station view, while the station is busy with it, as in the repo view (Proposal R9.2). */
 async function sameIssueElement(host: RunnerHost, runner: Page, repoPage: Page, issue: Issue, since: number): Promise<void> {
   const inRunner = issueElement(runner, issue.title);
   const from = Date.now();
@@ -966,7 +978,7 @@ async function sameIssueElement(host: RunnerHost, runner: Page, repoPage: Page, 
     const waitedMs = Date.now() - from;
     fail(
       'R9.2',
-      "E's Issue element in the Runner view while busy",
+      "E's Issue element in the Station view while busy",
       runnerIssueMissing({
         issue: issue.number,
         title: issue.title,
@@ -983,53 +995,8 @@ async function sameIssueElement(host: RunnerHost, runner: Page, repoPage: Page, 
   check(
     JSON.stringify(runnerFeatures) === JSON.stringify(repoFeatures),
     'R9.2',
-    'the same Issue element in the repo and Runner views',
+    'the same Issue element in the repo and Station views',
     JSON.stringify({ repoFeatures, runnerFeatures }),
-  );
-}
-
-/** E's finished job on the 24-hour timeline of a fresh Runner view, from the Worker's record (Proposal R9.5, R4.58). */
-async function timelineOfE(ctx: RunContext, secrets: Secrets, host: RunnerHost, n: number, since: number, notes: string[]) {
-  const exec = ctx.sandbox.execution;
-  let unread: string | undefined;
-  const record = await until(
-    async () => {
-      try {
-        unread = undefined;
-        const jobs = await readFinishedJobs(host, [exec], since);
-        return jobs.find((j) => j.repo === exec && j.issue === n && j.stage === 'shape');
-      } catch (error) {
-        unread = (error as Error).message;
-        return undefined;
-      }
-    },
-    (j) => j !== undefined,
-    E_RECORD_MS,
-    5000,
-  );
-  if (!record)
-    fail(
-      'R9.5',
-      `the Worker's record of E's Shape job within ${E_RECORD_MS / 1000} s of its end, to find it on the timeline`,
-      unread ?? describeEJobs(await readEJobs(host, n, since)),
-    );
-  // A fresh page, so the check does not depend on the update path.
-  const page = await freshView(ctx, secrets, 'runner');
-  const labels = await until(
-    () => labelTexts(page.locator('body')),
-    (l) => timelineBar(l, record) !== undefined,
-    DRAW_MS,
-    500,
-  );
-  const bar = timelineBar(labels, record);
-  if (bar === undefined)
-    fail(
-      'R9.5',
-      `a bar of the 24-hour timeline that names #${n} and Shape with ${record.startedAt} – ${record.endedAt} (±1 min)`,
-      `${labels.filter((l) => clockValues(l).length >= 2).slice(0, 8).map((l) => quote(l)).join(' | ') || 'no label with two times'}; the record: ${describeJob(record)}; status: ${await hostNow(host)}`,
-    );
-  notes.push(
-    `the timeline shows E's job (${bar}); which Runner a bar belongs to and the log of a finished job were not judged, because the Worker's records name neither a Runner nor a job id`,
   );
 }
 
