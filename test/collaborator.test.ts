@@ -813,6 +813,7 @@ test("withdraw: the collaborator's init on the withdrawn sandbox must stop with 
   match(verdict(1, stopped.replace(SLUG, 'nibfin-june-shoal')).reason, /printed 0 copies of https:\/\/github\.com\/apps\/nibfin-staging\/installations\/new/);
   match(verdict(1, stopped.replace('ask an admin', 'ask someone')).reason, /does not ask an admin/);
   match(verdict(1, stopped, ['opened pull request #3']).reason, /opened pull request #3 although the App is not installed/);
+  match(verdict(1, stopped, ['changed has_issues from true to false']).reason, /changed has_issues from true to false although the App is not installed/);
 
   const w = world();
   await passes(w, 'withdraw');

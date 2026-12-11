@@ -24,6 +24,7 @@ import { approveApp, withdrawApp } from '../lib/installation.ts';
 import { describeJob, readIssueJobs } from '../lib/issue-jobs.ts';
 import type { IssueJob } from '../lib/issue-jobs.ts';
 import type { Kit, KitFor } from '../lib/kit.ts';
+import { readSettings, settingsChanges } from './register.ts';
 import { asPeer, awaitIssue, botOf, collaboratorOf, openForCollaborator, redactedOutcome, ownerInstallation, readIssue, restore, startQuiet, workEnder } from './support.ts';
 import type { Collaborator } from './support.ts';
 
@@ -179,10 +180,11 @@ async function run(ctx: RunContext, kit: Kit): Promise<ScenarioOutcome> {
     // Still withdrawn: the collaborator's init must stop and name the install link, and write nothing.
     await c.part('R5.87', async () => {
       const command = `gh nibfin init -R ${repo} --yes as ${who.peer.login}`;
+      const settings = await readSettings(kit.github, repo);
       const { result, changes } = await initWrites(kit.github, repo, await repoRefs(kit.github, repo), () =>
         asPeer(who, () => who.kit.ghNibfin(['init', '-R', repo, '--yes'])),
       );
-      judgeWithdrawnInit(c, command, result, changes);
+      judgeWithdrawnInit(c, command, result, [...settingsChanges(settings, await readSettings(kit.github, repo)), ...changes]);
     });
 
     await approve();
