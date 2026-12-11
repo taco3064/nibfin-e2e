@@ -1,53 +1,20 @@
-// `gh nibfin status` as a machine without nibfin-host runs it (Proposal R5.89, R5.90), and where the
-// output of a status shows a Cloudflare login.
+// `gh nibfin status` as a machine without nibfin-host runs it (Proposal R5.90).
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import type { ExecResult } from '../../src/host/exec.ts';
 import type { HostContext } from '../../src/types.ts';
 import { message } from '../lib/check.ts';
 import type { Check } from '../lib/check.ts';
-import { commandOutput, errorLine, listsRepo, parseHostStatus, workerAt } from '../lib/host-status.ts';
+import { commandOutput, errorLine, listsRepo, parseHostStatus, sameUrl, workerOfOwner } from '../lib/host-status.ts';
 import type { HostStatus } from '../lib/host-status.ts';
 import type { RunnerHost } from '../lib/runners.ts';
 import { shQuote } from '../lib/vm.ts';
-import { detectCloudflareLogin } from '../lib/worker-gist.ts';
 import type { PersonView } from './status-view-checks.ts';
 
 /** What `status-views` needs from the host: its `gh nibfin` and `gh` also take variables. */
 export interface StatusHost extends RunnerHost {
   ghNibfin: HostContext['ghNibfin'];
   gh: HostContext['gh'];
-}
-
-// --- A Cloudflare login in the output --------------------------------------------------------
-
-/** Text output without the lines that name an Issue, which hold its title. */
-const withoutIssueLines = (text: string) =>
-  text
-    .split(/\r?\n/)
-    .filter((l) => !/#\d/.test(l))
-    .join('\n');
-
-/**
- * The first line of a status output that shows a Cloudflare login. Issue titles are left out, because
- * a title may mention one and may be private: every `issues` value of JSON, and the lines of text that
- * hold an Issue number.
- */
-export function statusLogin(r: Pick<ExecResult, 'stdout' | 'stderr'>): { line: string } | undefined {
-  let stdout: string;
-  try {
-    const v: unknown = JSON.parse(r.stdout);
-    stdout = JSON.stringify(v, (key, x: unknown) => (key === 'issues' ? undefined : x), 1);
-  } catch {
-    stdout = withoutIssueLines(r.stdout);
-  }
-  return detectCloudflareLogin(r.stderr) ?? detectCloudflareLogin(stdout);
-}
-
-/** Judges that a status, run without a Cloudflare credential, shows no Cloudflare login (Proposal R5.90). */
-export function judgeNoLogin(c: Check, command: string, shown: Pick<ExecResult, 'stdout' | 'stderr'>): void {
-  const login = statusLogin(shown);
-  if (login) c.fail('R5.90', `${command} shows a Cloudflare login in the line "${login.line}"; it must read the Worker without one`);
 }
 
 // --- The context without nibfin-host ---------------------------------------------------------
@@ -96,8 +63,15 @@ export interface StatusOutput {
   shown: ExecResult;
 }
 
-/** Whether a text says that there is no host and names `runner add`, whatever the sentence is. */
-const guides = (text: string) => /\b(no|none)\b/i.test(text) && /\bhost\b/i.test(text) && /\brunner add\b/i.test(text);
+/** Text output without the lines that name an Issue, which hold its title. */
+const withoutIssueLines = (text: string) =>
+  text
+    .split(/\r?\n/)
+    .filter((l) => !/#\d/.test(l))
+    .join('\n');
+
+/** Whether a text says that there is no station and names `station add`, whatever the sentence is. */
+const guides = (text: string) => /\b(no|none)\b/i.test(text) && /\b(station|host)\b/i.test(text) && /\bstation add\b/i.test(text);
 
 /** The Issues the person view's JSON lists for `repo`. */
 export const issuesOf = (data: PersonView, repo: string) =>
@@ -118,12 +92,13 @@ export function noHostIssueNumbers(json: StatusOutput, repo: string): number[] |
 }
 
 /**
- * Judges the JSON and text output of `status` on a machine without nibfin-host (Proposal R5.89, R5.90):
- * the gist's Worker with what needs no host key, none of what needs it, and the guide to `runner add`.
- * `issue` has a finished job in the Worker's records, so that it has none here shows they were not read.
- * A context in which status still sees a host, or cannot tell, is not exercised. When the JSON does
- * not list `issue`, nothing is recorded for it and the Issue numbers listed for its repository are
- * returned: the view is built from GitHub's search, so the caller decides what its absence means.
+ * Judges the JSON and text output of `status` on a machine without nibfin-host (Proposal R5.90):
+ * the owner's installation on the Worker with what needs no host key, none of what needs it, and the
+ * guide to `station add`. `source` stays `gist`, gh-nibfin's name for the read without a station.
+ * `issue` has a finished job in the Worker's records, so that it has none here shows they were not
+ * read. A context in which status still sees a host, or cannot tell, is not exercised. When the JSON
+ * does not list `issue`, nothing is recorded for it and the Issue numbers listed for its repository
+ * are returned: the view is built from GitHub's search, so the caller decides what its absence means.
  */
 export function judgeNoHost(
   c: Check,
@@ -131,18 +106,16 @@ export function judgeNoHost(
     json: StatusOutput;
     text: StatusOutput;
     validate: (value: unknown) => string[];
-    /** The Worker in the owner's gist; undefined when it could not be read, which is reported on its own. */
-    gistUrl: string | undefined;
+    /** The Worker nibfin-host used, as provisioning recorded it; undefined when it recorded none. */
+    workerUrl: string | undefined;
+    owner: string;
     sandboxes: string[];
     issue: { repo: string; number: number };
   },
 ): { unlisted: number[] } | undefined {
   const { json, text } = o;
   const that = (ok: boolean, problem: string, rule = 'R5.90') => c.that(ok, rule, `${json.command}: ${problem}`);
-  if (!that(json.shown.code === 0, `exited ${json.shown.code}: ${commandOutput(json.shown)}`)) {
-    judgeNoLogin(c, json.command, json.shown);
-    return undefined;
-  }
+  if (!that(json.shown.code === 0, `exited ${json.shown.code}: ${commandOutput(json.shown)}`)) return undefined;
   let status: HostStatus;
   let data: PersonView;
   try {
@@ -170,17 +143,16 @@ export function judgeNoHost(
   const installed = status.nibfinHost?.installed;
   that(installed === false, `host.nibfinHost.installed is ${String(installed)}, expected false`);
 
-  if (o.gistUrl !== undefined) {
-    const w = workerAt(status, o.gistUrl);
-    if (!w) that(false, `nibfin.workers lists ${status.workers.map((x) => x.url).join(', ') || 'none'}, but workerUrl in the owner's gist is ${o.gistUrl}`, 'R5.89');
-    else {
-      that(w.queue !== undefined && w.queueError === undefined, `nibfin.workers[].queue of ${w.url} is ${w.queue ? 'given with an error' : 'missing'}${because(w.queueError)}`);
-      const missing = o.sandboxes.filter((s) => !listsRepo(w, s));
-      that(
-        !missing.length && w.reposError === undefined,
-        `nibfin.workers[].repos of ${w.url} ${missing.length ? `does not list ${missing.join(' and ')}` : 'is given with an error'}${because(w.reposError)}`,
-      );
-    }
+  const w = workerOfOwner(status, o.owner);
+  if (!w) that(false, `nibfin.workers lists ${status.workers.map((x) => x.url).join(', ') || 'none'} and no installation of ${o.owner}`);
+  else {
+    if (o.workerUrl !== undefined) that(sameUrl(w.url, o.workerUrl), `nibfin.workers has the installation of ${o.owner} on ${w.url}, expected ${o.workerUrl}, the Worker nibfin-host used`);
+    that(w.queue !== undefined && w.queueError === undefined, `nibfin.workers[].queue of ${w.url} is ${w.queue ? 'given with an error' : 'missing'}${because(w.queueError)}`);
+    const missing = o.sandboxes.filter((s) => !listsRepo(w, s));
+    that(
+      !missing.length && w.reposError === undefined,
+      `nibfin.workers[].repos of ${w.url} ${missing.length ? `does not list ${missing.join(' and ')}` : 'is given with an error'}${because(w.reposError)}`,
+    );
   }
 
   for (const w of status.workers) {
@@ -201,18 +173,13 @@ export function judgeNoHost(
   const note = data.nibfin?.note;
   that(
     typeof note === 'string' && guides(note),
-    `nibfin.note is ${note === undefined ? 'missing' : JSON.stringify(note)}, expected that this machine has no host and to run runner add`,
+    `nibfin.note is ${note === undefined ? 'missing' : JSON.stringify(note)}, expected that this machine has no station and to run station add`,
   );
-  judgeNoLogin(c, json.command, json.shown);
 
   if (text.shown.code !== 0) c.fail('R5.90', `${text.command}: exited ${text.shown.code}: ${commandOutput(text.shown)}`);
   else {
     const lines = withoutIssueLines(text.shown.stdout).split('\n');
-    c.that(lines.some(guides), 'R5.90', `${text.command}: the text output has no line that says this machine has no host and names runner add`);
-    const url = o.gistUrl?.replace(/\/$/, '');
-    if (url !== undefined)
-      c.that(lines.some((l) => l.includes(url)), 'R5.89', `${text.command}: the text output does not show ${url}, the workerUrl in the owner's gist`);
+    c.that(lines.some(guides), 'R5.90', `${text.command}: the text output has no line that says this machine has no station and names station add`);
   }
-  judgeNoLogin(c, text.command, text.shown);
   return unlisted;
 }

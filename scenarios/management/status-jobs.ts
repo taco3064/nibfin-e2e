@@ -192,7 +192,7 @@ async function checkJobs(
   /** For a judged read whose Worker entry has no job list: the Worker's build against the latest image. */
   const unlistedFacts = async (json: Seen['json']) => {
     if (!('value' in json) || json.value.list !== 'absent') return undefined;
-    const build = await fact(async () => ({ commit: await readLiveBuild(fetchFn, { workerUrl: worker, ownerId: me.id }, ctx.signal) }));
+    const build = await fact(async () => ({ commit: await readLiveBuild(fetchFn, { workerUrl: worker }, ctx.signal) }));
     return placeUnlisted({ build, image: await (image ??= readImage()), queue: json.value.queue });
   };
 

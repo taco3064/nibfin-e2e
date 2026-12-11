@@ -13,7 +13,6 @@ import {
   guideSteps,
   idleRows,
   jobListRow,
-  judgeDashboardLogin,
   judgeViewWorker,
   logProblem,
   rowsWithin,
@@ -349,20 +348,15 @@ test('a missing Issue element of E says which rows hold its link, title and numb
   match(text, /E's jobs: the jobs of #7 could not be read: HTTP 502$/);
 });
 
-test('the Runner view, status, the settings and the gist must name one Worker (R5.89, R5.90)', () => {
+test('the Runner view, status and the settings must name one Worker (R5.90)', () => {
   const other = 'https://nibfin-1.other.workers.dev';
   const judge = (o: Partial<Parameters<typeof judgeViewWorker>[1]> = {}) => {
     const c = new Check();
-    const record = { workerUrl: WORKER, extraKeys: [], problems: [] };
-    judgeViewWorker(c, { text: view().text, reads: [host(), host()], settings: { value: { worker: `${WORKER}/` } }, gist: { record }, ...o });
+    judgeViewWorker(c, { text: view().text, reads: [host(), host()], settings: { value: { worker: `${WORKER}/` } }, owner: 'o', ...o });
     return c.problems;
   };
-  const gist = (workerUrl: string) => ({ record: { workerUrl, extraKeys: [], problems: [] } });
   deepEqual(judge(), []);
-  deepEqual(judge({ gist: gist(other) }), [
-    `R5.89: gh nibfin dashboard: the worker in nibfin-host's settings.json is ${WORKER}/, but workerUrl in the owner's gist is ${other}`,
-  ]);
-  match(judge({ gist: { error: 'GET /gists returned 403' } }).join(), /^R5\.89: .*cannot be compared with the owner's gist: GET \/gists returned 403$/);
+  match(judge({ owner: 'someone' }).join(), /^R5\.90: .*and no installation of someone$/);
   match(judge({ text: `o/private Worker ${other} Queued` }).join(), /^R5\.90: the Runner view does not show https:\/\/nibfin-1\.test\.workers\.dev\/, the worker in nibfin-host's settings\.json; the Worker URLs it shows: https:\/\/nibfin-1\.other\.workers\.dev$/);
   // Both reads have the same problem, which is said once.
   const elsewhere = () => host((h) => (h.worker = other));
@@ -371,19 +365,6 @@ test('the Runner view, status, the settings and the gist must name one Worker (R
   ]);
   match(judge({ reads: [host(), host((h) => (h.revoked = true))] }).join(), /^R5\.90: .*nibfin\.source is gist, expected host$/);
   match(judge({ settings: { error: 'EACCES' } }).join(), /R5\.90: .*not compared with nibfin-host's settings\.json: EACCES/);
-});
-
-test('a Cloudflare login in the Dashboard output or the Runner view is quoted; the guide and an Issue title are none (R5.90)', () => {
-  const login = 'Approve the Cloudflare sign-in: ABCD-1234';
-  const judge = (o: Partial<Parameters<typeof judgeDashboardLogin>[1]>) => {
-    const c = new Check();
-    judgeDashboardLogin(c, { output: 'Dashboard: http://127.0.0.1:1/', pieces: [], rows: [], ...o });
-    return c.problems;
-  };
-  deepEqual(judge({ pieces: ['Set up the Worker', 'each run asks for one Cloudflare approval'] }), []);
-  match(judge({ output: `started\n${login}` }).join(), /^R5\.90: the output of gh nibfin dashboard shows a Cloudflare login in the line "Approve the Cloudflare sign-in: ABCD-1234"/);
-  match(judge({ pieces: ['Runners', login] }).join(), /^R5\.90: the Runner view shows a Cloudflare login in the line "Approve/);
-  deepEqual(judge({ pieces: [`#7 ${login}`, login], rows: [row(`Scripted 1 Busy o/exec#7 ${login} 3m`)] }), []);
 });
 
 const JOB694 = '#694 · shape Running runnervmdxvd2-abc · offline · Waits for this host to come back, or to be taken back after the offline limit';
@@ -414,14 +395,4 @@ test('the R9.5 slots problem names the rows left out as job-list rows, capped', 
   match(p, /^R9\.5: the Runner rows show 1 idle, 0 busy, 0 offline, status has 2 slot\(s\): 2 idle, 0 busy, 0 offline; left out as Worker job-list rows: "#1 · shape/);
   match(p, /and 1 more$/);
   doesNotMatch(p, /#4 ·/);
-});
-
-test('the login judgement keeps the pieces of job-list rows out (R5.90)', () => {
-  const title = '#694 · shape Approve the Cloudflare sign-in: ABCD-1234 Running hostB · offline · Waits for this host to come back';
-  const c = new Check();
-  judgeDashboardLogin(c, { output: 'ok', pieces: [title, title.replace('#694 · ', '')], rows: [row('Scripted 1 Idle'), row(title)] });
-  deepEqual(c.problems, []);
-  const d = new Check();
-  judgeDashboardLogin(d, { output: 'ok', pieces: ['Approve the Cloudflare sign-in: ABCD-1234'], rows: [row('Scripted 1 Idle')] });
-  equal(d.problems.length, 1);
 });

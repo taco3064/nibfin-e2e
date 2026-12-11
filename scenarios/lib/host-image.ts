@@ -21,7 +21,6 @@ import { changeHostSettings, readSettings, withImage, writeSettings } from './ru
 import type { HostSettings } from './runner-env.ts';
 import { hostContainer, restartHost } from './runners.ts';
 import { DEADLINE, remoteWait } from './waits.ts';
-import { ghNibfinWithoutCloudflare } from './worker-gist.ts';
 
 /*
  * The state before an upgrade (Proposal R5.38, R5.40, R5.55). Every product command installs only the
@@ -190,36 +189,18 @@ async function restoreHostImage(kit: Kit, original: HostInstall): Promise<void> 
     throw new Error(`after the restore ${hostContainer(original.userId)} runs ${runningImage(now)}, expected ${runningImage(original)} and both files as before`);
 }
 
-/** Runs `gh nibfin upgrade --yes` and hides its output as a whole, before any part is searched or cut. */
-async function hiddenUpgrade(
-  ctx: Pick<RunContext, 'ghNibfin'>,
-  hide: (text: string) => string,
-  options: { limitWaited?: boolean; cloudflareToken?: string },
-): Promise<ExecResult> {
-  // The runner's own login match is not used: it was cut before anything was hidden.
-  const { result: r } = await ghNibfinWithoutCloudflare(ctx, ['upgrade', '--yes'], options);
-  return { code: r.code, stdout: hide(r.stdout), stderr: hide(r.stderr) };
-}
-
 /**
- * `gh nibfin upgrade --yes` with the Cloudflare API token as its only Cloudflare variable, so a
- * redeploy needs no device login (Proposal R5.92).
+ * Runs `gh nibfin upgrade --yes` and hides its output as a whole, before any part is searched or
+ * cut. The call does its own wait for GitHub's rate limit unless `limitWaited` says it was done.
  */
-export function upgradeWithToken(
+export async function hiddenUpgrade(
   ctx: Pick<RunContext, 'ghNibfin'>,
-  token: string,
   hide: (text: string) => string,
   options: { limitWaited?: boolean } = {},
 ): Promise<ExecResult> {
-  return hiddenUpgrade(ctx, hide, { ...options, cloudflareToken: token });
-}
-
-/**
- * `gh nibfin upgrade --yes` with every Cloudflare variable empty, for a run that has nothing to
- * redeploy and so must not sign in (Proposal R5.92). The call does its own wait for GitHub's rate limit.
- */
-export function upgradeWithoutCloudflare(ctx: Pick<RunContext, 'ghNibfin'>, hide: (text: string) => string): Promise<ExecResult> {
-  return hiddenUpgrade(ctx, hide, {});
+  // The runner's own login match is not used: it was cut before anything was hidden.
+  const r = await ctx.ghNibfin(['upgrade', '--yes'], options);
+  return { code: r.code, stdout: hide(r.stdout), stderr: hide(r.stderr) };
 }
 
 /** An `upgrade` that runs beside the scenario. */

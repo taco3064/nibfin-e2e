@@ -86,6 +86,13 @@ export const OWNER_PROFILE = 'e2e';
  */
 export const STAGING_APP_CLIENT_ID = 'Iv23likNwY8F0czSQXUJ';
 
+/**
+ * The staging Nibfin Worker, which every `gh nibfin` command uses under a test profile (gh-nibfin's
+ * `internal/nibfinapp/values.go`, where it is public). No `gh nibfin` command prints the Worker of
+ * a profile on its own, so it is repeated here.
+ */
+export const STAGING_WORKER_URL = 'https://nibfin-worker-staging.june-shoal.workers.dev';
+
 /** How many Runner slots the collaborator's own nibfin-host gets on the shared machine. */
 export const PEER_RUNNER_COUNT = 1;
 

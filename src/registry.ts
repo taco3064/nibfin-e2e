@@ -52,12 +52,12 @@ const late = (s: Scenario, after: string[] = []) => ordered(s, { after: [...MANA
 // Explicit lists, in registry order (consecutive `concurrent` scenarios start together, see
 // `Scenario.concurrent`). Scenario modules live under `scenarios/`; `scenarios/index.ts`
 // imports and lists the login volume, model, `.nibfin.json`, host memory and image
-// ones (Issues #299 and #300), and the others are listed here. The installation and
+// ones, and the others are listed here. The installation and
 // management scenarios run first: they read the fresh host and the sandboxes as init left them, and
 // upgrade runs early so GHCR's main image has little time to move after runner add. It puts nibfin-host on an
 // earlier image and upgrades it. image-switch does the same to check that a running Job keeps its image while
 // the next Job runs the upgraded one, so it runs alone right after upgrade, and both leave
-// nibfin-host on the latest image. image-digest, which runs setup and upgrade again, comes after them. They leave their fixture Issues paused or
+// nibfin-host on the latest image. image-digest, which runs upgrade again, comes after them. They leave their fixture Issues paused or
 // without `scope`. Then the scenarios of scenarios/index.ts, the site and the Dashboard scenarios,
 // which need earlier work in the sandboxes to have settled. live-page, which only reads
 // gh-nibfin and the public Live page, follows them; the scenarios on either side of it are not
@@ -97,16 +97,15 @@ export const scenarios: Scenario[] = [
   statusJobs,
   pauseResume,
   confirmPreview,
-  // Compares the Worker before and after its own command only. Scenarios run one at a time, so
-  // upgrade, which may redeploy the Worker, never overlaps it.
-  setup(services),
-  upgrade((ctx) => createKit(services, ctx), services),
+  // Only reads the installation of the App.
+  setup,
+  upgrade((ctx) => createKit(services, ctx)),
   // Right after upgrade, moving with it (see above).
   ordered(
-    imageSwitch((ctx) => createKit(services, ctx), services),
+    imageSwitch((ctx) => createKit(services, ctx)),
     { rightAfter: 'upgrade' },
   ),
-  // After them, because its own upgrade would otherwise take the Worker's update away from upgrade.
+  // After them, so that upgrade runs soon after runner add and image-switch right after it.
   ordered(imageDigest(services), { after: ['setup', 'upgrade', 'image-switch'] }),
   ...createScenarios(services),
   late(livePage),

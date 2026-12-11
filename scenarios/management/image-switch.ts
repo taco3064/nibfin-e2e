@@ -1,6 +1,5 @@
 import { readHostState } from '../../src/host/hoststate.ts';
 import type { HostState } from '../../src/host/hoststate.ts';
-import type { HostServices } from '../../src/host/services.ts';
 import type { RunContext, Scenario, ScenarioOutcome } from '../../src/types.ts';
 import { Check, message, precondition } from '../lib/check.ts';
 import { containerHistory, inspect, readContainer } from '../lib/containers.ts';
@@ -17,7 +16,7 @@ import {
   runningImage,
   settingsDuringJob,
   upgradeDuringJob,
-  upgradeWithToken,
+  hiddenUpgrade,
   withRestoredHost,
 } from '../lib/host-image.ts';
 import type { EarlierImage, HostInstall, Started } from '../lib/host-image.ts';
@@ -29,7 +28,7 @@ import { imagesNamed } from '../lib/observed.ts';
 import type { LocalImage } from '../lib/observed.ts';
 import { remoteWait } from '../lib/waits.ts';
 import { hostRun } from './runner-add-setup.ts';
-import { withCloudflare } from './setup.ts';
+import { hider } from './setup.ts';
 import { judgeUpgradeEnd } from './upgrade.ts';
 
 const RULE = 'R5.55';
@@ -112,7 +111,7 @@ async function checks(
   ctx: RunContext,
   kit: Kit,
   c: Check,
-  upgrade: (options: { limitWaited: boolean }) => ReturnType<typeof upgradeWithToken>,
+  upgrade: (options: { limitWaited: boolean }) => ReturnType<typeof hiddenUpgrade>,
   original: HostInstall,
   { old, newSha }: EarlierImage,
   dNew: string,
@@ -188,44 +187,49 @@ async function checks(
   );
 }
 
+/** Puts the earlier image under a job, upgrades, judges and restores; the reason is not yet hidden. */
+async function switchImage(ctx: RunContext, kit: Kit, hide: (text: string) => string): Promise<ScenarioOutcome> {
+  const c = new Check();
+  const { imageDigest: dNew } = nibfinFacts(ctx);
+  await prepareFixture(kit, kit.sandbox.execution, { files: [] });
+  const moved = await requireCurrentImage(dNew, kit.fetch);
+  if (moved) return moved;
+  let original: HostInstall;
+  let found: EarlierImage;
+  try {
+    original = await readHostInstall(kit);
+    if (original.container?.image !== imageRef(dNew))
+      throw new NotReached(`nibfin-host runs ${runningImage(original)}, expected ${imageRef(dNew)}, which runner add installed`);
+    found = await earlierImage(ctx, kit, dNew);
+  } catch (error) {
+    if (ctx.signal.aborted) throw error;
+    return precondition(`${RULE}: ${message(error)}`);
+  }
+  const run = (o: { limitWaited: boolean }) => hiddenUpgrade(ctx, hide, o);
+  const out = await withRestoredHost(kit, c, RULE, original, (started) =>
+    checks(ctx, kit, c, run, original, found, dNew, started),
+  );
+  if (out.status === 'passed' || ctx.signal.aborted) return out;
+  // With a newer image than the one the checks expect, what they found can be correct behaviour.
+  const newer = await requireCurrentImage(dNew, kit.fetch).catch(() => undefined);
+  return newer ? { ...out, reason: `${newer.reason}; ${out.reason}` } : out;
+}
+
 /**
  * Upgrades nibfin-host from an earlier signed image while one of its jobs runs (Proposal R5.55): the
  * running job keeps its image and container, the next one runs the new image, and the host gets
  * nothing but the pulled image.
  */
-export function imageSwitch(kitFor: KitFor, host: Pick<HostServices, 'env'>): Scenario {
+export function imageSwitch(kitFor: KitFor): Scenario {
   return {
     id: 'image-switch',
     rules: [RULE],
     platforms: ['linux'],
     requires: ['nibfin'],
-    run: (ctx) =>
-      withCloudflare(host, ctx, async (env, hide) => {
-        const kit = kitFor(ctx);
-        const c = new Check();
-        const { imageDigest: dNew } = nibfinFacts(ctx);
-        await prepareFixture(kit, kit.sandbox.execution, { files: [] });
-        const moved = await requireCurrentImage(dNew, kit.fetch);
-        if (moved) return moved;
-        let original: HostInstall;
-        let found: EarlierImage;
-        try {
-          original = await readHostInstall(kit);
-          if (original.container?.image !== imageRef(dNew))
-            throw new NotReached(`nibfin-host runs ${runningImage(original)}, expected ${imageRef(dNew)}, which runner add installed`);
-          found = await earlierImage(ctx, kit, dNew);
-        } catch (error) {
-          if (ctx.signal.aborted) throw error;
-          return precondition(`${RULE}: ${message(error)}`);
-        }
-        const run = (o: { limitWaited: boolean }) => upgradeWithToken(ctx, env.CLOUDFLARE_API_TOKEN ?? '', hide, o);
-        const out = await withRestoredHost(kit, c, RULE, original, (started) =>
-          checks(ctx, kit, c, run, original, found, dNew, started),
-        );
-        if (out.status === 'passed' || ctx.signal.aborted) return out;
-        // With a newer image than the one the checks expect, what they found can be correct behaviour.
-        const newer = await requireCurrentImage(dNew, kit.fetch).catch(() => undefined);
-        return newer ? { ...out, reason: `${newer.reason}; ${out.reason}` } : out;
-      }),
+    run: async (ctx) => {
+      const hide = hider(ctx.secretValues());
+      const out = await switchImage(ctx, kitFor(ctx), hide);
+      return { ...out, reason: hide(out.reason) };
+    },
   };
 }

@@ -88,7 +88,7 @@ export async function placeOwnerWorker(
       const host = socketUrl === undefined ? 'no socket' : `the socket host ${new URL(socketUrl).host}`;
       throw new Error(`no Worker URL can be derived from the Live page: ${host}`);
     }
-    return { commit: await readLiveBuild(fetchFn, { workerUrl, ownerId }, signal) };
+    return { commit: await readLiveBuild(fetchFn, { workerUrl }, signal) };
   });
   const readImage = async (): Promise<ImageFact> => {
     const digest = await fact(() => mainDigest(fetchFn));

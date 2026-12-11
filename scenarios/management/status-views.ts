@@ -3,9 +3,9 @@ import type { GitHub } from '../../src/host/github.ts';
 import { userRuntimeDir } from '../../src/host/hoststate.ts';
 import type { RunContext, Scenario, ScenarioOutcome } from '../../src/types.ts';
 import { Check, message, outcomeOf, precondition, redact, tail } from '../lib/check.ts';
-import { createIssue, READ_ONLY_REPO, runnerCount, whoami } from '../lib/github.ts';
+import { createIssue, nibfinFacts, READ_ONLY_REPO, runnerCount, whoami } from '../lib/github.ts';
 import type { Issue } from '../lib/github.ts';
-import { commandOutput, logDeletedIssueJobs, parseHostStatus, readHostStatus, withoutDeletedIssueJobs } from '../lib/host-status.ts';
+import { commandOutput, judgeHostSource, judgeRecordsRead, logDeletedIssueJobs, parseHostStatus, readHostStatus, withoutDeletedIssueJobs, workerOfOwner } from '../lib/host-status.ts';
 import { oldWorkflowsOnMain } from '../lib/init.ts';
 import { describeJob, readFinishedJobs } from '../lib/issue-jobs.ts';
 import type { IssueJob } from '../lib/issue-jobs.ts';
@@ -15,10 +15,8 @@ import type { RunnerHost } from '../lib/runners.ts';
 import { statusValidator } from '../lib/schema.ts';
 import { tryExec } from '../lib/vm.ts';
 import { waitFor } from '../lib/wait.ts';
-import { ghNibfinWithoutCloudflare } from '../lib/worker-gist.ts';
-import { judgeHostSource, judgeRecordsRead, readGistRecord } from '../lib/worker-source.ts';
-import { checkWorkerOfGist } from './runner-add-setup.ts';
-import { issuesOf, judgeNoHost, judgeNoLogin, noHostIssueNumbers, prepareNoHost } from './status-no-host.ts';
+import { readLiveBuild } from '../lib/worker-live.ts';
+import { issuesOf, judgeNoHost, noHostIssueNumbers, prepareNoHost } from './status-no-host.ts';
 import type { StatusHost, StatusOutput } from './status-no-host.ts';
 import {
   changedFields,
@@ -158,6 +156,7 @@ export async function runStatusViews(
     ghNibfin: (args, options) => ctx.ghNibfin(args, options),
     gh: (args, options) => ctx.gh(args, options),
   },
+  fetchFn: typeof fetch = fetch,
 ): Promise<ScenarioOutcome> {
   const { execution, peer } = ctx.sandbox;
   const names: RepoNames = {
@@ -166,7 +165,7 @@ export async function runStatusViews(
     seen: new Set(),
   };
   try {
-    const out = await checkViews(ctx, base, names);
+    const out = await checkViews(ctx, base, names, fetchFn);
     return { ...out, reason: hideRepos(out.reason, names) };
   } catch (error) {
     if (ctx.signal.aborted) throw error;
@@ -174,7 +173,7 @@ export async function runStatusViews(
   }
 }
 
-async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames): Promise<ScenarioOutcome> {
+async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames, fetchFn: typeof fetch): Promise<ScenarioOutcome> {
   const c = new Check();
   const gh = ctx.github;
   const { execution, peer } = ctx.sandbox;
@@ -183,9 +182,7 @@ async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames): 
   const count = runnerCount(ctx.facts);
   const me = await whoami(gh);
 
-  /** Every status of this scenario runs with each Cloudflare variable empty, the shared helpers' calls too (Proposal R5.90). */
-  const ghNibfin = async (args: string[], env?: Record<string, string>) =>
-    (await ghNibfinWithoutCloudflare(base, args, env ? { env } : {})).result;
+  const ghNibfin = (args: string[], env?: Record<string, string>) => base.ghNibfin(args, env ? { env } : {});
   /** The shared helpers get outputs without other repositories' names, so their messages and log lines have none. */
   const host: RunnerHost = { ...base, ghNibfin: async (args) => hideOutput(await ghNibfin(args), names) };
   /** A read whose failure is reported with the comparison that needs it; an abort ends the scenario. */
@@ -394,22 +391,11 @@ async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames): 
       feedCommand: feedArgv.join(' '),
     });
 
-  // R5.90 and R5.89 with nibfin-host: the Worker is the one in its settings and in the owner's gist.
+  // R5.90 with nibfin-host: every listed Worker is the one in its settings.
   for (const v of views) {
-    judgeHostSource(c, v.command, v.status, measured.settingsAfter);
+    judgeHostSource(c, v.command, v.status, measured.settingsAfter, me.login);
     judgeRecordsRead(c, v.command, v.status);
   }
-  for (const v of [person, repoView, ...measured.texts.flatMap((t) => ('value' in t ? [t.value] : []))])
-    judgeNoLogin(c, v.command, v.shown);
-  const gist = await readGistRecord(gh, ctx.signal);
-  const [first] = views;
-  if (first || 'error' in gist)
-    checkWorkerOfGist(c, {
-      command: person.command,
-      worker: first?.status.nibfinHost?.worker,
-      source: 'host.nibfinHost.worker',
-      gist,
-    });
 
   // R5.44
   const want = {
@@ -553,7 +539,38 @@ async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames): 
     }
   }
 
-  // R5.90 and R5.89 without nibfin-host. It runs after the reads that R5.42 measures.
+  // R5.93: status shows the commit the Worker reports on /live.
+  await c.part('R5.93', async () => {
+    // The repository view, which reads the same Worker and does not depend on GitHub's search.
+    const args = ['-R', execution];
+    const first = await statusJson<RepoView>(args);
+    const url = workerOfOwner(parseHostStatus(first.stdout), me.login)?.url;
+    if (url === undefined) {
+      c.fail('R5.93', `${first.command} lists no Nibfin Worker of ${me.login}, so its build was not compared`);
+      return;
+    }
+    // A deploy can happen while this runs, so `/live` is read on both sides of the two statuses.
+    const live = async () => {
+      try {
+        return { build: await readLiveBuild(fetchFn, { workerUrl: url }, ctx.signal) };
+      } catch (error) {
+        if (ctx.signal.aborted) throw error;
+        return { error: message(error) };
+      }
+    };
+    const before = await live();
+    const json = await statusJson<{ nibfin?: { build?: unknown; buildError?: unknown } }>(args);
+    const text = await status(args);
+    const after = await live();
+    if ('error' in before || 'error' in after) {
+      const why = 'error' in before ? before.error : (after as { error: string }).error;
+      c.fail('R5.93', `the build of ${url} was not compared with status, because /live could not be read: ${why}`);
+      return;
+    }
+    judgeWorkerBuild(c, { json, text, live: [before.build, after.build] });
+  });
+
+  // R5.90 without nibfin-host. It runs after the reads that R5.42 measures.
   const noHost = await attempt(async () => {
     const show = (r: ExecResult) => hideOutput(r, names);
     const env = await prepareNoHost(base, ctx.workPath('no-host'), ctx.workPath('gh-nibfin'), show);
@@ -570,14 +587,47 @@ async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames): 
     judgeNoHost(c, {
       ...noHost.value,
       validate,
-      gistUrl: 'record' in gist ? gist.record.workerUrl : undefined,
+      workerUrl: nibfinFacts(ctx).nibfinHost?.worker,
+      owner: me.login,
       sandboxes,
       issue: { repo: execution, number: issueA.number },
     });
   return outcomeOf(
     c,
     notReached,
-    "both status views match the schema and agree with the host, GitHub and the Worker on nibfin-host, its slots, the login, the queue, Issues, blockers, jobs, permissions and registrations; status wrote nothing; without a Cloudflare login it read the Worker in nibfin-host's settings and, without nibfin-host, the one in the gist with the guide to runner add",
+    "both status views match the schema and agree with the host, GitHub and the Worker on nibfin-host, its slots, the login, the queue, Issues, blockers, jobs, permissions and registrations; status wrote nothing; it read the Worker in nibfin-host's settings and, without nibfin-host, the owner's installation with the guide to station add; it showed the commit of the Worker's /live",
+  );
+}
+
+/**
+ * Judges that `status` shows the nibfin-core commit the Worker reports on `/live` (Proposal R5.93):
+ * `nibfin.build` of the JSON is one of the two `/live` builds read around it, absent only when both
+ * name none, and the text's Worker line shows it.
+ */
+export function judgeWorkerBuild(
+  c: Check,
+  o: {
+    json: { command: string; data: { nibfin?: { build?: unknown; buildError?: unknown } } };
+    text: { command: string; stdout: string };
+    live: (string | null)[];
+  },
+): void {
+  const { json, text, live } = o;
+  const read = live.map((b) => b ?? 'null').join(' and ');
+  const { build, buildError } = json.data.nibfin ?? {};
+  const commits = live.filter((b): b is string => b !== null);
+  const matches = build === undefined || build === '' ? !commits.length : typeof build === 'string' && commits.includes(build);
+  c.that(
+    matches,
+    'R5.93',
+    `${json.command}: nibfin.build is ${build === undefined ? 'missing' : JSON.stringify(build)}${buildError === undefined ? '' : ` (nibfin.buildError ${JSON.stringify(buildError)})`}, but /live reported ${read} around it`,
+  );
+  if (!commits.length) return;
+  const line = text.stdout.split(/\r?\n/).find((l) => l.startsWith('Nibfin Worker '));
+  c.that(
+    line !== undefined && commits.some((b) => line.includes(`build ${b}`)),
+    'R5.93',
+    `${text.command}: the Worker line of the text output is ${line === undefined ? 'missing' : `"${line.trim()}"`}, expected it to show build ${commits.join(' or ')}`,
   );
 }
 
@@ -675,7 +725,7 @@ async function searchedFixture(
 
 export const statusViews: Scenario = {
   id: 'status-views',
-  rules: ['R5.42', 'R5.43', 'R5.44', 'R5.45', 'R5.46', 'R5.47', 'R5.48', 'R5.49', 'R5.50', 'R5.89', 'R5.90'],
+  rules: ['R5.42', 'R5.43', 'R5.44', 'R5.45', 'R5.46', 'R5.47', 'R5.48', 'R5.49', 'R5.50', 'R5.90', 'R5.93'],
   platforms: ['linux'],
   requires: ['nibfin'],
   run: (ctx) => runStatusViews(ctx),

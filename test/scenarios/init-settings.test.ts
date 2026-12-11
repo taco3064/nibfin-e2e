@@ -1,11 +1,10 @@
 // init-settings over the fake GitHub and a simulated init: what it must leave alone, and the restore.
-import { deepEqual, equal, match, ok, rejects, throws } from 'node:assert/strict';
+import { deepEqual, doesNotMatch, equal, match, ok, rejects, throws } from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   CI_JOB,
   FLOW_LABELS,
   actionsConfigChanges,
-  checkGistWorker,
   checkNoCloudflare,
   checkRegistrations,
   hostSettings,
@@ -17,9 +16,8 @@ import type { ExecResult } from '../../src/host/exec.ts';
 import type { RunContext } from '../../src/types.ts';
 import { Check } from '../../scenarios/lib/check.ts';
 import { parseHostStatus } from '../../scenarios/lib/host-status.ts';
-import { CLOUDFLARE_ENV_BLANK } from '../../scenarios/lib/worker-gist.ts';
 import type { FakeRuleset } from '../host/fakes.ts';
-import { BASE_TREE, EXEC, PEER, mainFiles, recordGist, setup } from './kit.ts';
+import { BASE_TREE, EXEC, PEER, mainFiles, setup } from './kit.ts';
 import { WORKER } from './nibfin-host.ts';
 import { ctxFor } from './sim.ts';
 
@@ -114,7 +112,6 @@ function harness(after: (h: Harness, n: number) => Partial<ExecResult> | undefin
     },
   });
   h.nibfin.owner = 'Owner';
-  recordGist(h);
   const base = h.fake.trees.get(BASE_TREE);
   base?.delete('.github/workflows/nibfin-issue.yml');
   base?.set(CI, { mode: '100644', content: 'on: pull_request\n' });
@@ -155,7 +152,21 @@ test('init-settings passes when init registers, applies the settings and writes 
   t.restored();
   const inits = t.h.calls.filter((x) => x.argv.join(' ') === 'gh nibfin init --yes');
   equal(inits.length, 3);
-  for (const { options } of inits) for (const name of CLOUDFLARE_ENV_BLANK) equal(options.env?.[name], '', name);
+  for (const { options } of inits) equal(options.env, undefined);
+  match(out.reason, INSTALL_NOTE);
+  doesNotMatch(out.reason, /: not exercised/);
+});
+
+/** The note of R5.36's install link at the end of a reason, when the App covers both sandboxes. */
+const INSTALL_NOTE = /; note: R5\.36's install link \(init prints the App's install link when the App does not cover the repository\) was not exercised: the staging App is installed on o\/exec and o\/peer, and the gate cannot uninstall it$/;
+
+test('a sandbox the installation does not cover is run state naming it, without the note', async () => {
+  const t = harness();
+  t.h.nibfin.repos = [EXEC];
+  const { status, reason } = outcome(await t.run());
+  equal(status, 'failed');
+  match(reason, /run state: o\/peer not covered by the owner's installation, which provisioning's init required: gh nibfin status --json lists for \S+ the repositories o\/exec/);
+  doesNotMatch(reason, /install link/);
 });
 
 /** The execution sandbox's rulesets in the fake. */
@@ -234,24 +245,23 @@ test('a waitForCi step that throws still removes .nibfin.json and restores the r
   deepEqual(execRulesets(t.h).map((x) => [x.name, x.rules]), [['Nibfin', initRules(false)]]);
 });
 
-test('a later init that signs in to Cloudflare or fails without it fails R5.36, and the sandbox is restored', async () => {
+test('a later init that mentions Cloudflare or fails fails R5.36, and the sandbox is restored', async () => {
   for (const at of [0, 1, 2]) {
     const t = harness((_h, n) => (n === at ? { code: 1, stderr: 'Run wrangler login first' } : undefined));
     const { reason } = outcome(await t.run());
-    match(reason, /R5\.36: init --yes on .*, run with no Cloudflare credential, exited 1; /);
-    match(reason, /R5\.36: init --yes on .* shows a Cloudflare login in the line "Run wrangler login first"/);
+    match(reason, /R5\.36: init --yes on .* exited 1; /);
+    match(reason, /R5\.36: init --yes on .* mentions Cloudflare in the line "Run wrangler login first"/);
+    match(reason, INSTALL_NOTE);
     t.restored();
   }
 });
 
-test('a host init adds at the Worker, and another Worker in the gist, are named while the restore still runs', async () => {
+test('a host init adds at the Worker is named while the restore still runs', async () => {
   const t = harness((h, n) => {
     if (n === 0) h.nibfin.others.push({ name: 'added-1', online: false });
   });
-  recordGist(t.h, 'https://nibfin-1.other.workers.dev');
   const { reason } = outcome(await t.run());
   match(reason, /R5\.36: init --yes on o\/exec changed the hosts registered with the Worker in gh nibfin status --json from \[desk-1a2b3c4d\] to \[added-1, desk-1a2b3c4d\]/);
-  match(reason, /R5\.89: gh nibfin status -R o\/exec --json reports registration\.worker/);
   t.restored();
 });
 
@@ -265,11 +275,9 @@ test('a host list that cannot be read is an R5.36 problem and the other checks s
     delete s.nibfin.workers[0]?.hosts;
     return { ...s, nibfin: { ...s.nibfin, workers: [{ ...s.nibfin.workers[0], statusError: UNREAD }] } };
   };
-  recordGist(t.h, 'https://nibfin-1.other.workers.dev');
   const { reason } = outcome(await t.run());
   match(reason, /R5\.36: the hosts registered with https:\S+ could not be read from gh nibfin status --json: worker_error: HTTP 503/);
   match(reason, /R5\.36: .* changed the nibfin-host settings .*slots scripted 2\] to \[.*slots scripted 3\]/);
-  match(reason, /R5\.89: /);
   t.restored();
 });
 
@@ -423,39 +431,11 @@ test('an init without Cloudflare must exit 0 and show no Cloudflare login on eit
   deepEqual(judge({}), []);
   const device = judge({ stdout: 'Cloudflare device code: ABCD-1234\nregistered' });
   equal(device.length, 1);
-  match(device.join(), /^R5\.36: init --yes shows a Cloudflare login in the line "Cloudflare device code: ABCD-1234"; .*registered$/s);
+  match(device.join(), /^R5\.36: init --yes mentions Cloudflare in the line "Cloudflare device code: ABCD-1234"; .*registered$/s);
   match(judge({ stderr: 'Run wrangler login' }).join(), /^R5\.36: .*in the line "Run wrangler login"/);
   deepEqual(judge({ code: 3, stdout: '', stderr: 'boom' }), [
-    'R5.36: init --yes, run with no Cloudflare credential, exited 3; init needs no Cloudflare login: boom',
+    'R5.36: init --yes exited 3; init needs no Cloudflare login: boom',
   ]);
-});
-
-test('the Worker a sandbox is registered with must be the one the owner\'s gist names', async () => {
-  const judge = async (change: (h: Harness) => void = () => {}) => {
-    const h = setup();
-    h.nibfin.repos = [EXEC];
-    recordGist(h);
-    change(h);
-    const c = new Check();
-    await checkGistWorker(c, h.kit, EXEC);
-    return c.problems;
-  };
-  deepEqual(await judge(), []);
-  deepEqual(await judge((h) => recordGist(h, `${WORKER}/`)), []);
-  const other = 'https://nibfin-1.other.workers.dev';
-  deepEqual(await judge((h) => recordGist(h, other)), [
-    `R5.89: gh nibfin status -R o/exec --json reports registration.worker ${WORKER}, but workerUrl in nibfin-worker-1.json of the owner's gist is ${other}; init registers with the Worker the gist names`,
-  ]);
-  match((await judge((h) => void (h.fake.gists = []))).join(), /^R5\.89: worker gist: GET \/gists listed 0 gist\(s\) for owner/);
-  deepEqual(await judge((h) => recordGist(h, '')), [
-    "R5.89: the owner's gist names no Worker: nibfin-worker-1.json: workerUrl is missing or empty",
-  ]);
-  match(
-    (await judge((h) => void (h.nibfin.repoStatus = () => ({ registeredError: UNREAD })))).join(),
-    /^R5\.89: gh nibfin status -R o\/exec --json does not report o\/exec as registered .*: worker_error: HTTP 503$/,
-  );
-  match((await judge((h) => void (h.nibfin.repoStatus = () => ({})))).join(), /: registered is absent$/);
-  match((await judge((h) => void (h.nibfin.repos = []))).join(), /^R5\.89: .*: registered is false$/);
 });
 
 /** An Issue as an earlier scenario of the leg leaves it in the execution sandbox. */

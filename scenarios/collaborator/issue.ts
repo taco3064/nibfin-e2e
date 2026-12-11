@@ -5,7 +5,7 @@
 // host are used, and that the collaborator's outputs and the Job's log hold no known secret), and that
 // the collaborator signed in to a real AI CLI (only that the Job uses the collaborator's own login
 // volume; sandbox slots run on `scripted`, Proposal R8.27).
-import { PEER_PROFILE, PEER_USER, SCRIPTED_VOLUME } from '../../src/host/config.ts';
+import { PEER_USER, SCRIPTED_VOLUME, STAGING_WORKER_URL } from '../../src/host/config.ts';
 import { mainHead } from '../../src/host/sandbox.ts';
 import type { RunContext, Scenario, ScenarioOutcome } from '../../src/types.ts';
 import { markerOf } from '../lib/analysis.ts';
@@ -25,7 +25,6 @@ import type { Kit, KitFor } from '../lib/kit.ts';
 import { readCommit } from '../lib/single.ts';
 import type { CommitRead } from '../lib/single.ts';
 import { DEADLINE, remoteWait } from '../lib/waits.ts';
-import { isOwnWorkerUrl } from '../lib/worker-gist.ts';
 import { INTERVAL_MS, asPeer, awaitIssue, botOf, collaboratorOf, jobsOn, openForCollaborator, redactedOutcome, ownApp, refuseHeld, restore, startQuiet, workEnder } from './support.ts';
 import type { Collaborator } from './support.ts';
 
@@ -81,12 +80,12 @@ export function judgeComments(c: Check, issue: string, slug: string, all: Commen
   );
 }
 
-/** Judges that the collaborator's host uses its own Worker, which is none of the Owner's. */
-export function judgeWorker(c: Check, id: number, url: string | undefined, owner: HostStatus): void {
+/** Judges that the collaborator's host uses the staging Worker, and that the Owner's status does not list that Worker. */
+export function judgeWorker(c: Check, url: string | undefined, owner: HostStatus): void {
   c.that(
-    isOwnWorkerUrl(url ?? '', id, PEER_PROFILE),
+    sameUrl(STAGING_WORKER_URL, url),
     'R5.59',
-    `the collaborator's nibfin-host uses the Worker ${url ?? 'none'}, expected its own https://nibfin-${id}-${PEER_PROFILE}.<subdomain>.workers.dev`,
+    `the collaborator's nibfin-host uses the Worker ${url ?? 'none'}, expected the staging Worker ${STAGING_WORKER_URL}`,
   );
   c.that(
     url === undefined || !owner.workers.some((w) => sameUrl(w.url, url)),
@@ -296,7 +295,7 @@ async function run(ctx: RunContext, kit: Kit): Promise<ScenarioOutcome> {
     });
     if (view) {
       const seen = view;
-      judgeWorker(c, who.peer.id, worker, seen.status);
+      judgeWorker(c, worker, seen.status);
       await c.part('R5.60', async () => judgeOwnerView(c, seen, repo, n, { jobs: [...ids], worker }));
     }
     await c.part('R5.59', async () => {

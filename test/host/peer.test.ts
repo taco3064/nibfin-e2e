@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { createExec, createStream } from '../../src/host/exec.ts';
 import type { Exec, ExecResult } from '../../src/host/exec.ts';
+import { STAGING_WORKER_URL } from '../../src/host/config.ts';
 import { createGitHub } from '../../src/host/github.ts';
 import { freeRange, peerArgv, peerFiles, peerStream, preparePeer, teardownPeer } from '../../src/host/peer.ts';
 import type { PeerFacts } from '../../src/host/peer.ts';
@@ -122,7 +123,7 @@ test('freeRange starts after every used range and at least at 100000', () => {
 const EXEC = 'june-shoal/nibfin-e2e-sandbox';
 const PRIVATE = 'june-shoal/nibfin-e2e-sandbox-peer';
 const ID = 333159609;
-const PEER_WORKER = `https://nibfin-${ID}-e2e.peer-dev.workers.dev`;
+const PEER_WORKER = STAGING_WORKER_URL;
 const TOKEN = 'collaborator-secret';
 const CLAUDE = 'claude-secret';
 /** The clone of the private sandbox as the peer user: git asks only gh for the credential. */
@@ -451,11 +452,11 @@ test('preparePeer: the read-back names another login, a wrong Worker, a sandbox 
 
   const wrong = world();
   wrong.mine.worker = 'https://nibfin-1.test.workers.dev';
-  match(await failure(wrong.prepare()), /registered with the Worker https:\/\/nibfin-1\.test\.workers\.dev, expected the collaborator's own https:\/\/nibfin-333159609-e2e\.<subdomain>\.workers\.dev/);
+  match(await failure(wrong.prepare()), /registered with the Worker https:\/\/nibfin-1\.test\.workers\.dev, expected the staging Worker https:/);
 
   const unlisted = world({ peerAnswer: (cmd) => (cmd.includes('-R') ? { stdout: 'ok' } : undefined) });
   unlisted.mine.repos = [EXEC];
-  match(await failure(unlisted.prepare()), /sandbox-peer not registered with https:\/\/nibfin-333159609-e2e\.peer-dev\.workers\.dev after init; it lists june-shoal\/nibfin-e2e-sandbox; /);
+  match(await failure(unlisted.prepare()), /sandbox-peer not registered with https:\/\/nibfin-worker-staging\.june-shoal\.workers\.dev after init; it lists june-shoal\/nibfin-e2e-sandbox; /);
   equal(unlisted.facts.registered, undefined);
 
   const taken = world({

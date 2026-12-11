@@ -1,13 +1,12 @@
 import { existsSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import type { ExecResult } from '../../src/host/exec.ts';
 import type { HostServices } from '../../src/host/services.ts';
 import type { Scenario } from '../../src/types.ts';
 import { Check, tail } from '../lib/check.ts';
 import { nibfinFacts } from '../lib/github.ts';
-import { imageRef, upgradeWithToken } from '../lib/host-image.ts';
+import { hiddenUpgrade, imageRef } from '../lib/host-image.ts';
 import { judgeCommandImage, readMain, requireCurrentImage } from '../lib/image.ts';
-import { parseReadBack, readInPlace, setupWithToken, withCloudflare } from './setup.ts';
+import { hider, parseReadBack } from './setup.ts';
 
 /** What a command's output says about the image it took: its `pull image` item and, for `upgrade`, its `image:` line. */
 export function takenDigests(stdout: string): { item?: string; line?: string } {
@@ -19,16 +18,16 @@ export function takenDigests(stdout: string): { item?: string; line?: string } {
 }
 
 /**
- * `runner add`, `setup` and `upgrade` take the same image (Proposal R8.7). The gate installs a
+ * `runner add` and `upgrade` take the same image (Proposal R8.7). The gate installs a
  * `gh nibfin` built from source at the target commit with no pinned digest (`installGhNibfin`), and
  * by R8.7 (R5.6) such a build takes the newest signed GHCR main image at the moment each command
  * runs: each is judged against GHCR `:main` read right before and right after it. The Release-pinned
  * part of R8.7 (a Release-installed `gh nibfin`) is not tested by e2e; see docs/reference.md. `runner add` ran in the `nibfin` step, which
- * recorded its digest and readings. The other two run here, where everything is already current, and
- * name their digest only in their own output: `setup` only when there is nothing for it to repair,
- * and `upgrade` only when it would not move nibfin-host to another image.
+ * recorded its digest and readings. `upgrade` runs here, where everything is already current, and
+ * names its digest only in its own output, so it runs only when it would not move nibfin-host to
+ * another image.
  */
-export function imageDigest(host: Pick<HostServices, 'env' | 'fetch' | 'appReadToken' | 'appGithub'>): Scenario {
+export function imageDigest(host: Pick<HostServices, 'env' | 'fetch'>): Scenario {
   return {
     id: 'image-digest',
     rules: ['R8.7'],
@@ -47,31 +46,25 @@ export function imageDigest(host: Pick<HostServices, 'env' | 'fetch' | 'appReadT
       };
       judge('runner add', digest, mainAtInit);
 
-      /** Runs a command between two reads of `:main` and judges the digest its output names. */
-      const runAndJudge = async (command: string, withLine: boolean, run: () => Promise<ExecResult>) => {
+      const moved = await requireCurrentImage(digest, host.fetch);
+      if (moved) notReached.push(`${moved.reason}; upgrade was not run`);
+      else {
+        const hide = hider([...ctx.secretValues()]);
+        // Between two reads of `:main`, and judged by the digest its output names.
         const before = await readMain(host.fetch);
-        const r = await run();
+        const r = await hiddenUpgrade(ctx, hide);
         const around = { before, after: await readMain(host.fetch) };
         const { item, line } = takenDigests(r.stdout);
-        if (item === undefined || (withLine && line === undefined))
-          return c.fail(
+        if (item === undefined || line === undefined)
+          c.fail(
             'R8.7',
-            `the output of ${command} (exit code ${r.code}) has no ${item === undefined ? '"pull image" item' : 'image: line'} with a digest: ${tail(r)}`,
+            `the output of upgrade --yes (exit code ${r.code}) has no ${item === undefined ? '"pull image" item' : 'image: line'} with a digest: ${tail(r)}`,
           );
-        if (withLine && line !== item) c.fail('R8.7', `${command} names two images: ${item} in its "pull image" item and ${line} in its image: line`);
-        judge(command, item, around);
-      };
-      const commands = await withCloudflare(host, ctx, async (env, hide) => {
-        const token = env.CLOUDFLARE_API_TOKEN ?? '';
-        const inPlace = await readInPlace(host, ctx, env, { login: await ctx.ownerLogin(), id: await ctx.ownerId() });
-        if ('status' in inPlace) notReached.push(hide(inPlace.reason));
-        else await runAndJudge('setup --yes', false, () => setupWithToken(ctx, token, hide));
-        const moved = await requireCurrentImage(digest, host.fetch);
-        if (moved) notReached.push(`${moved.reason}; upgrade was not run`);
-        else await runAndJudge('upgrade --yes', true, () => upgradeWithToken(ctx, token, hide));
-        return { status: 'passed', reason: '' };
-      });
-      if (commands.status !== 'passed') notReached.push(`${commands.reason}; setup and upgrade were not run`);
+        else {
+          if (line !== item) c.fail('R8.7', `upgrade --yes names two images: ${item} in its "pull image" item and ${line} in its image: line`);
+          judge('upgrade --yes', item, around);
+        }
+      }
 
       for (const d of taken) {
         const v = await ctx.gh(['attestation', 'verify', `oci://${imageRef(d)}`, '--repo', 'taco3064/nibfin-core']);
@@ -80,7 +73,7 @@ export function imageDigest(host: Pick<HostServices, 'env' | 'fetch' | 'appReadT
       // What was not reached comes first, so it is not read as a product mismatch.
       if (notReached.length) return { status: 'failed', reason: [...notReached, ...c.problems].join('; ') };
       return c.outcome(
-        `runner add, setup --yes and upgrade --yes each took ${digest}, which GHCR :main was right before and right after each, and its attestation verifies against nibfin-core`,
+        `runner add and upgrade --yes each took ${digest}, which GHCR :main was right before and right after each, and its attestation verifies against nibfin-core`,
       );
     },
   };

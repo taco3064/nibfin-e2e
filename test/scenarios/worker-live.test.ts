@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { readLiveBuild, readWorkerLive } from '../../scenarios/lib/worker-live.ts';
 
 const workerUrl = 'https://nibfin-42.sub.workers.dev';
-const owner = { workerUrl, ownerId: 42 };
+const owner = { workerUrl };
 
 function answering(body: string, status = 200, headers: Record<string, string> = {}) {
   const calls: { url: string; init: RequestInit }[] = [];
@@ -31,9 +31,6 @@ test('the build is read from the same call; a Worker that names none gives null'
   equal(new Headers(calls[0]?.init.headers).has('authorization'), false);
   for (const body of ['{"build":null}', '{"build":""}', '{}', 'null']) equal(await readLiveBuild(answering(body).fetchFn, owner), null);
   await rejects(readLiveBuild(answering('', 302).fetchFn, owner), { message: `GET ${workerUrl}/live returned 302: an empty body` });
-  const other = answering('{}');
-  await rejects(readLiveBuild(other.fetchFn, { ...owner, ownerId: 43 }), /is not the Worker URL of the owner 43; GET \/live was not sent/);
-  deepEqual(other.calls, []);
 });
 
 test('each answer that is not the counts fails naming the URL and what came back', async () => {
@@ -55,11 +52,23 @@ test('each answer that is not the counts fails naming the URL and what came back
   await rejects(readWorkerLive(down, owner), { message: `GET ${workerUrl}/live got no response: ENOTFOUND` });
 });
 
-test("a URL that is not the account's own Worker is refused before any call", async () => {
+test('a URL that is not a bare workers.dev origin is refused before any call', async () => {
   const { fetchFn, calls } = answering('{}');
-  for (const url of ['https://nibfin-43.sub.workers.dev', 'http://nibfin-42.sub.workers.dev', 'https://example.com', ''])
-    await rejects(readWorkerLive(fetchFn, { workerUrl: url, ownerId: 42 }), {
-      message: `"${url}" is not the Worker URL of the owner 42; GET /live was not sent`,
+  const refused = [
+    'http://nibfin-42.sub.workers.dev',
+    'https://example.com',
+    'https://workers.dev',
+    'https://nibfin.sub.workers.dev.example.com',
+    'https://user@nibfin.sub.workers.dev',
+    'https://nibfin.sub.workers.dev:8443',
+    'https://nibfin.sub.workers.dev/path',
+    'https://nibfin.sub.workers.dev?q=1',
+    'https://nibfin.sub.workers.dev#f',
+    '',
+  ];
+  for (const url of refused)
+    await rejects(readWorkerLive(fetchFn, { workerUrl: url }), {
+      message: `"${url}" is not the bare URL of a workers.dev Worker; GET /live was not sent`,
     });
   deepEqual(calls, []);
 });

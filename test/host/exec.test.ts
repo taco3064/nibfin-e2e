@@ -2,7 +2,6 @@ import { deepEqual, equal, rejects, throws } from 'node:assert/strict';
 import { test } from 'node:test';
 import { childEnv, createExec, mustRun, resolveArgv } from '../../src/host/exec.ts';
 import { createServices } from '../../src/host/services.ts';
-import { cloudflareEnv } from '../../scenarios/management/setup.ts';
 
 test('children get no E2E_* variable, no NIBFIN_GITHUB_TOKEN and no inherited GH_TOKEN; GH_TOKEN only when given', () => {
   const env = {
@@ -39,13 +38,8 @@ test('children inherit no Cloudflare credential and no owner token; one command 
   deepEqual(childEnv(env, 's', { CLOUDFLARE_API_TOKEN: 'given' }), { PATH: '/bin', CLOUDFLARE_API_TOKEN: 'given', NIBFIN_PROFILE: 'e2e', GH_TOKEN: 's' });
 });
 
-test("the test owner's Cloudflare variables are read only when asked for, and a missing one is named", () => {
-  const old = { CLOUDFLARE_API_TOKEN: 'relay', CLOUDFLARE_ACCOUNT_ID: 'relay-account', CLOUDFLARE_API_TOKEN_PEER: 'peer' };
-  const all = { ...old, E2E_CLOUDFLARE_API_TOKEN: 'owner', E2E_CLOUDFLARE_ACCOUNT_ID: 'account' };
-  deepEqual(cloudflareEnv(all), { CLOUDFLARE_API_TOKEN: 'owner', CLOUDFLARE_ACCOUNT_ID: 'account' });
+test('the owner token is read trimmed, and a missing one is named', () => {
   const of = (env: Record<string, string>) => createServices('/tmp/none', () => {}, env);
-  throws(() => cloudflareEnv(old), /^Error: missing environment variable E2E_CLOUDFLARE_API_TOKEN$/);
-  throws(() => cloudflareEnv({ ...old, E2E_CLOUDFLARE_API_TOKEN: 'owner' }), /^Error: missing environment variable E2E_CLOUDFLARE_ACCOUNT_ID$/);
   throws(() => of({ E2E_SANDBOX_TOKEN: 'old' }).ownerToken(), /^Error: missing environment variable E2E_OWNER_TOKEN$/);
   equal(of({ E2E_OWNER_TOKEN: ' new\n', E2E_SANDBOX_TOKEN: 'old' }).ownerToken(), 'new');
 });

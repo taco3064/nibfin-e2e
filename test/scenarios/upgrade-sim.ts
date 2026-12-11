@@ -1,11 +1,10 @@
 import { writeFileSync } from 'node:fs';
 import { createGitHub } from '../../src/host/github.ts';
-import { createServices } from '../../src/host/services.ts';
 import type { ExecResult } from '../../src/host/exec.ts';
 import type { GhNibfinOptions, RunContext } from '../../src/types.ts';
 import { context, routes } from './fake.ts';
-import { EXEC, recordGist, setup } from './kit.ts';
-import { IMAGE, WORKER, jobId } from './nibfin-host.ts';
+import { EXEC, setup } from './kit.ts';
+import { IMAGE, jobId } from './nibfin-host.ts';
 import type { FakeContainer } from './nibfin-host.ts';
 
 export const NEW_REF = IMAGE;
@@ -14,24 +13,11 @@ export const D_OLD = `sha256:${'b'.repeat(64)}`;
 export const OLD_REF = `ghcr.io/taco3064/nibfin@${D_OLD}`;
 export const NEW_SHA = 'a'.repeat(40);
 export const OLD_SHA = 'c'.repeat(40);
-export const CF_TOKEN = 'cf-token-made-up-value';
-export const CF_ACCOUNT = '0123456789abcdef0123456789abcdef';
 export const LINK = 'https://github.com/settings/apps/nibfin-owner/permissions';
-
-/** An organization's Worker, whose record can be in the same gist. */
-export const ORG_WORKER = 'https://nibfin-7.test.workers.dev';
-/** What `upgrade` prints when a device login was not approved in time. */
-const DEVICE_LOGIN = [
-  'started: sign in to Cloudflare',
-  'open https://dash.cloudflare.com/device',
-  'enter code WXYZ1234',
-  'failed: sign in to Cloudflare (cloudflare_login_failed: wrangler login: Device authorization timed out after 300 seconds)',
-  'cloudflare_login_failed: wrangler login: Device authorization timed out after 300 seconds',
-];
 
 type Settings = Record<string, unknown> & { providers: Record<string, { slots?: number }> };
 
-/** How the simulated product, its Worker or its host deviates; with none of them it follows the rules. */
+/** How the simulated product or its host deviates; with none of them it follows the rules. */
 export interface Deviations {
   /** `upgrade` restarts nibfin-host without waiting for the running job. */
   restartsDuringJob?: boolean;
@@ -41,38 +27,16 @@ export interface Deviations {
   unit?: (text: string) => string;
   /** The restart keeps the container on the earlier image. */
   keepsOldImage?: boolean;
-  /** The Worker reports the latest build from the start. */
-  workerCurrent?: boolean;
-  /** The build the Worker reports at the start, instead of the earlier image's commit; null when it names none. */
-  startBuild?: string | null;
-  /** The first `upgrade` deploys a Worker that is already current. */
-  firstDeploys?: boolean;
-  /** The Worker names no build once it was redeployed. */
-  losesBuild?: boolean;
-  /** After the second `upgrade` the Worker reports this build, for that many reads or for good. */
-  secondBuild?: { build: string; reads?: number };
-  /** `upgrade` does not deploy the Worker. */
-  workerStaysBehind?: boolean;
-  /** A deploy drops a variable of the Worker. */
-  losesVariable?: boolean;
-  /** The second `upgrade` restarts nibfin-host, or deploys the Worker. */
+  /** The second `upgrade` restarts nibfin-host. */
   secondRestarts?: boolean;
-  secondDeploys?: boolean;
-  /** This run of `upgrade` starts a device login, which nobody approves. */
-  deviceLogin?: 1 | 2;
-  /** This run of `upgrade` signs in to Cloudflare and redeploys nothing. */
-  idleSignIn?: 1 | 2;
-  /** The first `upgrade` also redeploys an organization's Worker. */
-  redeploysOrg?: boolean;
-  /** The redeploy makes no new deployment, or has no item in the read-back. */
-  sameDeployment?: boolean;
-  noRedeployItem?: boolean;
-  /** The Workers the second `upgrade` lists, instead of the test owner's one; null leaves out the `workers:` line. */
-  secondWorkers?: string[] | null;
-  /** The Worker in the owner's gist, or null without a gist. */
-  gistWorker?: string | null;
-  /** A note the second `upgrade` prints. */
-  secondNote?: string;
+  /** A line one run of `upgrade` prints, as its progress. */
+  printed?: { run: 1 | 2; line: string };
+  /** A note `upgrade` prints; with one that a permission is pending it ends with `not_applied`. */
+  note?: string;
+  /** The build the Worker's `/live` names after the first `upgrade`, instead of the latest commit. */
+  laterBuild?: string;
+  /** `GET /live` answers with this status. */
+  liveStatus?: number;
   opensPull?: boolean;
   /** GHCR `:main` moves to a newer image once the first `upgrade` is done. */
   mainMoves?: boolean;
@@ -100,16 +64,14 @@ export interface Deviations {
   changesLogin?: boolean;
   /** Aborts the scenario once `upgrade` was started. */
   abortsInUpgrade?: boolean;
-  /** No Cloudflare variables are set. */
-  noCloudflare?: boolean;
   /** No earlier image verifies. */
   noEarlier?: boolean;
 }
 
 /**
- * A host, GitHub, GHCR, Cloudflare and Worker on one fake clock. Each sleep of the code under test moves
+ * A host, GitHub, GHCR and the Worker's `/live` on one fake clock. Each sleep of the code under test moves
  * the clock and then lets the simulated product go on: a fixture Issue gets a Shape job on the image
- * nibfin-host runs, and `upgrade` writes its files, waits for the job, restarts and deploys.
+ * nibfin-host runs, and `upgrade` writes its files, waits for the job and restarts.
  */
 export function upgradeSim(d: Deviations = {}) {
   const images = [{ Id: 'new-image', RepoDigests: [NEW_REF] }];
@@ -129,25 +91,13 @@ export function upgradeSim(d: Deviations = {}) {
   });
   const { nibfin, kit } = h;
   const repo = h.repo(EXEC);
-  if (d.gistWorker !== null) recordGist(h, d.gistWorker);
-
-  let live: string | null = d.workerCurrent ? NEW_SHA : d.startBuild === undefined ? OLD_SHA : d.startBuild;
-  /** What `/live` answers instead of `live`, and for how many reads. */
-  let other: { build: string | null; reads: number } = { build: null, reads: 0 };
-  let deployments = 1;
-  const vars: Record<string, string> = { NIBFIN_OWNER: 'owner', NIBFIN_OWNER_ID: '1', NIBFIN_APP_SLUG: 'nibfin-owner' };
-  const cf = (result: unknown) => ({ data: { success: true, result } });
-  const script = `/client/v4/accounts/${CF_ACCOUNT}/workers/scripts/nibfin-1`;
+  let live = NEW_SHA;
   const web = routes({
-    [`GET /client/v4/accounts/${CF_ACCOUNT}/workers/subdomain`]: cf({ subdomain: 'test' }),
-    [`GET ${script}/settings`]: () => cf({ bindings: Object.entries(vars).map(([name, text]) => ({ type: 'plain_text', name, text })) }),
-    [`GET ${script}/secrets`]: cf([{ name: 'NIBFIN_WEBHOOK_SECRET' }]),
-    [`GET ${script}/deployments`]: () => cf({ deployments: [{ id: `d${deployments}`, created_on: '2026-12-01T00:00:00Z' }] }),
-    'GET /live': () => ({ data: { build: other.reads-- > 0 ? other.build : live } }),
+    'GET /live': () => ({ status: d.liveStatus ?? 200, data: { build: live } }),
     'GET /token': { token: 'anon' },
   });
   const tags: Record<string, string> = { main: D_NEW, [NEW_SHA]: D_NEW, [OLD_SHA]: D_OLD };
-  /** Every request that carried the Cloudflare token or went to the Worker, as `<host> <authorization>`. */
+  /** Every request that went to the Worker, as `<host> <authorization>`. */
   const sent = new Set<string>();
   kit.fetch = async (input, init) => {
     const url = new URL(String(input));
@@ -210,24 +160,19 @@ export function upgradeSim(d: Deviations = {}) {
   const upgrades: (GhNibfinOptions | undefined)[] = [];
   let step: (() => void) | undefined;
   const save = (s: unknown) => writeFileSync(nibfin.file, JSON.stringify(s));
-  /** The command's output; `redeploys` are the Workers it redeployed, after one sign-in. */
-  const readBack = (nth: number, redeploys: string[]): ExecResult => {
+  /** The command's output on its `nth` run. */
+  const readBack = (nth: number): ExecResult => {
     const open = d.openItems ?? [];
-    const signIn = redeploys.length > 0 || d.idleSignIn === nth;
-    const changes = [...(signIn ? ['sign in to Cloudflare'] : []), ...redeploys.map((url) => `redeploy Nibfin Worker ${url}`)];
-    const shown = changes.filter((x) => !(d.noRedeployItem && x.startsWith('redeploy')));
     const items = [
       `[confirmed] pull image ${NEW_REF}: present`,
-      ...shown.map((x) => `[confirmed] ${x}: ${x.startsWith('redeploy') ? NEW_SHA : 'signed in for this run; nothing stored'}`),
+      '[confirmed] align settings: aligned',
+      '[confirmed] restart nibfin-host-1-e2e.service: active',
       ...open.map((i) => `[not confirmed] ${i}`),
     ];
-    const urls = nth === 2 && d.secondWorkers !== undefined ? d.secondWorkers : [WORKER, ORG_WORKER];
-    const workers = urls?.map((url) => `map[build:${NEW_SHA} current:true owner:true url:${url}]`).join(' ');
-    const workersLine = workers === undefined ? [] : [`workers: [${workers}]`];
-    const notes = nth === 2 && d.secondNote !== undefined ? ['notes:', `  - ${d.secondNote}`] : [];
-    const stdout = [`commit: ${NEW_SHA}`, `image: ${NEW_REF}`, ...workersLine, 'items:', ...items.map((i) => `  ${i}`), ...notes, ''].join('\n');
-    const progress = changes.flatMap((x) => [`started: ${x}`, `done: ${x}`]);
-    return open.length
+    const notes = d.note === undefined ? [] : ['notes:', `  - ${d.note}`];
+    const stdout = [`commit: ${NEW_SHA}`, `image: ${NEW_REF}`, 'items:', ...items.map((i) => `  ${i}`), ...notes, ''].join('\n');
+    const progress = [`started: pull image ${NEW_REF}`, `done: pull image ${NEW_REF}`, ...(d.printed?.run === nth ? [d.printed.line] : [])];
+    return open.length || d.note?.includes('has not accepted')
       ? { code: 1, stdout, stderr: [...progress, 'not_applied: not current after upgrade'].join('\n') }
       : { code: 0, stdout, stderr: progress.join('\n') };
   };
@@ -240,21 +185,13 @@ export function upgradeSim(d: Deviations = {}) {
       if (first && d.abortsInUpgrade) return h.abort('the scenario ran out of time');
       const finish = () => {
         step = undefined;
-        if (d.deviceLogin === nth) return resolve({ code: 1, stdout: '', stderr: DEVICE_LOGIN.join('\n') });
-        const redeploys = [...(live === NEW_SHA ? [] : [WORKER]), ...(first && d.redeploysOrg ? [ORG_WORKER] : [])];
-        if (!d.workerStaysBehind && (live !== NEW_SHA || (first ? d.firstDeploys : d.secondDeploys))) {
-          live = NEW_SHA;
-          if (!d.sameDeployment) deployments++;
-          if (d.losesVariable) delete vars.NIBFIN_APP_SLUG;
-        }
-        if (first && d.losesBuild) other = { build: null, reads: Infinity };
-        if (!first && d.secondBuild) other = { reads: Infinity, ...d.secondBuild };
+        if (first && d.laterBuild !== undefined) live = d.laterBuild;
         if (first && d.mainMoves) tags.main = `sha256:${'e'.repeat(64)}`;
         if (first && d.opensPull) {
           repo.branches.set('nibfin/upgrade', 'c9');
           repo.pulls.push({ number: 77, state: 'open', head: { ref: 'nibfin/upgrade', sha: 'c9' } } as (typeof repo.pulls)[number]);
         }
-        resolve(readBack(nth, redeploys));
+        resolve(readBack(nth));
       };
       const restart = () => {
         if (running().length && !d.restartsDuringJob) return;
@@ -291,14 +228,13 @@ export function upgradeSim(d: Deviations = {}) {
     step?.();
     await new Promise((r) => setImmediate(r));
   };
-  const logs: string[] = [];
-  const services = createServices('/none', (m) => logs.push(m), d.noCloudflare ? {} : { E2E_CLOUDFLARE_API_TOKEN: CF_TOKEN, E2E_CLOUDFLARE_ACCOUNT_ID: CF_ACCOUNT });
   const facts: RunContext['facts'] = (id) => (id === 'nibfin' ? { ...kit.facts(id), commands: [], hostBefore: {} } : undefined);
   const ctx = context(github, {
     facts,
     signal: kit.signal,
     exec: kit.exec,
-    secretValues: () => [CF_TOKEN],
+    secretValues: () => [],
+    ownerLogin: async () => nibfin.owner,
     claudeSettings: async () => (d.changesLogin && upgrades.length ? { env: { T: 'other' } } : { env: { T: 's' } }),
     gh: async () => (d.noEarlier ? { code: 1, stdout: '', stderr: 'no attestations found' } : { code: 0, stdout: '', stderr: '' }),
     ghNibfin: async (args, o) => {
@@ -310,5 +246,5 @@ export function upgradeSim(d: Deviations = {}) {
       return r;
     },
   });
-  return { ...h, kit, ctx, services, upgrades, sent, images, web, delays };
+  return { ...h, kit, ctx, upgrades, sent, images, web, delays };
 }
