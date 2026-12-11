@@ -298,7 +298,7 @@ test('nibfin: runner add, the switch to scripted, then init on both sandboxes, w
   deepEqual(
     (f.commands as { args: string[]; code: number; stdout: string }[]).map((c) => [c.args.join(' '), c.code, c.stdout]),
     [
-      ['station add claude --jobs 4 --yes', 0, `jobs: 4\nworker: ${WORKER}\nname: ${h.nibfin.name}\n`],
+      ['station add claude --jobs 4 --yes', 0, `jobs: 4\njobsAuto: false\nworker: ${WORKER}\nname: ${h.nibfin.name}\n`],
       ['init --yes', 0, 'registered'],
       [`init -R ${PEER} --yes`, 0, 'registered'],
     ],

@@ -4,13 +4,26 @@ import { parseIni, readHostState, readTask, userRuntimeDir } from '../../src/hos
 import type { HostRun, LinuxHostState, WindowsHostState } from '../../src/host/hoststate.ts';
 import { STAGING_WORKER_URL } from '../../src/host/config.ts';
 import type { RunContext, Scenario } from '../../src/types.ts';
-import { Check, outcomeOf, tail } from '../lib/check.ts';
+import { Check, message, outcomeOf, tail } from '../lib/check.ts';
 import { parseHelp } from '../lib/gh.ts';
 import { nibfinFacts, whoami } from '../lib/github.ts';
-import { downProblem, errorLine, hostText, readHostStatus, sameUrl, slotTotal, workerAt } from '../lib/host-status.ts';
+import {
+  commandOutput,
+  downProblem,
+  errorLine,
+  hostText,
+  parseHostStatus,
+  readHostStatus,
+  sameUrl,
+  slotTotal,
+  stationProviders,
+  workerAt,
+  workerOfOwner,
+} from '../lib/host-status.ts';
 import type { HostStatus } from '../lib/host-status.ts';
 import { readHostPorts } from '../lib/listeners.ts';
-import { hostUnit, latestProviderRestart, runnerHostOf } from '../lib/runners.ts';
+import { requireProvider, writeStationProvider } from '../lib/runner-env.ts';
+import { hostUnit, latestProviderRestart, restartHost, runnerHostOf } from '../lib/runners.ts';
 import type { RunnerHost } from '../lib/runners.ts';
 import { startTask } from '../lib/start-task.ts';
 import { DEADLINE, remoteWait } from '../lib/waits.ts';
@@ -20,7 +33,7 @@ export const hostRun =
     (argv, env) =>
       ctx.exec(argv, { env });
 
-/** User units enabled now that were not enabled before runner add. */
+/** User units enabled now that were not enabled before station add. */
 export function newEnabledUnits(before: LinuxHostState, now: LinuxHostState): string[] {
   const had = new Set(before.units.filter((u) => u.state === 'enabled').map((u) => u.name));
   return now.units.filter((u) => u.state === 'enabled' && !had.has(u.name)).map((u) => u.name);
@@ -96,13 +109,103 @@ export async function waitConnected(host: RunnerHost): Promise<{ status: HostSta
   }
 }
 
-/** The value of the last `slots:` line `runner add` printed, as text. */
-export const slotsLine = (stdout: string): string | undefined =>
-  [...stdout.matchAll(/^[ \t]*slots:[ \t]*(.*?)[ \t]*\r?$/gm)].at(-1)?.[1];
+/** The value of the last `<key>:` line `station add` printed as its read-back, as text. */
+export const printedValue = (stdout: string, key: string): string | undefined =>
+  [...stdout.matchAll(new RegExp(`^[ \\t]*${key}:[ \\t]*(.*?)[ \\t]*\\r?$`, 'gm'))].at(-1)?.[1];
 
-/** The slot totals by provider, as text that is the same for the same totals. */
-const totalsOf = (status: HostStatus) =>
-  (status.nibfinHost?.slots ?? []).map((s) => `${s.provider} ${s.total}`).sort().join(', ') || 'none';
+/** What of the station a refused or failed `station add` must leave as it was: its job count, automatic flag and providers. */
+export const stationShape = (status: HostStatus): string =>
+  JSON.stringify({ jobs: slotTotal(status), auto: status.nibfinHost?.jobsAuto === true, providers: stationProviders(status).sort() });
+
+const GIB = 1024 ** 3;
+/** The kernel rounds a cgroup's memory.max down to a page. */
+const PAGE_KB = 4;
+
+/** The memory budget `gh nibfin status --json` reports (`host.memory`) and the station's verification positions. */
+export interface Budget {
+  totalKB: number;
+  /** `slice`, `dedicated`, `machine` or `none`. */
+  kind: string;
+  limitKB: number;
+  slice?: string;
+  /** `host.nibfinHost.verification.total`, when nibfin-host reports it. */
+  verification?: number;
+}
+
+function field(o: unknown, key: string, at: string): Record<string, unknown> {
+  const v = (o as Record<string, unknown> | undefined)?.[key];
+  if (typeof v !== 'object' || v === null || Array.isArray(v))
+    throw new Error(`gh nibfin status --json: ${at}.${key} is missing or not an object`);
+  return v as Record<string, unknown>;
+}
+
+function count(o: Record<string, unknown>, key: string, at: string): number {
+  const v = o[key];
+  if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) throw new Error(`gh nibfin status --json: ${at}.${key} is missing or not a count`);
+  return v;
+}
+
+/** Reads the memory budget part of `gh nibfin status --json`; a field it needs that is missing or malformed throws naming it. */
+export function parseBudget(stdout: string): Budget {
+  const host = field(JSON.parse(stdout), 'host', '');
+  const memory = field(host, 'memory', 'host');
+  const budget = field(memory, 'budget', 'host.memory');
+  const kind = budget.kind;
+  if (typeof kind !== 'string') throw new Error('gh nibfin status --json: host.memory.budget.kind is missing or not a string');
+  const slice = budget.slice;
+  if (slice !== undefined && typeof slice !== 'string') throw new Error('gh nibfin status --json: host.memory.budget.slice is not a string');
+  const verification = (host.nibfinHost as Record<string, unknown> | undefined)?.verification;
+  return {
+    totalKB: count(memory, 'totalKB', 'host.memory'),
+    kind,
+    limitKB: count(budget, 'limitKB', 'host.memory.budget'),
+    slice,
+    verification:
+      verification === undefined || verification === null
+        ? undefined
+        : count(verification as Record<string, unknown>, 'total', 'host.nibfinHost.verification'),
+  };
+}
+
+/** One read of `status --json`: the shared parse and the local memory budget. */
+async function readLocal(host: RunnerHost): Promise<{ status: HostStatus; budget: Budget }> {
+  const r = await host.ghNibfin(['status', '--json']);
+  if (r.code !== 0) throw new Error(`gh nibfin status --json exited ${r.code}: ${commandOutput(r)}`);
+  return { status: parseHostStatus(r.stdout), budget: parseBudget(r.stdout) };
+}
+
+/** Proposal R6.2: the default limit is the machine's memory less a reserve of max(4 GiB, 25%), in KiB. */
+export function defaultLimitKB(totalKB: number): number {
+  const total = totalKB * 1024;
+  return Math.floor((total - Math.max(4 * GIB, Math.floor(total / 4))) / 1024);
+}
+
+/** Whether two limits in KiB are the same up to the page the kernel rounds down to. */
+export const sameLimit = (a: number, b: number): boolean => Math.abs(a - b) <= PAGE_KB;
+
+/** Proposal R5.79: the automatic job count, floor(limit / 2 GiB) less the verification positions, from 1 to 64. */
+export const autoJobs = (limitKB: number, verification: number): number =>
+  Math.min(64, Math.max(1, Math.floor((limitKB * 1024) / (2 * GIB)) - verification));
+
+/** The counts that agree with R5.79 for a limit read as `limitKB`: the limit itself or one page more (the kernel rounded it down). */
+export const autoJobsAccepted = (limitKB: number, verification: number): number[] => [
+  ...new Set([autoJobs(limitKB, verification), autoJobs(limitKB + PAGE_KB, verification)]),
+];
+
+/** Why the automatic run is not made now (it needs an idle station and Worker and a limit to compute from), or undefined when it can be. */
+export function automaticNotReached(status: HostStatus, budget: Budget, owner: string): string | undefined {
+  if (budget.kind !== 'slice' && budget.kind !== 'dedicated')
+    return `the memory budget is ${budget.kind} (limit ${budget.limitKB} KiB), so the host has no limit this check can compute the count from`;
+  const h = status.nibfinHost;
+  if (!h || downProblem(status) !== undefined) return `nibfin-host is not serving; ${hostText(status)}`;
+  if (h.error) return `nibfin-host reports ${errorLine(h.error)}`;
+  if (h.jobs.length || (h.shared?.busy ?? 0) > 0) return `the station is not idle; ${hostText(status)}`;
+  const w = workerOfOwner(status, owner);
+  if (!w?.queue) return `the queue of the Worker of ${owner} is not known${w?.queueError ? `: ${errorLine(w.queueError)}` : ''}`;
+  if (w.queue.queued > 0 || w.queue.running > 0)
+    return `the Worker ${w.url} has ${w.queue.queued} queued and ${w.queue.running} running job(s)`;
+  return undefined;
+}
 
 /** `systemctl --user` of the host user, with the user manager's runtime directory the shell may not set. */
 async function systemctlUser(ctx: RunContext, args: string[]): Promise<string> {
@@ -156,27 +259,171 @@ async function which(ctx: RunContext, program: string): Promise<string> {
   return p;
 }
 
+/** Proposal R5.26's range and R5.103's exclusion: refused before anything is read or written, so the station stays as it was. */
+async function checkRefusals(c: Check, ctx: RunContext, host: RunnerHost): Promise<void> {
+  const before = stationShape(await readHostStatus(host.ghNibfin));
+  for (const jobs of ['0', '65']) {
+    const r = await ctx.ghNibfin(['station', 'add', 'claude', '--jobs', jobs, '--yes']);
+    const out = `${r.stdout}\n${r.stderr}`;
+    c.that(
+      r.code !== 0 && /invalid_argument/.test(out) && /jobs/i.test(out),
+      'R5.26',
+      `station add claude --jobs ${jobs} --yes must be refused as invalid_argument naming --jobs (1 to 64 or auto); it exited ${r.code}: ${tail(r, 300)}`,
+    );
+  }
+  const both = await ctx.ghNibfin(['station', 'add', 'claude', '--memory', '4G', '--dedicated', '--yes']);
+  c.that(
+    both.code !== 0,
+    'R5.103',
+    `station add claude --memory 4G --dedicated --yes exited 0; --memory and --dedicated exclude each other: ${tail(both, 300)}`,
+  );
+  const after = stationShape(await readHostStatus(host.ghNibfin));
+  c.that(after === before, 'R5.26', `a refused station add changed the station from ${before} to ${after}`);
+}
+
+/** Proposal R5.28 on Linux: nibfin.slice carries the R6.2 default limit. Returns the entry for a check that could not be reached. */
+async function checkSlice(c: Check, ctx: RunContext, host: RunnerHost): Promise<{ note?: string; limit?: string }> {
+  const { budget } = await readLocal(host);
+  if (budget.kind !== 'slice')
+    return { note: `the Linux resource limit (R5.28): status reports the memory budget as ${budget.kind} (limit ${budget.limitKB} KiB), not a nibfin.slice, so the user slice's limit cannot be judged` };
+  c.that(budget.slice === 'nibfin.slice', 'R5.28', `the budget names the slice ${budget.slice ?? '(none)'}, expected nibfin.slice`);
+  const want = defaultLimitKB(budget.totalKB);
+  c.that(
+    sameLimit(budget.limitKB, want),
+    'R5.28',
+    `the limit status reports is ${budget.limitKB} KiB, expected the host's ${budget.totalKB} KiB less max(4 GiB, 25%) = ${want} KiB (Proposal R6.2)`,
+  );
+  const show = await systemctlUser(ctx, ['show', 'nibfin.slice', '-p', 'MemoryMax']);
+  const bytes = /^MemoryMax=(\d+)$/m.exec(show)?.[1];
+  c.that(
+    bytes !== undefined && sameLimit(Math.floor(Number(bytes) / 1024), budget.limitKB),
+    'R5.28',
+    `systemctl --user show nibfin.slice has MemoryMax=${bytes ?? (show.trim() || '(empty)')}, expected the limit status reports, ${budget.limitKB} KiB`,
+  );
+  return { limit: `${budget.limitKB} KiB` };
+}
+
+/** What the R5.79 part leaves to the run: the summary text, and the problem of putting the station back, if any. */
+interface Automatic {
+  summary?: string;
+  /** Set when putting the station back failed; the restore ran whenever the automatic `station add` was issued. */
+  restore?: string;
+  failure?: unknown;
+}
+
+/**
+ * Proposal R5.79 on Linux: `station add claude --jobs auto` computes the job count from the limit
+ * status reports. It runs only on an idle station and Worker (Proposal R8.27: the command gives the
+ * station `claude` beside `scripted`), and the station is put back to the provisioning count on
+ * `scripted` before this returns, whatever the run did.
+ */
+async function checkAutomatic(
+  c: Check,
+  ctx: RunContext,
+  host: RunnerHost,
+  login: string,
+  n: number,
+  dir: string | undefined,
+  notReached: string[],
+): Promise<Automatic> {
+  if (dir === undefined) {
+    notReached.push('the automatic job count (R5.79): no directory outside any Repository was recorded to run station add in');
+    return {};
+  }
+  const first = await readLocal(host);
+  const why = automaticNotReached(first.status, first.budget, login);
+  if (why !== undefined) {
+    notReached.push(`the automatic job count (R5.79): ${why}; station add --jobs auto was not run`);
+    return {};
+  }
+  const out: Automatic = {};
+  try {
+    const r = await ctx.ghNibfin(['station', 'add', 'claude', '--jobs', 'auto', '--yes'], { cwd: dir });
+    if (c.that(r.code === 0, 'R5.79', `station add claude --jobs auto --yes exited ${r.code}: ${tail(r, 300)}`)) {
+      c.that(
+        printedValue(r.stdout, 'jobsAuto') === 'true',
+        'R5.79',
+        `station add claude --jobs auto printed jobsAuto: ${printedValue(r.stdout, 'jobsAuto') ?? '(no line)'}, expected true`,
+      );
+      const { problem } = await waitConnected(host);
+      if (problem !== undefined) c.fail('R5.79', problem);
+      const now = await readLocal(host);
+      const h = now.status.nibfinHost;
+      c.that(
+        h?.jobsAuto === true,
+        'R5.79',
+        `status reports the station's job count as ${h?.jobsAuto === true ? 'automatic' : 'fixed'} after --jobs auto; ${hostText(now.status)}`,
+      );
+      const printed = printedValue(r.stdout, 'verificationSlots');
+      const v = now.budget.verification ?? (printed !== undefined && /^\d+$/.test(printed) ? Number(printed) : undefined);
+      if (v === undefined)
+        c.fail(
+          'R5.79',
+          'neither status (host.nibfinHost.verification.total) nor station add (verificationSlots:) names the verification positions, so the automatic count cannot be computed',
+        );
+      else {
+        const want = autoJobsAccepted(now.budget.limitKB, v);
+        const got = slotTotal(now.status);
+        c.that(
+          want.includes(got),
+          'R5.79',
+          `the automatic station has ${got} concurrent jobs; expected ${want.join(' or ')} = floor(${now.budget.limitKB} KiB / 2 GiB) - ${v} verification, from 1 to 64`,
+        );
+        out.summary = `--jobs auto gave ${got} concurrent jobs (limit ${now.budget.limitKB} KiB, ${v} verification)`;
+      }
+    }
+  } catch (e) {
+    out.failure = e;
+  }
+  const problems: string[] = [];
+  const step = async (what: string, fn: () => Promise<void>) => {
+    try {
+      await fn();
+    } catch (e) {
+      problems.push(`${what}: ${message(e).replace(/^run state: /, '')}`);
+    }
+  };
+  // The count and the provider are put back first and the waits come after, so an abort leaves them issued.
+  await step(`station add claude --jobs ${n} --yes`, async () => {
+    const r = await ctx.ghNibfin(['station', 'add', 'claude', '--jobs', String(n), '--yes'], { cwd: dir });
+    if (r.code !== 0) throw new Error(`exited ${r.code}: ${tail(r, 300)}`);
+  });
+  await step('writing the scripted provider', () => writeStationProvider(host, 'scripted', n));
+  await step('restarting nibfin-host', async () => void (await restartHost(host)));
+  await step('reading the station back', async () => {
+    await requireProvider(host, 'scripted', n);
+    const { status, problem } = await waitConnected(host);
+    if (problem !== undefined) throw new Error(problem);
+    if (status.nibfinHost?.jobsAuto === true || slotTotal(status) !== n)
+      throw new Error(
+        `the station has ${slotTotal(status)} concurrent jobs (${status.nibfinHost?.jobsAuto === true ? 'automatic' : 'fixed'}), expected ${n} fixed; ${hostText(status)}`,
+      );
+  });
+  if (problems.length) out.restore = problems.join('; ');
+  return out;
+}
+
 export const runnerAddSetup: Scenario = {
   id: 'runner-add-setup',
-  rules: ['R5.25', 'R5.26', 'R5.27', 'R5.28', 'R5.29', 'R5.13', 'R5.15', 'R6.33'],
+  rules: ['R5.25', 'R5.26', 'R5.27', 'R5.28', 'R5.29', 'R5.79', 'R5.103', 'R5.13', 'R5.15', 'R6.33'],
   platforms: ['linux', 'windows'],
   requires: ['nibfin'],
   async run(ctx) {
     const c = new Check();
     const facts = nibfinFacts(ctx);
     const notReached: string[] = [];
-    // How many slots the nibfin step asked for; the --help check below still reads the default of 2 (R5.26).
+    // How many concurrent jobs the nibfin step asked for.
     const n = facts.runnerCount;
     const { peer } = ctx.sandbox;
 
     const order = facts.commands.map((x) => x.args.slice(0, 2).join(' '));
     c.that(
-      order[0] === 'runner add' &&
+      order[0] === 'station add' &&
         order[1] === 'init --yes' &&
         order[2] === `init -R` &&
         facts.commands.slice(0, 3).every((x) => x.code === 0),
       'R5.25',
-      `expected runner add, then init, then init -R ${peer}, each exiting 0; saw ${facts.commands.map((x) => `${x.args.join(' ')} → ${x.code}`).join(', ')}`,
+      `expected station add, then init, then init -R ${peer}, each exiting 0; saw ${facts.commands.map((x) => `${x.args.join(' ')} → ${x.code}`).join(', ')}`,
     );
 
     const me = await whoami(ctx.github);
@@ -187,23 +434,28 @@ export const runnerAddSetup: Scenario = {
     if (problem !== undefined) c.fail('R5.29', problem);
 
     const add = facts.commands[0];
-    const slots = slotsLine(add?.stdout ?? '');
+    const printedJobs = printedValue(add?.stdout ?? '', 'jobs');
+    const printedAuto = printedValue(add?.stdout ?? '', 'jobsAuto');
     c.that(
-      slots === String(n),
+      printedJobs === String(n) && printedAuto === 'false',
       'R5.26',
-      `runner add claude --count ${n} printed ${slots === undefined ? `no slots: line (${tail(add ?? { stdout: '', stderr: '' }, 300) || 'no output'})` : `slots: ${slots}`}, expected slots: ${n}`,
+      `station add claude --jobs ${n} printed ${printedJobs === undefined ? `no jobs: line (${tail(add ?? { stdout: '', stderr: '' }, 300) || 'no output'})` : `jobs: ${printedJobs}, jobsAuto: ${printedAuto ?? '(no line)'}`}, expected jobs: ${n} and jobsAuto: false`,
     );
-    c.that(slotTotal(status) === n, 'R5.26', `status reports ${slotTotal(status)} slot(s) after runner add claude --count ${n}, expected ${n}; ${hostText(status)}`);
+    c.that(
+      slotTotal(status) === n && h?.jobsAuto !== true,
+      'R5.26',
+      `status reports ${slotTotal(status)} concurrent jobs${h?.jobsAuto === true ? ' (automatic)' : ''} after station add claude --jobs ${n}, expected ${n} fixed; ${hostText(status)}`,
+    );
 
-    c.that(h?.installed === true && h.service === 'active', 'R5.29', `nibfin-host must be installed with an active service after runner add; ${hostText(status)}`);
+    c.that(h?.installed === true && h.service === 'active', 'R5.29', `nibfin-host must be installed with an active service after station add; ${hostText(status)}`);
     if (facts.hostBefore.platform === 'linux') {
       const had = facts.hostBefore.units.find((u) => u.name === unit);
-      c.that(!had, 'R5.29', `the host already had ${unit} (${had?.state}) before runner add, so runner add did not install it`);
+      c.that(!had, 'R5.29', `the host already had ${unit} (${had?.state}) before station add, so station add did not install it`);
     }
     c.that(
       add?.code === 0 && facts.runnerAddDir !== undefined,
       'R5.29',
-      `runner add exited ${add?.code ?? 'without a recorded code'} in ${facts.runnerAddDir ?? 'a directory that was not recorded'}; it must register the host from a directory outside any Repository`,
+      `station add exited ${add?.code ?? 'without a recorded code'} in ${facts.runnerAddDir ?? 'a directory that was not recorded'}; it must register the host from a directory outside any Repository`,
     );
     c.that(
       sameUrl(STAGING_WORKER_URL, h?.worker),
@@ -216,18 +468,23 @@ export const runnerAddSetup: Scenario = {
       if (entry !== undefined) notReached.push(entry);
     });
 
-    await c.part('R5.26', async () => {
-      const help = await ctx.ghNibfin(['runner', 'add', '--help']);
-      const count = parseHelp(help.stdout).flags.find((f) => f.name === 'count');
+    await c.part('R5.103', async () => {
+      const help = await ctx.ghNibfin(['station', 'add', '--help']);
+      const flags = parseHelp(help.stdout).flags.map((f) => f.name);
+      const missing = ['jobs', 'memory', 'dedicated', 'verification-jobs', 'code'].filter((f) => !flags.includes(f));
       c.that(
-        help.code === 0 && count?.default === '2',
-        'R5.26',
-        `runner add --help shows --count with default ${count?.default ?? 'none'}, expected 2 (${tail(help, 200)})`,
+        help.code === 0 && !missing.length,
+        'R5.103',
+        `station add --help lacks ${missing.map((f) => `--${f}`).join(', ') || 'nothing'} (exit ${help.code}; ${tail(help, 200)})`,
       );
     });
+    await c.part('R5.26', () => checkRefusals(c, ctx, host));
 
     const run = hostRun(ctx);
     const now = await readHostState(run, ctx.target.platform);
+    let slice: string | undefined;
+    let auto: Automatic = {};
+    let automaticError: unknown;
     if (now.platform === 'linux' && facts.hostBefore.platform === 'linux') {
       const before = facts.hostBefore;
       await c.part('R5.15', () => checkUnit(c, ctx, unit));
@@ -239,6 +496,11 @@ export const runnerAddSetup: Scenario = {
         'R5.28',
         `/etc/systemd/system changed: added ${sysAdded.join(', ') || 'nothing'}, removed ${sysGone.join(', ') || 'nothing'}`,
       );
+      await c.part('R5.28', async () => {
+        const r = await checkSlice(c, ctx, host);
+        slice = r.limit;
+        if (r.note !== undefined) notReached.push(r.note);
+      });
 
       await c.part('R5.27', async () => {
         // A PATH with gh (and git, which gh may need to find the repository) but no Podman.
@@ -246,21 +508,29 @@ export const runnerAddSetup: Scenario = {
         rmSync(bin, { recursive: true, force: true });
         mkdirSync(bin, { recursive: true });
         for (const p of ['gh', 'git']) symlinkSync(await which(ctx, p), join(bin, p));
-        const slotsBefore = totalsOf(await readHostStatus(host.ghNibfin));
-        const r = await ctx.ghNibfin(['runner', 'add', 'claude', '--count', '1', '--yes'], { env: { PATH: bin } });
-        c.that(r.code !== 0, 'R5.27', `runner add without Podman on PATH exited 0 (${tail(r, 300)})`);
+        const stationBefore = stationShape(await readHostStatus(host.ghNibfin));
+        // No --jobs: nothing else of the station would change (Proposal R5.26).
+        const r = await ctx.ghNibfin(['station', 'add', 'claude', '--yes'], { env: { PATH: bin } });
+        c.that(r.code !== 0, 'R5.27', `station add without Podman on PATH exited 0 (${tail(r, 300)})`);
         c.that(
           /podman/i.test(r.stdout + r.stderr),
           'R5.27',
-          `runner add without Podman does not name Podman: ${tail(r, 300)}`,
+          `station add without Podman does not name Podman: ${tail(r, 300)}`,
         );
         const after = await readHostStatus(host.ghNibfin);
         c.that(
-          totalsOf(after) === slotsBefore,
+          stationShape(after) === stationBefore,
           'R5.27',
-          `runner add without Podman changed the slots from ${slotsBefore} to ${totalsOf(after)}; ${hostText(after)}`,
+          `station add without Podman changed the station from ${stationBefore} to ${stationShape(after)}; ${hostText(after)}`,
         );
       });
+
+      // The last part: everything above judged the station as provisioning left it.
+      try {
+        auto = await checkAutomatic(c, ctx, host, me.login, n, facts.runnerAddDir, notReached);
+      } catch (e) {
+        automaticError = e;
+      }
     }
     if (now.platform === 'windows' && facts.hostBefore.platform === 'windows') {
       const before = facts.hostBefore;
@@ -270,7 +540,7 @@ export const runnerAddSetup: Scenario = {
         c.that(
           state === 'running',
           'R5.27',
-          `podman machine is ${state ?? `not readable (${tail(r, 200)})`} after runner add, expected running`,
+          `podman machine is ${state ?? `not readable (${tail(r, 200)})`} after station add, expected running`,
         );
       });
       const w = wslconfigChanges(before.wslconfig, now.wslconfig);
@@ -283,10 +553,10 @@ export const runnerAddSetup: Scenario = {
       c.that(
         !changedOther.length,
         'R5.13',
-        `.wslconfig settings that existed before runner add changed: ${changedOther.join(', ')}`,
+        `.wslconfig settings that existed before station add changed: ${changedOther.join(', ')}`,
       );
       const addedOther = w.added.filter((k) => k !== '[wsl2] vmidletimeout');
-      c.that(!addedOther.length, 'R5.28', `runner add wrote other .wslconfig settings: ${addedOther.join(', ')}`);
+      c.that(!addedOther.length, 'R5.28', `station add wrote other .wslconfig settings: ${addedOther.join(', ')}`);
 
       const tasks = newTasks(before, now);
       const details = await Promise.all(tasks.map(async (t) => ({ t, d: await readTask(run, t) })));
@@ -308,10 +578,18 @@ export const runnerAddSetup: Scenario = {
         );
       }
     }
-    return outcomeOf(
+    const failure = auto.failure ?? automaticError;
+    if (failure !== undefined) {
+      if (auto.restore === undefined) throw failure;
+      throw new Error(`run state: restoring the station failed: ${auto.restore}; the scenario had also failed: ${message(failure)}`, { cause: failure });
+    }
+    const outcome = outcomeOf(
       c,
       notReached,
-      `runner add in ${facts.runnerAddDir} installed nibfin-host ${h?.name}, which is connected to the account's Worker ${h?.worker} with ${n} slots and no published or listening port; always-on setup applied on ${ctx.target.platform}`,
+      `station add in ${facts.runnerAddDir} installed nibfin-host ${h?.name}, which is connected to the account's Worker ${h?.worker} with ${n} fixed concurrent jobs and no published or listening port${auto.summary ? `; ${auto.summary}` : ''}${slice ? `; nibfin.slice limits memory to ${slice}` : ''}; always-on setup applied on ${ctx.target.platform}`,
     );
+    if (auto.restore === undefined) return outcome;
+    const problem2 = `run state: restoring the station after the automatic count failed: ${auto.restore}`;
+    return { status: 'failed', reason: outcome.status === 'failed' ? `${problem2}; the scenario had also failed: ${outcome.reason}` : problem2 };
   },
 };

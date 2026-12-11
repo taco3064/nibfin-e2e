@@ -1,7 +1,7 @@
-// Proposal R5.30: `runner add` for a provider that is not logged in yet goes on to guide
-// the CLI's own login. Codex has no login on the gate host, so `runner add codex` takes
+// Proposal R5.30: `station add` for a provider that is not logged in yet goes on to guide
+// the CLI's own login. Codex has no login on the gate host, so `station add codex` takes
 // that path; the scenario stops at the guide and never authorizes. The same check is
-// Proposal R5.34's first-login clause ("the first login is guided by runner add").
+// Proposal R5.34's first-login clause ("the first login is guided by station add").
 // Proposal R6.11: while the guide is shown, the login runs the CLI's own login in an
 // interactive container from the Jobs' image; the scenario samples Podman for it.
 import { CODEX_VOLUME, IMAGE_DIGEST } from '../../src/host/config.ts';
@@ -9,7 +9,7 @@ import type { RunContext } from '../../src/types.ts';
 import { claudeLoggedIn, defineScenario, providerLogin, statusJson } from '../dashboard/support.ts';
 import type { Secrets } from '../dashboard/support.ts';
 import { tail } from '../lib/check.ts';
-import { downProblem, hostText, readHostStatus } from '../lib/host-status.ts';
+import { downProblem, hostText, readHostStatus, slotTotal } from '../lib/host-status.ts';
 import type { HostStatus } from '../lib/host-status.ts';
 import { mainDigest } from '../lib/image.ts';
 import { IMAGE } from '../lib/observed-facts.ts';
@@ -170,7 +170,7 @@ async function checkLoginContainer(
   });
 }
 
-/** One read of `gh nibfin status --json`: the Runner part as the shared reader checks it, and the whole output for the logins. */
+/** One read of `gh nibfin status --json`: the station part as the shared reader checks it, and the whole output for the logins. */
 async function readStatus(host: Pick<RunnerHost, 'ghNibfin'>): Promise<{ status: HostStatus; raw: unknown }> {
   let stdout = '';
   const status = await readHostStatus(async (args) => {
@@ -181,28 +181,33 @@ async function readStatus(host: Pick<RunnerHost, 'ghNibfin'>): Promise<{ status:
   return { status, raw: JSON.parse(stdout) };
 }
 
-/** How many slots of each provider the settings give nibfin-host; a provider not listed has none. */
+/** Which providers the station has, with the station's job count for each; a provider not listed has none. */
 const slotTotals = (status: HostStatus) => new Map((status.nibfinHost?.slots ?? []).map((s) => [s.provider, s.total]));
+
+/** The station's concurrent jobs and whether that count is automatic. */
+const jobsOf = (status: HostStatus) => ({ total: slotTotal(status), auto: status.nibfinHost?.jobsAuto === true });
 
 /** What the scenario needs to know of the host before it starts. */
 export interface Before {
   slots: Map<string, number>;
+  /** The station's concurrent jobs and automatic flag. */
+  jobs: { total: number; auto: boolean };
   /** The digest of the image nibfin-host runs now; `upgrade` may have changed it since provisioning. */
   digest: string;
 }
 
-/** Requires a serving nibfin-host without any Codex slot or login. Every failure here is the run's state, never R5.30. */
+/** Requires a serving nibfin-host without codex on its station or a codex login. Every failure here is the run's state, never R5.30. */
 export async function precondition(ctx: RunContext): Promise<Before> {
   const { status, raw } = await readStatus(runnerHostOf(ctx));
   const down = downProblem(status);
-  if (down !== undefined) throw new Error(`nibfin-host must be serving before runner add codex, but ${down}; ${hostText(status)}`);
+  if (down !== undefined) throw new Error(`nibfin-host must be serving before station add codex, but ${down}; ${hostText(status)}`);
   const login = providerLogin(raw, PROVIDER);
   if (login !== false)
     throw new Error(
       `gh nibfin status --json reports codex ${login ? 'logged in' : 'with no login entry'}; expected codex not logged in`,
     );
   const slots = slotTotals(status);
-  if (slots.get(PROVIDER)) throw new Error(`nibfin-host has ${slots.get(PROVIDER)} codex slot(s) before runner add; ${hostText(status)}`);
+  if (slots.get(PROVIDER)) throw new Error(`nibfin-host already has codex on its station before station add; ${hostText(status)}`);
   if (await volumeExists(ctx, CODEX_VOLUME)) {
     const files = await listVolume(ctx.exec, CODEX_VOLUME);
     if (files.length) throw new Error(`the Codex login volume ${CODEX_VOLUME} already holds ${files.length} file(s)`);
@@ -210,11 +215,11 @@ export async function precondition(ctx: RunContext): Promise<Before> {
   const image = status.nibfinHost?.image;
   const digest = IMAGE_DIGEST.exec(image ?? '')?.[1];
   if (digest === undefined) throw new Error(`nibfin-host runs the image ${image ?? '(none named)'}, expected ${IMAGE}@sha256:<digest>`);
-  return { slots, digest };
+  return { slots, jobs: jobsOf(status), digest };
 }
 
 /** Removes what the attempt created and checks the run can go on; returns the problems. */
-export async function cleanup(ctx: RunContext, before: Pick<Before, 'slots'>, stop: () => Promise<unknown>): Promise<string[]> {
+export async function cleanup(ctx: RunContext, before: Pick<Before, 'slots' | 'jobs'>, stop: () => Promise<unknown>): Promise<string[]> {
   const problems: string[] = [];
   const step = async (what: string, fn: () => Promise<void>) => {
     try {
@@ -224,11 +229,11 @@ export async function cleanup(ctx: RunContext, before: Pick<Before, 'slots'>, st
     }
   };
   const host = runnerHostOf(ctx);
-  await step('stopping runner add', async () => void (await stop()));
-  await step('runner remove codex', async () => {
-    const r = await ctx.ghNibfin(['runner', 'remove', PROVIDER, '--delete-login', '--yes']);
+  await step('stopping station add', async () => void (await stop()));
+  await step('station remove codex', async () => {
+    const r = await ctx.ghNibfin(['station', 'remove', PROVIDER, '--delete-login', '--yes']);
     if (r.code !== 0)
-      ctx.log(`runner remove codex --delete-login --yes exited ${r.code} (noted, not fatal): ${tail(r, 300)}`);
+      ctx.log(`station remove codex --delete-login --yes exited ${r.code} (noted, not fatal): ${tail(r, 300)}`);
   });
   await step(`removing ${CODEX_VOLUME}`, async () => {
     if (await volumeExists(ctx, CODEX_VOLUME)) {
@@ -243,12 +248,12 @@ export async function cleanup(ctx: RunContext, before: Pick<Before, 'slots'>, st
     const containers = await volumeContainers(ctx, CODEX_VOLUME);
     if (containers.length) problems.push(`${containers.length} container(s) still mount ${CODEX_VOLUME}`);
   });
-  // Later scenarios need claude's login and nibfin-host with the slots it had.
+  // Later scenarios need claude's login and nibfin-host with the station it had.
   await step('read-back of nibfin-host', async () => {
     let last = await readStatus(host);
     let failed = false;
     try {
-      // runner remove may have restarted nibfin-host.
+      // station remove may have restarted nibfin-host.
       await remoteWait(host, 'nibfin-host to serve again', DEADLINE.runnerOnline, 10_000, async () => {
         if (downProblem(last.status) === undefined) return true;
         failed = true;
@@ -261,12 +266,15 @@ export async function cleanup(ctx: RunContext, before: Pick<Before, 'slots'>, st
       problems.push(`nibfin-host does not serve again: ${errorText(e)}; ${hostText(last.status)}`);
     }
     const now = slotTotals(last.status);
-    if (now.get(PROVIDER)) problems.push(`nibfin-host still has ${now.get(PROVIDER)} codex slot(s)`);
+    if (now.get(PROVIDER)) problems.push('nibfin-host still has codex on its station');
     for (const provider of new Set([...before.slots.keys(), ...now.keys()])) {
       if (provider === PROVIDER) continue;
       const [was, is] = [before.slots.get(provider) ?? 0, now.get(provider) ?? 0];
-      if (was !== is) problems.push(`nibfin-host has ${is} ${provider} slot(s), expected the ${was} it had before`);
+      if (!was !== !is) problems.push(`the station ${is ? 'has' : 'no longer has'} ${provider}, expected it ${was ? 'to stay' : 'to be absent'} as before`);
     }
+    const jobs = jobsOf(last.status);
+    if (jobs.total !== before.jobs.total || jobs.auto !== before.jobs.auto)
+      problems.push(`the station has ${jobs.total} concurrent jobs (${jobs.auto ? 'automatic' : 'fixed'}), expected the ${before.jobs.total} (${before.jobs.auto ? 'automatic' : 'fixed'}) it had before`);
     if (!claudeLoggedIn(last.raw)) problems.push('claude is no longer logged in');
   });
   return problems;
@@ -292,7 +300,7 @@ async function attempt(
     }[waited.end];
     const success = SUCCESS_LINE.test(out) ? '; the output shows a login success line instead of the step line' : '';
     throw new Error(
-      `R5.30: expected runner add codex to go on to the CLI's login guide (an "open https://…" login step) without a separate login command; observed: ${how}${success}: ${guideTail(out) || '(no output)'}`,
+      `R5.30: expected station add codex to go on to the CLI's login guide (an "open https://…" login step) without a separate login command; observed: ${how}${success}: ${guideTail(out) || '(no output)'}`,
     );
   }
   // R6.11 while the guide is shown, before the command is stopped.
@@ -307,7 +315,7 @@ async function attempt(
       `R5.30: expected codex still not logged in after the guide was abandoned; observed status reports codex ${after ? 'logged in' : 'with no login entry'}: ${guideTail(child.output())}`,
     );
   }
-  return `runner add codex printed the CLI's login step "open <URL>"${code.end === 'found' ? ' and "enter code <CODE>"' : ''} unasked; abandoned, codex still not logged in`;
+  return `station add codex printed the CLI's login step "open <URL>"${code.end === 'found' ? ' and "enter code <CODE>"' : ''} unasked; abandoned, codex still not logged in`;
 }
 
 export const runnerAddLogin = defineScenario({
@@ -327,7 +335,7 @@ export const runnerAddLogin = defineScenario({
       const text = errorText(e);
       throw new Error(/^run state: /.test(text) ? text : `run state: ${text}`, { cause: e });
     }
-    const child = ctx.startGhNibfin(['runner', 'add', PROVIDER, '--count', '1', '--yes']);
+    const child = ctx.startGhNibfin(['station', 'add', PROVIDER, '--yes']);
     let passed: string | undefined;
     let failure: string | undefined;
     const login: { check?: LoginCheck } = {};
@@ -349,6 +357,6 @@ export const runnerAddLogin = defineScenario({
       ...('failure' in check ? [check.failure] : []),
     ];
     if (failures.length) throw new Error(failures.join('; also '));
-    return `${passed}; ${'pass' in check ? check.pass : ''}; codex volume and container removed; nibfin-host serves the slots it had and claude is logged in`;
+    return `${passed}; ${'pass' in check ? check.pass : ''}; codex volume and container removed; nibfin-host serves the station it had and claude is logged in`;
   },
 });

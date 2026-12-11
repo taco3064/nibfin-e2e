@@ -1366,6 +1366,47 @@ exercised: the gate cannot uninstall the staging App. When the owner's installat
 sandboxes, the reason ends with a note that says so. A sandbox it does not cover is `run state`,
 because the provisioning `init` required it, and there is no note.
 
+### The `runner-add-setup` scenario
+
+The scenario id stays; it judges `station add` (Proposal R5.103), the first command of the `nibfin` step.
+
+- R5.25: the step ran `station add`, `init --yes` and `init -R <peer>` in that order, each exiting 0.
+- R5.26: `station add claude --jobs <N>` printed `jobs: <N>` and `jobsAuto: false`, and `status` reports `N`
+  fixed concurrent jobs. `--jobs 0` and `--jobs 65` are refused as `invalid_argument` naming `--jobs`.
+  R5.103: `station add --help` lists `--jobs`, `--memory`, `--dedicated`, `--verification-jobs` and
+  `--code`, and `--memory` with `--dedicated` is refused. A refused command leaves the station's job count,
+  automatic flag and providers as they were.
+- R5.27: `station add claude --yes` with no Podman on `PATH` fails naming Podman and changes nothing.
+- R5.28 (Linux): `/etc/systemd/system` is unchanged, and `status --json` reports `host.memory.budget` as the
+  `nibfin.slice` with the R6.2 default limit (total memory less max(4 GiB, 25%), within one 4 KiB page);
+  `systemctl --user show nibfin.slice` gives the same `MemoryMax`. A budget of another kind (the memory
+  controller is not delegated to the user manager) is reported as a not-reached entry, never as a pass.
+  `--dedicated` is not exercised.
+- R5.79 (Linux, last): when the station and the owner's Worker are idle and the budget is a slice, it runs
+  `station add claude --jobs auto --yes` and judges that `status` reports `jobsAuto` and
+  `floor(limit / 2 GiB) - verification positions` concurrent jobs, from 1 to 64. The command gives the station
+  `claude` beside `scripted`, so whatever the run did the scenario then runs `station add claude --jobs <N>`,
+  writes the `scripted` provider and restarts nibfin-host (all issued before any wait), and waits until the
+  station again has `N` fixed jobs on `scripted` alone. A step that fails fails the scenario as run state, with the
+  R5.79 result kept in the reason. Without an idle station or a slice nothing is run and the reason says why.
+- R5.29, R5.13 (Windows), R5.15 and R6.33 are unchanged.
+
+### The `confirm-preview` and `wording` scenarios
+
+`confirm-preview` (Proposal R5.21) runs `station add claude` without `--yes` through a pipe. gh-nibfin asks and
+shows its plan only on a terminal; through a pipe it refuses with `confirmation_required: … rerun with --yes`.
+The scenario judges that refusal and that the station (job count, automatic flag, providers, name) is unchanged,
+and reports the plan preview and the refusal by an answer as not exercised, because the harness has no terminal
+driver. It therefore fails on every gate run until one exists; if gh ever shows the plan in this run, the
+scenario requires it to name `station add` and to end `cancelled`, and can pass.
+
+`wording` (R5.19) looks for the whole words Pool, Runner and slot (any case) and the term 工作槽 in every `--help`,
+in the output of each `nibfin` step command and in one `gh nibfin status` text run. Field names such as
+`verificationSlots` are not words. R5.103: the root lists `station` and neither `runner` nor `host`; `station`
+lists exactly `add`, `remove`, `code`, `list` and `revoke`; `station add` has `--jobs`, `--memory`,
+`--dedicated`, `--verification-jobs` and `--code`; `station remove` has `--delete-login`.
+`login-command` also judges R5.103: `login codex` on a station without codex fails with `no_stations`.
+
 ### The `setup` scenario
 
 `setup` (`scenarios/management/setup.ts`, Linux) reruns `gh nibfin setup --yes` for the test owner,
@@ -1453,14 +1494,15 @@ resets nothing.
 
 The installation and management scenarios (`scenarios/management/`) run
 first, on the fresh host and the newly registered sandboxes; `upgrade` runs early so GHCR's main
-image has little time to move after `runner add`. `setup` comes before `upgrade`.
+image has little time to move after `station add`. `setup` comes before `upgrade`.
 `image-switch` runs right after `upgrade`, and `image-digest` after all three, because it runs
 `upgrade --yes` again once everything is current. `status-jobs` runs alone, like every scenario that is not concurrent: it puts nibfin-host on one slot and
 stops it for a while, and ends only with a connected host and idle slots. `runner-always-on` follows `host-requirements`, `runner-location` and `runner-no-periodic` and adds a 5-minute idle
 wait with no command running (Proposal R5.11). Their fixture Issues are left paused or without `scope`. Then come the Issue #299, site and
 Dashboard scenarios. `runner-add-login` runs alone after them: it starts a Codex
-login through `runner add codex`, abandons it at the guide (Proposal R5.30),
-removes what the attempt created and waits until nibfin-host serves the slots it had.
+login through `station add codex`, abandons it at the guide (Proposal R5.30),
+removes what the attempt created with `station remove codex --delete-login` and waits until nibfin-host
+serves the station it had (the same providers and the same fixed job count).
 `runner-remove` comes last because it removes the station's last provider, nibfin-host's host key and the login volume,
 and then restores the Owner's station.
 

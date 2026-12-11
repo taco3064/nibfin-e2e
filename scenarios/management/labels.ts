@@ -1,7 +1,9 @@
+import type { ExecResult } from '../../src/host/exec.ts';
 import type { Scenario } from '../../src/types.ts';
 import { Check, tail } from '../lib/check.ts';
-import { addLabels, createIssue, labelsOf, registrations } from '../lib/github.ts';
-import { sleep } from '../lib/wait.ts';
+import { addLabels, createIssue, labelsOf } from '../lib/github.ts';
+import { hostText, readHostStatus, stationProviders } from '../lib/host-status.ts';
+import type { HostStatus } from '../lib/host-status.ts';
 
 export const pauseResume: Scenario = {
   id: 'pause-resume',
@@ -38,6 +40,45 @@ export const pauseResume: Scenario = {
   },
 };
 
+/** What of the station R5.21's check compares before and after: its job count, automatic flag, providers and name. */
+const stationState = (status: HostStatus) => {
+  const h = status.nibfinHost;
+  return JSON.stringify({
+    jobs: h?.shared?.total ?? null,
+    jobsAuto: h?.jobsAuto ?? null,
+    providers: stationProviders(status).sort(),
+    name: h?.name ?? null,
+  });
+};
+
+/**
+ * Proposal R5.21 for `station add claude` without `--yes`: the R5.21 problems of that run, given
+ * the station before and after. gh asks and shows its plan only on a terminal; through a pipe it
+ * refuses with `confirmation_required` and shows no plan, which is the run this scenario makes. The
+ * plan preview and the refusal by answer then cannot be seen, and that is reported as not
+ * exercised (the repository's general rule), never as a pass.
+ */
+export function judgeConfirmPreview(r: Pick<ExecResult, 'code' | 'stdout' | 'stderr'>, before: HostStatus, after: HostStatus): string[] {
+  const problems: string[] = [];
+  const out = `${r.stdout}\n${r.stderr}`;
+  const refusedByPipe = /\bconfirmation_required\b/.test(out) && /--yes\b/.test(out);
+  const shownPlan = /\bstation add will:/.test(out) && /Apply this plan\?/.test(out);
+  if (r.code === 0) problems.push(`station add claude without --yes exited 0 instead of waiting for a confirmation: ${tail(r, 300)}`);
+  else if (!refusedByPipe && !shownPlan)
+    problems.push(`station add claude without --yes failed with something other than the confirmation (confirmation_required, rerun with --yes): ${tail(r, 300)}`);
+  const was = stationState(before);
+  const now = stationState(after);
+  if (was !== now) problems.push(`station add claude without --yes changed the station from ${was} to ${now}; ${hostText(after)}`);
+  if (shownPlan) {
+    if (!/station add|claude/i.test(out)) problems.push(`the plan shown does not name station add or claude: ${tail(r, 300)}`);
+    if (!/\bcancelled\b/.test(out)) problems.push(`answering no to the plan did not end cancelled: ${tail(r, 300)}`);
+  } else if (refusedByPipe && r.code !== 0)
+    problems.push(
+      'not exercised: the plan preview and the "n" answer need a terminal; without one gh refuses with confirmation_required and shows no plan (gh-nibfin cmd/options.go), and the harness has no terminal driver',
+    );
+  return problems;
+}
+
 export const confirmPreview: Scenario = {
   id: 'confirm-preview',
   rules: ['R5.21'],
@@ -45,23 +86,11 @@ export const confirmPreview: Scenario = {
   requires: ['nibfin'],
   async run(ctx) {
     const c = new Check();
-    const repo = ctx.sandbox.execution;
-    const before = (await registrations(ctx.github, repo)).length;
-    const r = await ctx.ghNibfin(['runner', 'add', 'claude', '--count', '1'], { input: 'n\n' });
-    c.that((r.stdout + r.stderr).trim() !== '', 'R5.21', 'runner add without --yes showed no plan');
-    c.that(
-      /claude|runner/i.test(r.stdout + r.stderr),
-      'R5.21',
-      `runner add without --yes did not show a plan naming the Runner: ${tail(r, 300)}`,
-    );
-    // Give a wrongly applied change time to reach GitHub before reading back.
-    await sleep(30_000);
-    const after = (await registrations(ctx.github, repo)).length;
-    c.that(
-      after === before,
-      'R5.21',
-      `answering "n" to runner add changed the registrations from ${before} to ${after}`,
-    );
-    return c.outcome(`runner add without --yes showed its plan and, refused, changed nothing (${after} registrations)`);
+    const before = await readHostStatus(ctx.ghNibfin);
+    // No --yes and stdin closed: gh asks nothing without a terminal, so no answer is sent.
+    const r = await ctx.ghNibfin(['station', 'add', 'claude']);
+    const after = await readHostStatus(ctx.ghNibfin);
+    for (const p of judgeConfirmPreview(r, before, after)) c.fail('R5.21', p);
+    return c.outcome('station add without --yes showed its plan, was refused and changed nothing');
   },
 };
