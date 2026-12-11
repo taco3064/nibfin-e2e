@@ -61,6 +61,6 @@ test('the invalid-config fixture has repair hand the refused Job to a person wit
   deepEqual([r.outcome, r.class], ['FOLLOW_UP', 'F']);
   deepEqual(
     r.steps.map((s) => s.link),
-    ['https://github.com/o/exec/blob/main/.nibfin.json'],
+    ['https://github.com/o/exec/blob/main/.nibfin/settings.json'],
   );
 });

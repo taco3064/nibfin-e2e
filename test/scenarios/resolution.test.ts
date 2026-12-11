@@ -87,12 +87,12 @@ const ZH = `<!-- nibfin:repair -->
 ## 排除紀錄
 
 **分類**：維運或人為操作
-**原因**：.nibfin.json 的 tools 欄位不是陣列，Core 拒絕執行 Job。
+**原因**：.nibfin/settings.json 的 tools 欄位不是陣列，Core 拒絕執行 Job。
 **依據**：pending 留言的原因 code config-invalid。
 **已做的處理**：無。
 
 ### 後續建議
-1. 修正 \`.nibfin.json\`，把 \`tools\` 改成陣列。
+1. 修正 \`.nibfin/settings.json\`，把 \`tools\` 改成陣列。
 2. 執行 \`gh nibfin doctor\` 確認設定。
 3. 移除 \`pending\`。
 `;
@@ -112,7 +112,7 @@ Reply with the option number.
 
 test('the record reader finds the record after pending and ignores the pending comment, unmarked comments and older records', () => {
   const pending = comment(
-    '<!-- nibfin:pending -->\nThe Job failed: .nibfin.json is invalid (維運或人為操作).',
+    '<!-- nibfin:pending -->\nThe Job failed: .nibfin/settings.json is invalid (維運或人為操作).',
     '2026-11-27T09:59:58Z',
     '2026-11-27T10:00:05Z',
   );
@@ -154,7 +154,7 @@ test('a Chinese record gives its class, cause and next steps; numbered next step
   const r = resolutionRecord([comment(ZH, '2026-11-27T10:02:00Z')], PENDING_AT);
   equal(r?.classLabel, '維運或人為操作');
   equal(r?.class, 'operations-or-manual');
-  equal(r?.cause, '.nibfin.json 的 tools 欄位不是陣列，Core 拒絕執行 Job。');
+  equal(r?.cause, '.nibfin/settings.json 的 tools 欄位不是陣列，Core 拒絕執行 Job。');
   deepEqual(r?.options, []);
   equal(r?.recommended, undefined);
   equal(r?.nextSteps, true);

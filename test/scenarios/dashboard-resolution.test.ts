@@ -107,9 +107,9 @@ const CHOOSE = [
 const HANDLE = [
   '<!-- nibfin:repair -->',
   '分類：維運或人為操作',
-  '原因：The repository .nibfin.json is invalid, so Core refused the Job.',
+  '原因：The repository .nibfin/settings.json is invalid, so Core refused the Job.',
   '後續建議：',
-  '1. Fix `tools` in .nibfin.json to a list.',
+  '1. Fix `tools` in .nibfin/settings.json to a list.',
   '2. Run `gh nibfin resume`.',
 ].join('\n');
 
@@ -204,18 +204,18 @@ test('needsExpected leaves out only Issues shown as 自動排除中 and eligible
 test('causeShown matches the first 20 characters loosely; nextStepLines reads the steps under the heading', () => {
   equal(
     causeShown(
-      '需要你處理 The repository .nibfin.json is…',
-      'The repository .nibfin.json is invalid, so Core refused the Job.',
+      '需要你處理 The repository .nibfin/settings.json is…',
+      'The repository .nibfin/settings.json is invalid, so Core refused the Job.',
     ),
     true,
   );
   equal(causeShown('等你選擇 · 半數如何進位是產品決策，交給 Owner', '半數如何進位是產品決策，交給 Owner。'), true);
-  equal(causeShown('something else', 'The repository .nibfin.json is invalid'), false);
+  equal(causeShown('something else', 'The repository .nibfin/settings.json is invalid'), false);
   equal(causeShown('anything', ''), false);
-  deepEqual(nextStepLines(HANDLE), ['Fix `tools` in .nibfin.json to a list.', 'Run `gh nibfin resume`.']);
+  deepEqual(nextStepLines(HANDLE), ['Fix `tools` in .nibfin/settings.json to a list.', 'Run `gh nibfin resume`.']);
   deepEqual(
-    nextStepLines('<!-- nibfin:repair -->\n## 後續建議\n- 修正 `.nibfin.json`\n- 執行 resume\n## 依據\n- run 1'),
-    ['修正 `.nibfin.json`', '執行 resume'],
+    nextStepLines('<!-- nibfin:repair -->\n## 後續建議\n- 修正 `.nibfin/settings.json`\n- 執行 resume\n## 依據\n- run 1'),
+    ['修正 `.nibfin/settings.json`', '執行 resume'],
   );
   deepEqual(nextStepLines('Next steps: fix the file'), ['fix the file']);
   deepEqual(nextStepLines(CHOOSE), []);
@@ -527,7 +527,7 @@ test('failUnlessAborted records the problem, but after an abort rethrows its rea
   const writes: string[] = [];
   throws(() => {
     failUnlessAborted(aborted.signal, after, 'R9.52', 'should not be recorded');
-    writes.push('putFile .nibfin.json');
+    writes.push('putFile .nibfin/settings.json');
   }, /harness budget of 190 min ran out/);
   deepEqual(writes, []);
   equal(after.failed, false);
@@ -581,15 +581,15 @@ test('fixtureJobs keeps repair and unknown stage words and drops other Issues an
 test('logQuote strips timestamps and ANSI codes, redacts secrets before the cut and keeps two distinct lines', () => {
   const secret = 'S3CRET-VALUE';
   const log = [
-    '2026-11-28T10:00:01.1234567Z \x1b[31mError\x1b[0m: CONFIG_INVALID .nibfin.json: "agents" must be an object',
+    '2026-11-28T10:00:01.1234567Z \x1b[31mError\x1b[0m: CONFIG_INVALID .nibfin/settings.json: "agents" must be an object',
     '2026-11-28T10:00:02.0000000Z unrelated line',
     `2026-11-28T10:00:03.0000000Z refused with ${secret} and ghp_${'a'.repeat(30)} ${'y'.repeat(400)}`,
-    '2026-11-28T10:00:01.1234567Z \x1b[31mError\x1b[0m: CONFIG_INVALID .nibfin.json: "agents" must be an object',
+    '2026-11-28T10:00:01.1234567Z \x1b[31mError\x1b[0m: CONFIG_INVALID .nibfin/settings.json: "agents" must be an object',
     '2026-11-28T10:00:04.0000000Z refused again',
   ].join('\n');
   const q = logQuote(log, [secret]);
   equal(q.length, 2);
-  equal(q[0], 'Error: CONFIG_INVALID .nibfin.json: "agents" must be an object');
+  equal(q[0], 'Error: CONFIG_INVALID .nibfin/settings.json: "agents" must be an object');
   match(q[1] as string, /^refused with \*\*\* and <token> y+$/);
   equal(q[1]?.length, 200);
   doesNotMatch(q.join(' '), /S3CRET|ghp_/);
@@ -618,12 +618,12 @@ test('with no repair job and a queue that is not empty or not readable the case 
 
 test('a refused repair Job is named with a bounded quote of its log and the Core next step', async () => {
   const { r } = reader([...BEFORE_REPAIR, job(14, 'repair', 4 * MIN, { result: 'CONFIG_INVALID' })], {
-    14: `2026-11-28T10:04:01Z CONFIG_INVALID: .nibfin.json is not valid, refusing the Job ${'z'.repeat(500)}`,
+    14: `2026-11-28T10:04:01Z CONFIG_INVALID: .nibfin/settings.json is not valid, refusing the Job ${'z'.repeat(500)}`,
   });
   const got = await jobsAfterPending(r, 803, T0);
   equal(repairCase(got), 'refused');
   const t = repairJobsText({ ...got, recordCodes: ['CONFIG_INVALID'] });
-  match(t, /repair job \S+014 .* \(CONFIG_INVALID\); log: "CONFIG_INVALID: \.nibfin\.json is not valid, refusing the Job z+"/);
+  match(t, /repair job \S+014 .* \(CONFIG_INVALID\); log: "CONFIG_INVALID: \.nibfin\/settings\.json is not valid, refusing the Job z+"/);
   ok(!/z{200}/.test(t));
   match(t, /case: a repair Job was refused or failed/);
   match(t, /next step: .*Core repair-stage defect/);

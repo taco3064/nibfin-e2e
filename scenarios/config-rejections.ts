@@ -3,7 +3,7 @@ import type { Running } from '../src/host/exec.ts';
 import type { KitFor } from './lib/kit.ts';
 import type { RuleId, Scenario } from '../src/types.ts';
 import { Checks } from './lib/checks.ts';
-import { json } from './lib/files.ts';
+import { json, OLD_SETTINGS_FILE, SETTINGS_FILE } from './lib/files.ts';
 import type { Comment, FixtureFile } from './lib/fixture.ts';
 import { close, comments, labels, prepareFixture, writeFixtureContent } from './lib/fixture.ts';
 import { agentRan, describeComments, markerOf, nibfinRunOf } from './lib/analysis.ts';
@@ -29,7 +29,7 @@ export interface RejectionCase {
   names: string[];
 }
 
-/** A `.nibfin.json` that must not reject its Job. */
+/** A `.nibfin/settings.json` that must not reject its Job. */
 export interface AcceptedCase {
   expect: 'accepted';
   name: string;
@@ -48,26 +48,26 @@ export const CASES: ConfigCase[] = [
   {
     name: 'JSON syntax error',
     rule: 'R7.2',
-    files: [{ path: '.nibfin.json', content: '{"tools": {"node": "22.15.0",\n' }],
-    names: ['.nibfin.json'],
+    files: [{ path: SETTINGS_FILE, content: '{"tools": {"node": "22.15.0",\n' }],
+    names: ['.nibfin/settings.json'],
   },
   {
     name: 'wrong role name',
     rule: 'R7.5',
-    files: [{ path: '.nibfin.json', content: json({ skills: { shap: { mode: 'extend', path: NOTE.path } } }) }, NOTE],
-    names: ['.nibfin.json', 'shap', 'accept', 'deliver', 'scope', 'shape'],
+    files: [{ path: SETTINGS_FILE, content: json({ skills: { shap: { mode: 'extend', path: NOTE.path } } }) }, NOTE],
+    names: ['.nibfin/settings.json', 'shap', 'accept', 'deliver', 'scope', 'shape'],
   },
   {
     name: 'path outside the workspace',
     rule: 'R7.7',
-    files: [{ path: '.nibfin.json', content: SKILL('../outside.md') }],
+    files: [{ path: SETTINGS_FILE, content: SKILL('../outside.md') }],
     names: ['../outside.md'],
   },
   {
     name: 'symlink escape',
     rule: 'R7.7',
     files: [
-      { path: '.nibfin.json', content: SKILL('.nibfin/skills/escape.md') },
+      { path: SETTINGS_FILE, content: SKILL('.nibfin/skills/escape.md') },
       { path: '.nibfin/skills/escape.md', symlink: '/etc/passwd' },
     ],
     names: ['.nibfin/skills/escape.md'],
@@ -75,27 +75,27 @@ export const CASES: ConfigCase[] = [
   {
     name: 'missing file',
     rule: 'R7.7',
-    files: [{ path: '.nibfin.json', content: SKILL('.nibfin/skills/missing.md') }],
+    files: [{ path: SETTINGS_FILE, content: SKILL('.nibfin/skills/missing.md') }],
     names: ['.nibfin/skills/missing.md'],
   },
   {
     name: 'removed allowedDomains',
     rule: 'R7.4',
-    files: [{ path: '.nibfin.json', content: json({ allowedDomains: ['example.com'] }) }],
-    names: ['.nibfin.json', 'allowedDomains'],
+    files: [{ path: SETTINGS_FILE, content: json({ allowedDomains: ['example.com'] }) }],
+    names: ['.nibfin/settings.json', 'allowedDomains'],
   },
   {
     name: 'removed writerBackend',
     rule: 'R7.10',
-    files: [{ path: '.nibfin.json', content: json({ writerBackend: 'firecracker' }) }],
-    names: ['.nibfin.json', 'writerBackend'],
+    files: [{ path: SETTINGS_FILE, content: json({ writerBackend: 'firecracker' }) }],
+    names: ['.nibfin/settings.json', 'writerBackend'],
   },
   {
     name: 'dispatch, provider, credential, workflow and script keys',
     rule: 'R7.1',
     files: [
       {
-        path: '.nibfin.json',
+        path: SETTINGS_FILE,
         content: json({
           provider: 'codex',
           token: 'not-a-token',
@@ -104,7 +104,7 @@ export const CASES: ConfigCase[] = [
         }),
       },
     ],
-    names: ['.nibfin.json', 'provider', 'token', 'workflow', 'scripts'],
+    names: ['.nibfin/settings.json', 'provider', 'token', 'workflow', 'scripts'],
   },
   {
     // `verify` is the one way the file may declare a workflow and a command (R7.1, R7.15). With
@@ -114,23 +114,30 @@ export const CASES: ConfigCase[] = [
     rules: ['R7.1', 'R7.15'],
     files: [
       {
-        path: '.nibfin.json',
+        path: SETTINGS_FILE,
         content: json({ waitForCi: true, verify: { test: { workflow: 'ci.yml' }, e2e: { run: 'npm test' } } }),
       },
     ],
     unnamed: ['verify', 'workflow', 'run'],
   },
   {
+    // A file that would be valid at the new path, so only its location can reject the Job (R7.2).
+    name: 'only the old root file',
+    rule: 'R7.2',
+    files: [{ path: OLD_SETTINGS_FILE, content: json({ tools: {} }) }],
+    names: ['.nibfin.json', '.nibfin/settings.json'],
+  },
+  {
     name: 'unknown models provider',
     rule: 'R7.13',
-    files: [{ path: '.nibfin.json', content: json({ models: { claud: { scope: 'sonnet' } } }) }],
-    names: ['.nibfin.json', 'claud'],
+    files: [{ path: SETTINGS_FILE, content: json({ models: { claud: { scope: 'sonnet' } } }) }],
+    names: ['.nibfin/settings.json', 'claud'],
   },
   {
     name: 'unknown models item',
     rule: 'R7.13',
-    files: [{ path: '.nibfin.json', content: json({ models: { claude: { delivr: 'sonnet' } } }) }],
-    names: ['.nibfin.json', 'delivr'],
+    files: [{ path: SETTINGS_FILE, content: json({ models: { claude: { delivr: 'sonnet' } } }) }],
+    names: ['.nibfin/settings.json', 'delivr'],
   },
 ];
 
@@ -233,7 +240,7 @@ const notInTime = (step: Step, at: string, remainingMs: number, workEndsAt: numb
   `run state: not judged in time: stopped at ${step} on ${at}; ${seconds(remainingMs)} s remained before the scenario's time limit (${new Date(workEndsAt).toISOString()})`;
 
 /**
- * What one attempt found. A Job reads the `.nibfin.json` of the commit it checked out, so the
+ * What one attempt found. A Job reads the `.nibfin/settings.json` of the commit it checked out, so the
  * rejection it writes is judged as the case that wrote that commit (`caseIndex`), which need not be
  * the case the attempt was opened for:
  * - `judged`: `holds` are case `caseIndex`'s checks, read on the attempt's Issue (`at` names
@@ -329,7 +336,7 @@ interface Judged {
   when: string;
 }
 
-/** The checks of a case whose `.nibfin.json` must be rejected. */
+/** The checks of a case whose `.nibfin/settings.json` must be rejected. */
 function rejectedHolds(o: RejectionCase, { labels: l, comments: cs, pending: rej, ran, when }: Judged): Hold[] {
   const pending = l.includes('pending');
   const missing = o.names.filter((s) => !names(rej?.body ?? '', s));
@@ -354,8 +361,8 @@ function rejectedHolds(o: RejectionCase, { labels: l, comments: cs, pending: rej
 }
 
 /**
- * The checks of a case whose `.nibfin.json` must be accepted, each held under every rule of the
- * case. An agent having run is the positive sign: an invalid `.nibfin.json` stops a Job before any
+ * The checks of a case whose `.nibfin/settings.json` must be accepted, each held under every rule of the
+ * case. An agent having run is the positive sign: an invalid `.nibfin/settings.json` stops a Job before any
  * agent. A failing check names the Issue, the job and the commit that job read.
  */
 function acceptedHolds(o: AcceptedCase, { at, labels: l, comments: cs, pending: rej, ran, when }: Judged): Hold[] {
@@ -490,7 +497,7 @@ async function runAttempt(
     }
     // Nothing is claimed after the cut: the attempt was already returned as cut.
     throwIfAborted(limit.signal);
-    // A job without a checkout to read from used the .nibfin.json of main's last case commit: this
+    // A job without a checkout to read from used the .nibfin/settings.json of main's last case commit: this
     // attempt's own, as long as nothing was written after it. Checked before onPinned, which is what
     // allows the next write.
     let fromMain = false;
@@ -891,7 +898,7 @@ async function runCases(
     const claim: Claim = (sha) => {
       const j = written.get(sha);
       if (j === undefined) return 'no case wrote its commit';
-      const held = `its commit holds the .nibfin.json of case '${(CASES[j] as ConfigCase).name}'`;
+      const held = `its commit holds the .nibfin/settings.json of case '${(CASES[j] as ConfigCase).name}'`;
       if (done.has(j)) return `${held}, which was already judged`;
       if (claimed.has(j)) return `${held}, which another attempt is judging`;
       claimed.add(j);
@@ -987,15 +994,16 @@ async function runCases(
 }
 
 /**
- * Proposal R7.1, R7.2, R7.4, R7.5, R7.7, R7.10, R7.13: an invalid `.nibfin.json` rejects the Job
+ * Proposal R7.1, R7.2, R7.4, R7.5, R7.7, R7.10, R7.13: an invalid `.nibfin/settings.json` rejects the Job
  * with a readable diagnostic. R7.1, R7.15: the case list also holds one accepted case, a `verify`
  * declaration the user writes, which must not reject its Job; that Job's Issue is paused at start.
+ * R7.2: the old root `.nibfin.json` alone is invalid too; its comment must name both paths, the old file and `.nibfin/settings.json`.
  * An attempt goes on at the first of two: a rejection that can be attributed, or the Issue's first
  * agent Job.
  * The cases' Jobs run together, never more than the Owner Runner count at
  * once; the next case is written only once the previous attempt attributed its rejection, stopped
  * waiting for it or ended. Each case is judged only on the rejection written by a Job whose commit
- * that case wrote, so on the `.nibfin.json` that Job read, whichever case's Issue started it. A Job
+ * that case wrote, so on the `.nibfin/settings.json` that Job read, whichever case's Issue started it. A Job
  * without a git workspace is paired with main's only case commit not yet paired. A
  * rejection from another case's commit, or from a Job whose commit cannot be tied to a case, is
  * retried, then reported as run state, since which commit Nibfin's Job uses is not what these rules judge.

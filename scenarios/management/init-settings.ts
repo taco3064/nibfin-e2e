@@ -16,6 +16,7 @@ import {
   writeFixtureContent,
 } from '../lib/fixture.ts';
 import { redact } from '../lib/checks.ts';
+import { SETTINGS_FILE } from '../lib/files.ts';
 import { DEADLINE } from '../lib/waits.ts';
 import type { RulesetDetail } from '../lib/fixture.ts';
 import { nibfinFacts, repoRefs, whoami } from '../lib/github.ts';
@@ -237,12 +238,12 @@ const SEED = 'e2e-init-settings';
 
 /**
  * The delivery mode of a sandbox (Proposal R3.58), which decides whether init requires the CI job
- * (R5.76): `traditional` when `.nibfin.json` on main sets `waitForCi` to true (R7.16), otherwise
+ * (R5.76): `traditional` when `.nibfin/settings.json` on main sets `waitForCi` to true (R7.16), otherwise
  * `default`. Each step states the mode it set up; it is never read from init's output.
  */
 export type Mode = 'default' | 'traditional';
 /** The setting on main that selects the traditional delivery mode (Proposal R7.16). */
-const WAIT_FOR_CI = { path: '.nibfin.json', content: '{"waitForCi": true}\n' };
+const WAIT_FOR_CI = { path: SETTINGS_FILE, content: '{"waitForCi": true}\n' };
 
 /** The job of the sandbox CI workflow (`sandbox-template/.github/workflows/ci.yml`), the CI job init should require in the traditional mode (Proposal R5.76). */
 export const CI_JOB = 'test';

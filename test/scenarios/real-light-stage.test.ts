@@ -39,19 +39,19 @@ test("real light stage: git's real output without a workspace is read as noWorks
 });
 
 test('real light stage: a run pairs and judges the case the recorded pending comment belongs to', async () => {
-  // The case whose names the comment all names and that has the most of them (`.nibfin.json` alone fits several).
+  // The case whose names the comment all names and that has the most of them (`.nibfin/settings.json` alone fits several).
   const fits = REJECTIONS.filter((k) => k.names.every((n) => names(doc.pendingComment.body, n)));
   const most = Math.max(...fits.map((k) => k.names.length));
   const mine = fits.filter((k) => k.names.length === most);
   equal(mine.length, 1, `cases the recorded comment names: ${fits.map((k) => k.name).join(', ')}`);
   const target = mine[0]?.name as string;
   const recorded = doc.pendingComment.body.replaceAll(jobId, '{job}');
-  const all = [...new Set(['.nibfin.json', ...REJECTIONS.flatMap((k) => k.names)])].join(', ');
+  const all = [...new Set(['.nibfin/settings.json', ...REJECTIONS.flatMap((k) => k.names)])].join(', ');
   const light = (body: string): JobPlan => ({
     route: { labels: ['pending'], comments: [body], noWorkspace: true },
     noAgent: true,
   });
-  const other = light(`<!-- nibfin:pending -->\n- Code: CONFIG_INVALID\n- Run: job {job}\n\n.nibfin.json ${all}`);
+  const other = light(`<!-- nibfin:pending -->\n- Code: CONFIG_INVALID\n- Run: job {job}\n\n.nibfin/settings.json ${all}`);
   const mineplan: JobPlan = {
     route: {
       labels: ['pending'],

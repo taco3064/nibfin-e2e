@@ -22,12 +22,12 @@ const init = (model: string) =>
   `2026-11-26T00:00:01Z {"type":"system","subtype":"init","model":"${model}","mcp_servers":[]}`;
 /** Nibfin's marked pending comment naming the Job that wrote it (`{job}` is replaced by the simulator). */
 const pend = (text: string) => `<!-- nibfin:pending -->\n- Code: CONFIG_INVALID\n- Run: job {job}\n\n${text}`;
-const ALL_NAMES = [...new Set(['.nibfin.json', ...REJECTIONS.flatMap((k) => k.names)])].join(', ');
+const ALL_NAMES = [...new Set(['.nibfin/settings.json', ...REJECTIONS.flatMap((k) => k.names)])].join(', ');
 
 test('config-rejections: every case passes when Nibfin rejects it with pending and a comment naming the item', async () => {
   const sim = withAccepted(() => ({
     labels: ['pending'],
-    comments: [pend(`CONFIG_INVALID: .nibfin.json is not valid: ${ALL_NAMES}. Fix it, then remove pending.`)],
+    comments: [pend(`CONFIG_INVALID: .nibfin/settings.json is not valid: ${ALL_NAMES}. Fix it, then remove pending.`)],
     log: '2026-11-26T00:00:00Z CONFIG_INVALID\n',
   }));
   const out = await configRejections(() => sim.kit).run({ ...ctxFor(), start: sim.start });
@@ -44,15 +44,15 @@ test('config-rejections: items are matched as whole words', () => {
   equal(names('unknown skill "shap"; valid: accept, deliver, scope, shape', 'shap'), true);
   equal(names('valid: accept, deliver, scope, shape', 'shap'), false);
   equal(names('path ../outside.md is outside the workspace', '../outside.md'), true);
-  equal(names('see .nibfin.json.bak', '.nibfin.json'), true);
+  equal(names('see .nibfin/settings.json.bak', '.nibfin/settings.json'), true);
 });
 
 test('config-rejections: a comment listing only the valid role names does not name the wrong one', async () => {
   let n = 0;
   const sim = withAccepted(() =>
     n++ === 1
-      ? { labels: ['pending'], comments: [pend('.nibfin.json: valid skills are accept, deliver, scope, shape')] }
-      : { labels: ['pending'], comments: [pend(`.nibfin.json ${ALL_NAMES}`)] },
+      ? { labels: ['pending'], comments: [pend('.nibfin/settings.json: valid skills are accept, deliver, scope, shape')] }
+      : { labels: ['pending'], comments: [pend(`.nibfin/settings.json ${ALL_NAMES}`)] },
   );
   const out = await configRejections(() => sim.kit).run({ ...ctxFor(), start: sim.start });
   match(out.reason, /R7\.5: wrong role name: the comment names .* \(observed: missing shap; judged the pending comment of job [0-9a-f-]{36}: read 1 comment: .*; read 0 s after the stage Job was seen completed \(waited up to 300 s\)\)/);
@@ -62,12 +62,12 @@ test('config-rejections: a case whose comment misses an item, or where an agent 
   let n = 0;
   const sim = withAccepted(() => {
     const i = n++;
-    if (i === 1) return { labels: ['pending'], comments: [pend('.nibfin.json: unknown skill shap')], log: '' };
-    if (i === 5) return { labels: ['shaped'], comments: [pend(`.nibfin.json ${ALL_NAMES}`)], log: init('claude-opus-4-5') };
+    if (i === 1) return { labels: ['pending'], comments: [pend('.nibfin/settings.json: unknown skill shap')], log: '' };
+    if (i === 5) return { labels: ['shaped'], comments: [pend(`.nibfin/settings.json ${ALL_NAMES}`)], log: init('claude-opus-4-5') };
     // A scripted agent prints no CLI init event; its Shape comment still shows it ran (R8.26).
     if (i === 6)
-      return { labels: ['pending'], comments: [`<!-- nibfin:shape-blocked -->\n.nibfin.json ${ALL_NAMES}`], log: '' };
-    return { labels: ['pending'], comments: [pend(`.nibfin.json ${ALL_NAMES}`)], log: '' };
+      return { labels: ['pending'], comments: [`<!-- nibfin:shape-blocked -->\n.nibfin/settings.json ${ALL_NAMES}`], log: '' };
+    return { labels: ['pending'], comments: [pend(`.nibfin/settings.json ${ALL_NAMES}`)], log: '' };
   });
   const out = await configRejections(() => sim.kit).run({ ...ctxFor(), start: sim.start });
   equal(out.status, 'failed');
@@ -85,7 +85,7 @@ const caseIndex = (name: string) => CASES.findIndex((k) => k.name === name);
 const rejectionNamed = (name: string | undefined) => REJECTIONS.find((k) => k.name === name) as (typeof REJECTIONS)[number];
 const R77 = CASES.flatMap((k, i) => (k.expect !== 'accepted' && k.rule === 'R7.7' ? [i] : []));
 
-test('config-rejections: an R7.7 case passes when its comment names only the rejected path, not .nibfin.json', async () => {
+test('config-rejections: an R7.7 case passes when its comment names only the rejected path, not .nibfin/settings.json', async () => {
   equal(R77.length, 3);
   let n = 0;
   const sim = withAccepted(() => {
@@ -96,20 +96,20 @@ test('config-rejections: an R7.7 case passes when its comment names only the rej
         comments: [pend(`CONFIG_INVALID: skill path ${rejectionNamed(CASES[i]?.name).names.join(', ')} was rejected.`)],
         log: '2026-11-26T00:00:00Z CONFIG_INVALID\n',
       };
-    return { labels: ['pending'], comments: [pend(`.nibfin.json ${ALL_NAMES}`)], log: '' };
+    return { labels: ['pending'], comments: [pend(`.nibfin/settings.json ${ALL_NAMES}`)], log: '' };
   });
   const out = await configRejections(() => sim.kit).run({ ...ctxFor(), start: sim.start });
   equal(out.status, 'passed', out.reason);
 });
 
-test('config-rejections: an R7.7 case whose comment names .nibfin.json but not its path fails naming the path', async () => {
+test('config-rejections: an R7.7 case whose comment names .nibfin/settings.json but not its path fails naming the path', async () => {
   const target = caseIndex('path outside the workspace');
   let n = 0;
   const sim = withAccepted(() => {
     const i = n++;
     if (i === target)
-      return { labels: ['pending'], comments: [pend('CONFIG_INVALID: .nibfin.json has an invalid skill path')], log: '' };
-    return { labels: ['pending'], comments: [pend(`.nibfin.json ${ALL_NAMES}`)], log: '' };
+      return { labels: ['pending'], comments: [pend('CONFIG_INVALID: .nibfin/settings.json has an invalid skill path')], log: '' };
+    return { labels: ['pending'], comments: [pend(`.nibfin/settings.json ${ALL_NAMES}`)], log: '' };
   });
   const out = await configRejections(() => sim.kit).run({ ...ctxFor(), start: sim.start });
   equal(out.status, 'failed');
@@ -120,7 +120,21 @@ test('config-rejections: an R7.7 case whose comment names .nibfin.json but not i
   equal(/R7\.7: (symlink escape|missing file)/.test(out.reason), false);
 });
 
-test('config-rejections: a non-R7.7 case whose comment lacks .nibfin.json still fails', async () => {
+test('config-rejections: the old-root-file case passes when the comment names both paths, and fails when it names only the old one', async () => {
+  const old = caseIndex('only the old root file');
+  const run = async (text: string) => {
+    let n = 0;
+    const sim = withAccepted(() => ({ labels: ['pending'], comments: [pend(n++ === old ? text : `.nibfin/settings.json ${ALL_NAMES}`)], log: '' }));
+    return configRejections(() => sim.kit).run({ ...ctxFor(), start: sim.start });
+  };
+  const both = await run('CONFIG_INVALID: .nibfin.json in the repository root is no longer read; move it to .nibfin/settings.json.');
+  equal(both.status, 'passed', both.reason);
+  const onlyOld = await run('CONFIG_INVALID: .nibfin.json is invalid');
+  equal(onlyOld.status, 'failed');
+  match(onlyOld.reason, /R7\.2: only the old root file: the comment names \.nibfin\.json, \.nibfin\/settings\.json \(observed: missing \.nibfin\/settings\.json; /);
+});
+
+test('config-rejections: a non-R7.7 case whose comment lacks .nibfin/settings.json still fails', async () => {
   const syntax = caseIndex('JSON syntax error');
   const domains = caseIndex('removed allowedDomains');
   let n = 0;
@@ -130,14 +144,14 @@ test('config-rejections: a non-R7.7 case whose comment lacks .nibfin.json still 
       return { labels: ['pending'], comments: [pend('CONFIG_INVALID: unexpected end of JSON input')], log: '' };
     if (i === domains)
       return { labels: ['pending'], comments: [pend('CONFIG_INVALID: allowedDomains was removed')], log: '' };
-    return { labels: ['pending'], comments: [pend(`.nibfin.json ${ALL_NAMES}`)], log: '' };
+    return { labels: ['pending'], comments: [pend(`.nibfin/settings.json ${ALL_NAMES}`)], log: '' };
   });
   const out = await configRejections(() => sim.kit).run({ ...ctxFor(), start: sim.start });
   equal(out.status, 'failed');
-  match(out.reason, /R7\.2: JSON syntax error: the comment names \.nibfin\.json \(observed: missing \.nibfin\.json; judged the pending comment of job [0-9a-f-]{36}: read 1 comment: /);
+  match(out.reason, /R7\.2: JSON syntax error: the comment names \.nibfin\/settings\.json \(observed: missing \.nibfin\/settings\.json; judged the pending comment of job [0-9a-f-]{36}: read 1 comment: /);
   match(
     out.reason,
-    /R7\.4: removed allowedDomains: the comment names \.nibfin\.json, allowedDomains \(observed: missing \.nibfin\.json; judged the pending comment of job [0-9a-f-]{36}: read 1 comment: /,
+    /R7\.4: removed allowedDomains: the comment names \.nibfin\/settings\.json, allowedDomains \(observed: missing \.nibfin\/settings\.json; judged the pending comment of job [0-9a-f-]{36}: read 1 comment: /,
   );
 });
 
@@ -153,7 +167,7 @@ async function withModelsComments(comment: (m: (typeof MODELS)[number]) => strin
   const sim = withAccepted(() => {
     const i = n++;
     const m = MODELS.find((x) => caseIndex(x.name) === i);
-    return { labels: ['pending'], comments: [pend(m ? comment(m) : `.nibfin.json ${ALL_NAMES}`)], log: '' };
+    return { labels: ['pending'], comments: [pend(m ? comment(m) : `.nibfin/settings.json ${ALL_NAMES}`)], log: '' };
   });
   return configRejections(() => sim.kit).run({ ...ctxFor(), start: sim.start });
 }
@@ -163,14 +177,14 @@ test('config-rejections: the R7.13 cases pass when the comment names the wrong p
     REJECTIONS.filter((k) => k.rule === 'R7.13').map((k) => k.name),
     MODELS.map((m) => m.name),
   );
-  const out = await withModelsComments((m) => `CONFIG_INVALID: .nibfin.json is invalid:\n${m.line}`);
+  const out = await withModelsComments((m) => `CONFIG_INVALID: .nibfin/settings.json is invalid:\n${m.line}`);
   equal(out.status, 'passed', out.reason);
-  for (const m of MODELS) ok(out.reason.includes(`R7.13: ${m.name}: the comment names .nibfin.json, ${m.wrong}`), out.reason);
+  for (const m of MODELS) ok(out.reason.includes(`R7.13: ${m.name}: the comment names .nibfin/settings.json, ${m.wrong}`), out.reason);
 });
 
 for (const [what, comment] of [
-  ['only models', 'CONFIG_INVALID: .nibfin.json is invalid: $.models: unknown key'],
-  ['only the correct spellings', 'CONFIG_INVALID: .nibfin.json is invalid: models takes claude and deliver'],
+  ['only models', 'CONFIG_INVALID: .nibfin/settings.json is invalid: $.models: unknown key'],
+  ['only the correct spellings', 'CONFIG_INVALID: .nibfin/settings.json: models takes claude and deliver'],
 ] as const)
   test(`config-rejections: an R7.13 case whose comment names ${what} fails naming the missing name and the comment`, async () => {
     const out = await withModelsComments(() => comment);
@@ -180,7 +194,7 @@ for (const [what, comment] of [
       match(
         out.reason,
         new RegExp(
-          esc(`R7.13: ${m.name}: the comment names .nibfin.json, ${m.wrong} (observed: missing ${m.wrong}; judged the pending comment of job `) +
+          esc(`R7.13: ${m.name}: the comment names .nibfin/settings.json, ${m.wrong} (observed: missing ${m.wrong}; judged the pending comment of job `) +
             '[0-9a-f-]{36}' +
             esc(`: read 1 comment: #1 marker pending "${comment}"; read 0 s after`),
         ),
@@ -191,20 +205,20 @@ test('host-memory-check: a token in the comment is not printed in the passed res
   const sim = simulate(() => ({
     memory: 0,
     labels: ['pending'],
-    comments: ['HOST_MEMORY_INSUFFICIENT: 1024g memory needed; claude-token-value; remove pending.'],
+    comments: ['STAGE_HOST_MEMORY_LOW: 1024g memory needed; claude-token-value; remove pending.'],
     log: 'checking memory\n',
   }));
   const out = await hostMemoryCheck(() => sim.kit).run(ctxFor());
   equal(out.status, 'passed', out.reason);
   equal(out.reason.includes('claude-token-value'), false);
-  match(out.reason, /HOST_MEMORY_INSUFFICIENT: 1024g memory needed; \[secret value removed by nibfin-e2e\]/);
+  match(out.reason, /STAGE_HOST_MEMORY_LOW: 1024g memory needed; \[secret value removed by nibfin-e2e\]/);
 });
 
 const MEMORY_SHORT = () => ({
   memory: 0,
   labels: ['pending'],
   comments: [
-    'HOST_MEMORY_INSUFFICIENT: the host has 7 GiB free memory, 1024g is needed. Free memory, then remove pending.',
+    'STAGE_HOST_MEMORY_LOW: the host has 7 GiB free memory, 1024g is needed. Free memory, then remove pending.',
   ],
   log: 'checking memory\n',
 });
@@ -223,30 +237,30 @@ const COMMENTS_FAIL = (path: string) =>
     ? new Response(JSON.stringify({ message: 'Server Error' }), { status: 500 })
     : undefined;
 
-const MEMORY_LIMITS = { enabled: false, memory: '1024g' };
+const MEMORY_LIMITS = '1024g';
 
-test('host-memory-check: limits off, pending and a memory comment pass; an agent run fails; the limits are restored', async () => {
+test('host-memory-check: a job estimate above the free host memory, pending and a memory comment pass; an agent run fails; jobMemory is restored', async () => {
   let atJob: unknown;
-  const good = simulate(() => ({ ...MEMORY_SHORT(), during: () => (atJob = good.nibfin.restarts.at(-1)?.limits) }));
+  const good = simulate(() => ({ ...MEMORY_SHORT(), during: () => (atJob = good.nibfin.restarts.at(-1)?.jobMemory) }));
   const before = good.nibfin.settings();
   const out = await hostMemoryCheck(() => good.kit).run(ctxFor());
   equal(out.status, 'passed', out.reason);
-  deepEqual(atJob, MEMORY_LIMITS, 'the limits nibfin-host had loaded when the Job ran');
-  deepEqual(good.nibfin.restarts.map((s) => s.limits), [MEMORY_LIMITS, undefined]);
+  deepEqual(atJob, MEMORY_LIMITS, 'the jobMemory nibfin-host had loaded when the Job ran');
+  deepEqual(good.nibfin.restarts.map((s) => s.jobMemory), [MEMORY_LIMITS, undefined]);
   deepEqual(good.nibfin.settings(), before);
   equal(good.fake.writes.some((w) => w.includes('/actions/variables')), false);
 
   const bad = simulate(() => ({ memory: 3e9, labels: ['shaped'], comments: [] }));
-  bad.nibfin.install({ scripted: 2 }, { limits: { enabled: true, pids: 100 } });
+  bad.nibfin.install({ scripted: 2 }, { jobMemory: '4g' });
   const failed = await hostMemoryCheck(() => bad.kit).run(ctxFor());
   equal(failed.status, 'failed');
-  match(failed.reason, /R6\.3: with limits off the container has no memory or CPU limit/);
+  match(failed.reason, /R6\.3: the container has no memory or CPU limit of its own/);
   match(failed.reason, /R6\.3: the Issue gets pending/);
   match(failed.reason, /R6\.3: no agent ran/);
-  deepEqual(bad.nibfin.restarts.map((s) => s.limits), [{ ...MEMORY_LIMITS, pids: 100 }, { enabled: true, pids: 100 }]);
+  deepEqual(bad.nibfin.restarts.map((s) => s.jobMemory), [MEMORY_LIMITS, '4g']);
 });
 
-test('host-memory-check: on Windows the limits are set and restored inside the podman machine VM', async () => {
+test('host-memory-check: on Windows the job memory is set and restored inside the podman machine VM', async () => {
   const sim = simulate(MEMORY_SHORT, {
     respond: (argv) => {
       if (argv.join(' ') === 'podman machine inspect')
@@ -261,14 +275,14 @@ test('host-memory-check: on Windows the limits are set and restored inside the p
     },
   });
   sim.kit.platform = 'windows';
-  sim.nibfin.install({ scripted: 2 }, { limits: { enabled: false } });
+  sim.nibfin.install({ scripted: 2 }, { jobMemory: '4g' });
   const out = await hostMemoryCheck(() => sim.kit).run(ctxFor());
   equal(out.status, 'passed', out.reason);
-  deepEqual(sim.nibfin.restarts.map((s) => s.limits), [MEMORY_LIMITS, { enabled: false }]);
+  deepEqual(sim.nibfin.restarts.map((s) => s.jobMemory), [MEMORY_LIMITS, '4g']);
   equal(sim.calls.some((c) => c.argv[0] === 'systemctl'), false);
 });
 
-test('host-memory-check: a throw in the body still closes the Issue, then restores the limits, and reports the original error', async () => {
+test('host-memory-check: a throw in the body still closes the Issue, then restores jobMemory, and reports the original error', async () => {
   const sim = simulate(MEMORY_SHORT);
   intercept(sim, COMMENTS_FAIL);
   const openAtRestart: number[] = [];
@@ -284,7 +298,7 @@ test('host-memory-check: a throw in the body still closes the Issue, then restor
   });
   deepEqual(sim.repo(EXEC).issues.map((i) => i.state), ['closed']);
   deepEqual(openAtRestart, [0, 0]);
-  deepEqual(sim.nibfin.restarts.map((s) => s.limits), [MEMORY_LIMITS, undefined]);
+  deepEqual(sim.nibfin.restarts.map((s) => s.jobMemory), [MEMORY_LIMITS, undefined]);
 });
 
 test('host-memory-check: a failed restore fails the pass as run state', async () => {
@@ -310,7 +324,7 @@ const SITUATIONS = {
     repo: EXEC,
     model: 'claude-sonnet-5-5',
     models: { claude: { shape: 'sonnet' } },
-    sources: `Runner's NIBFIN_MODEL not set, .nibfin.json models {"claude":{"shape":"sonnet"}}, Repository variable haiku, Core's default opus`,
+    sources: `the station's NIBFIN_MODEL not set, .nibfin/settings.json models {"claude":{"shape":"sonnet"}}, Repository variable haiku, Core's default opus`,
     name: 'Repository model used',
     rules: ['R7.11'],
   },
@@ -318,7 +332,7 @@ const SITUATIONS = {
     repo: EXEC,
     model: 'claude-opus-5-5',
     models: { claude: { deliver: 'sonnet' }, codex: { shape: 'fable' } },
-    sources: `Runner's NIBFIN_MODEL not set, .nibfin.json models {"claude":{"deliver":"sonnet"},"codex":{"shape":"fable"}}, Repository variable haiku, Core's default opus`,
+    sources: `the station's NIBFIN_MODEL not set, .nibfin/settings.json models {"claude":{"deliver":"sonnet"},"codex":{"shape":"fable"}}, Repository variable haiku, Core's default opus`,
     name: 'default otherwise',
     rules: ['R7.11', 'R6.27'],
   },
@@ -326,15 +340,15 @@ const SITUATIONS = {
     repo: PEER,
     model: 'claude-opus-5-5',
     models: undefined,
-    sources: "Runner's NIBFIN_MODEL not set, no .nibfin.json, Repository variable haiku, Core's default opus",
-    name: 'no .nibfin.json',
+    sources: "the station's NIBFIN_MODEL not set, no .nibfin/settings.json, Repository variable haiku, Core's default opus",
+    name: 'no .nibfin/settings.json',
     rules: ['R6.27'],
   },
   runner: {
     repo: EXEC,
     model: 'claude-sonnet-5-5',
     models: { claude: { shape: 'opus' } },
-    sources: `Runner's NIBFIN_MODEL sonnet, .nibfin.json models {"claude":{"shape":"opus"}}, Repository variable haiku, Core's default opus`,
+    sources: `the station's NIBFIN_MODEL sonnet, .nibfin/settings.json models {"claude":{"shape":"opus"}}, Repository variable haiku, Core's default opus`,
     name: 'Runner wins',
     rules: ['R6.26'],
   },
@@ -372,7 +386,7 @@ function modelSim(
         labels: ['shaped'],
         ...plan,
         during: () => {
-          const config = mainFiles(sim, repo)?.get('.nibfin.json')?.content;
+          const config = mainFiles(sim, repo)?.get('.nibfin/settings.json')?.content;
           atJob[key] = [
             sim.nibfin.restarts.at(-1)?.providers.claude,
             config === undefined ? undefined : JSON.parse(config).models,
@@ -541,9 +555,9 @@ test('model-choice: a log without a session line, or without a model in it, fail
   });
   const out = await modelChoice(() => sim.kit).run(ctxFor());
   equal(out.status, 'failed');
-  match(out.reason, /R6\.26: [^;]*\(observed: the session line names no model, sources: Runner's NIBFIN_MODEL sonnet, /);
-  match(out.reason, /R6\.27: no \.nibfin\.json: [^;]*\(observed: the Job log has no session line, sources: /);
-  match(out.reason, /R6\.28: [^;]*\(observed: no \.nibfin\.json: the Job log has no session line, [^;|]* \| Runner wins: the session line names no model, [^;|]*$/);
+  match(out.reason, /R6\.26: [^;]*\(observed: the session line names no model, sources: the station's NIBFIN_MODEL sonnet, /);
+  match(out.reason, /R6\.27: no \.nibfin\/settings\.json: [^;]*\(observed: the Job log has no session line, sources: /);
+  match(out.reason, /R6\.28: [^;]*\(observed: no \.nibfin\/settings\.json: the Job log has no session line, [^;|]* \| Runner wins: the session line names no model, [^;|]*$/);
   match(out.reason, /R7\.2: [^;]*\(observed: the Job log has no session line; labels when shaped was observed: scope, shaped/);
 });
 
@@ -713,7 +727,7 @@ test('model-choice: a variable that cannot be removed fails the scenario beside 
     const out = await modelChoice(() => sim.kit).run(ctxFor());
     equal(out.status, 'failed');
     match(out.reason, /removing the library variables failed: o\/exec: variables read back wrong: NIBFIN_MODEL is "haiku", expected null$/);
-    equal(out.reason.startsWith('no .nibfin.json ('), shapeLabels[0] === 'pending', out.reason);
+    equal(out.reason.startsWith('no .nibfin/settings.json ('), shapeLabels[0] === 'pending', out.reason);
     deepEqual(sim.repo(PEER).variables, []);
   }
 });

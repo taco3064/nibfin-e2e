@@ -12,7 +12,7 @@ const SAYS = 'offlineRequeueMinutes must be a positive integer';
 
 test('repositoriesIn: a name is matched whole, without case, and may end a sentence or carry an Issue number', () => {
   deepEqual(repositoriesIn('in O/Box.', 'o'), [BOX]);
-  deepEqual(repositoriesIn('o/box#12 and https://github.com/o/box/blob/main/.nibfin.json', 'o'), [BOX]);
+  deepEqual(repositoriesIn('o/box#12 and https://github.com/o/box/blob/main/.nibfin/settings.json', 'o'), [BOX]);
   deepEqual(repositoriesIn('o/box-peer', 'o'), ['o/box-peer']);
   deepEqual(repositoriesIn('friend/thing, ghcr.io/o/nibfin and a positive integer/number', 'o', new Set(['friend/thing'])), ['friend/thing']);
 });
@@ -66,7 +66,7 @@ function harness() {
     writeFileSync(ctx.workPath('gh-nibfin', 'schema', 'status.schema.json'), JSON.stringify(s));
   };
   schema({ type: 'object', required: ['nibfin', 'host'], properties: { nibfin: {}, host: {}, schemaVersion: {}, repos: {} } });
-  const config = () => mainFiles(h, EXEC)?.get('.nibfin.json')?.content;
+  const config = () => mainFiles(h, EXEC)?.get('.nibfin/settings.json')?.content;
   const invalid = () => {
     const text = config();
     if (text === undefined) return false;
@@ -82,7 +82,7 @@ function harness() {
     result: string;
     jobs: boolean;
   } = { shows: () => ({ json: invalid(), text: invalid() }), view: () => {}, text: (l) => l, status: () => undefined, result: 'success', jobs: true };
-  /** The `.nibfin.json` on main when each fixture Issue got its job. */
+  /** The `.nibfin/settings.json` on main when each fixture Issue got its job. */
   const written: (string | undefined)[] = [];
   const route = () => {
     for (const i of h.repo(EXEC).issues) {
@@ -231,7 +231,7 @@ test('offline-requeue-setting: an unreadable Worker is never "no diagnostic"', a
     const t = harness();
     let reads = 0;
     t.hooks.view = (v) => {
-      const text = mainFiles(t.h, EXEC)?.get('.nibfin.json')?.content;
+      const text = mainFiles(t.h, EXEC)?.get('.nibfin/settings.json')?.content;
       // The first read while main holds the value finds the phase's job; every later one fails.
       if (text && (JSON.parse(text) as Json).offlineRequeueMinutes === from && ++reads > 1)
         v.nibfin.workers[0].statusError = { code: 'worker_unreachable', message: 'no answer' };
@@ -280,7 +280,7 @@ test('offline-requeue-setting: a cleanup failure fails a passing run', async () 
   let phases = 0;
   t.hooks.shows = () => {
     // After the last phase's read, nibfin-host reports a slot that never frees.
-    if (mainFiles(t.h, EXEC)?.get('.nibfin.json')?.content.includes('"30"') && ++phases) t.h.nibfin.busy = { scripted: 1 };
+    if (mainFiles(t.h, EXEC)?.get('.nibfin/settings.json')?.content.includes('"30"') && ++phases) t.h.nibfin.busy = { scripted: 1 };
     return { json: t.invalid(), text: t.invalid() };
   };
   const out = await t.run();

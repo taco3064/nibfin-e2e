@@ -3,7 +3,7 @@ import type { Outcome, RuleId, Scenario } from '../src/types.ts';
 import { markerOf } from './lib/analysis.ts';
 import { SHAPE_MARKER } from './lib/marks.ts';
 import { Checks, excerpt } from './lib/checks.ts';
-import { OVERRIDE_MARKER, OVERRIDE_TEXT, PROBE_FILE, json } from './lib/files.ts';
+import { OVERRIDE_MARKER, OVERRIDE_TEXT, PROBE_FILE, SETTINGS_FILE, json } from './lib/files.ts';
 import { clearLibraryVariables, close, comments, labels, prepareFixture, quiesceSandbox } from './lib/fixture.ts';
 import type { Comment, FixtureState } from './lib/fixture.ts';
 import { message } from './lib/kit.ts';
@@ -78,9 +78,9 @@ interface Situation {
   /** Names the Job's saved log. */
   key: string;
   sandbox: 'execution' | 'peer';
-  /** The model in the Runner's provider setting (NIBFIN_MODEL), when set. */
+  /** The model in the station's provider setting (NIBFIN_MODEL), when set. */
   runner?: string;
-  /** The `models` block of the fixture's `.nibfin.json`; without one the fixture has no such file. */
+  /** The `models` block of the fixture's `.nibfin/settings.json`; without one the fixture has no such file. */
   models?: Partial<Record<'claude' | 'codex', Record<string, string>>>;
   expected: string;
   /** The rules the model decides, each with what it says here. */
@@ -97,7 +97,7 @@ const REPOSITORY: Situation = {
   sandbox: 'execution',
   models: { claude: { shape: 'sonnet' } },
   expected: 'sonnet',
-  holds: [['R7.11', "without a model in the Runner's provider setting, the Shape ran the model of models.claude.shape, Sonnet"]],
+  holds: [['R7.11', "without a model in the station's provider setting, the Shape ran the model of models.claude.shape, Sonnet"]],
 };
 /** The `codex` model is one Claude accepts, so a wrong use of it shows in the session line instead of failing the Job. */
 const OTHER_ITEMS: Situation = {
@@ -112,11 +112,11 @@ const OTHER_ITEMS: Situation = {
   ],
 };
 const NO_FILE: Situation = {
-  name: 'no .nibfin.json',
+  name: 'no .nibfin/settings.json',
   key: 'no-file',
   sandbox: 'peer',
   expected: DEFAULT,
-  holds: [['R6.27', "without a model in the Runner's provider setting and the Repository, the Shape ran the Claude default, Opus"]],
+  holds: [['R6.27', "without a model in the station's provider setting and the Repository, the Shape ran the Claude default, Opus"]],
 };
 const RUNNER: Situation = {
   name: 'Runner wins',
@@ -125,14 +125,14 @@ const RUNNER: Situation = {
   runner: 'sonnet',
   models: { claude: { shape: 'opus' } },
   expected: 'sonnet',
-  holds: [['R6.26', "the model in the Runner's provider setting, Sonnet, went before the one of models.claude.shape"]],
+  holds: [['R6.26', "the model in the station's provider setting, Sonnet, went before the one of models.claude.shape"]],
 };
 
 /** What each source of a model names in a situation, for the failure text (Proposal R1.14). */
 const sourcesOf = (s: Situation) =>
   [
-    `Runner's NIBFIN_MODEL ${s.runner ?? 'not set'}`,
-    s.models ? `.nibfin.json models ${JSON.stringify(s.models)}` : 'no .nibfin.json',
+    `the station's NIBFIN_MODEL ${s.runner ?? 'not set'}`,
+    s.models ? `.nibfin/settings.json models ${JSON.stringify(s.models)}` : 'no .nibfin/settings.json',
     `Repository variable ${VARIABLE}`,
     `Core's default ${DEFAULT}`,
   ].join(', ');
@@ -142,7 +142,7 @@ const fixtureOf = (s: Situation): FixtureState => ({
   files: s.models
     ? [
         {
-          path: '.nibfin.json',
+          path: SETTINGS_FILE,
           content: json({ skills: { shape: { mode: 'override', path: '.nibfin/skills/shape-override.md' } }, models: s.models }),
         },
         { path: '.nibfin/skills/shape-override.md', content: OVERRIDE_TEXT },
@@ -155,7 +155,7 @@ const fixtureOf = (s: Situation): FixtureState => ({
 /**
  * Proposal R6.26, R6.27, R6.28, R7.2 (absent), R7.6 (override), R7.11. nibfin-host has one model per
  * provider for all its slots, so the situations run one after the other: first those without a model
- * in the Runner's provider setting, then the one with it. Both sandboxes have a Repository variable
+ * in the station's provider setting, then the one with it. Both sandboxes have a Repository variable
  * naming a model no situation expects.
  *
  * Both sandboxes are prepared before the slots switch to `claude`, which only waits for idle slots
@@ -236,7 +236,7 @@ export function modelChoice(kitFor: KitFor): Scenario {
         const seenText = seen.join(', ') || 'none';
         c.hold(
           'R7.2',
-          'without .nibfin.json the Job ran its agent with the defaults',
+          'without .nibfin/settings.json the Job ran its agent with the defaults',
           read.session && seen.includes('shaped'),
           `${read.session ? 'the Job log has a session line' : read.detail}; labels when shaped was observed: ${seenText}${now === seenText ? '' : `; labels now: ${now}`}`,
         );

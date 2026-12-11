@@ -51,7 +51,7 @@ const late = (s: Scenario, after: string[] = []) => ordered(s, { after: [...MANA
 
 // Explicit lists, in registry order (consecutive `concurrent` scenarios start together, see
 // `Scenario.concurrent`). Scenario modules live under `scenarios/`; `scenarios/index.ts`
-// imports and lists the login volume, model, `.nibfin.json`, host memory and image
+// imports and lists the login volume, model, `.nibfin/settings.json`, host memory and image
 // ones, and the others are listed here. The installation and
 // management scenarios run first: they read the fresh host and the sandboxes as init left them, and
 // upgrade runs early so GHCR's main image has little time to move after runner add. It puts nibfin-host on an
