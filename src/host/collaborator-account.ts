@@ -9,8 +9,8 @@ import type { CollaboratorAccount, HostServices } from './services.ts';
 /** The variables that gh prefers over its stored login (`gh help environment`). */
 const TOKEN_VARIABLES: readonly string[] = ['GH_TOKEN', 'GITHUB_TOKEN'];
 
-/** The scopes the collaborator's token needs: `repo` for the private sandbox, `gist` for gh-nibfin's Worker record. */
-const SCOPES = ['repo', 'gist'] as const;
+/** The scopes the collaborator's token needs: `repo` for the private sandbox. */
+const SCOPES = ['repo'] as const;
 
 /** The test owner, who plays the Owner and so can never be the collaborator (Proposal R8.19, R8.32). */
 const TEST_OWNER = SANDBOX.peer.split('/')[0] as string;
@@ -79,7 +79,7 @@ export async function readCollaboratorAccount(
   const missing = SCOPES.filter((s) => !scopes.includes(s));
   if (missing.length)
     throw new Error(
-      `the gh login's token lacks the scope ${missing.join(' and ')}${header === null ? ' (GitHub reported no OAuth scopes for it)' : ''}; next step: run \`gh auth refresh -h github.com -s repo,gist\`, or for a token without OAuth scopes \`gh auth login\``,
+      `the gh login's token lacks the scope ${missing.join(' and ')}${header === null ? ' (GitHub reported no OAuth scopes for it)' : ''}; next step: run \`gh auth refresh -h github.com -s repo\`, or for a token without OAuth scopes \`gh auth login\``,
     );
 
   const { login } = user;

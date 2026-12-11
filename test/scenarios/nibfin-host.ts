@@ -119,6 +119,8 @@ export class FakeNibfinHost {
   private reloaded: string | undefined;
   private readonly now: () => number;
   owner: string;
+  /** The id of the App installation status prints for the Worker; none when unset. */
+  installation: number | undefined;
   worker: string;
   name = 'desk-1a2b3c4d';
   image = IMAGE;
@@ -337,6 +339,7 @@ export class FakeNibfinHost {
     const worker = {
       url: this.worker,
       owner: this.owner,
+      ...(this.installation === undefined ? {} : { installation: this.installation }),
       ownerType: 'User',
       ...(this.queueError
         ? { queueError: this.queueError }

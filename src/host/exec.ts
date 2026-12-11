@@ -23,6 +23,12 @@ export interface ExecOptions {
    * reaches a child this way and no caller can change its profile.
    */
   env?: Record<string, string>;
+  /**
+   * Called with each complete line of the child's stderr as it arrives (the last partial line
+   * at close), while the whole stderr is still returned. For a command that prints a prompt a
+   * person must act on before it exits.
+   */
+  onStderrLine?: (line: string) => void;
 }
 
 /** Runs one child process from an argv array, never through a shell. */
@@ -114,9 +120,19 @@ export function createExec(env: Env, log: (message: string) => void): Exec {
       let stdout = '';
       let stderr = '';
       child.stdout.setEncoding('utf8').on('data', (d: string) => (stdout += d));
-      child.stderr.setEncoding('utf8').on('data', (d: string) => (stderr += d));
+      let partial = '';
+      child.stderr.setEncoding('utf8').on('data', (d: string) => {
+        stderr += d;
+        if (!options.onStderrLine) return;
+        const lines = (partial + d).split('\n');
+        partial = lines.pop() ?? '';
+        for (const line of lines) options.onStderrLine(line.replace(/\r$/, ''));
+      });
       child.on('error', (error) => reject(new Error(`cannot run ${argv[0]}: ${error.message}`)));
-      child.on('close', (code, signal) => resolve({ code: code ?? (signal ? 128 : 1), stdout, stderr }));
+      child.on('close', (code, signal) => {
+        if (options.onStderrLine && partial !== '') options.onStderrLine(partial.replace(/\r$/, ''));
+        resolve({ code: code ?? (signal ? 128 : 1), stdout, stderr });
+      });
       child.stdin.on('error', () => {});
       child.stdin.end(options.input ?? '');
     });

@@ -204,8 +204,8 @@ A leg interrupted after provisioning began can leave:
 
 The gate runs no collaborator step. Where the kept
 [collaborator step](#collaborator-scenarios-kept-for-a-manual-run) ran, the same holds for the
-collaborator's nibfin-host and its registration on the collaborator's own Worker, which the
-`sandboxes` guard does not read; see
+collaborator's station: it is registered with the staging Worker, as the Owner's is, and the
+`sandboxes` guard does not read it; see
 [after an interrupted manual run](#after-an-interrupted-manual-run).
 
 An `interrupted` result has `interrupted: { reason, notRun: { provisioning, scenarios,
@@ -674,10 +674,12 @@ file first. The check catches only some overlaps; it does not make concurrent ho
 
 ## Collaborator scenarios (kept for a manual run)
 
-The collaborator scenarios (Proposal R5.57–R5.59, R5.75, R5.87) are run by hand: they are not part
+The collaborator scenarios (Proposal R5.57–R5.61, R5.75, R5.87) are run by hand: they are not part
 of the automatic retest or the release gate, and CI stores no token of the collaborator's account
-(R8.32). The collaborator is Nibfin's own development account with the test profile `e2e`, and it
-acts only on the private sandbox. The gate's registry lists none of these scenarios, `--all`,
+(R8.32). The collaborator is Nibfin's own development account with the test profile `e2e`: it uses
+the same staging App and Worker as the Owner, with its own station, and acts only on the private
+sandbox. It runs `station add`, then `init` (R5.87), then handles the assigned Issue on its station,
+and `station remove` ends only its own station (R5.61, R5.75). The gate's registry lists none of these scenarios, `--all`,
 `--rule`, `--section` and `--plan` never select them, and the coverage map records their rules as
 not e2e.
 
@@ -696,9 +698,9 @@ the user who starts it:
 - replaces that user's `gh nibfin` extension with the build of the commit, and leaves it installed
   (to go back: `gh extension remove nibfin`, then `gh extension install taco3064/gh-nibfin`);
 - writes the Owner's Claude token into that user's `nibfin-home-claude` volume;
-- runs the Owner's `runner add`, which installs the test owner's nibfin-host, and removes it again in
+- runs the Owner's `station add`, which installs the test owner's station, and removes it again in
   the teardown;
-- creates the OS user `e2epeer` with subordinate ids and linger, and its own nibfin-host. The user
+- creates the OS user `e2epeer` with subordinate ids and linger, and its own station. The user
   stays after the run.
 
 ### What to set up first
@@ -706,29 +708,38 @@ the user who starts it:
 - **Tools:** those the [Owner steps](#host-provisioning) use (Node 24 or later, Git, Go, `gh`,
   rootless Podman with a systemd user manager), with `gh`, `git` and `podman` installed system-wide,
   so that `e2epeer` runs them too, and `sudo` without a password.
-- **gh login:** `gh auth login` on this machine as the development account, with the scopes `repo`
-  and `gist` (`gh auth refresh -h github.com -s repo,gist` adds them). The harness reads it with
+- **gh login:** `gh auth login` on this machine as the development account, with the scope `repo`
+  (`gh auth refresh -h github.com -s repo` adds it). The harness reads it with
   `gh auth token --hostname github.com`, ignoring an inherited `GH_TOKEN` or `GITHUB_TOKEN`, and asks
-  `GET /user` for its login and scopes. A token without one of them is refused.
+  `GET /user` for its login and scopes. A token without it is refused.
 - **Access:** that account is a collaborator with the role Write, not Admin, on the private sandbox.
   The harness invites nobody and changes no access.
-- **The `e2e` profile:** it uses the staging App and Worker (Proposal R8.30), with that App
-  installed on the private sandbox for that account.
-- **`E2E_COLLABORATOR_INSTALLATION_ID`:** the id of that installation, the number at the end of the
-  URL of the App's Configure page (GitHub Settings of the test owner, Applications, Installed GitHub
-  Apps). It is not a secret. The installation must select its repositories ("Only select
-  repositories") and have the private sandbox. GitHub refuses to remove an installation's last
+- **The `e2e` profile:** it uses the staging App and Worker (Proposal R8.30), as the Owner does. The
+  admin (the test owner) has installed the staging App on the private sandbox, which approves it
+  (R5.57). There is no variable for the installation: the scenarios read its id from the Owner's
+  `gh nibfin status --json`. The installation must select its repositories ("Only select
+  repositories") and have both sandboxes. GitHub refuses to remove an installation's last
   repository (documented for organizations); if it refuses here, also select another repository of
-  the Owner's that the scenarios do not use. Without the variable `collaborator-withdraw` reports
-  `precondition not reached` and writes nothing. With `E2E_OWNER_TOKEN`'s scope `repo` that scenario
-  removes the private sandbox from the installation and adds it again (R5.61).
+  the Owner's that the scenarios do not use. With `E2E_OWNER_TOKEN`'s scope `repo`,
+  `collaborator-withdraw` removes the private sandbox from the staging App's installation on the
+  test owner's account and adds it again (R5.61); until it does, the Owner's work on that sandbox
+  stops too.
+- **The collaborator's App user token (R5.104):** the first `gh nibfin` command of the collaborator
+  without one (`station add`) starts the device flow of the staging App. The harness shows only its
+  two prompt lines in the log (`open https://github.com/login/device` and `enter code <CODE>`, with
+  `as e2epeer (<login>): authorize the staging Nibfin App:` before them). Authorize the code as the
+  development account, the same as the gh login; the run waits until gh's device code expires.
+  Another account is refused, and the step then fails with gh's own output. gh-nibfin keeps the token
+  in `e2epeer`'s home (`~e2epeer/.config/nibfin/auth/<development account id>-e2e.json`), the
+  harness never reads it, and a later run reuses it. To remove it, delete that file, and revoke the
+  authorization under the development account's Settings, Applications.
 - **The Owner's variables**, in the environment at run time (see
   [Host provisioning](#host-provisioning)): `E2E_OWNER_TOKEN`, `E2E_CLAUDE_TOKEN`,
   `E2E_APP_USER_TOKEN`. `E2E_APP_READ_TOKEN` is not needed.
 
 ### The account and the profile
 
-Without a gh login, without the scope `repo` or `gist` (or with a token whose OAuth scopes GitHub
+Without a gh login, without the scope `repo` (or with a token whose OAuth scopes GitHub
 does not report), with a token GitHub rejects, or with a login that is the test owner, the run exits
 `2` with `{"error":{"kind":"account",…}}` and the next step, before any step runs or anything is
 written.
@@ -740,8 +751,8 @@ as an argument, and never stored in the repository, `.e2e-work/` or `e2epeer`'s 
 the private sandbox uses it too: for that one command git asks only `gh` for the credential.
 
 Every command that runs as `e2epeer`, so every `gh nibfin` command of the collaborator, has
-`NIBFIN_PROFILE=e2e`, as the Owner's have, whatever the shell that starts the run sets; the two sets
-belong to different OS users and GitHub accounts. With the
+`NIBFIN_PROFILE=e2e`, as the Owner's have, whatever the shell that starts the run sets; the two
+stations belong to different OS users and GitHub accounts, which tell them apart (R5.75). With the
 profile gh-nibfin suffixes every name of the set (R8.30): the collaborator's nibfin-host container
 and unit are `nibfin-host-<id>-e2e` and its settings directory is `nibfin/host/<id>-e2e`. Its Worker
 is the staging Worker, as the Owner's is.
@@ -761,9 +772,11 @@ owner's Worker.
 ### After an interrupted manual run
 
 No teardown runs after an interruption. Besides what [any interrupted run](#running) leaves, both
-nibfin-hosts of this machine keep running with their slots on `scripted`, registered with their
-Workers. The `sandboxes` guard refuses neither: it does not count this machine's own host and does
-not read the collaborator's Worker. Remove both before you start again.
+stations of this machine keep running with their slots on `scripted`, registered with the staging
+Worker. The `sandboxes` guard refuses neither: it does not count this machine's own host. Remove
+both before you start again. If the run stopped while `collaborator-withdraw` had removed the private
+sandbox from the installation, the next `collaborator-issue` or `collaborator-withdraw` adds it
+again; otherwise the Owner adds it on the installation's Configure page.
 
 In each host's `settings.json`, move the station back to `claude` (give `providers` a `claude` entry
 alone and keep `slots`), because `station remove claude` answers `no_stations` for a station on
@@ -779,7 +792,9 @@ alone and keep `slots`), because `station remove claude` answers `no_stations` f
   `~/.local/share/nibfin/host/<development account id>-e2e/settings.json`. Then run
   `export XDG_RUNTIME_DIR=/run/user/$(id -u) NIBFIN_PROFILE=e2e`,
   `IFS= read -rs GH_TOKEN && export GH_TOKEN` (paste the development account's token) and
-  `cd ~/sandbox && gh nibfin station remove claude --yes`.
+  `cd ~/sandbox && gh nibfin station remove claude --yes`. Then delete
+  `~/.config/nibfin/auth/<development account id>-e2e.json` and revoke the authorization of the
+  staging App under the development account's Settings, Applications.
 
 The same two steps for the Owner's station and token file apply after an interrupted automatic leg on
 a machine that keeps running.
@@ -790,25 +805,27 @@ The `collaborator` step requires `gh-nibfin`, `podman` and `nibfin`:
 
 | Step | What it does |
 | --- | --- |
-| `collaborator` | Linux only. Before any write, checks that the token belongs to the given login and that this account has write (not admin) access to the private sandbox. Creates the OS user `e2epeer` (subordinate ids, linger and its user manager); installs the built gh-nibfin for it; clones the private sandbox into its home with the collaborator's token on stdin; writes its `nibfin-home-claude` volume; checks that its `gh` is signed in as that account. Then, as the collaborator, `runner add claude --count 1` installs its own nibfin-host (`nibfin-host-<id>-e2e`) beside the Owner's and registers it with the staging Worker (R5.57, R5.75, R8.30), the slot goes to `scripted`, and `init` registers the private sandbox with that Worker (R5.58). It reads back the collaborator's host, Worker and that registration, and that the Owner's nibfin-host is as before |
+| `collaborator` | Linux only. Before any write, checks that the token belongs to the given login and that this account has write (not admin) access to the private sandbox. Creates the OS user `e2epeer` (subordinate ids, linger and its user manager); installs the built gh-nibfin for it; clones the private sandbox into its home with the collaborator's token on stdin; writes its `nibfin-home-claude` volume; checks that its `gh` is signed in as that account. Then, as the collaborator, `station add claude --jobs 1` in its home, outside any Repository (R5.29), installs its own station (`nibfin-host-<id>-e2e`) beside the Owner's, after the device flow of R5.104 when it has no App user token yet (R5.57, R5.75, R8.30); the slot goes to `scripted`, and `init -R <private sandbox>` registers the private sandbox with the staging Worker (R5.58, R5.87). It reads back the collaborator's host, Worker and that registration, and that the Owner's station is as before |
 
 Four scenarios judge the collaborator's side, in this order. Each can also run alone: it needs only
 the `collaborator` step. Each declares that it runs after the ones before it.
 
 | Scenario                | What it does                                                                                                                                                                                                                                                                                               |
 | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `collaborator-register` | Deletes the label `request` of the private sandbox, runs the collaborator's `init` again and checks that it changed no setting, opened no pull request and printed the install link of the collaborator's own App; checks the private sandbox's registration and both accounts' hosts; puts the label back |
-| `collaborator-issue`    | Opens an Issue on the private sandbox whose only Assignee is the collaborator, gives consent as that account when Nibfin asks for it, and follows it to `shaped`: which App wrote, which Worker and Podman ran the Shape, with which login volume and commit, and that the Owner's status shows none of it |
-| `collaborator-withdraw` | Removes the private sandbox from the installation of the collaborator's App, checks for 5 minutes that an Issue assigned to the collaborator gets no comment, label, job or container, installs the App again and requires the same Issue to be picked up                                                  |
-| `collaborator-remove`   | Runs the collaborator's `runner remove claude` and checks that only its own nibfin-host ended: the Owner's Worker still lists the private sandbox, whose branches are the same. It is the last of the four and leaves that host removed                                                                    |
+| `collaborator-register` | Deletes the label `request` of the private sandbox, runs the collaborator's `init` again and checks that it exited 0 and changed no setting, opened no pull request and printed no install link (the staging App is installed there, R5.87); checks the private sandbox's registration with the staging Worker and both accounts' hosts side by side; puts the label back |
+| `collaborator-issue`    | Opens an Issue on the private sandbox whose only Assignee is the collaborator, gives consent as that account when Nibfin asks for it, and follows it to `shaped`: that only the staging App (`nibfin-staging[bot]`) wrote, that the Worker is the staging one, that the collaborator's host and Podman ran the Shape (with which login volume and commit), that the collaborator reads its job record (R5.60) and that the Owner's host ran no agent stage of it |
+| `collaborator-withdraw` | Removes the private sandbox from the staging App's installation, checks for 5 minutes that an Issue assigned to the collaborator gets no comment, label, job or container, then runs the collaborator's `init` (it must stop with `app_not_installed`, the one install link of the staging App and the "ask an admin" wording, and write nothing, R5.87), installs the App again and requires the same Issue to be picked up|
+| `collaborator-remove`   | Runs the collaborator's `station remove claude` and checks that only its own station ended: the Owner's station is unchanged and the Owner's registration with the staging Worker still lists the private sandbox, whose branches are the same. It is the last of the four and leaves that station removed|
 
 They do not show that no credential is shared anywhere, only who writes, which Worker and host are
-used, and that the collaborator's outputs and the Job's log hold no known secret. They look at one
+used, and that the collaborator's outputs and the Job's log hold no known secret. They do not show
+that a third account cannot read the job records, or that the installation token covers only the
+collaborator's registrations (R5.59, R5.60): the Owner is the installation's admin and may read them. They look at one
 sandbox, not at every repository outside the installation, and the slot runs on `scripted`, so no
 real AI login of the collaborator is used. A label, an installation or a fixture Issue that could
 not be put back fails its scenario as run state. If a run is killed while the App is removed, the
 next `collaborator-issue` or `collaborator-withdraw` installs it again; without one, the Owner adds
-the private sandbox on the installation's Configure page.
+the private sandbox on the staging App's Configure page.
 
 Commands as `e2epeer` run through `sudo -u e2epeer -H` (passwordless on hosted
 Linux runners), so they get none of the harness's environment. In `e2epeer`'s home the
@@ -820,15 +837,15 @@ A scenario reaches the collaborator through `peer()` of its context (requires `c
 login and id, home and clone, `ghNibfin(args)` in that clone, its own `github` client,
 `runnerHost(kit)`, its nibfin-host for the shared Runner helpers (pass them `PEER_RUNNER_COUNT`), and
 `kit(kit)`, the scenario's kit with every command run as `e2epeer` while its GitHub client stays the
-Owner's. `facts('collaborator')` has the output of its `runner add` and each `init` (`commands`),
-its `nibfinHost` and the private sandbox as `registered` with its Worker.
+Owner's. `facts('collaborator')` has the output of its `station add` and each `init` (`commands`),
+its `nibfinHost` and the private sandbox as `registered` with the staging Worker.
 
 The step's teardown must run before that of `nibfin` and the second reset of the sandboxes. It ends
 the collaborator's nibfin-host in the same three parts as the Owner's, with the collaborator's own
 commands (up to 2 minutes for the work left on the private sandbox). It then checks that the
 collaborator has no slot and no running service left, and that the Owner's nibfin-host is as it was
-right before this teardown. Its Worker keeps the private sandbox registered, as the Owner's keeps the
-sandboxes. Without the account the teardown touches nothing and reports that.
+right before this teardown. The staging Worker keeps the private sandbox registered, as it keeps the
+sandboxes for the Owner. Without the account the teardown touches nothing and reports that.
 
 ## Dashboard and site scenarios
 

@@ -70,6 +70,8 @@ export interface WorkerRecord {
 export interface WorkerStatus {
   url: string;
   owner?: string;
+  /** The id of the App installation status printed for this Worker; undefined when absent or not a positive integer. */
+  installation?: number;
   queue?: { queued: number; running: number; hostsOnline: number; hostsTotal: number };
   queueError?: StatusError;
   hosts?: { name: string; online: boolean }[];
@@ -183,6 +185,10 @@ function workerOf(w: Json, at: string): WorkerStatus {
   return {
     url: text(w, 'url', at),
     owner: optionalText(w, 'owner', at),
+    installation:
+      typeof w.installation === 'number' && Number.isSafeInteger(w.installation) && w.installation > 0
+        ? w.installation
+        : undefined,
     queue: optional(w, 'queue', () => {
       const f = `${at}.queue`;
       const q = object(w.queue, f);

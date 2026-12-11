@@ -127,3 +127,14 @@ test('extra child variables are set after the filter, but never GH_TOKEN or E2E_
   });
   equal(r.stdout.trim(), 'y');
 });
+
+test('onStderrLine gets each complete stderr line as it arrives, the last partial one at close, and stderr is still returned whole', async () => {
+  const exec = createExec({ ...process.env }, () => {});
+  const lines: string[] = [];
+  const script = 'process.stderr.write("one\\r\\ntw");setTimeout(()=>process.stderr.write("o\\nlast"),50)';
+  const r = await exec([process.execPath, '-e', script], { onStderrLine: (l) => lines.push(l) });
+  deepEqual(lines, ['one', 'two', 'last']);
+  equal(r.stderr, 'one\r\ntwo\nlast');
+  // Without the callback nothing changes.
+  equal((await exec([process.execPath, '-e', 'process.stderr.write("x")'])).stderr, 'x');
+});

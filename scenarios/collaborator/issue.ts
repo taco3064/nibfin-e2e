@@ -1,11 +1,14 @@
-// An Issue whose first Assignee is the collaborator (Proposal R5.57–R5.60, R5.62): which Worker and
-// host shape it, who writes on it, and what the Owner's side shows of it.
+// An Issue whose first Assignee is the collaborator (Proposal R5.57–R5.60, R5.62): which host shapes
+// it for the staging Worker, who writes on it, and that the Owner's host did not run it.
 //
 // What this cannot show: that no credential is shared anywhere (only who writes, which Worker and
-// host are used, and that the collaborator's outputs and the Job's log hold no known secret), and that
+// host are used, and that the collaborator's outputs and the Job's log hold no known secret); that a
+// third account cannot read the job records, and that the installation token covers only the
+// collaborator's registrations (R5.59, R5.60; the Owner is the installation's admin and may read
+// them); and that
 // the collaborator signed in to a real AI CLI (only that the Job uses the collaborator's own login
 // volume; sandbox slots run on `scripted`, Proposal R8.27).
-import { PEER_USER, SCRIPTED_VOLUME, STAGING_WORKER_URL } from '../../src/host/config.ts';
+import { PEER_USER, SCRIPTED_VOLUME, STAGING_APP_SLUG, STAGING_WORKER_URL } from '../../src/host/config.ts';
 import { mainHead } from '../../src/host/sandbox.ts';
 import type { RunContext, Scenario, ScenarioOutcome } from '../../src/types.ts';
 import { markerOf } from '../lib/analysis.ts';
@@ -16,16 +19,16 @@ import type { JobContainer, Projection } from '../lib/containers.ts';
 import { addLabel, comments } from '../lib/fixture.ts';
 import type { Comment } from '../lib/fixture.ts';
 import { removeLabel } from '../lib/github.ts';
-import { hostText, jobListProblem, parseHostStatus, readHostStatus, sameUrl, workerRecords } from '../lib/host-status.ts';
+import { hostText, jobListProblem, readHostStatus, sameUrl } from '../lib/host-status.ts';
 import type { HostStatus } from '../lib/host-status.ts';
-import { approveApp, installationId } from '../lib/installation.ts';
-import { describeJob, readHostLog, readIssueJobs, workerFor } from '../lib/issue-jobs.ts';
+import { approveApp } from '../lib/installation.ts';
+import { describeJob, readHostLog, readIssueJobs } from '../lib/issue-jobs.ts';
 import type { IssueJob } from '../lib/issue-jobs.ts';
 import type { Kit, KitFor } from '../lib/kit.ts';
 import { readCommit } from '../lib/single.ts';
 import type { CommitRead } from '../lib/single.ts';
 import { DEADLINE, remoteWait } from '../lib/waits.ts';
-import { INTERVAL_MS, asPeer, awaitIssue, botOf, collaboratorOf, jobsOn, openForCollaborator, redactedOutcome, ownApp, refuseHeld, restore, startQuiet, workEnder } from './support.ts';
+import { INTERVAL_MS, asPeer, awaitIssue, botOf, collaboratorOf, jobsOn, openForCollaborator, redactedOutcome, ownerInstallation, refuseHeld, restore, startQuiet, workEnder } from './support.ts';
 import type { Collaborator } from './support.ts';
 
 /** Where a Job container has the CLI's home (nibfin-core docs, the Job container). */
@@ -47,7 +50,7 @@ export function shapeContainer(history: JobContainer[], consent: ReadonlySet<str
     .at(-1);
 }
 
-/** Judges which Worker and host ran the Shape: the collaborator's, and no agent stage on the Owner's. */
+/** Judges which host ran the Shape: the collaborator's, and no agent stage on the Owner's. */
 export function judgeRun(
   c: Check,
   issue: string,
@@ -60,15 +63,15 @@ export function judgeRun(
     const job = jobs.find((j) => j.state === 'done' && j.stage === 'shape' && j.id !== undefined && j.id === shape.job);
     c.that(
       job?.result === 'success',
-      'R5.58',
-      `the collaborator's Worker must have a shape record of ${issue} with the result success for the ${describeContainer(shape)}; its jobs: ${jobs.map(describeJob).join('; ') || 'none'}`,
+      'R5.58, R5.60',
+      `the Worker must have a shape record of ${issue} for the collaborator with the result success for the ${describeContainer(shape)}; its jobs: ${jobs.map(describeJob).join('; ') || 'none'}`,
     );
   }
   const agents = ownerContainers.filter((x) => isAgent(x.stage));
   c.that(!agents.length, 'R5.58', `the Owner's Podman ran ${agents.map(describeContainer).join(', ')} of ${issue}, whose first Assignee is the collaborator`);
 }
 
-/** Judges that Nibfin wrote on the Issue, and only as the collaborator's App. */
+/** Judges that Nibfin wrote on the Issue, and only as the staging App (the same App as the Owner's, Proposal R5.57). */
 export function judgeComments(c: Check, issue: string, slug: string, all: Comment[], secrets: string[]): void {
   const own = all.filter((x) => markerOf(x.body));
   c.that(own.length > 0, 'R5.57', `Nibfin wrote no comment on ${issue}; it has ${all.length} comment(s)`);
@@ -80,17 +83,12 @@ export function judgeComments(c: Check, issue: string, slug: string, all: Commen
   );
 }
 
-/** Judges that the collaborator's host uses the staging Worker, and that the Owner's status does not list that Worker. */
-export function judgeWorker(c: Check, url: string | undefined, owner: HostStatus): void {
+/** Judges that the collaborator's host uses the staging Worker. */
+export function judgeWorker(c: Check, url: string | undefined): void {
   c.that(
     sameUrl(STAGING_WORKER_URL, url),
     'R5.59',
     `the collaborator's nibfin-host uses the Worker ${url ?? 'none'}, expected the staging Worker ${STAGING_WORKER_URL}`,
-  );
-  c.that(
-    url === undefined || !owner.workers.some((w) => sameUrl(w.url, url)),
-    'R5.59',
-    `the collaborator's nibfin-host uses the Worker ${url}, which the Owner's status lists as one of the Owner's`,
   );
 }
 
@@ -102,38 +100,24 @@ export function judgeSecrets(c: Check, texts: { command: string; text: string }[
 
 /** What the Owner's side could show of the collaborator's work. */
 export interface OwnerView {
-  /** The status output as printed. */
-  raw: string;
   status: HostStatus;
   owner: string;
 }
 
 /**
- * Judges that the Owner's status has nothing of the collaborator's: no agent stage of the Issue, none
- * of the collaborator's job ids and not its Worker. The Owner's own Worker may have run a light stage
- * for an event that names no Assignee. A status that is not complete throws, so it never counts as
- * having nothing.
+ * Judges that the Owner's nibfin-host did not run the Issue: it holds no agent-stage job of it (Proposal
+ * R5.58). The Owner is the admin of the staging installation, so its status may well list the
+ * collaborator's job records (R5.60), and the Worker is shared, so neither is judged. The Owner's
+ * own Worker may have run a light stage for an event that names no Assignee. A status whose job list
+ * is not complete throws, so it never counts as having nothing.
  */
-export function judgeOwnerView(
-  c: Check,
-  { raw, status, owner }: OwnerView,
-  repo: string,
-  n: number,
-  theirs: { jobs: string[]; worker?: string },
-): void {
-  workerFor(status, owner);
-  const records = status.workers.flatMap((w) => workerRecords(status, w));
+export function judgeOwnerView(c: Check, { status }: OwnerView, repo: string, n: number): void {
   const problem = jobListProblem(status);
   if (problem !== undefined) throw new Error(`the jobs of the Owner's nibfin-host could not be read from gh nibfin status --json: ${problem}`);
-  const stages = [
-    ...records.filter((r) => r.repo === repo && r.issue === n && isAgent(r.stage)).map((r) => `a ${r.stage} record (${r.startedAt}, ${r.result})`),
-    ...jobsOn(status, repo, n).filter((j) => isAgent(j.stage)).map((j) => `the ${j.stage} job ${j.id} (${j.state})`),
-  ];
-  c.that(!stages.length, 'R5.60', `the Owner's status has ${stages.join(', ')} of ${repo}#${n}, which the collaborator's Worker runs`);
-  const ids = theirs.jobs.filter((id) => raw.includes(id));
-  c.that(!ids.length, 'R5.60', `the Owner's status names the collaborator's job ${ids.join(', ')}`);
-  const worker = theirs.worker?.replace(/\/$/, '');
-  c.that(worker === undefined || !raw.includes(worker), 'R5.60', `the Owner's status names the collaborator's Worker ${worker}`);
+  const stages = jobsOn(status, repo, n)
+    .filter((j) => isAgent(j.stage))
+    .map((j) => `the ${j.stage} job ${j.id} (${j.state})`);
+  c.that(!stages.length, 'R5.58', `the Owner's nibfin-host has ${stages.join(', ')} of ${repo}#${n}, whose first Assignee is the collaborator`);
 }
 
 /** Judges that the Job ran the sandbox's code with the collaborator's own login volume. */
@@ -177,10 +161,9 @@ export function collaboratorIssue(kitFor: KitFor): Scenario {
  * Installs the App again where an earlier run may have stopped with it removed. Returns why that
  * failed: the App may well be installed, so it only matters when the Issue is then not picked up.
  */
-async function repairInstallation(kit: Kit): Promise<string | undefined> {
+async function repairInstallation(kit: Kit, owner: string): Promise<string | undefined> {
   try {
-    const id = installationId(kit.env);
-    if (id !== undefined) await approveApp(kit.github, id, kit.sandbox.peer);
+    await approveApp(kit.github, await ownerInstallation(kit, owner), kit.sandbox.peer);
     return undefined;
   } catch (error) {
     return message(error);
@@ -236,11 +219,10 @@ async function run(ctx: RunContext, kit: Kit): Promise<ScenarioOutcome> {
   const repo = kit.sandbox.peer;
   const secrets = kit.secrets();
 
-  const unrepaired = await repairInstallation(kit);
-  let slug: string;
+  const slug = STAGING_APP_SLUG;
+  const unrepaired = await repairInstallation(kit, await ctx.ownerLogin());
   let main: string | undefined;
   try {
-    slug = await ownApp(who);
     await startQuiet(kit, who);
     main = (await mainHead(kit.github, repo))?.commit;
   } catch (error) {
@@ -283,21 +265,10 @@ async function run(ctx: RunContext, kit: Kit): Promise<ScenarioOutcome> {
     });
     await c.part('R5.57, R5.59', async () => judgeComments(c, issue, slug, await comments(kit, repo, n), secrets));
 
-    let view: OwnerView | undefined;
-    await c.part('R5.59, R5.60', async () => {
-      let raw = '';
-      await readHostStatus(async (args) => {
-        const r = await kit.ghNibfin(args);
-        raw = r.stdout;
-        return r;
-      });
-      view = { raw, status: parseHostStatus(raw), owner: await ctx.ownerLogin() };
-    });
-    if (view) {
-      const seen = view;
-      judgeWorker(c, worker, seen.status);
-      await c.part('R5.60', async () => judgeOwnerView(c, seen, repo, n, { jobs: [...ids], worker }));
-    }
+    judgeWorker(c, worker);
+    await c.part('R5.58', async () =>
+      judgeOwnerView(c, { status: await readHostStatus(kit.ghNibfin), owner: await ctx.ownerLogin() }, repo, n),
+    );
     await c.part('R5.59', async () => {
       const texts = [
         ...who.outputs,
@@ -317,6 +288,6 @@ async function run(ctx: RunContext, kit: Kit): Promise<ScenarioOutcome> {
   return redactedOutcome(
     c,
     kit,
-    `an Issue whose first Assignee is the collaborator was shaped by its own Worker in the Podman of ${PEER_USER}, on main of ${repo} and with its own login volume; only its own App wrote on it; the Owner's Podman ran no agent stage of it, and the Owner's status shows none of the collaborator's jobs; no known secret value is in the collaborator's outputs or the Job's log (that no credential is shared anywhere, and a real AI login, are not shown)`,
+    `an Issue whose first Assignee is the collaborator was shaped by its own nibfin-host, for the staging Worker, in the Podman of ${PEER_USER}, on main of ${repo} and with its own login volume; only the staging App wrote on it; the Owner's Podman and nibfin-host ran no agent stage of it; no known secret value is in the collaborator's outputs or the Job's log (that no credential is shared anywhere, and a real AI login, are not shown)`,
   );
 }
