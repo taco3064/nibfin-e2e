@@ -1,6 +1,9 @@
 // A prompt that reads like survey: it asks, then twice sends a cursor-position query and reads
 // the reply with a single read, dropping any bytes after the "R"; then it reads one key.
-const fs = require('node:fs');
+import { Buffer } from 'node:buffer';
+import fs from 'node:fs';
+import process from 'node:process';
+
 process.stdin.setRawMode(true);
 const buf = Buffer.alloc(64);
 // The terminal's input is non-blocking here, so a read that finds nothing is retried.

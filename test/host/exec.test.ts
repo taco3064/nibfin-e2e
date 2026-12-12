@@ -173,7 +173,7 @@ test(
   async () => {
     const exec = createExec({ PATH: process.env.PATH }, () => {});
     const started = Date.now();
-    const r = await exec([process.execPath, join(import.meta.dirname, 'fixtures', 'cursor-prompt.cjs')], {
+    const r = await exec([process.execPath, join(import.meta.dirname, 'fixtures', 'cursor-prompt.mjs')], {
       terminal: { answer: 'n\r', after: /Apply this plan\?/, timeoutMs: 20_000 },
     });
     equal(r.code, 0, r.stdout + r.stderr);
