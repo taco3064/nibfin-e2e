@@ -313,7 +313,7 @@ test('snapshot repositories and open Issue numbers are read from the message', (
 });
 
 test('host-prefixed repository ids are read as repository names and agree with the open Issue reading', () => {
-  const names = ['gh-nibfin', 'nibfin-core', 'nibfin-e2e'];
+  const names = ['gh-nibfin', 'nibfin-core', 'nibfin-e2e', 'nibfin-plugin'];
   const snap = {
     type: 'snapshot',
     result: { repos: names.map((n, i) => ({ repo: `github.com/taco3064/${n}`, issues: [{ number: i + 1 }] })) },
@@ -338,7 +338,7 @@ test('host-prefixed repository ids are read as repository names and agree with t
 });
 
 test('cross-repository blockedBy, runs and runners objects never bind a repository or add open Issue numbers', () => {
-  const names = ['nibfin-core', 'gh-nibfin', 'nibfin-e2e'];
+  const names = ['nibfin-core', 'gh-nibfin', 'nibfin-e2e', 'nibfin-plugin'];
   const core = {
     number: 851,
     title: 'core work',
@@ -355,6 +355,7 @@ test('cross-repository blockedBy, runs and runners objects never bind a reposito
         { repo: 'github.com/taco3064/nibfin-core', issues: [core, { number: 852, state: 'closed' }] },
         { repo: 'github.com/taco3064/gh-nibfin', issues: [{ number: 557 }, { number: 558 }] },
         { repo: 'github.com/taco3064/nibfin-e2e', issues: [{ number: 1108 }, { number: 1110 }] },
+        { repo: 'github.com/taco3064/nibfin-plugin', issues: [{ number: 3 }] },
       ],
       runners: [{ job: { repo: 'taco3064/nibfin-e2e', issues: [{ number: 7 }] } }],
     },
@@ -363,6 +364,7 @@ test('cross-repository blockedBy, runs and runners objects never bind a reposito
     'nibfin-core': [851],
     'gh-nibfin': [557, 558],
     'nibfin-e2e': [1108, 1110],
+    'nibfin-plugin': [3],
   });
   deepEqual(snapshotRepos(snap), [...names].sort());
   const keyed = {
