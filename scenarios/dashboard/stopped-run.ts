@@ -15,5 +15,8 @@ const STOPPED_WORDING = /已停止\D{0,12}已關閉|\bstopped\b\D{0,24}\bclosed\
 /** The result code as a word of its own, so another code that ends in it (`PLAN_ISSUE_CLOSED`) is not it. */
 const STOPPED_CODE = new RegExp(`(?<![\\w-])${STOPPED_RESULT}(?![\\w-])`, 'i');
 
+/** Whether `text` says in words that the run stopped because its Issue was closed; a bare code does not. */
+export const namesStoppedWording = (text: string): boolean => STOPPED_WORDING.test(text);
+
 /** Whether `text` names a run stopped by its closed Issue, by the stopped wording or by the code. */
 export const namesStoppedRun = (text: string): boolean => STOPPED_WORDING.test(text) || STOPPED_CODE.test(text);

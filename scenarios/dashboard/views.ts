@@ -118,7 +118,7 @@ interface BoxElement {
 const RUN_ROWS = 'li, tbody tr, [role="listitem"], [role="row"]:not(:has([role="columnheader"]))';
 
 /** The run rows a run-strip dialog lists, once it has opened and drawn at least one (bounded waits). */
-async function runListShown(page: Page): Promise<Locator> {
+export async function runListShown(page: Page): Promise<Locator> {
   await dialog(page).catch(() => {});
   const rows = page.getByRole('dialog').last().locator(RUN_ROWS).filter({ visible: true });
   await reaches(rows.first(), 'visible', DRAW_WAIT_MS);
@@ -280,7 +280,7 @@ async function personSet(ctx: RunContext, f: Fixtures): Promise<Listed> {
   );
 }
 
-async function searchSet(ctx: RunContext): Promise<Listed> {
+export async function searchSet(ctx: RunContext): Promise<Listed> {
   const login = await me(ctx.github);
   const q = encodeURIComponent(`is:issue is:open label:scope assignee:${login}`);
   const { data } = await ctx.github.rest<{
@@ -324,7 +324,7 @@ const CONCLUSIONS: [string, Pick<RegExp, 'test'>][] = [
  * The text of one R9.1 summary tile: the region named by its title. Re-read until it shows
  * a standalone count (the tile may still be loading); never the whole view.
  */
-async function summaryTile(page: Page, name: string, title: RegExp): Promise<string> {
+export async function summaryTile(page: Page, name: string, title: RegExp): Promise<string> {
   return tileText(await tileRegion(page, name, title));
 }
 
@@ -470,7 +470,7 @@ async function dialogNotes(page: Page): Promise<string[]> {
 }
 
 /** What the harness reads from each listed Issue's run strip for the R9.1 run statistics. */
-async function readStrips(page: Page, listed: Issue[]): Promise<StripRead[]> {
+export async function readStrips(page: Page, listed: Issue[]): Promise<StripRead[]> {
   const out: StripRead[] = [];
   for (const i of listed) {
     const issue = `${i.repo}${num(i)}`;
@@ -500,7 +500,7 @@ async function readStrips(page: Page, listed: Issue[]): Promise<StripRead[]> {
  * The Issues the person view lists: Issue links on the page whose Issue's title is shown
  * as an Issue element there ("Waiting on" links show only numbers), read back from GitHub.
  */
-async function renderedIssues(page: Page, ctx: RunContext): Promise<Issue[]> {
+export async function renderedIssues(page: Page, ctx: RunContext): Promise<Issue[]> {
   const hrefs = new Set(
     await page
       .locator('a[href^="https://github.com/"][href*="/issues/"]')
@@ -806,7 +806,7 @@ async function personView(
  * A health light's text as a user can read it: its visible text, its own aria-label and the
  * aria-labels inside it (an icon's label), joined; empty when it cannot be read.
  */
-async function lightText(light: Locator): Promise<string> {
+export async function lightText(light: Locator): Promise<string> {
   const shown = await visibleText(light).catch(() => '');
   const own = (await light.getAttribute('aria-label', { timeout: 1_000 }).catch(() => null)) ?? '';
   const inner = await light
@@ -823,7 +823,7 @@ async function lightText(light: Locator): Promise<string> {
  * Dashboard redraws the light as a new element the wait follows the new one. It never throws:
  * text still loading at the deadline is judged by the caller as not loaded.
  */
-async function lightLoaded(light: Locator, deadline: number): Promise<void> {
+export async function lightLoaded(light: Locator, deadline: number): Promise<void> {
   type Target = { el: ReadElement & { isConnected: boolean }; loading: [string, string] };
   // Ends on loaded text, or when the element left the page so the caller's locator finds it again.
   const done = inPage((t: Target, _arg: unknown, read) => {
