@@ -1,4 +1,5 @@
 import { deepEqual, equal, rejects, throws } from 'node:assert/strict';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { CURSOR_REPORT, childEnv, createExec, createTerminalDriver, mustRun, resolveArgv, shellJoin } from '../../src/host/exec.ts';
 import { createServices } from '../../src/host/services.ts';
@@ -145,14 +146,41 @@ test('shellJoin joins shell-safe words and refuses any other', () => {
   throws(() => shellJoin(['gh', '$(x)']), /not a shell-safe word/);
 });
 
-test('the terminal driver answers each cursor query once and sends the answer once after the prompt', () => {
+test('the terminal driver answers each cursor query on its own and holds the answer until it is due', () => {
   const drive = createTerminalDriver({ answer: 'n\r', after: /Apply this plan\?/ });
-  equal(drive('plan\u001b[6n'), CURSOR_REPORT);
-  equal(drive('more output'), '');
-  equal(drive('Apply this'), '');
-  equal(drive(' plan?\u001b[6n'), CURSOR_REPORT + 'n\r');
-  equal(drive('Apply this plan? again\u001b[6n'), CURSOR_REPORT);
+  equal(drive.output('plan\u001b[6n'), CURSOR_REPORT);
+  equal(drive.answerDue(), false);
+  equal(drive.output('Apply this'), '');
+  equal(drive.answerDue(), false);
+  // The question matches in the same chunk as two queries: only reports are returned, the answer is due after.
+  equal(drive.output(' plan?\u001b[6n\u001b[6n'), CURSOR_REPORT + CURSOR_REPORT);
+  equal(drive.pending(), true);
+  equal(drive.answerDue(), true);
+  deepEqual(drive.state(), { queriesSeen: 3, repliesWritten: 3, answerWritten: false });
+  drive.answered();
+  equal(drive.answerDue(), false);
+  equal(drive.pending(), false);
+  // A query split across chunks, after the answer: still answered, the answer is not repeated.
+  equal(drive.output('x\u001b['), '');
+  equal(drive.output('6n'), CURSOR_REPORT);
+  equal(drive.answerDue(), false);
+  deepEqual(drive.state(), { queriesSeen: 4, repliesWritten: 4, answerWritten: true });
 });
+
+test(
+  'a prompt that drops what follows each cursor reply still gets the answer under a pseudo-terminal',
+  { skip: process.platform !== 'linux' },
+  async () => {
+    const exec = createExec({ PATH: process.env.PATH }, () => {});
+    const started = Date.now();
+    const r = await exec([process.execPath, join(import.meta.dirname, 'fixtures', 'cursor-prompt.cjs')], {
+      terminal: { answer: 'n\r', after: /Apply this plan\?/, timeoutMs: 20_000 },
+    });
+    equal(r.code, 0, r.stdout + r.stderr);
+    equal(r.stdout.includes('GOT:"n\\r"'), true, r.stdout);
+    equal(Date.now() - started < 15_000, true);
+  },
+);
 
 test('a terminal run refuses an unsafe word, returns the terminal output and ends a stuck child at the bound', async () => {
   const exec = createExec({ PATH: process.env.PATH }, () => {});
@@ -163,5 +191,5 @@ test('a terminal run refuses an unsafe word, returns the terminal output and end
   equal(ok.stdout.trim(), 'hello');
   const stuck = await exec(['sleep', '30'], { terminal });
   equal(stuck.code, 124);
-  equal(/timed out after 400 ms under a pseudo-terminal/.test(stuck.stderr), true);
+  equal(/timed out after 400 ms under a pseudo-terminal; answer not written; cursor queries seen 0, answered 0/.test(stuck.stderr), true);
 });
