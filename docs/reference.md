@@ -915,23 +915,28 @@ text only, and the Dashboard's responses are never mocked or intercepted.
 
 ### What `live-page` judges about stations
 
-- **The data (R9.57).** Every snapshot message must say how many concurrent jobs the station has and
-  how many are busy (`runners.shared`; the others are idle), give the numbers of queued and running
-  jobs, and give for each busy cell a job with its Repository, Issue number, Issue title and stage. A
-  job of a commit has no Issue, so it is judged for Repository and stage only. The per-provider
-  `runners.slots` repeat the shared count and are not judged or added up. A `busy` above `total`, or
-  more jobs than busy cells, is no failure. Only the content of the data is tested, not that it comes
-  from the Owner's installation. A failure says whether the job list was missing or null, empty, not a
-  list (always a failure) or how many entries it had.
-- **No shared count or job list.** A Worker built from an older commit than the latest image's may send
-  no `runners.shared`, or busy cells with a missing or null job list. Then, and only then, the Owner's Worker URL is derived from the workers.dev subdomain of the
-  Live socket's host and the Owner's public account id, and the commit on that Worker's public `/live`
-  (read without a credential) is compared with the nibfin-core commit of GHCR `:main`. A Worker shown
-  to be behind is reported as `precondition not reached` instead of an R9.57 verdict on what it did not
-  send; other failures of the run are still reported before it. A current Worker, or one that cannot be
-  placed (no commit, an unknown or newer commit, a failed read, no URL derivable from the socket host),
-  stays an R9.57 failure. Both reasons name the `/live` commit, the latest image and its commit, the
-  placement and what was missing.
+- **The data (R9.57), on the staging Worker.** The station data is judged on the summary that the
+  staging Worker (`STAGING_WORKER_URL`) returns on its public `GET /live`, read once without a credential,
+  because a new Worker is deployed to staging first and to production only after the gate passes
+  (R8.39). It must say how many concurrent jobs the station has and how many are busy
+  (`shared`; the others are idle), give the numbers of queued and running jobs, and give for each busy
+  job its Repository, Issue number, Issue title and stage. A job of a commit has no Issue, so it is
+  judged for Repository and stage only. The per-provider `slots` repeat the shared count and are not
+  judged or added up. A `busy` above `total`, or more jobs than busy cells, is no failure. Only the
+  content of the data is tested, not that it comes from the Owner's installation. The production Worker
+  being absent or behind never fails this part or leaves it unjudged.
+- **Run state on staging.** When the summary is missing or incomplete, the staging Worker's build on `/live`
+  is compared with the nibfin-core commit of GHCR `:main`. A Worker shown to be behind, or a `/live` with
+  no station summary (the Worker names no Owner installation; `NIBFIN_LIVE_INSTALLATION` on staging is
+  operator setup, not set by e2e), is reported as `precondition not reached`, not an R9.57 verdict; other
+  failures of the run are still reported before it. A current Worker (or one that cannot be placed) whose
+  summary lacks or malforms station data, or a `/live` that cannot be read, is an R9.57 failure. Each reason
+  names the staging URL, what `/live` answered, its commit, the latest image and its commit, and what was
+  missing.
+- **The data on the production page.** The same judgement runs on the snapshots of the production Live
+  page. Malformed data is a failure. When a snapshot lacks fields an older build does not send and the
+  production Worker (`PRODUCTION_WORKER_URL`) is behind or answers 404, this part is not judged: the
+  passing result says so and names the production placement, and it does not fail the scenario.
 - **The grid (R9.57).** The page's "Capacity" region must show one cell for each concurrent job, as
   many of them busy as the data says. It has 10 seconds a try to agree with the latest data, and passes
   when any read agreed. A page without that region fails.
@@ -939,7 +944,7 @@ text only, and the Dashboard's responses are never mocked or intercepted.
   show those facts in one busy cell. A job that leaves its cell or takes another stage meanwhile is no
   failure. The page gives its busy cells the jobs in list order, so only the first jobs, as many as
   there are busy cells, are judged on the page.
-- **Names (R9.11).** No station or host name may be in the data or on the page. The Owner's names are
+- **Names (R9.11).** No station or host name may be in the staging summary, the production data or on the page. The Owner's names are
   not public, so what is checked is that no station, host or machine key of the data has a value and
   that no self-hosted runner name of the Nibfin job records appears. An unknown station name in other
   text would not be found. A name that is only part of an Issue title or a job's Repository is no leak.
@@ -1066,7 +1071,9 @@ Scenarios that run fixture Issues use the shared library in `scenarios/lib/`:
   hosts are online and registered. It sends no credential, refuses any URL but the bare origin of a
   `workers.dev` Worker and follows no redirect. After `runner remove` has revoked the host key, status can no
   longer read the Worker's hosts; the registered count is then the independent read.
-  `readLiveBuild` makes the same call and returns the commit the Worker was built from.
+  `readLiveBuild` makes the same call and returns the commit the Worker was built from;
+  `readLiveSummary` returns the call, the start of the answer, the build and the whole JSON object, which
+  `live-page` reads the staging station summary from.
 - `readHostPorts` (`listeners.ts`) reads what nibfin-host's container publishes
   (`HostConfig.NetworkMode` and `HostConfig.PortBindings` only) and which TCP sockets listen inside it
   (`/proc/net/tcp` and `/proc/net/tcp6`). With the host's network the sockets cannot be told apart,

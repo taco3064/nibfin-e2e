@@ -1,4 +1,5 @@
 // Proposal R9.40, R9.44, R9.11 and R9.57: the public site's Live page.
+import { STAGING_WORKER_URL } from '../../src/host/config.ts';
 import type { GitHub } from '../../src/host/github.ts';
 import {
   TOKEN_PATTERN,
@@ -13,19 +14,21 @@ import { bodyText, defineScenario, openPage, readRunnerRows } from '../dashboard
 import { message, precondition, redact } from '../lib/check.ts';
 import { latestImageCommit, mainDigest, placeAgainstImage, placeBuild } from '../lib/image.ts';
 import type { BuildFact, ImageFact } from '../lib/image.ts';
-import { WorkerLiveError, readLiveBuild } from '../lib/worker-live.ts';
+import { WorkerLiveError, readLiveBuild, readLiveSummary } from '../lib/worker-live.ts';
 import {
   GRID_NOT_JUDGED,
   PRODUCTION_WORKER_URL,
   cells,
   dataProblems,
   gridMismatch,
+  hasSummary,
   judgeUnlisted,
   liveRunners,
   pageJobs,
   pageProblems,
   pageStep,
   runnerSummary,
+  summarySnapshot,
   watchJobs,
   withoutWork,
 } from './live-runners.ts';
@@ -62,18 +65,11 @@ export interface PlaceReads {
   signal: AbortSignal;
 }
 
-/**
- * Where the build of the production Nibfin Worker (Proposal R2.11), which serves the Live page, stands
- * against the latest image, GHCR `:main`. Only public facts are read, and the Worker gets no
- * credential. `runState` is set when the Worker answers 404 (not deployed yet) or is behind the latest
- * image: production is deployed only after the gate passes (R8.39). A failed read is a fact of the
- * placement; only an abort of the run is thrown.
- */
-export async function placeProductionWorker({
-  github,
-  fetch: fetchFn,
-  signal,
-}: PlaceReads): Promise<{ runState: boolean; text: string }> {
+/** The latest image and where a Worker's build stands against it; only public facts are read. */
+async function placeWorker(
+  build: BuildFact,
+  { github, fetch: fetchFn, signal }: PlaceReads,
+): Promise<{ image: ImageFact; placed: { behind: boolean; text: string } }> {
   const fact = async <T>(read: () => Promise<T>): Promise<T | { error: string }> => {
     try {
       return await read();
@@ -82,32 +78,99 @@ export async function placeProductionWorker({
       return { error: message(error) };
     }
   };
-  let notDeployed = false;
-  const build: BuildFact = await fact(async () => {
-    try {
-      return { commit: await readLiveBuild(fetchFn, { workerUrl: PRODUCTION_WORKER_URL }, signal) };
-    } catch (error) {
-      if (error instanceof WorkerLiveError && error.status === 404) notDeployed = true;
-      throw error;
-    }
-  });
-  const readImage = async (): Promise<ImageFact> => {
-    const digest = await fact(() => mainDigest(fetchFn));
-    if (typeof digest !== 'string') return digest;
-    return { digest, ...(await fact(() => latestImageCommit(github, digest, fetchFn))) };
-  };
-  const image = await readImage();
+  const digest = await fact(() => mainDigest(fetchFn));
+  const image: ImageFact =
+    typeof digest !== 'string' ? digest : { digest, ...(await fact(() => latestImageCommit(github, digest, fetchFn))) };
   const place = await placeAgainstImage(github, build, image, signal);
-  const placed = placeBuild({ build, image, ...(place && { place }) });
+  return { image, placed: placeBuild({ build, image, ...(place && { place }) }) };
+}
+
+/** What the latest image is, as a placement names it. */
+const latestOf = (image: ImageFact) =>
+  'error' in image
+    ? `the commit of the latest image${image.digest ? ` ${image.digest}` : ''} could not be found: ${image.error}`
+    : `the latest image ${image.digest} is of the commit ${image.newSha}`;
+
+/**
+ * Where the build of the production Nibfin Worker (Proposal R2.11), which serves the Live page, stands
+ * against the latest image, GHCR `:main`. Only public facts are read, and the Worker gets no
+ * credential. `runState` is set when the Worker answers 404 (not deployed yet) or is behind the latest
+ * image: production is deployed only after the gate passes (R8.39). A failed read is a fact of the
+ * placement; only an abort of the run is thrown.
+ */
+export async function placeProductionWorker(reads: PlaceReads): Promise<{ runState: boolean; text: string }> {
+  let notDeployed = false;
+  let build: BuildFact;
+  try {
+    build = { commit: await readLiveBuild(reads.fetch, { workerUrl: PRODUCTION_WORKER_URL }, reads.signal) };
+  } catch (error) {
+    if (reads.signal.aborted) throw error;
+    if (error instanceof WorkerLiveError && error.status === 404) notDeployed = true;
+    build = { error: message(error) };
+  }
+  const { image, placed } = await placeWorker(build, reads);
   if (!notDeployed) return { runState: placed.behind, text: placed.text };
-  const latest =
-    'error' in image
-      ? `the commit of the latest image${image.digest ? ` ${image.digest}` : ''} could not be found: ${image.error}`
-      : `the latest image ${image.digest} is of the commit ${image.newSha}`;
   return {
     runState: true,
-    text: `the production Worker ${PRODUCTION_WORKER_URL} answers 404 on /live; it is not deployed yet (Proposal R8.39); ${latest}`,
+    text: `the production Worker ${PRODUCTION_WORKER_URL} answers 404 on /live; it is not deployed yet (Proposal R8.39); ${latestOf(image)}`,
   };
+}
+
+/** The R9.57 station data and R9.11 names of the staging Worker's `/live`, as the scenario judges them. */
+export interface StagingData {
+  problems: string[];
+  /** Station or host names in the staging summary (R9.11). */
+  leaks: string[];
+  notReached: string[];
+  /** The station's counts when the summary was read and holds. */
+  summary?: string;
+}
+
+/**
+ * Judges R9.57's station data on the summary the staging Worker returns on its public `GET /live`
+ * (Proposal R8.29, R8.39): the Worker is deployed to staging before production, so it is the one the
+ * gate can judge. The read sends no credential. A Worker that is behind the latest image, or names no
+ * Owner installation, is run state; a current one with missing or malformed data is a failure. The
+ * Worker is placed only when the data does not hold by itself.
+ */
+export async function judgeStagingData(reads: PlaceReads, runnerNames: string[]): Promise<StagingData> {
+  const at = `the staging Worker ${STAGING_WORKER_URL}`;
+  let live: Awaited<ReturnType<typeof readLiveSummary>>;
+  try {
+    live = await readLiveSummary(reads.fetch, { workerUrl: STAGING_WORKER_URL }, reads.signal);
+  } catch (error) {
+    if (reads.signal.aborted) throw error;
+    // The gate needs the Worker deployed to staging first (R8.39), so an unreadable one is a failure.
+    const { placed } = await placeWorker({ error: message(error) }, reads);
+    return { problems: [`${at} could not be read: ${placed.text}`], leaks: [], notReached: [] };
+  }
+  const snapshot = summarySnapshot(live.data);
+  const leaks = hasSummary(live.data) ? liveLeaks(snapshot, runnerNames).map((l) => `${l} in the staging /live`) : [];
+  const found = dataProblems(snapshot, NIBFIN_REPOS);
+  if (hasSummary(live.data) && !found.problems.length && !found.unlisted.length) {
+    const r = liveRunners(snapshot);
+    const grid = cells(r);
+    return {
+      problems: [],
+      leaks,
+      notReached: [],
+      summary: `${grid?.total} concurrent job(s), ${grid?.busy} busy, ${r?.queued} queued and ${r?.running} running job(s)`,
+    };
+  }
+  const { placed } = await placeWorker({ commit: live.build }, reads);
+  const facts = `${at} answered ${live.call}: ${live.body}; ${placed.text}`;
+  if (!hasSummary(live.data))
+    return {
+      problems: [],
+      leaks,
+      notReached: [
+        placed.behind
+          ? `R9.57 not judged: ${at} is behind the latest image, so its Live data has no station summary (run state, Proposal R5.93, R8.39): ${facts}`
+          : `R9.57 not judged: ${at} names no Owner installation, so its Live data has no station summary; the staging NIBFIN_LIVE_INSTALLATION setting is operator setup, not set by e2e (Proposal R1.14): ${facts}`,
+      ],
+    };
+  const judged = judgeUnlisted([...found.problems, ...found.unlisted], { runState: placed.behind, text: facts }, 'staging');
+  return { problems: judged.problems, leaks, notReached: judged.notReached };
 }
 
 /**
@@ -309,7 +372,16 @@ export const livePage = defineScenario({
       if (observed.length) failures.push(`${rule}: expected ${expected}; observed ${[...new Set(observed)].join('; ')}`);
     };
     const received = frames.filter((f) => messageKind(f.data) === 'snapshot').map((f) => f.data);
-    const runnerData = await judgeData(received, { github: ctx.github, fetch, signal: ctx.signal });
+    const reads = { github: ctx.github, fetch, signal: ctx.signal };
+    const runnerNames = await selfHostedRunnerNames(ctx.github);
+    // The station data is judged on the staging Worker's /live, which exists before production does.
+    const staging = await judgeStagingData(reads, runnerNames);
+    failed(
+      'R9.57',
+      "busy or idle for each concurrent job of the station, the queued and running counts, and the Repository, Issue number, Issue title and stage of a busy job in the staging Worker's Live data",
+      staging.problems,
+    );
+    const runnerData = await judgeData(received, reads);
     failed(
       'R9.57',
       'busy or idle for each concurrent job of the station, the queued and running counts, and the Repository, Issue number, Issue title and stage of a busy cell in the Live data',
@@ -325,14 +397,19 @@ export const livePage = defineScenario({
       'the page to show the Repository, Issue number, Issue title and stage of a busy cell',
       judged ? pageProblems(judged, NIBFIN_REPOS) : [],
     );
-    const runnerNames = await selfHostedRunnerNames(ctx.github);
     const messages = frames.flatMap((f) => (f.data === undefined ? [] : [f.data]));
-    const leaks = messages.flatMap((m) => liveLeaks(m, runnerNames));
+    const leaks = [...messages.flatMap((m) => liveLeaks(m, runnerNames)), ...staging.leaks];
     const shownText = withoutWork(text, messages);
     for (const n of runnerNames) if (shownText.includes(n)) leaks.push(`Runner name ${n} on the page`);
     failed('R9.11', 'no station or host name in the Live data or page', leaks);
-    const reason = failureReason(failures, runnerData.notReached);
+    const reason = failureReason(failures, staging.notReached);
     if (reason !== undefined) throw new Error(reason);
-    return `Live page: ${frames.length} messages (${checked.length} checked) from ${new URL(sockets[0] as string).host}; ${NIBFIN_REPOS.length} read-only repo views; open Issues match; no token, station or host names (${runnerNames.length} self-hosted runner names checked); ${runnerSummary(received, Boolean(judged), gridMatched)}`;
+    const stationNote = [
+      staging.summary ? `; staging Worker ${STAGING_WORKER_URL} Live data: ${staging.summary}` : '',
+      runnerData.notReached.length
+        ? `; station data on the production page not judged: ${runnerData.notReached.join('; ')}`
+        : '',
+    ].join('');
+    return `Live page: ${frames.length} messages (${checked.length} checked) from ${new URL(sockets[0] as string).host}; ${NIBFIN_REPOS.length} read-only repo views; open Issues match; no token, station or host names (${runnerNames.length} self-hosted runner names checked); ${runnerSummary(received, Boolean(judged), gridMatched)}${stationNote}`;
   },
 });
