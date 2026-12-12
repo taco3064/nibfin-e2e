@@ -73,6 +73,12 @@ export interface HostContext extends HostOperations {
   workPath(...parts: string[]): string;
   /** The `nibfin-home-claude` volume's settings.json, compared in memory only (it holds the token). */
   claudeSettings(): Promise<Record<string, unknown> | undefined>;
+  /**
+   * Writes the gate's Claude login into `nibfin-home-claude` when the volume holds none, so a
+   * `station add` does not start the provider login. Returns the write's text, or undefined when
+   * a login was there. The token stays inside the host; it is never returned.
+   */
+  ensureClaudeLogin(platform: Platform): Promise<string | undefined>;
   /** GitHub REST and GraphQL with the owner token. */
   github: GitHub;
   /**

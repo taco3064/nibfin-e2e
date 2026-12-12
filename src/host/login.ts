@@ -122,6 +122,40 @@ export async function writeClaudeLogin(host: HostServices, platform: Platform): 
 }
 
 /**
+ * Whether the login volume exists and its settings.json holds a non-empty
+ * `env.CLAUDE_CODE_OAUTH_TOKEN` (the only login form the gate seeds). It asks
+ * `podman volume exists` first, because reading through the helper container would create
+ * a missing volume. Returns only the boolean, never the token.
+ */
+export async function hasClaudeLogin(exec: Exec): Promise<boolean> {
+  const argv = ['podman', 'volume', 'exists', CLAUDE_VOLUME];
+  const exists = await exec(argv);
+  if (exists.code === 1) return false;
+  if (exists.code !== 0) throw failureOf(argv, exists);
+  const env = (await readClaudeSettings(exec)).settings?.env;
+  if (typeof env !== 'object' || env === null || Array.isArray(env)) return false;
+  const token = (env as Record<string, unknown>).CLAUDE_CODE_OAUTH_TOKEN;
+  return typeof token === 'string' && token !== '';
+}
+
+/**
+ * Writes the gate's Claude token back into the login volume when the volume is missing or
+ * holds no token (for example after `station remove --delete-login`), so that the next
+ * `station add` finds a login and does not prompt. On Windows it first starts the podman
+ * machine (one already running is accepted) and never stops it, because Runners run in it.
+ * Returns the write's text (it holds no token), or undefined when a login was present and
+ * nothing was written.
+ */
+export async function ensureClaudeLogin(host: HostServices, platform: Platform): Promise<string | undefined> {
+  if (platform === 'windows') {
+    const start = await startPodmanMachine(host.exec);
+    if (start.code !== 0) throw failureOf(['podman', 'machine', 'start'], start, true);
+  }
+  if (await hasClaudeLogin(host.exec)) return undefined;
+  return writeClaudeToken(host, requireEnv(host.env, 'E2E_CLAUDE_TOKEN'), { manageMachine: false });
+}
+
+/**
  * Writes `token` as the login volume's Claude token, as `writeClaudeLogin` does, and
  * reads it back. `manageMachine` starts the podman machine first (one already running
  * is accepted) and stops it after (Windows provisioning only; never while Runners run).

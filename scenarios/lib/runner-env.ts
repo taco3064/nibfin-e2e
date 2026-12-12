@@ -339,7 +339,8 @@ export async function removeClaudeSlots(host: RunnerHost): Promise<void> {
  * Restores the Owner's `count` Runner slots when nibfin-host has fewer or more of them, or its
  * service or link to the Worker is down. It uses the Owner's own commands: `station remove claude` (after the station was put
  * back on `claude`) ends nibfin-host and its key, `station add claude --jobs <count>` installs and
- * registers it again, and the station is put on the scripted provider (Proposal R8.27). Returns
+ * registers it again after the gate's Claude login is written back into the login volume when it
+ * holds none (station add would otherwise wait for a login code), and the station is put on the scripted provider (Proposal R8.27). Returns
  * the gaps it found before the restore, or undefined when there were none and nothing ran. A
  * failed step, or a gap still found after the restore, throws as run state naming each gap, what
  * was read and the step's own cause.
@@ -351,6 +352,22 @@ export async function restoreOwnerSlots(host: RunnerHost, count: number): Promis
   try {
     await slotsToClaude(host);
     await removeClaudeSlots(host);
+    // `station remove --delete-login` removes the login volume; without a login station add would
+    // start the provider login and wait for a code, so the gate's login is written back first.
+    if (!host.claudeLogin) throw new Error('the Claude login cannot be written back on this host');
+    try {
+      const written = await host.claudeLogin();
+      host.log(
+        written === undefined
+          ? 'the Claude login is in nibfin-home-claude: nothing written before station add'
+          : `wrote the Claude login back before station add: ${written}`,
+      );
+    } catch (error) {
+      throw new Error(
+        `writing the Claude login back to nibfin-home-claude before station add failed: ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      );
+    }
     const added = await host.ghNibfin(['station', 'add', 'claude', '--jobs', String(count), '--yes']);
     if (added.code !== 0)
       throw new Error(`gh nibfin station add claude --jobs ${count} --yes exited ${added.code}: ${commandOutput(added)}`);
