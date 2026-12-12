@@ -20,6 +20,7 @@ import {
   describeConfirmWait,
   stillPlanning,
   upgradeConfirmOrNothingToChange,
+  withoutItems,
 } from '../../scenarios/dashboard/operations.ts';
 import type { ConfirmWaitState, PreviewItem } from '../../scenarios/dashboard/operations.ts';
 import { browserLaunchOptions } from '../../scenarios/dashboard/support.ts';
@@ -278,7 +279,7 @@ test('the upgrade preview wait fails R9.21 when the dialog closed', async (t) =>
  * `delayMs` (never when null), replaces it with `end`. With `redraw`, Confirm replaces the
  * whole dialog element with a new one, as a page that re-draws its dialog would.
  */
-async function dialogWithProgress(end: string, delayMs: number | null, redraw = false) {
+async function dialogWithProgress(end: string, delayMs: number | null, redraw = false, applying = '<p>Applying…</p>') {
   const p = thePage();
   await p.setContent(`<div role="dialog" id="op" aria-labelledby="h"><h2 id="h">Runner add</h2>
 <div id="body"><button id="preview">Preview</button></div></div>
@@ -295,7 +296,7 @@ document.getElementById('preview').onclick = () => {
       document.body.insertAdjacentHTML('beforeend', '<div role="dialog" aria-label="Runner add"><div id="body2"></div></div>');
       b = document.getElementById('body2');
     }
-    b.innerHTML = '<p>Applying…</p>';
+    b.innerHTML = ${JSON.stringify(applying)};
     const delay = ${JSON.stringify(delayMs)};
     if (delay !== null) setTimeout(() => { b.innerHTML = ${JSON.stringify(end)}; }, delay);
   };
@@ -368,6 +369,69 @@ test('confirmedRun does not take read-back wording in hidden text for the read-b
   });
   const took = Date.now() - started;
   ok(took < 5000, `bounded: ${took} ms`);
+});
+
+const ROWS =
+  '<ul><li data-item="a">Service nibfin-runner State: failed becomes active</li>' +
+  '<li data-item="b">Station State: absent becomes current permission_denied_label</li></ul>';
+
+test('withoutItems cuts each row text out of the dialog text once', () => {
+  equal(withoutItems('Plan a b State: failed becomes active done', ['State: failed becomes active']), 'Plan a b   done');
+  equal(withoutItems('keep', ['', 'missing']), 'keep');
+});
+
+test('confirmedRun keeps waiting while Applying shows, even with a failed row state and a snake_case token', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const d = await dialogWithProgress('<p>Read back: confirmed</p><button>Close</button>', 600, false, `${ROWS}<p>Applying…</p>`);
+  const text = await confirmedRun(thePage(), d, 'R9.21', 'station add', { confirmMs: 2000, progressMs: 5000 });
+  match(text, /Read back: confirmed/);
+});
+
+test('confirmedRun with Applying and failed rows but no read-back fails to reach the read-back step', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const d = await dialogWithProgress('', null, false, `${ROWS}<p>Applying…</p>`);
+  await rejects(confirmedRun(thePage(), d, 'R9.21', 'station add', { confirmMs: 2000, progressMs: 500 }), (error: Error) => {
+    match(error.message, /^R9\.21: expected station add to reach the read-back step; observed [\s\S]*Applying…/);
+    return true;
+  });
+});
+
+test('a row failed state with no Applying and no read-back is not a failure end', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const d = await dialogWithProgress('<p>Working</p>', 50, false, `${ROWS}<p>Working</p>`);
+  await rejects(confirmedRun(thePage(), d, 'R9.21', 'station add', { confirmMs: 2000, progressMs: 800 }), (error: Error) => {
+    match(error.message, /^R9\.21: expected station add to reach the read-back step; /);
+    return true;
+  });
+});
+
+test('a progress failure outside the rows fails to apply while the rows are still shown', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const d = await dialogWithProgress(`${ROWS}<p>Station add failed: registration_denied</p>`, 100);
+  await rejects(confirmedRun(thePage(), d, 'R9.21', 'station add', { confirmMs: 2000, progressMs: 5000 }), (error: Error) => {
+    match(error.message, /^R9\.21: expected station add to apply; observed [\s\S]*registration_denied/);
+    return true;
+  });
+});
+
+test('a read-back with nothing applying passes while rows still show a failed state', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const d = await dialogWithProgress(`${ROWS}<p>Read back: confirmed</p>`, 100);
+  const text = await confirmedRun(thePage(), d, 'R9.21', 'station add', { confirmMs: 2000, progressMs: 5000 });
+  match(text, /Read back: confirmed/);
+});
+
+test('a preview row failed state next to a snake_case token is not named a planning failure', async (t) => {
+  if (skipped) return t.skip(skipped);
+  const d = await dialogWithPreview(`${ROWS}<p>Reviewing</p>`);
+  await d.getByRole('button', { name: 'Preview' }).click();
+  await rejects(
+    awaitConfirm(thePage(), d, { ...PLANNING_WAIT, clickedAt: Date.now(), headingBefore: 'Runner add' }),
+    (error: Error) => {
+      ok(!/a planning failure with code/.test(error.message), error.message);
+      return true;
+    },
+  );
 });
 
 const ALL_IN_PLACE =
