@@ -1118,7 +1118,7 @@ Scenarios that run fixture Issues use the shared library in `scenarios/lib/`:
   agent to paste its output; it prints names, versions and booleans only.
 - Every local wait is event-driven; the deadlines are in `waits.ts`. The only
   re-reads are for state no local event reports: what a Job's stage shows on GitHub, and
-  nibfin-host's jobs, slots and Worker link and the Worker's job records in
+  nibfin-host's jobs, slots and Worker link and the Worker's queue and job records in
   `gh nibfin status --json`.
 
 `npm run verify` fails when the map and the registry disagree.
@@ -1470,13 +1470,22 @@ The scenario id stays; it judges `station add` (Proposal R5.103), the first comm
   `systemctl --user show nibfin.slice` gives the same `MemoryMax`. A budget of another kind (the memory
   controller is not delegated to the user manager) is reported as a not-reached entry, never as a pass.
   `--dedicated` is not exercised.
-- R5.79 (Linux, last): when the station and the owner's Worker are idle and the budget is a slice, it runs
+- R5.79 (Linux, last): when the station and the owner's Worker are idle and the budget is a slice or dedicated,
+  it runs
   `station add claude --jobs auto --yes` and judges that `status` reports `jobsAuto` and
   `floor(limit / 2 GiB) - verification positions` concurrent jobs, from 1 to 64. The command gives the station
   `claude` beside `scripted`, so whatever the run did the scenario then runs `station add claude --jobs <N>`,
   writes the `scripted` provider and restarts nibfin-host (all issued before any wait), and waits until the
   station again has `N` fixed jobs on `scripted` alone. A step that fails fails the scenario as run state, with the
-  R5.79 result kept in the reason. Without an idle station or a slice nothing is run and the reason says why.
+  R5.79 result kept in the reason.
+  Before that, it re-reads `status --json` every 10 s for up to 15 minutes until the station has no job and no
+  busy place and the owner's Worker has nothing queued or running; the first read that finds it busy is logged.
+  A budget of another kind, or no installed nibfin-host, ends the wait at once, since waiting cannot change it.
+  Without an idle station and Worker or a limit to compute from, `station add --jobs auto` is not run and the
+  reason says why. After a wait that ran out it gives the time waited, the last cause, the queued and running
+  counts, each listed job's state, stage, Repository with Issue or commit, host and waiting reason, and the
+  station's state; a job list that `status` does not give, or gives incompletely, is said to be so, with its
+  error. Repositories other than the two sandboxes appear as `<owner>/another-repository`.
 - R5.29, R5.13 (Windows), R5.15 and R6.33 are unchanged.
 
 ### The `confirm-preview` and `wording` scenarios

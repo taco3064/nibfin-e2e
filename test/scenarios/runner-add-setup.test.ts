@@ -286,20 +286,99 @@ test('without a slice the Linux limit and the automatic count are not reached, a
   deepEqual(h.calls, []);
 });
 
-test('a station that is not idle, or a Worker with queued jobs, gets no automatic run', async () => {
-  for (const [name, change, want] of [
-    ['a busy job place', (n: Harness) => (n.nibfin.busy = { scripted: 1 }), /the station is not idle; /],
-    ['a queued job', (n: Harness) => (n.nibfin.queued = 1), /the Worker .* has 1 queued and 0 running job\(s\); station add --jobs auto was not run/],
-  ] as const) {
-    let autos = 0;
-    const out = await run((n, o) => {
-      change(n);
-      o.onAuto = () => autos++;
-    });
-    equal(out.status, 'failed', name);
-    match(out.reason, want, name);
-    equal(autos, 0, name);
-  }
+/** `run` that counts the automatic runs and the status reads after the first blocked one; `onRead` sees each such read. */
+async function waiting(change: (h: Harness) => void, onRead: (h: Harness, reads: number) => void = () => {}) {
+  const seen = { autos: 0, reads: 0, h: undefined as Harness | undefined };
+  const out = await run((h, o) => {
+    seen.h = h;
+    change(h);
+    o.onAuto = () => seen.autos++;
+    const answer = h.nibfin.ghNibfin.bind(h.nibfin);
+    h.nibfin.ghNibfin = (args) => {
+      // The wait logs its first blocked read, so every status read from then on is a re-read, until the automatic run.
+      if (args.join(' ') === 'status --json' && !seen.autos && h.logs.some((l) => l.includes('waits up to 900 s'))) onRead(h, ++seen.reads);
+      return answer(args);
+    };
+  });
+  return { out, ...seen, h: seen.h as Harness };
+}
+
+const JOBS = [
+  { repo: 'o/exec', issue: 7, stage: 'deliver', state: 'running', host: 'desk-1a2b3c4d' },
+  { repo: 'o/private', issue: 2, stage: 'shape', state: 'queued', waiting: 'no_free_slot' },
+];
+
+test('work that ends during the wait is followed by one automatic run', async () => {
+  const r = await waiting(
+    (h) => {
+      h.nibfin.queued = 1;
+      h.nibfin.running = 1;
+      h.nibfin.workerJobs = () => (h.nibfin.queued + h.nibfin.running ? JOBS : []);
+    },
+    (h, reads) => {
+      if (reads === 3) h.nibfin.queued = h.nibfin.running = 0;
+    },
+  );
+  equal(r.out.status, 'passed', r.out.reason);
+  equal(r.autos, 1);
+  equal(r.reads, 3);
+  const logged = r.h.logs.filter((l) => l.includes('waits up to 900 s'));
+  equal(logged.length, 1, 'only the first blocked read is logged');
+  match(logged[0] as string, /running deliver job of o\/exec#7, on desk-1a2b3c4d; queued shape job of <owner>\/another-repository#2, waiting "no_free_slot"/);
+});
+
+test('work that never ends gets no automatic run, and the reason names what remains and the time waited', async () => {
+  const onWorker = await waiting((h) => {
+    h.nibfin.queued = 1;
+    h.nibfin.running = 1;
+    h.nibfin.workerJobs = () => JOBS;
+  });
+  equal(onWorker.out.status, 'failed');
+  equal(onWorker.autos, 0);
+  equal(onWorker.reads, 90);
+  match(
+    onWorker.out.reason,
+    /^precondition not reached: the automatic job count \(R5\.79\): still not idle after 900 s: the Worker .* has 1 queued and 1 running job\(s\); the Worker of owner counts 1 queued and 1 running job\(s\); listed: running deliver job of o\/exec#7, on desk-1a2b3c4d; queued shape job of <owner>\/another-repository#2, waiting "no_free_slot"; nibfin-host desk-1a2b3c4d: service active, .*; station add --jobs auto was not run$/,
+  );
+  ok(!onWorker.out.reason.includes('o/private'), onWorker.out.reason);
+  ok(!onWorker.h.logs.join('\n').includes('o/private'));
+
+  const onStation = await waiting((h) => {
+    h.nibfin.jobs = [{ id: 'j1', repo: 'o/private', issue: 4, stage: 'deliver', state: 'running', startedAt: '2026-11-30T03:00:00Z' }];
+  });
+  equal(onStation.autos, 0);
+  match(
+    onStation.out.reason,
+    /still not idle after 900 s: the station is not idle; nibfin-host .*jobs deliver of <owner>\/another-repository#4 \(job j1,.*; the Worker of owner counts 0 queued and 0 running job\(s\); status gives no job list \(no jobs field\); station add --jobs auto was not run/,
+  );
+});
+
+test('a reason waiting cannot change is reported without waiting', async () => {
+  const r = await waiting((h) => {
+    h.nibfin.memory = mem('none', 16 * GIB_KB);
+    h.nibfin.queued = 1;
+  });
+  match(r.out.reason, /the automatic job count \(R5\.79\): the memory budget is none \(limit 16777216 KiB\), .*; station add --jobs auto was not run/);
+  equal(r.reads, 0);
+  equal(r.autos, 0);
+});
+
+test('an abort during the wait issues no automatic station add and no restore', async () => {
+  let h2: Harness | undefined;
+  await rejects(
+    waiting(
+      (h) => {
+        h2 = h;
+        h.nibfin.queued = 1;
+      },
+      (h) => h.abort(),
+    ),
+    /harness budget of 190 min ran out/,
+  );
+  const lines = (h2 as Harness).calls.map((c) => c.argv.join(' '));
+  ok(!lines.includes('gh nibfin station add claude --jobs auto --yes'));
+  ok(!lines.includes('gh nibfin station add claude --jobs 4 --yes'));
+  ok(!lines.includes('systemctl --user restart nibfin-host-1-e2e.service'));
 });
 
 test('the station is put back to its provisioning count on scripted after the automatic run', async () => {
