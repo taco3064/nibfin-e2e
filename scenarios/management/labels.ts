@@ -57,7 +57,6 @@ const stationState = (status: HostStatus) => {
  */
 /* eslint-disable no-control-regex -- matching ESC and BEL is the point */
 export function stripTerminal(text: string): string {
-
   return text
     .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '')
     .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
