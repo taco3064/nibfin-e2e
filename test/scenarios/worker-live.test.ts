@@ -1,7 +1,7 @@
 // The Worker's host counts (Proposal R6.33) and build (R5.38) from its public GET /live, read without any credential.
 import { deepEqual, equal, rejects } from 'node:assert/strict';
 import { test } from 'node:test';
-import { WorkerLiveError, readLiveBuild, readWorkerLive } from '../../scenarios/lib/worker-live.ts';
+import { WorkerLiveError, readLiveBuild, readLiveSummary, readWorkerLive } from '../../scenarios/lib/worker-live.ts';
 
 const workerUrl = 'https://nibfin-42.sub.workers.dev';
 const owner = { workerUrl };
@@ -81,4 +81,15 @@ test('an answer other than 200 carries its HTTP status and keeps its message', a
   }
   const noJson = await readLiveBuild(answering('<html>').fetchFn, owner).catch((e: unknown) => e);
   equal(noJson instanceof WorkerLiveError, false);
+});
+
+test('readLiveSummary gives the build and the whole object from one credential-free call', async () => {
+  const { fetchFn, calls } = answering('{"build":"abc","hosts":{"online":1,"total":1},"queued":2}');
+  const read = await readLiveSummary(fetchFn, owner);
+  deepEqual([read.build, read.data.queued, calls.length], ['abc', 2, 1]);
+  equal(read.call, `GET ${workerUrl}/live`);
+  equal(new Headers(calls[0]?.init.headers).has('authorization'), false);
+  deepEqual((await readLiveSummary(answering('[1]').fetchFn, owner)).data, {});
+  equal((await readLiveSummary(answering('{}').fetchFn, owner)).build, null);
+  await rejects(readLiveSummary(answering('no', 404).fetchFn, owner), { message: `GET ${workerUrl}/live returned 404: no` });
 });

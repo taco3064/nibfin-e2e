@@ -171,6 +171,7 @@ export function dataProblems(snapshot: unknown, allowed: string[]): DataProblems
 export function judgeUnlisted(
   unlisted: string[],
   place: { runState: boolean; text: string },
+  worker: 'production' | 'staging' = 'production',
 ): { problems: string[]; notReached: string[] } {
   const seen = [...new Set(unlisted)];
   if (!seen.length) return { problems: [], notReached: [] };
@@ -178,10 +179,23 @@ export function judgeUnlisted(
   return {
     problems: [],
     notReached: [
-      `R9.57 not judged: the production Worker is behind the latest image or not deployed yet, so its Live data lacks part of what R9.57 asks (run state, Proposal R5.93, R8.39): ${place.text}; observed ${seen.join('; ')}`,
+      `R9.57 not judged: the ${worker} Worker is behind the latest image or not deployed yet, so its Live data lacks part of what R9.57 asks (run state, Proposal R5.93, R8.39): ${place.text}; observed ${seen.join('; ')}`,
     ],
   };
 }
+
+/**
+ * The station summary of a Worker's `GET /live`, wrapped as the snapshot form the page receives, so
+ * the judgement of `result.runners` reads it unchanged. The `build` is not part of the summary.
+ */
+export function summarySnapshot(data: Record<string, unknown>): { result: { runners: Record<string, unknown> } } {
+  const runners = { ...data };
+  delete runners.build;
+  return { result: { runners } };
+}
+
+/** Whether `/live` carries the station summary: the Worker adds it only with `hosts` (nibfin-core's liveSummaryOf). */
+export const hasSummary = (data: Record<string, unknown>): boolean => data.hosts !== undefined && data.hosts !== null;
 
 /**
  * The production Nibfin Worker's URL, the value `gh nibfin` carries built in (Proposal R2.11;

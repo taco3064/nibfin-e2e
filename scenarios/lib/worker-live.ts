@@ -1,6 +1,6 @@
 /*
- * Reads the Nibfin Worker's public `GET /live`: how many hosts it has registered, and the commit it
- * was built from. It needs no credential, so it still answers after `runner remove` revoked this
+ * Reads the Nibfin Worker's public `GET /live`: how many hosts it has registered, the commit it
+ * was built from, and the station summary it adds when it names an Owner installation. It needs no credential, so it still answers after `runner remove` revoked this
  * host's key, when `gh nibfin status` can no longer read the Worker's hosts.
  */
 
@@ -96,4 +96,24 @@ export async function readWorkerLive(fetchFn: typeof fetch, worker: LiveWorker, 
 export async function readLiveBuild(fetchFn: typeof fetch, worker: LiveWorker, signal?: AbortSignal): Promise<string | null> {
   const build = (await getLive(fetchFn, worker, signal)).data?.build;
   return typeof build === 'string' && build !== '' ? build : null;
+}
+
+/** What one `GET /live` answered: the call, the start of the body, the build and the whole JSON object. */
+export interface LiveSummaryRead {
+  call: string;
+  body: string;
+  build: string | null;
+  /** The parsed JSON object, or an empty object when the answer is JSON but no object. */
+  data: Record<string, unknown>;
+}
+
+/**
+ * The whole `GET /live` answer, from one call: the Worker's build and, when it names an Owner
+ * installation, the read-only station summary beside it. The call is the same credential-free one.
+ */
+export async function readLiveSummary(fetchFn: typeof fetch, worker: LiveWorker, signal?: AbortSignal): Promise<LiveSummaryRead> {
+  const { call, body, data } = await getLive(fetchFn, worker, signal);
+  const object = data !== null && typeof data === 'object' && !Array.isArray(data) ? (data as Record<string, unknown>) : {};
+  const { build } = object;
+  return { call, body, build: typeof build === 'string' && build !== '' ? build : null, data: object };
 }

@@ -5,7 +5,8 @@ import { deepEqual, equal, match, ok, rejects } from 'node:assert/strict';
 import { test } from 'node:test';
 import type { RunnerRow } from '../../scenarios/dashboard/runner-checks.ts';
 import { placeAgainstImage, placeBuild } from '../../scenarios/lib/image.ts';
-import { NIBFIN_REPOS, failureReason, judgeData } from '../../scenarios/site/live-page.ts';
+import { STAGING_WORKER_URL } from '../../src/host/config.ts';
+import { NIBFIN_REPOS, failureReason, judgeData, judgeStagingData } from '../../scenarios/site/live-page.ts';
 import type { PlaceReads } from '../../scenarios/site/live-page.ts';
 import {
   GRID_NOT_JUDGED,
@@ -239,7 +240,7 @@ test('judgeUnlisted: a Worker out of the window but behind by ancestry is run st
 });
 
 /** Reads over a made-up GitHub, GHCR and Worker, which record the calls made. */
-function reads(over: { build?: string; live?: number; compare?: string | Error } = {}) {
+function reads(over: { build?: string; live?: number; compare?: string | Error; staging?: object | Error } = {}) {
   const calls: string[] = [];
   const github: PlaceReads['github'] = {
     rest: async <T>(method: string, path: string) => {
@@ -261,6 +262,10 @@ function reads(over: { build?: string; live?: number; compare?: string | Error }
       return new Response(null, { headers: { 'docker-content-digest': digest } });
     }
     equal(new Headers(init?.headers).has('authorization'), false);
+    if (url.startsWith(STAGING_WORKER_URL)) {
+      if (over.staging instanceof Error) throw over.staging;
+      return Response.json(over.staging ?? { build: NEW });
+    }
     if (over.live === 404) return new Response('<html>Page not found</html>', { status: 404 });
     return Response.json({ build: over.build ?? OLD }, { status: over.live ?? 200 });
   }) as typeof fetch;
@@ -343,4 +348,64 @@ test('failures come first and what was not judged follows as a precondition not 
   equal(failureReason(['R9.11: a', 'R9.57: b'], []), 'R9.11: a | R9.57: b');
   equal(failureReason([], ['c', 'd']), 'precondition not reached: c; d');
   equal(failureReason(['R9.11: a'], ['c']), 'R9.11: a; precondition not reached: c');
+});
+
+/** The station summary the Worker adds to /live, at the top level. */
+const summary = (total: unknown, busy: unknown, jobs?: unknown, rest: object = { queued: 0, running: 1 }, build = NEW) => ({
+  build,
+  ...station(total, busy, jobs, rest).result.runners,
+  hosts: { online: 1, total: 1 },
+});
+
+test('complete staging data is judged while the production Worker answers 404, and no read carries a credential', async () => {
+  const r = reads({ live: 404, staging: summary(3, 2, [job, second]) });
+  const out = await judgeStagingData(r.reads, []);
+  deepEqual([out.problems, out.leaks, out.notReached], [[], [], []]);
+  match(out.summary ?? '', /^3 concurrent job\(s\), 2 busy, 0 queued and 1 running/);
+  deepEqual(r.calls, [`${STAGING_WORKER_URL}/live`]);
+});
+
+test('a current staging build whose summary lacks or malforms fields is an R9.57 failure naming the facts', async () => {
+  const noShared: Record<string, unknown> = summary(3, 1, [job]);
+  delete noShared.shared;
+  for (const staging of [noShared, summary(3, 3, []), summary(3, 1, 'soon'), summary(3, 1, [job], { queued: -1, running: 1 })]) {
+    const out = await judgeStagingData(reads({ staging }).reads, []);
+    deepEqual(out.notReached, []);
+    ok(out.problems.length, JSON.stringify(staging));
+    for (const fact of [STAGING_WORKER_URL, '/live: {', NEW, DIGEST, "the Worker's place: current"]) ok(out.problems[0]?.includes(fact), fact);
+  }
+});
+
+test('a staging build behind the image is run state, not an R9.57 verdict', async () => {
+  const noShared: Record<string, unknown> = summary(3, 1, [job], undefined, OLD);
+  delete noShared.shared;
+  const out = await judgeStagingData(reads({ staging: noShared }).reads, []);
+  deepEqual(out.problems, []);
+  match(out.notReached.join(), /^R9\.57 not judged: the staging Worker is behind.*place: behind; observed/);
+  const bare = await judgeStagingData(reads({ staging: { build: OLD } }).reads, []);
+  deepEqual(bare.problems, []);
+  match(bare.notReached.join(), /staging Worker .* is behind the latest image, so its Live data has no station summary/);
+});
+
+test('a staging /live without a summary names the installation setting as operator setup', async () => {
+  const out = await judgeStagingData(reads().reads, []);
+  deepEqual(out.problems, []);
+  const [reason = ''] = out.notReached;
+  for (const fact of [STAGING_WORKER_URL, 'names no Owner installation', 'NIBFIN_LIVE_INSTALLATION', 'operator setup', 'R1.14', NEW, DIGEST, '{"build"'])
+    ok(reason.includes(fact), fact);
+});
+
+test('an unreadable staging /live is an R9.57 failure naming the lowest cause and the image', async () => {
+  const out = await judgeStagingData(reads({ staging: Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENOTFOUND' } }) }).reads, []);
+  deepEqual(out.notReached, []);
+  const [reason = ''] = out.problems;
+  for (const fact of [STAGING_WORKER_URL, 'ENOTFOUND', DIGEST, NEW]) ok(reason.includes(fact), fact);
+});
+
+test('a station or host name in the staging summary is an R9.11 leak', async () => {
+  const named = { ...summary(1, 0, []), station: 'devbox' };
+  const out = await judgeStagingData(reads({ staging: named }).reads, []);
+  ok(out.leaks.length);
+  const runner = await judgeStagingData(reads({ staging: summary(1, 1, [{ ...job, title: 'on vm-7 now' }]) }).reads, ['vm-7']);
+  deepEqual(runner.leaks, []);
 });
