@@ -692,6 +692,7 @@ export const fakeHostContext: HostContext = {
   gh: async () => ({ code: 0, stdout: '', stderr: '' }),
   workPath: (...parts) => ['/tmp/none', ...parts].join('/'),
   claudeSettings: async () => undefined,
+  ensureClaudeLogin: async () => undefined,
   github: {
     rest: async () => {
       throw new Error('no GitHub in this test');

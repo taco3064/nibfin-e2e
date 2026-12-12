@@ -2,7 +2,7 @@ import { join } from 'node:path';
 import { NEVER } from '../abort.ts';
 import { SANDBOX } from './config.ts';
 import { childEnv, deferredRunning } from './exec.ts';
-import { readClaudeSettings } from './login.ts';
+import { ensureClaudeLogin, readClaudeSettings } from './login.ts';
 import { createHostOperations } from './operations.ts';
 import { waitForCoreLimit } from './ratelimit.ts';
 import type { HostServices } from './services.ts';
@@ -28,6 +28,7 @@ export function createHostContext(host: HostServices): HostContext {
     gh: (args, options = {}) => host.exec(['gh', ...args], { ...options, ghToken: host.ownerToken() }),
     workPath: (...parts) => join(host.workDir(), ...parts),
     claudeSettings: async () => (await readClaudeSettings(host.exec)).settings,
+    ensureClaudeLogin: (platform) => ensureClaudeLogin(host, platform),
     github: host.github,
     rateLimits: host.rateLimits,
     startGhNibfin: (args, options = {}) =>

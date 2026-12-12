@@ -1560,4 +1560,8 @@ nibfin-host, revokes the host key and prints `remaining`. The scenario judges:
   scenario reports it as not reached, naming why. A stopped station with no unit is not seen, which is the way gh-nibfin sees it too.
 
 Afterwards it restores the Owner's station with `restoreOwnerSlots` (the provisioned job count, on `scripted`), so the teardown after
-it finds the station as before. A restore that fails is reported as run state with gh's output; the rule verdicts stay as they were.
+it finds the station as before. Because `--delete-login` removed the login volume, the restore first writes the gate's Claude login
+(`E2E_CLAUDE_TOKEN`) back into `nibfin-home-claude` when the volume is missing or holds no token, so `station add` finds a login and
+does not wait for a login code; with a token already there nothing is written. On Windows it starts the podman machine for this and
+leaves it running. A restore that fails, including a failed login write (reported naming that step), is reported as run state with
+the cause; the rule verdicts stay as they were. The token is never printed.

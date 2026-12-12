@@ -103,6 +103,11 @@ export interface RunnerHost {
   github: GitHub;
   sandbox: { execution: string; peer: string };
   platform: Platform;
+  /**
+   * Writes the gate's Claude login back into the login volume when it holds none; returns the
+   * write's text, or undefined when a login was there. Absent on a host that cannot do it.
+   */
+  claudeLogin?: () => Promise<string | undefined>;
   /** The test profile whose set this nibfin-host belongs to (Proposal R8.30); the test owner's when absent. */
   profile?: string;
   facts(stepId: string): Record<string, unknown> | undefined;
@@ -122,6 +127,7 @@ export function runnerHostOf(ctx: RunContext): RunnerHost {
     github: ctx.github,
     sandbox: ctx.sandbox,
     platform: ctx.target.platform,
+    claudeLogin: () => ctx.ensureClaudeLogin(ctx.target.platform),
     facts: ctx.facts,
     log: ctx.log,
     now: () => Date.now(),

@@ -320,6 +320,56 @@ test('restoreOwnerSlots ends nibfin-host and adds it again for each gap', async 
   }
 });
 
+test('restoreOwnerSlots writes the Claude login back between station remove and station add', async () => {
+  const order: string[] = [];
+  // eslint-disable-next-line prefer-const
+  let h: ReturnType<typeof setup>;
+  h = setup({
+    claudeLogin: async () => {
+      order.push(...cli(h));
+      return 'nibfin-home-claude/settings.json has the token in env';
+    },
+  });
+  h.nibfin.install({ scripted: 1 });
+  await restoreOwnerSlots(h.kit, 2);
+  deepEqual(order, ['station remove claude --yes'], 'the login is written after the removal');
+  deepEqual(cli(h), ['station remove claude --yes', 'station add claude --jobs 2 --yes']);
+  ok(h.logs.some((l) => /wrote the Claude login back before station add/.test(l)));
+});
+
+test('restoreOwnerSlots writes nothing when the login is present, and calls nothing when no slot is missing', async () => {
+  const present = setup({ claudeLogin: async () => undefined });
+  present.nibfin.install({ scripted: 1 });
+  await restoreOwnerSlots(present.kit, 2);
+  deepEqual(cli(present), ['station remove claude --yes', 'station add claude --jobs 2 --yes']);
+  ok(present.logs.some((l) => /nothing written before station add/.test(l)));
+
+  const served = setup();
+  equal(await restoreOwnerSlots(served.kit, 2), undefined);
+  deepEqual(served.logins, []);
+});
+
+test('a failed login write is run state naming the step, and station add does not run', async () => {
+  const h = setup({
+    claudeLogin: async () => {
+      throw new Error('missing environment variable E2E_CLAUDE_TOKEN');
+    },
+  });
+  h.nibfin.install({ scripted: 1 });
+  await rejects(
+    restoreOwnerSlots(h.kit, 2),
+    /^Error: run state: restoring the Owner's 2 Runner slots \(.*\): writing the Claude login back to nibfin-home-claude before station add failed: missing environment variable E2E_CLAUDE_TOKEN$/,
+  );
+  deepEqual(cli(h), ['station remove claude --yes']);
+
+  const none = setup();
+  none.nibfin.install({ scripted: 1 });
+  await rejects(
+    restoreOwnerSlots({ ...none.kit, claudeLogin: undefined }, 2),
+    /the Claude login cannot be written back on this host/,
+  );
+});
+
 test('a restore that fails, or still leaves a gap, throws as run state with the gaps and the cause', async () => {
   const refused = setup({ respond: (argv) => (argv[3] === 'add' ? { code: 1, stderr: 'worker_missing: no record' } : undefined) });
   refused.nibfin.install({ scripted: 1 });

@@ -63,6 +63,7 @@ export function setup(
     peerRulesets?: 'upgrade';
     runners?: number;
     provider?: string;
+    claudeLogin?: () => Promise<string | undefined>;
   } = {},
 ) {
   const runnerCount = opts.runners ?? 2;
@@ -89,7 +90,15 @@ export function setup(
   const events = fakeStream();
   const logs: string[] = [];
   const controller = new AbortController();
-  const kit: Kit = {
+  /** Each call of the kit's `claudeLogin`, which by default reports a login that was missing and is written. */
+  const logins: string[] = [];
+  const kit: Kit & { claudeLogin: () => Promise<string | undefined> } = {
+    claudeLogin:
+      opts.claudeLogin ??
+      (async () => {
+        logins.push('written');
+        return 'nibfin-home-claude/settings.json has the token in env';
+      }),
     github: createGitHub(() => 'tok', fake.fetch),
     exec: exec.exec,
     ghNibfin: (args) => exec.exec(['gh', 'nibfin', ...args]),
@@ -124,7 +133,7 @@ export function setup(
     repo(EXEC).runners.push({ id, name: `myhost-1a2b3c4d-claude-${id}`, status: 'online', busy: false });
   /** Aborts the kit's signal, as the harness budget does at its work limit. */
   const abort = (reason = 'harness budget of 190 min ran out') => controller.abort(new Error(reason));
-  return { fake, kit, calls: exec.calls, events, logs, repo, abort, nibfin };
+  return { fake, kit, logins, calls: exec.calls, events, logs, repo, abort, nibfin };
 }
 
 /**
