@@ -912,6 +912,15 @@ text only, and the Dashboard's responses are never mocked or intercepted.
   queue and job records, read through the station (R5.90).
   The third view is judged by its name Station (R5.103, R5.19); R9.14 itself only by the three views
   existing. The Dashboard on a machine without nibfin-host is not exercised: a second one would disturb the shared host's Dashboard.
+- `dashboard-views` reads a run that ended `ISSUE_CLOSED` as a neutral stop, not a failure
+  (R9.76, R4.58). The stopped wording is 「已停止：Issue 已關閉」 or an English text that says it
+  stopped and the Issue closed:
+  - the Nibfin run light has neither success nor failure wording when the latest job ended that way;
+  - the run list shows the finished job by its stage with the code or the stopped wording;
+  - the run statistics never count it as failed, and a row that names the stop with failure wording
+    fails R9.1. The other buckets may together exceed the run strips by at most the number of such
+    runs, since no rule says where they are counted.
+  No scenario creates such a run yet, so these readings are covered by unit tests only.
 
 ### What `live-page` judges about stations
 
