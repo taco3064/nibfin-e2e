@@ -820,6 +820,11 @@ export async function close(kit: Pick<Kit, 'github'>, repo: string, n: number): 
   await kit.github.rest('PATCH', `/repos/${repo}/issues/${n}`, { state: 'closed', state_reason: 'not_planned' });
 }
 
+/** Opens a closed Issue again; repeating it changes nothing. */
+export async function reopen(kit: Pick<Kit, 'github'>, repo: string, n: number): Promise<void> {
+  await kit.github.rest('PATCH', `/repos/${repo}/issues/${n}`, { state: 'open', state_reason: 'reopened' });
+}
+
 export async function addLabel(kit: Pick<Kit, 'github'>, repo: string, n: number, label: string): Promise<void> {
   await kit.github.rest('POST', `/repos/${repo}/issues/${n}/labels`, { labels: [label] });
 }

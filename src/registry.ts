@@ -8,6 +8,7 @@ import { createServices } from './host/services.ts';
 import { ordered } from './order.ts';
 import { collaboratorStep, createProvisioning } from './provisioning.ts';
 import type { ProvisioningStep, Scenario } from './types.ts';
+import { issueClosedRun } from '../scenarios/dashboard/issue-closed.ts';
 import { dashboardLoginRelay } from '../scenarios/dashboard/login-relay.ts';
 import { dashboardOperations } from '../scenarios/dashboard/operations.ts';
 import { dashboardResolution } from '../scenarios/dashboard/resolution.ts';
@@ -113,6 +114,9 @@ export const scenarios: Scenario[] = [
   late(dashboardViews),
   late(dashboardOperations),
   late(dashboardUpdates),
+  // After dashboard-views has judged the sandbox, so the run its closed Issue stopped does not change
+  // that scenario's counts, and with the station back on the scripted provider.
+  late(issueClosedRun, ['dashboard-views', 'dashboard-operations']),
   // After dashboard-views, so its paused fixtures do not change that scenario's counts; with the Runners
   // dashboard-operations restored: the provisioned number online, all on the scripted provider (R8.27).
   late(dashboardResolution, ['dashboard-views', 'dashboard-operations']),
