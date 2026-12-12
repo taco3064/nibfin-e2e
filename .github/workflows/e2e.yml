@@ -185,8 +185,9 @@ jobs:
           # The owner june-shoal's classic token (scopes repo, gist and workflow), Proposal R8.29.
           E2E_OWNER_TOKEN: ${{ secrets.E2E_OWNER_TOKEN }}
           E2E_CLAUDE_TOKEN: ${{ secrets.E2E_CLAUDE_TOKEN }}
-          E2E_CLOUDFLARE_API_TOKEN: ${{ secrets.E2E_CLOUDFLARE_API_TOKEN }}
-          E2E_CLOUDFLARE_ACCOUNT_ID: ${{ secrets.E2E_CLOUDFLARE_ACCOUNT_ID }}
+          # The test owner's user token of the staging Nibfin App, which does not expire; the
+          # harness writes gh-nibfin's token file from it (Proposal R5.104, R8.29).
+          E2E_APP_USER_TOKEN: ${{ secrets.E2E_APP_USER_TOKEN }}
           E2E_APP_READ_TOKEN: ${{ github.token }}
           COMMIT: ${{ needs.select.outputs.commit }}
         run: |
