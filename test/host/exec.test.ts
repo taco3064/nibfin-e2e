@@ -1,6 +1,6 @@
 import { deepEqual, equal, rejects, throws } from 'node:assert/strict';
 import { test } from 'node:test';
-import { childEnv, createExec, mustRun, resolveArgv } from '../../src/host/exec.ts';
+import { CURSOR_REPORT, childEnv, createExec, createTerminalDriver, mustRun, resolveArgv, shellJoin } from '../../src/host/exec.ts';
 import { createServices } from '../../src/host/services.ts';
 
 test('children get no E2E_* variable, no NIBFIN_GITHUB_TOKEN and no inherited GH_TOKEN; GH_TOKEN only when given', () => {
@@ -137,4 +137,31 @@ test('onStderrLine gets each complete stderr line as it arrives, the last partia
   equal(r.stderr, 'one\r\ntwo\nlast');
   // Without the callback nothing changes.
   equal((await exec([process.execPath, '-e', 'process.stderr.write("x")'])).stderr, 'x');
+});
+
+test('shellJoin joins shell-safe words and refuses any other', () => {
+  equal(shellJoin(['gh', 'nibfin', 'station', 'add', 'claude']), 'gh nibfin station add claude');
+  throws(() => shellJoin(['gh', 'a b']), /not a shell-safe word/);
+  throws(() => shellJoin(['gh', '$(x)']), /not a shell-safe word/);
+});
+
+test('the terminal driver answers each cursor query once and sends the answer once after the prompt', () => {
+  const drive = createTerminalDriver({ answer: 'n\r', after: /Apply this plan\?/ });
+  equal(drive('plan\u001b[6n'), CURSOR_REPORT);
+  equal(drive('more output'), '');
+  equal(drive('Apply this'), '');
+  equal(drive(' plan?\u001b[6n'), CURSOR_REPORT + 'n\r');
+  equal(drive('Apply this plan? again\u001b[6n'), CURSOR_REPORT);
+});
+
+test('a terminal run refuses an unsafe word, returns the terminal output and ends a stuck child at the bound', async () => {
+  const exec = createExec({ PATH: process.env.PATH }, () => {});
+  const terminal = { answer: '', after: /never/, timeoutMs: 400 };
+  await rejects(exec(['echo', 'a b'], { terminal }), /not a shell-safe word/);
+  const ok = await exec(['echo', 'hello'], { terminal: { ...terminal, timeoutMs: 10_000 } });
+  equal(ok.code, 0);
+  equal(ok.stdout.trim(), 'hello');
+  const stuck = await exec(['sleep', '30'], { terminal });
+  equal(stuck.code, 124);
+  equal(/timed out after 400 ms under a pseudo-terminal/.test(stuck.stderr), true);
 });

@@ -52,29 +52,49 @@ const stationState = (status: HostStatus) => {
 };
 
 /**
- * Proposal R5.21 for `station add claude` without `--yes`: the R5.21 problems of that run, given
- * the station before and after. gh asks and shows its plan only on a terminal; through a pipe it
- * refuses with `confirmation_required` and shows no plan, which is the run this scenario makes. The
- * plan preview and the refusal by answer then cannot be seen, and that is reported as not
- * exercised (the repository's general rule), never as a pass.
+ * Removes terminal control sequences (CSI, OSC, single-character ESC sequences) and carriage
+ * returns from the output of a run under a pseudo-terminal, so the text can be matched.
+ */
+/* eslint-disable no-control-regex -- matching ESC and BEL is the point */
+export function stripTerminal(text: string): string {
+
+  return text
+    .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
+    .replace(/\u001b[@-Z\\-_=>78]/g, '')
+    .replace(/\r/g, '');
+}
+/* eslint-enable no-control-regex */
+
+/**
+ * Proposal R5.21 for `station add claude` without `--yes`, run under a pseudo-terminal where
+ * the "n" answer was sent: the R5.21 problems of that run, given the station before and after.
+ * gh shows its plan and asks only on a terminal. If it still refuses with `confirmation_required`
+ * under the pseudo-terminal, the plan preview and the refusal by answer were not seen, and that is
+ * reported as not exercised (the repository's general rule), never as a pass. A run that hit the
+ * time bound is a failure.
  */
 export function judgeConfirmPreview(r: Pick<ExecResult, 'code' | 'stdout' | 'stderr'>, before: HostStatus, after: HostStatus): string[] {
   const problems: string[] = [];
-  const out = `${r.stdout}\n${r.stderr}`;
+  const clean = { code: r.code, stdout: stripTerminal(r.stdout), stderr: stripTerminal(r.stderr) };
+  const out = `${clean.stdout}\n${clean.stderr}`;
+  const timedOut = r.code === 124 && /timed out after \d+ ms under a pseudo-terminal/.test(out);
   const refusedByPipe = /\bconfirmation_required\b/.test(out) && /--yes\b/.test(out);
   const shownPlan = /\bstation add will:/.test(out) && /Apply this plan\?/.test(out);
-  if (r.code === 0) problems.push(`station add claude without --yes exited 0 instead of waiting for a confirmation: ${tail(r, 300)}`);
+  if (timedOut)
+    problems.push(`station add claude without --yes did not end after the "n" answer and was stopped at the time bound: ${tail(clean, 400)}`);
+  else if (r.code === 0) problems.push(`station add claude without --yes exited 0 instead of waiting for a confirmation: ${tail(clean, 300)}`);
   else if (!refusedByPipe && !shownPlan)
-    problems.push(`station add claude without --yes failed with something other than the confirmation (confirmation_required, rerun with --yes): ${tail(r, 300)}`);
+    problems.push(`station add claude without --yes failed with something other than the confirmation (confirmation_required, rerun with --yes): ${tail(clean, 300)}`);
   const was = stationState(before);
   const now = stationState(after);
   if (was !== now) problems.push(`station add claude without --yes changed the station from ${was} to ${now}; ${hostText(after)}`);
-  if (shownPlan) {
-    if (!/station add|claude/i.test(out)) problems.push(`the plan shown does not name station add or claude: ${tail(r, 300)}`);
-    if (!/\bcancelled\b/.test(out)) problems.push(`answering no to the plan did not end cancelled: ${tail(r, 300)}`);
+  if (shownPlan && !timedOut) {
+    if (!/station add|claude/i.test(out)) problems.push(`the plan shown does not name station add or claude: ${tail(clean, 300)}`);
+    if (!/\bcancelled\b/.test(out)) problems.push(`answering no to the plan did not end cancelled: ${tail(clean, 300)}`);
   } else if (refusedByPipe && r.code !== 0)
     problems.push(
-      'not exercised: the plan preview and the "n" answer need a terminal; without one gh refuses with confirmation_required and shows no plan (gh-nibfin cmd/options.go), and the harness has no terminal driver',
+      'not exercised: gh refused with confirmation_required even under a pseudo-terminal (util-linux script), so the plan preview and the "n" answer were not seen (gh-nibfin internal/cmd/options.go decides whether it asks)',
     );
   return problems;
 }
@@ -87,8 +107,11 @@ export const confirmPreview: Scenario = {
   async run(ctx) {
     const c = new Check();
     const before = await readHostStatus(ctx.ghNibfin);
-    // No --yes and stdin closed: gh asks nothing without a terminal, so no answer is sent.
-    const r = await ctx.ghNibfin(['station', 'add', 'claude']);
+    // No --yes, under a pseudo-terminal: gh shows its plan and asks "Apply this plan?" only on a
+    // terminal; the answer "n" must end the run cancelled with the station unchanged.
+    const r = await ctx.ghNibfin(['station', 'add', 'claude'], {
+      terminal: { answer: 'n\r', after: /Apply this plan\?/, timeoutMs: 90_000 },
+    });
     const after = await readHostStatus(ctx.ghNibfin);
     for (const p of judgeConfirmPreview(r, before, after)) c.fail('R5.21', p);
     return c.outcome('station add without --yes showed its plan, was refused and changed nothing');

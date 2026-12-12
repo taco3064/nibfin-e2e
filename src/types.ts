@@ -1,4 +1,4 @@
-import type { Env, ExecResult, Running } from './host/exec.ts';
+import type { Env, ExecResult, Running, TerminalRun } from './host/exec.ts';
 import type { GitHub } from './host/github.ts';
 import type { HostOperations } from './host/operations.ts';
 import type { PeerHandle } from './host/peer.ts';
@@ -51,7 +51,7 @@ export interface ChildOptions {
  * Options for one `gh nibfin` command. `cwd` runs it there instead of in the execution clone. `limitWaited` says the caller already waited for the
  * core REST limit right before, so the command runs without its own limit read and wait.
  */
-export type GhNibfinOptions = ChildOptions & { cwd?: string; limitWaited?: boolean };
+export type GhNibfinOptions = ChildOptions & { cwd?: string; limitWaited?: boolean; terminal?: TerminalRun };
 
 /** The host and sandboxes as scenarios see them; the host operations are Linux only. */
 export interface HostContext extends HostOperations {
