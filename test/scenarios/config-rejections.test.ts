@@ -985,6 +985,12 @@ test('buildFailureOf: quotes the step line whole and a bounded tail', () => {
   ok((r?.tail.length ?? 0) <= 700);
 });
 
+test('buildFailureOf: a character cut inside a line is marked, with the dropped lines counted', () => {
+  const r = buildFailureOf(buildComment(['first', 'x'.repeat(700), 'last']), []);
+  match(r?.tail ?? '', /^\(… 1 earlier lines and the start of a line not quoted\)\n/);
+  ok(r?.tail.endsWith('xxx\nlast'));
+});
+
 test('buildFailureOf: a fence line inside the output does not end the message early', () => {
   const r = buildFailureOf(buildComment(['a', '```', 'b', 'last line']), []);
   ok(r?.tail.endsWith('last line'));
@@ -998,6 +1004,8 @@ test('buildFailureOf: redacts secrets before cutting, in the output and in the s
   const cutAll = JSON.stringify(cutInside);
   ok(cutInside !== undefined, cutAll);
   for (const fragment of ['UE12345', '12345', 'SECRET']) ok(!cutAll.includes(fragment), cutAll);
+  // The cut falls inside the only output line, so the report says the start of a line is not quoted.
+  match(cutInside?.tail ?? '', /^\(… the start of a line not quoted\)\n/);
   const inStep = JSON.stringify(buildFailureOf(buildComment(['tail'], `${STEP_LINE} ${secret}`), [secret]));
   ok(!inStep.includes('SECRETVALUE'), inStep);
   ok(inStep.includes('secret value removed'), inStep);

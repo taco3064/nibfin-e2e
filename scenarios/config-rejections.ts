@@ -425,11 +425,16 @@ export function buildFailureOf(body: string, secrets: string[]): { step: string;
   const kept = output.slice(-BUILD_TAIL_LINES);
   let tail = kept.join('\n');
   let left = output.length - kept.length;
+  let partial = false;
   if (tail.length > BUILD_TAIL_CHARS) {
-    tail = tail.slice(tail.length - BUILD_TAIL_CHARS);
-    left = output.length - tail.split('\n').length;
+    const cut = tail.length - BUILD_TAIL_CHARS;
+    // A cut at a line start drops whole lines; any other cut leaves the first kept line partly quoted.
+    partial = tail[cut - 1] !== '\n';
+    left += tail.slice(0, cut).split('\n').length - (partial ? 1 : 0);
+    tail = tail.slice(cut);
   }
-  const lead = left > 0 ? `(… ${left} earlier lines not quoted)\n` : '';
+  const what = left > 0 ? `${left} earlier lines${partial ? ' and the start of a line' : ''}` : partial ? 'the start of a line' : '';
+  const lead = what === '' ? '' : `(… ${what} not quoted)\n`;
   return { step, tail: lead + tail };
 }
 
