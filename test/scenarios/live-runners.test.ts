@@ -4,11 +4,12 @@
 import { deepEqual, equal, match, ok, rejects } from 'node:assert/strict';
 import { test } from 'node:test';
 import type { RunnerRow } from '../../scenarios/dashboard/runner-checks.ts';
-import { placeBuild } from '../../scenarios/lib/image.ts';
+import { placeAgainstImage, placeBuild } from '../../scenarios/lib/image.ts';
 import { NIBFIN_REPOS, failureReason, judgeData } from '../../scenarios/site/live-page.ts';
 import type { PlaceReads } from '../../scenarios/site/live-page.ts';
 import {
   GRID_NOT_JUDGED,
+  PRODUCTION_WORKER_URL,
   dataProblems,
   gridMismatch,
   jobName,
@@ -21,7 +22,6 @@ import {
   runnerSummary,
   watchJobs,
   withoutWork,
-  workerUrlOf,
 } from '../../scenarios/site/live-runners.ts';
 import type { LiveJob } from '../../scenarios/site/live-runners.ts';
 
@@ -77,7 +77,8 @@ test('a missing or malformed shared count and missing numbers are named', () => 
     });
   match(data({ event: 'snapshot', result: { runners: { shared: [], queued: 0, running: 0 } } }).join(), /not an object/);
   const bad = data(station(1.5, undefined, [], { queued: -1 })).join('; ');
-  for (const part of [/no total/, /no busy/, /runners\.queued/, /runners\.running/]) match(bad, part);
+  for (const part of [/no total/, /no busy/, /runners\.queued/]) match(bad, part);
+  match(dataProblems(station(1.5, undefined, [], { queued: -1 }), NIBFIN_REPOS).unlisted.join(), /runners\.running\) is missing/);
 });
 
 test('a busy cell needs its job and a job needs each of its facts', () => {
@@ -191,14 +192,16 @@ const NEW = '2'.repeat(40);
 const NEWER = '3'.repeat(40);
 const DIGEST = 'sha256:' + 'd'.repeat(64);
 const SHORT = '3 busy cell(s) and no job list (runners.jobs is absent)';
+/** The run state a placement gives judgeUnlisted: only a Worker that is behind. */
+const run = ({ behind, text }: { behind: boolean; text: string }) => ({ runState: behind, text });
 const image = { digest: DIGEST, newSha: NEW, commits: [NEWER, NEW, OLD] };
 
 test('what an older build does not send is run state only when the Worker is behind the latest image', () => {
-  const behind = judgeUnlisted([SHORT, SHORT], placeBuild({ build: { commit: OLD }, image }));
+  const behind = judgeUnlisted([SHORT, SHORT], run(placeBuild({ build: { commit: OLD }, image })));
   deepEqual(behind.problems, []);
   equal(behind.notReached.length, 1);
   const [reason = ''] = behind.notReached;
-  match(reason, /^R9\.57 not judged: .*behind the latest image.*R5\.93/);
+  match(reason, /^R9\.57 not judged: the production Worker is behind.*R5\.93, R8\.39/);
   for (const fact of [`/live names the commit ${OLD}`, `${DIGEST} is of the commit ${NEW}`, "the Worker's place: behind", `observed ${SHORT}`])
     ok(reason.includes(fact), fact);
   equal(reason.split(SHORT).length, 2);
@@ -211,7 +214,7 @@ test('what an older build does not send is run state only when the Worker is beh
     [{ build: { error: 'GET /live returned 500: boom' } }, /could not be read: GET \/live returned 500: boom; .*unmatched/],
     [{ image: { error: 'GHCR token request returned 503' } }, /could not be found: GHCR token request returned 503; .*unmatched/],
   ] as const) {
-    const out = judgeUnlisted([SHORT], placeBuild({ build: { commit: OLD }, image, ...facts }));
+    const out = judgeUnlisted([SHORT], run(placeBuild({ build: { commit: OLD }, image, ...facts })));
     deepEqual(out.notReached, []);
     equal(out.problems.length, 1);
     ok(out.problems[0]?.startsWith(`${SHORT}; `), out.problems[0]);
@@ -219,23 +222,30 @@ test('what an older build does not send is run state only when the Worker is beh
   }
 });
 
-test("the Owner's Worker URL is derived from the workers.dev subdomain of the Live socket", () => {
-  const own = 'https://nibfin-7.sub.workers.dev';
-  equal(workerUrlOf('wss://nibfin-live.sub.workers.dev/live', 7), own);
-  equal(workerUrlOf('wss://nibfin-7.sub.workers.dev/live', 7), own);
-  for (const socket of ['wss://live.example.com/live', 'wss://sub.workers.dev/live', 'wss://a.b.sub.workers.dev/live', 'nonsense'])
-    equal(workerUrlOf(socket, 7), undefined, socket);
+test('judgeUnlisted: a Worker out of the window but behind by ancestry is run state naming both commits', async () => {
+  const far = 'f'.repeat(40);
+  const github: PlaceReads['github'] = {
+    rest: async <T>(_m: string, path: string) => ({ status: 200, data: { status: 'ahead' } as T, headers: new Headers(), path }),
+  };
+  const build = { commit: far };
+  const place = await placeAgainstImage(github, build, image);
+  const out = judgeUnlisted([SHORT], run(placeBuild({ build, image, ...(place && { place }) })));
+  deepEqual(out.problems, []);
+  const [reason = ''] = out.notReached;
+  for (const fact of [far, NEW, "the Worker's place: behind"]) ok(reason.includes(fact), fact);
 });
 
 /** Reads over a made-up GitHub, GHCR and Worker, which record the calls made. */
-function reads(over: { build?: string; live?: number; user?: boolean } = {}) {
+function reads(over: { build?: string; live?: number; compare?: string | Error } = {}) {
   const calls: string[] = [];
   const github: PlaceReads['github'] = {
     rest: async <T>(method: string, path: string) => {
       calls.push(`${method} ${path}`);
-      if (path.startsWith('/users/') && over.user === false) throw new Error('GitHub returned 502');
-      const found = path.startsWith('/users/') ? { id: 7 } : [{ sha: NEW }, { sha: OLD }];
-      return { status: 200, data: found as T, headers: new Headers() };
+      if (path.includes('/compare/')) {
+        if (over.compare instanceof Error) throw over.compare;
+        return { status: 200, data: { status: over.compare ?? 'ahead' } as T, headers: new Headers() };
+      }
+      return { status: 200, data: [{ sha: NEW }, { sha: OLD }] as T, headers: new Headers() };
     },
   };
   const fake = (async (input: string | URL, init?: RequestInit) => {
@@ -248,47 +258,81 @@ function reads(over: { build?: string; live?: number; user?: boolean } = {}) {
       return new Response(null, { headers: { 'docker-content-digest': digest } });
     }
     equal(new Headers(init?.headers).has('authorization'), false);
+    if (over.live === 404) return new Response('<html>Page not found</html>', { status: 404 });
     return Response.json({ build: over.build ?? OLD }, { status: over.live ?? 200 });
   }) as typeof fetch;
   return { calls, reads: { github, fetch: fake, signal: new AbortController().signal } };
 }
 
-const SOCKET = 'wss://nibfin-live.sub.workers.dev/live';
 const busy = station(3, 3);
 
-test("the Owner's Worker is placed once, and only for what an older build does not send", async () => {
+test('the production Worker is placed once, and only for what an older build does not send', async () => {
   const quiet = reads();
-  const listedOnly = await judgeData([station(1, 1, []), station(1, 0)], SOCKET, quiet.reads);
+  const listedOnly = await judgeData([station(1, 1, []), station(1, 0)], quiet.reads);
   equal(listedOnly.problems.length, 1);
   deepEqual(listedOnly.notReached, []);
   deepEqual(quiet.calls, []);
 
   const behind = reads();
-  const out = await judgeData([busy, busy, older(), station(1, 1, [])], SOCKET, behind.reads);
+  const out = await judgeData([busy, busy, older(), station(1, 1, [])], behind.reads);
   match(out.problems.join(), /^1 busy cell\(s\) and an empty job list[^;]*$/);
   match(out.notReached.join(), /place: behind; observed 3 busy cell.*runners\.shared\) are missing/);
-  equal(behind.calls.filter((c) => c === 'https://nibfin-7.sub.workers.dev/live').length, 1);
-  equal(behind.calls.filter((c) => c === 'GET /users/taco3064').length, 1);
+  equal(behind.calls.filter((c) => c === `${PRODUCTION_WORKER_URL}/live`).length, 1);
 
-  match((await judgeData([older()], SOCKET, reads({ build: NEW }).reads)).problems.join(), /shared.*place: current/);
+  // A Worker outside the listed window is placed by nibfin-core's ancestry.
+  const far = 'f'.repeat(40);
+  const ancestor = reads({ build: far });
+  const farOut = await judgeData([older()], ancestor.reads);
+  deepEqual(farOut.problems, []);
+  match(farOut.notReached.join(), new RegExp(`${far}.*place: behind`));
+  ok(ancestor.calls.some((c) => c.includes(`/compare/${far}...${NEW}`)));
 
-  for (const [over, socket, why] of [
-    [{ build: NEW }, SOCKET, /place: current/],
-    [{ live: 500 }, SOCKET, /GET https:\/\/nibfin-7\.sub\.workers\.dev\/live returned 500.*unmatched/],
-    [{ user: false }, SOCKET, /could not be read: GitHub returned 502.*unmatched/],
-    [{}, 'wss://live.example.com/live', /no Worker URL can be derived.*the socket host live\.example\.com.*unmatched/],
-    [{}, undefined, /no Worker URL can be derived.*no socket.*unmatched/],
+  match((await judgeData([older()], reads({ build: NEW }).reads)).problems.join(), /shared.*place: current/);
+
+  for (const [over, why] of [
+    [{ build: NEW }, /place: current/],
+    [{ live: 500 }, /GET https:\/\/nibfin-worker\.tabacotaco\.workers\.dev\/live returned 500.*unmatched/],
+    [{ build: far, compare: 'behind' }, /unmatched: f+ is ahead of 2+/],
+    [{ build: far, compare: 'diverged' }, /unmatched: .*diverged/],
+    [{ build: far, compare: new Error('GitHub returned 500') }, /failed: GitHub returned 500/],
   ] as const) {
-    const failed = await judgeData([busy], socket, reads(over).reads);
+    const failed = await judgeData([busy], reads(over).reads);
     deepEqual(failed.notReached, []);
     match(failed.problems.join(), why);
   }
 });
 
+test('a production Worker that answers 404 on /live is not deployed yet: run state, not an R9.57 failure', async () => {
+  const absent = reads({ live: 404 });
+  const out = await judgeData([busy, older()], absent.reads);
+  deepEqual(out.problems.filter((p) => /runners\.shared|busy cell/.test(p)), []);
+  const [reason = ''] = out.notReached;
+  for (const fact of [PRODUCTION_WORKER_URL, '404', 'not deployed yet', DIGEST, NEW, 'R8.39']) ok(reason.includes(fact), fact);
+});
+
+test('every /live read goes to the shared production Worker, never to a derived or socket host', async () => {
+  const r = reads();
+  await judgeData([busy], r.reads);
+  const live = r.calls.filter((c) => c.endsWith('/live'));
+  deepEqual(live, ['https://nibfin-worker.tabacotaco.workers.dev/live']);
+  equal(PRODUCTION_WORKER_URL, 'https://nibfin-worker.tabacotaco.workers.dev');
+  ok(!r.calls.some((c) => /nibfin-\d+\.|nibfin-live|\/users\//.test(c)));
+});
+
+test('an absent queued or running count is unlisted; an invalid one is a problem', () => {
+  const snap = (rest: object) => station(1, 0, [], rest);
+  const gone = dataProblems(snap({ queued: 0 }), NIBFIN_REPOS);
+  deepEqual(gone.problems, []);
+  match(gone.unlisted.join(), /runners\.running\) is missing/);
+  const bad = dataProblems(snap({ queued: -1, running: 0 }), NIBFIN_REPOS);
+  deepEqual(bad.unlisted, []);
+  match(bad.problems.join(), /runners\.queued\) is no non-negative integer/);
+});
+
 test('an abort during the placement ends the run', async () => {
   const stop = new AbortController();
   stop.abort(new Error('stopped'));
-  await rejects(judgeData([busy], SOCKET, { ...reads().reads, signal: stop.signal, github: { rest: async () => Promise.reject(new Error('stopped')) } }), /stopped/);
+  await rejects(judgeData([busy], { ...reads().reads, signal: stop.signal, github: { rest: async () => Promise.reject(new Error('stopped')) } }), /stopped/);
 });
 
 test('failures come first and what was not judged follows as a precondition not reached', () => {

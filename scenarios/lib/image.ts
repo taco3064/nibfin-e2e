@@ -145,24 +145,88 @@ export function oldCandidates(chain: CommitImage[], dNew: string, max = 3): OldC
 }
 
 /** Where the commit a Worker reports stands against the commit of the latest image. */
-export type CommitPlace = { at: 'current' } | { at: 'behind' } | { at: 'unmatched'; reason: string };
+export type CommitPlace =
+  | { at: 'current' }
+  | { at: 'behind' }
+  /** `outside` is set when the commit, or the image's, is not in the listed window, so ancestry may still place it. */
+  | { at: 'unmatched'; reason: string; outside?: true };
 
 /**
  * Places `commit`, what the Worker's `/live` names, against `newSha`, the commit of the latest image.
  * `commits` is nibfin-core's main commits, newest first. Only a full SHA from that list that comes
  * after `newSha` is behind; anything else that is not `newSha` is unmatched, with the reason, and
- * never guessed.
+ * never guessed. A commit outside the list is unmatched with `outside`: `placeAgainstImage` then asks
+ * nibfin-core's ancestry.
  */
 export function placeCommit(commit: string | null, newSha: string, commits: string[]): CommitPlace {
   if (commit === newSha) return { at: 'current' };
   const unmatched = (reason: string): CommitPlace => ({ at: 'unmatched', reason });
+  const outside = (reason: string): CommitPlace => ({ at: 'unmatched', reason, outside: true });
   if (commit === null) return unmatched('it names no commit');
   if (!/^[0-9a-f]{40}$/.test(commit)) return unmatched(`"${commit}" is not a full commit SHA`);
   const at = commits.indexOf(commit);
-  if (at < 0) return unmatched(`${commit} is not among the latest ${commits.length} nibfin-core main commits`);
+  if (at < 0) return outside(`${commit} is not among the latest ${commits.length} nibfin-core main commits`);
   const latest = commits.indexOf(newSha);
-  if (latest < 0) return unmatched(`${newSha}, the commit of the latest image, is not among the latest ${commits.length} nibfin-core main commits`);
+  if (latest < 0) return outside(`${newSha}, the commit of the latest image, is not among the latest ${commits.length} nibfin-core main commits`);
   return at > latest ? { at: 'behind' } : unmatched(`${commit} is newer than ${newSha}, the commit of the latest image`);
+}
+
+/**
+ * Places `workerSha` against `imageSha` by nibfin-core's ancestry, with the public compare
+ * `{workerSha}...{imageSha}`: its `status` describes the image relative to the Worker. The image ahead
+ * is behind for the Worker; identical is current; the Worker ahead, diverged or a compare that cannot
+ * be read is unmatched, naming the status or error. Only an abort of the run is thrown.
+ */
+export async function compareCommits(
+  github: Pick<GitHub, 'rest'>,
+  workerSha: string,
+  imageSha: string,
+  signal?: AbortSignal,
+): Promise<CommitPlace> {
+  const call = `GET /repos/${SOURCE}/compare/${workerSha}...${imageSha}`;
+  const unmatched = (reason: string): CommitPlace => ({ at: 'unmatched', reason });
+  try {
+    const { data, status } = await github.rest<{ status?: string; ahead_by?: number; behind_by?: number }>(
+      'GET',
+      `/repos/${SOURCE}/compare/${workerSha}...${imageSha}?per_page=1`,
+      undefined,
+      [404],
+    );
+    if (status !== 200) return unmatched(`${call} returned ${status}, so the ancestry of ${workerSha} is unknown`);
+    switch (data.status) {
+      case 'ahead':
+        return { at: 'behind' };
+      case 'identical':
+        return { at: 'current' };
+      case 'behind':
+        return unmatched(`${workerSha} is ahead of ${imageSha}, the commit of the latest image (compare: behind)`);
+      case 'diverged':
+        return unmatched(
+          `${workerSha} and ${imageSha}, the commit of the latest image, have diverged (compare: diverged, ahead_by ${data.ahead_by}, behind_by ${data.behind_by})`,
+        );
+      default:
+        return unmatched(`${call} returned the status ${JSON.stringify(data.status)}`);
+    }
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return unmatched(`${call} failed: ${message(error)}`);
+  }
+}
+
+/**
+ * Places a Worker's build against the latest image's commit: the listed window first, then the
+ * ancestry compare for a commit outside it. Undefined when the build or the image could not be read.
+ */
+export async function placeAgainstImage(
+  github: Pick<GitHub, 'rest'>,
+  build: BuildFact,
+  image: ImageFact,
+  signal?: AbortSignal,
+): Promise<CommitPlace | undefined> {
+  if ('error' in build || 'error' in image) return undefined;
+  const place = placeCommit(build.commit, image.newSha, image.commits);
+  if (place.at !== 'unmatched' || !place.outside || build.commit === null) return place;
+  return compareCommits(github, build.commit, image.newSha, signal);
 }
 
 /** The commit a Worker's `/live` names, or null when it names none; a failed read is its error. */
@@ -175,7 +239,16 @@ export type ImageFact = { digest: string; newSha: string; commits: string[] } | 
  * Places a Worker's build against the latest image's commit, and names the facts. Only a Worker shown
  * to be behind is `behind`; a current one, one that cannot be placed or a failed read is not.
  */
-export function placeBuild({ build, image }: { build: BuildFact; image: ImageFact }): { behind: boolean; text: string } {
+export function placeBuild({
+  build,
+  image,
+  place = 'error' in build || 'error' in image ? undefined : placeCommit(build.commit, image.newSha, image.commits),
+}: {
+  build: BuildFact;
+  image: ImageFact;
+  /** The placement from `placeAgainstImage`; the listed window alone when not given. */
+  place?: CommitPlace;
+}): { behind: boolean; text: string } {
   const worker =
     'error' in build
       ? `the Worker's commit could not be read: ${build.error}`
@@ -184,7 +257,6 @@ export function placeBuild({ build, image }: { build: BuildFact; image: ImageFac
     'error' in image
       ? `the commit of the latest image${image.digest ? ` ${image.digest}` : ''} could not be found: ${image.error}`
       : `the latest image ${image.digest} is of the commit ${image.newSha}`;
-  const place = 'error' in build || 'error' in image ? undefined : placeCommit(build.commit, image.newSha, image.commits);
   let stands = 'unmatched: the two commits could not both be read';
   if (place) stands = place.at === 'unmatched' ? `unmatched: ${place.reason}` : place.at;
   return { behind: place?.at === 'behind', text: `${worker}; ${latest}; the Worker's place: ${stands}` };

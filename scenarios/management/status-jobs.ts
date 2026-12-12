@@ -11,7 +11,7 @@ import { nibfinFacts, whoami } from '../lib/github.ts';
 import { holdTitle, readHoldJob, startHold } from '../lib/hold.ts';
 import type { Hold } from '../lib/hold.ts';
 import { commandOutput, otherHostsOnline, readHostStatus } from '../lib/host-status.ts';
-import { latestImageCommit } from '../lib/image.ts';
+import { latestImageCommit, placeAgainstImage } from '../lib/image.ts';
 import { changeHostSettings, readSettings, withProviderSlots, withRestoredSettings } from '../lib/runner-env.ts';
 import { controlHostUnit, hostUnit, runnerHostOf } from '../lib/runners.ts';
 import type { RunnerHost } from '../lib/runners.ts';
@@ -193,7 +193,9 @@ async function checkJobs(
   const unlistedFacts = async (json: Seen['json']) => {
     if (!('value' in json) || json.value.list !== 'absent') return undefined;
     const build = await fact(async () => ({ commit: await readLiveBuild(fetchFn, { workerUrl: worker }, ctx.signal) }));
-    return placeUnlisted({ build, image: await (image ??= readImage()), queue: json.value.queue });
+    const latest = await (image ??= readImage());
+    const place = await placeAgainstImage(host.github, build, latest, ctx.signal);
+    return placeUnlisted({ build, image: latest, queue: json.value.queue, ...(place && { place }) });
   };
 
   /**

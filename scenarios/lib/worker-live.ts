@@ -25,6 +25,16 @@ interface LiveAnswer {
   data: { build?: unknown; hosts?: { online?: unknown; total?: unknown } | null } | null;
 }
 
+/** A `GET /live` answer other than 200, with its HTTP status. */
+export class WorkerLiveError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'WorkerLiveError';
+    this.status = status;
+  }
+}
+
 /** The code, or else the message, of the innermost error in a chain of causes. */
 function lowestCause(error: unknown): string {
   let e = error as { code?: unknown; message?: unknown; cause?: unknown };
@@ -66,7 +76,7 @@ async function getLive(fetchFn: typeof fetch, { workerUrl }: LiveWorker, signal?
     throw new Error(`${call} got no response: ${lowestCause(error)}`, { cause: error });
   }
   const body = text.trim().slice(0, 200) || 'an empty body';
-  if (status !== 200) throw new Error(`${call} returned ${status}: ${body}`);
+  if (status !== 200) throw new WorkerLiveError(`${call} returned ${status}: ${body}`, status);
   try {
     return { call, body, data: JSON.parse(text) as LiveAnswer['data'] };
   } catch {

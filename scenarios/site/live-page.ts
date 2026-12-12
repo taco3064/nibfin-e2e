@@ -11,11 +11,12 @@ import {
 import { openIssues, sleep, until } from '../dashboard/github.ts';
 import { bodyText, defineScenario, openPage, readRunnerRows } from '../dashboard/support.ts';
 import { message, precondition, redact } from '../lib/check.ts';
-import { latestImageCommit, mainDigest, placeBuild } from '../lib/image.ts';
+import { latestImageCommit, mainDigest, placeAgainstImage, placeBuild } from '../lib/image.ts';
 import type { BuildFact, ImageFact } from '../lib/image.ts';
-import { readLiveBuild } from '../lib/worker-live.ts';
+import { WorkerLiveError, readLiveBuild } from '../lib/worker-live.ts';
 import {
   GRID_NOT_JUDGED,
+  PRODUCTION_WORKER_URL,
   cells,
   dataProblems,
   gridMismatch,
@@ -27,7 +28,6 @@ import {
   runnerSummary,
   watchJobs,
   withoutWork,
-  workerUrlOf,
 } from './live-runners.ts';
 import type { PageWatch } from './live-runners.ts';
 
@@ -63,14 +63,17 @@ export interface PlaceReads {
 }
 
 /**
- * Where the build of the Owner's Nibfin Worker stands against the latest image, GHCR `:main`. Only
- * public facts are read, and the Worker gets no credential. A failed read is a fact of the placement;
- * only an abort of the run is thrown.
+ * Where the build of the production Nibfin Worker (Proposal R2.11), which serves the Live page, stands
+ * against the latest image, GHCR `:main`. Only public facts are read, and the Worker gets no
+ * credential. `runState` is set when the Worker answers 404 (not deployed yet) or is behind the latest
+ * image: production is deployed only after the gate passes (R8.39). A failed read is a fact of the
+ * placement; only an abort of the run is thrown.
  */
-export async function placeOwnerWorker(
-  socketUrl: string | undefined,
-  { github, fetch: fetchFn, signal }: PlaceReads,
-): Promise<{ behind: boolean; text: string }> {
+export async function placeProductionWorker({
+  github,
+  fetch: fetchFn,
+  signal,
+}: PlaceReads): Promise<{ runState: boolean; text: string }> {
   const fact = async <T>(read: () => Promise<T>): Promise<T | { error: string }> => {
     try {
       return await read();
@@ -79,40 +82,48 @@ export async function placeOwnerWorker(
       return { error: message(error) };
     }
   };
+  let notDeployed = false;
   const build: BuildFact = await fact(async () => {
-    const { data } = await github.rest<{ id?: unknown }>('GET', `/users/${OWNER}`);
-    const ownerId = data.id;
-    if (typeof ownerId !== 'number') throw new Error(`GET /users/${OWNER} gave no account id`);
-    const workerUrl = socketUrl === undefined ? undefined : workerUrlOf(socketUrl, ownerId);
-    if (workerUrl === undefined) {
-      const host = socketUrl === undefined ? 'no socket' : `the socket host ${new URL(socketUrl).host}`;
-      throw new Error(`no Worker URL can be derived from the Live page: ${host}`);
+    try {
+      return { commit: await readLiveBuild(fetchFn, { workerUrl: PRODUCTION_WORKER_URL }, signal) };
+    } catch (error) {
+      if (error instanceof WorkerLiveError && error.status === 404) notDeployed = true;
+      throw error;
     }
-    return { commit: await readLiveBuild(fetchFn, { workerUrl }, signal) };
   });
   const readImage = async (): Promise<ImageFact> => {
     const digest = await fact(() => mainDigest(fetchFn));
     if (typeof digest !== 'string') return digest;
     return { digest, ...(await fact(() => latestImageCommit(github, digest, fetchFn))) };
   };
-  return placeBuild({ build, image: await readImage() });
+  const image = await readImage();
+  const place = await placeAgainstImage(github, build, image, signal);
+  const placed = placeBuild({ build, image, ...(place && { place }) });
+  if (!notDeployed) return { runState: placed.behind, text: placed.text };
+  const latest =
+    'error' in image
+      ? `the commit of the latest image${image.digest ? ` ${image.digest}` : ''} could not be found: ${image.error}`
+      : `the latest image ${image.digest} is of the commit ${image.newSha}`;
+  return {
+    runState: true,
+    text: `the production Worker ${PRODUCTION_WORKER_URL} answers 404 on /live; it is not deployed yet (Proposal R8.39); ${latest}`,
+  };
 }
 
 /**
  * The R9.57 verdict on the data of every snapshot: what fails it, and what was not judged because the
- * Owner's Worker is behind. The Worker is placed once, and only when a snapshot lacks the station's
- * concurrent jobs or any job list for its busy cells.
+ * production Worker is behind or not deployed. The Worker is placed once, and only when a snapshot lacks
+ * station fields an older build does not send.
  */
 export async function judgeData(
   snapshots: unknown[],
-  socketUrl: string | undefined,
   reads: PlaceReads,
 ): Promise<{ problems: string[]; notReached: string[] }> {
   const found = snapshots.map((data) => dataProblems(data, NIBFIN_REPOS));
   const problems = found.flatMap((f) => f.problems);
   const unlisted = found.flatMap((f) => f.unlisted);
   if (!unlisted.length) return { problems, notReached: [] };
-  const judged = judgeUnlisted(unlisted, await placeOwnerWorker(socketUrl, reads));
+  const judged = judgeUnlisted(unlisted, await placeProductionWorker(reads));
   return { problems: [...problems, ...judged.problems], notReached: judged.notReached };
 }
 
@@ -298,7 +309,7 @@ export const livePage = defineScenario({
       if (observed.length) failures.push(`${rule}: expected ${expected}; observed ${[...new Set(observed)].join('; ')}`);
     };
     const received = frames.filter((f) => messageKind(f.data) === 'snapshot').map((f) => f.data);
-    const runnerData = await judgeData(received, sockets[0], { github: ctx.github, fetch, signal: ctx.signal });
+    const runnerData = await judgeData(received, { github: ctx.github, fetch, signal: ctx.signal });
     failed(
       'R9.57',
       'busy or idle for each concurrent job of the station, the queued and running counts, and the Repository, Issue number, Issue title and stage of a busy cell in the Live data',
