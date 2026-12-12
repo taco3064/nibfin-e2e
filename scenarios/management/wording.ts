@@ -11,13 +11,62 @@ const FORBIDDEN = /\b(?:pools?|runners?|slots?)\b|工作槽/i;
  * `verificationSlots` are not words, and neither is a word inside a filesystem path segment (joined
  * to a `/` or `\` separator, such as the `runner` in `/home/runner/x`): that is a machine-specific
  * path, not the product's vocabulary. The rest of a line that has a path is still checked.
+ *
+ * `titles` are Issue titles that `gh nibfin status` prints back as users wrote them. Each
+ * `#<number> <title>` span is user text, not the product's words, so it is blanked before matching;
+ * the rest of the line (markers, labels) and every other line are still checked.
  */
-export function forbiddenLines(text: string): string[] {
+export function forbiddenLines(text: string, titles: IssueTitle[] = []): string[] {
   const global = new RegExp(FORBIDDEN.source, 'gi');
+  const spans = [...new Set(titles.map((t) => '#' + t.number + ' ' + cleanTitle(t.title)))].sort((x, y) => y.length - x.length);
+  const blank = (line: string) => spans.reduce((l, span) => l.split(span).join(' '.repeat(span.length)), line);
   return text
     .split(/\r?\n/)
-    .filter((l) => [...l.matchAll(global)].some((m) => !inPathSegment(l, m.index, m[0].length)))
+    .filter((l) => {
+      const judged = blank(l);
+      return [...judged.matchAll(global)].some((m) => !inPathSegment(judged, m.index, m[0].length));
+    })
     .map((l) => l.trim().slice(0, 120));
+}
+
+/** An Issue as `gh nibfin status --json` lists it. */
+export interface IssueTitle {
+  number: number;
+  title: string;
+}
+
+/** A title the way gh-nibfin prints it: every Unicode control character dropped. */
+function cleanTitle(title: string): string {
+  return title.replace(/\p{Cc}/gu, '');
+}
+
+/**
+ * Every Issue number and title in `gh nibfin status --json` output: the top-level `issues[]`,
+ * `repos[].issues[]` and each Issue's `blockedBy[]`. Entries without a numeric number and a string
+ * title are skipped; output that is not JSON gives an empty list.
+ */
+export function statusTitles(json: string): IssueTitle[] {
+  let data: unknown;
+  try {
+    data = JSON.parse(json);
+  } catch {
+    return [];
+  }
+  const out: IssueTitle[] = [];
+  const obj = (v: unknown): Record<string, unknown> | undefined => (v && typeof v === 'object' ? (v as Record<string, unknown>) : undefined);
+  const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+  const take = (v: unknown) => {
+    const e = obj(v);
+    if (e && typeof e.number === 'number' && typeof e.title === 'string') out.push({ number: e.number, title: e.title });
+  };
+  const issue = (v: unknown) => {
+    take(v);
+    for (const blocker of list(obj(v)?.blockedBy)) take(blocker);
+  };
+  const root = obj(data);
+  for (const i of list(root?.issues)) issue(i);
+  for (const r of list(root?.repos)) for (const i of list(obj(r)?.issues)) issue(i);
+  return out;
 }
 
 /** Whether the match at `start` lies in a whitespace-free segment that touches a `/` or `\` separator. */
@@ -28,6 +77,15 @@ function inPathSegment(line: string, start: number, length: number): boolean {
   let to = start + length;
   while (to < line.length && !isBreak(line.charAt(to))) to++;
   return (from > 0 && /[/\\]/.test(line.charAt(from - 1))) || (to < line.length && /[/\\]/.test(line.charAt(to)));
+}
+
+function isJson(text: string): boolean {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 const STATION_COMMANDS = ['add', 'code', 'list', 'remove', 'revoke'];
@@ -99,11 +157,24 @@ export const wording: Scenario = {
     }
     const status = await ctx.ghNibfin(['status']);
     c.that(status.code === 0, 'R5.19', `gh nibfin status exited ${status.code}`);
-    const shown = forbiddenLines(status.stdout + '\n' + status.stderr);
-    c.that(!shown.length, 'R5.19', `the output of gh nibfin status says Pool, Runner or slot: ${shown.slice(0, 3).join(' | ')}`);
+    // Issue titles are user text that status prints back: read them from the JSON and do not judge them.
+    const json = await ctx.ghNibfin(['status', '--json']);
+    const titles = json.code === 0 ? statusTitles(json.stdout) : [];
+    const untitled =
+      json.code !== 0
+        ? `; Issue titles were not removed because gh nibfin status --json exited ${json.code}`
+        : !titles.length && !isJson(json.stdout)
+            ? '; Issue titles were not removed because gh nibfin status --json did not print JSON'
+            : '';
+    const shown = forbiddenLines(status.stdout + '\n' + status.stderr, titles);
+    c.that(
+      !shown.length,
+      'R5.19',
+      `the output of gh nibfin status says Pool, Runner or slot: ${shown.slice(0, 3).join(' | ')}${untitled}`,
+    );
     for (const p of commandTreeProblems(help)) c.fail('R5.103', p);
     return c.outcome(
-      `no Pool, Runner, slot or 工作槽 in the help of ${help.size} commands, in the output of station add and init or in status; the command tree has station (add, remove, code, list, revoke) and no runner or host`,
+      `no Pool, Runner, slot or 工作槽 in the help of ${help.size} commands, in the output of station add and init or in status (Issue titles are user text and are not judged); the command tree has station (add, remove, code, list, revoke) and no runner or host`,
     );
   },
 };

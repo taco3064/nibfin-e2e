@@ -41,7 +41,9 @@ import {
 import { changedKeys } from '../../scenarios/management/upgrade.ts';
 import { parseHostStatus } from '../../scenarios/lib/host-status.ts';
 import { judgeConfirmPreview, stripTerminal } from '../../scenarios/management/labels.ts';
-import { commandTreeProblems, forbiddenLines } from '../../scenarios/management/wording.ts';
+import { commandTreeProblems, forbiddenLines, statusTitles } from '../../scenarios/management/wording.ts';
+import { holdTitle } from '../../scenarios/lib/hold.ts';
+import { WAITING_TITLE } from '../../scenarios/management/status-jobs.ts';
 import { context } from './fake.ts';
 import { setup } from './kit.ts';
 
@@ -290,6 +292,33 @@ test('wording: a word in a filesystem path segment is not a word; prose on the s
     'wrote /home/runner/x for the Runner',
     'Runners: /home/x',
   ]);
+});
+
+const hold = { number: 901, title: holdTitle(600) };
+const waiting = { number: 902, title: WAITING_TITLE };
+const statusText = 'Station: 2 concurrent jobs\n  #901 ' + hold.title + '  [pause]\n    blocked by: o/r#902 ' + WAITING_TITLE + '\n';
+
+test('wording: Issue titles that status prints are not judged, the rest of the output still is', () => {
+  deepEqual(forbiddenLines(statusText, [hold, waiting]), []);
+  equal(forbiddenLines(statusText).length, 2);
+  deepEqual(forbiddenLines(statusText + 'Runners: 2\n', [hold, waiting]), ['Runners: 2']);
+  deepEqual(forbiddenLines('  #901 ' + hold.title + '  [pending … slot]\n', [hold]), ['#901 ' + hold.title + '  [pending … slot]']);
+  deepEqual(forbiddenLines('  #5 Pool\nthe Pool is full\n', [{ number: 5, title: 'Pool' }]), ['the Pool is full']);
+  deepEqual(forbiddenLines('  #5 a Runner\n', [{ number: 5, title: 'a\u0007 Runner' }]), []);
+});
+
+test('wording: statusTitles reads the person and repository shapes and skips malformed entries', () => {
+  const person = {
+    repos: [{ issues: [{ number: 1, title: 'a', blockedBy: [{ repo: 'o/r', number: 2, title: 'b' }, { number: '3', title: 'c' }] }, { number: 4 }, null] }, 7],
+  };
+  deepEqual(statusTitles(JSON.stringify(person)), [
+    { number: 1, title: 'a' },
+    { number: 2, title: 'b' },
+  ]);
+  deepEqual(statusTitles(JSON.stringify({ issues: [{ number: 5, title: 'e' }] })), [{ number: 5, title: 'e' }]);
+  deepEqual(statusTitles('not json'), []);
+  deepEqual(statusTitles('null'), []);
+  deepEqual(statusTitles('{"issues":"x","repos":3}'), []);
 });
 
 const helpOf = (commands: string[], flags: string[] = []) =>
