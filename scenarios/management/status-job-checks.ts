@@ -87,6 +87,20 @@ function listedJob(item: Json): ListedJob {
   };
 }
 
+/** The job list of one `nibfin.workers[]` entry as printed; an item without a Repository and a stage is left out. */
+export function jobListOf(raw: Record<string, unknown>): Pick<WorkerJobs, 'jobs' | 'list' | 'notList' | 'jobsError'> {
+  const value = raw.jobs ?? undefined;
+  const items = Array.isArray(value) ? (value as unknown[]) : undefined;
+  const jobs = (items ?? []).filter((x): x is Json => isObject(x) && typeof x.repo === 'string' && typeof x.stage === 'string');
+  const jobsError = errorText(raw.jobsError);
+  return {
+    jobs: jobs.map(listedJob),
+    list: items === undefined ? 'absent' : items.length ? 'items' : 'empty',
+    ...(value !== undefined && items === undefined ? { notList: typeof value } : {}),
+    ...(jobsError === undefined ? {} : { jobsError }),
+  };
+}
+
 /**
  * Reads the Worker of `workerUrl` (the one in nibfin-host's settings) from `status --json`. It
  * throws when the output is not that, or when status did not read this Worker through nibfin-host.
@@ -102,15 +116,8 @@ export function readWorkerJobs(stdout: string, workerUrl: string): WorkerJobs {
   // Throws when the Worker could not be read with the host key (Proposal R5.90).
   const records = workerRecords(status, worker);
   const raw = (JSON.parse(stdout) as { nibfin: { workers: Json[] } }).nibfin.workers.find((w) => sameUrl(String(w.url), workerUrl)) as Json;
-  const value = raw.jobs ?? undefined;
-  const items = Array.isArray(value) ? (value as unknown[]) : undefined;
-  const jobs = (items ?? []).filter((x): x is Json => isObject(x) && typeof x.repo === 'string' && typeof x.stage === 'string');
-  const jobsError = errorText(raw.jobsError);
   return {
-    jobs: jobs.map(listedJob),
-    list: items === undefined ? 'absent' : items.length ? 'items' : 'empty',
-    ...(value !== undefined && items === undefined ? { notList: typeof value } : {}),
-    ...(jobsError === undefined ? {} : { jobsError }),
+    ...jobListOf(raw),
     queue: queueOf(worker),
     hosts: worker.hosts ?? [],
     records,

@@ -30,10 +30,11 @@ export const SETTINGS_READ_MS = 3_000;
 /**
  * The only remote waits: state no local event reports (what a Job's stage shows on GitHub, and
  * nibfin-host's jobs, its slots and its link to the Worker, which `gh nibfin status --json`
- * reports, main's head after a fixture fast-forward, and an Issue's state after the harness closed it; `remoteReads` is the
- * variant for a read-back that is judged afterwards and keeps every read). Re-reads every `intervalMs` until `check` returns a value or the deadline passes,
- * then throws naming `what`. They observe the system under test and
- * drive no Nibfin work. They end with the abort reason once `kit.signal` aborts.
+ * reports, the Worker's queued and running jobs in that output, main's head after a fixture
+ * fast-forward, and an Issue's state after the harness closed it; `remoteReads` is the variant for
+ * a read-back that is judged afterwards and keeps every read). Re-reads every `intervalMs` until
+ * `check` returns a value or the deadline passes, then throws naming `what`. They observe the system
+ * under test and drive no Nibfin work. They end with the abort reason once `kit.signal` aborts.
  */
 export async function remoteWait<T>(
   kit: Pick<Kit, 'now' | 'sleep' | 'signal'>,

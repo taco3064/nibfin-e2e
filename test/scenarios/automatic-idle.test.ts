@@ -1,0 +1,50 @@
+// The text runner-add-setup gives of the work left on the owner's Worker.
+import { equal, match } from 'node:assert/strict';
+import { test } from 'node:test';
+import { workerWork } from '../../scenarios/management/automatic-idle.ts';
+import { parseHostStatus } from '../../scenarios/lib/host-status.ts';
+
+const URL_ = 'https://nibfin.test.workers.dev';
+const queue = (queued: number, running: number) => ({ queued, running, hostsOnline: 1, hostsTotal: 1 });
+const entry = (more: Record<string, unknown>) => ({ url: URL_, owner: 'o', queue: queue(0, 0), repos: [], ...more });
+
+function work(...workers: Record<string, unknown>[]): string {
+  const stdout = JSON.stringify({ host: {}, nibfin: { path: 'worker', host: 'present', workers } });
+  return workerWork({ stdout, status: parseHostStatus(stdout) }, 'O');
+}
+
+test('each listed job is named with its state, stage, Issue or commit, host and waiting reason', () => {
+  const jobs = [
+    { repo: 'o/exec', issue: 3, stage: 'deliver', state: 'running', host: 'desk' },
+    { repo: 'o/peer', sha: 'abc123', stage: 'cd', state: 'queued', waiting: 'no_free_slot' },
+    { repo: 'o/peer', stage: 'verify', state: 'queued', waiting: 'host_offline' },
+  ];
+  equal(
+    work(entry({ queue: queue(2, 1), jobs })),
+    'the Worker of O counts 2 queued and 1 running job(s); listed: running deliver job of o/exec#3, on desk; ' +
+      'queued cd job of o/peer at commit abc123, waiting "no_free_slot"; queued verify job of o/peer, waiting "host_offline"',
+  );
+});
+
+test('a list that is missing or incomplete is said to be so, with the error status gave', () => {
+  equal(
+    work(entry({ queue: queue(1, 1) })),
+    'the Worker of O counts 1 queued and 1 running job(s); status gives no job list (no jobs field)',
+  );
+  match(work(entry({ jobs: {} })), /; status gives no job list: its jobs field is not a list but of type object$/);
+  match(work(entry({ queue: queue(1, 0), jobs: [] })), /; listed: no job; the list names 0 of the 1 counted job\(s\)$/);
+  match(
+    work(entry({ queue: queue(1, 0), jobs: [{}], jobsError: { code: 'invalid_jobs', message: '1 left out' } })),
+    /; listed: no job; 1 item\(s\) of the job list name no Repository and stage; status left entries out of the list: invalid_jobs: 1 left out; the list names 0 of the 1 counted job\(s\)$/,
+  );
+  equal(
+    work(entry({ queue: undefined, queueError: { code: 'http_502', message: 'bad gateway' }, statusError: { code: 'timeout', message: 'no answer' }, jobs: [{ repo: 'o/exec', issue: 1, stage: 'shape' }] })),
+    'the counts of the Worker of O are not known: http_502: bad gateway; status reports timeout: no answer; listed: shape job of o/exec#1',
+  );
+});
+
+test('the entry of the owner is read, not another installation of the same Worker', () => {
+  const other = entry({ owner: 'other', queue: queue(1, 0), jobs: [{ repo: 'other/x', issue: 9, stage: 'shape' }] });
+  match(work(other, entry({ queue: queue(1, 0), jobs: [{ repo: 'o/exec', issue: 1, stage: 'shape' }] })), /; listed: shape job of o\/exec#1$/);
+  equal(work(other), 'status lists no Worker of O, so its jobs are not known');
+});

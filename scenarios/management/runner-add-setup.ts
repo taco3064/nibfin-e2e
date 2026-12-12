@@ -26,7 +26,10 @@ import { requireProvider, writeStationProvider } from '../lib/runner-env.ts';
 import { hostUnit, latestProviderRestart, restartHost, runnerHostOf } from '../lib/runners.ts';
 import type { RunnerHost } from '../lib/runners.ts';
 import { startTask } from '../lib/start-task.ts';
-import { DEADLINE, remoteWait } from '../lib/waits.ts';
+import { DEADLINE, remoteReads, remoteWait } from '../lib/waits.ts';
+import { workerWork } from './automatic-idle.ts';
+import { hideOutput } from './status-view-checks.ts';
+import type { RepoNames } from './status-view-checks.ts';
 
 export const hostRun =
   (ctx: RunContext): HostRun =>
@@ -167,11 +170,11 @@ export function parseBudget(stdout: string): Budget {
   };
 }
 
-/** One read of `status --json`: the shared parse and the local memory budget. */
-async function readLocal(host: RunnerHost): Promise<{ status: HostStatus; budget: Budget }> {
+/** One read of `status --json`: the printed JSON, its shared parse and the local memory budget. */
+async function readLocal(host: RunnerHost): Promise<{ stdout: string; status: HostStatus; budget: Budget }> {
   const r = await host.ghNibfin(['status', '--json']);
   if (r.code !== 0) throw new Error(`gh nibfin status --json exited ${r.code}: ${commandOutput(r)}`);
-  return { status: parseHostStatus(r.stdout), budget: parseBudget(r.stdout) };
+  return { stdout: r.stdout, status: parseHostStatus(r.stdout), budget: parseBudget(r.stdout) };
 }
 
 /** Proposal R6.2: the default limit is the machine's memory less a reserve of max(4 GiB, 25%), in KiB. */
@@ -192,12 +195,24 @@ export const autoJobsAccepted = (limitKB: number, verification: number): number[
   ...new Set([autoJobs(limitKB, verification), autoJobs(limitKB + PAGE_KB, verification)]),
 ];
 
-/** Why the automatic run is not made now (it needs an idle station and Worker and a limit to compute from), or undefined when it can be. */
-export function automaticNotReached(status: HostStatus, budget: Budget, owner: string): string | undefined {
+const notServing = (status: HostStatus) => `nibfin-host is not serving; ${hostText(status)}`;
+
+/** Why the automatic run cannot be made however long the check waits (no limit to compute from, or no nibfin-host), or undefined. */
+function waitingCannotHelp(status: HostStatus, budget: Budget): string | undefined {
   if (budget.kind !== 'slice' && budget.kind !== 'dedicated')
     return `the memory budget is ${budget.kind} (limit ${budget.limitKB} KiB), so the host has no limit this check can compute the count from`;
   const h = status.nibfinHost;
-  if (!h || downProblem(status) !== undefined) return `nibfin-host is not serving; ${hostText(status)}`;
+  // Without an entry but with a host error, status could not read the host, which can pass.
+  if (h?.installed === false || (!h && !status.hostError)) return notServing(status);
+  return undefined;
+}
+
+/** Why the automatic run is not made now (it needs an idle station and Worker and a limit to compute from), or undefined when it can be. */
+export function automaticNotReached(status: HostStatus, budget: Budget, owner: string): string | undefined {
+  const never = waitingCannotHelp(status, budget);
+  if (never !== undefined) return never;
+  const h = status.nibfinHost;
+  if (!h || downProblem(status) !== undefined) return notServing(status);
   if (h.error) return `nibfin-host reports ${errorLine(h.error)}`;
   if (h.jobs.length || (h.shared?.busy ?? 0) > 0) return `the station is not idle; ${hostText(status)}`;
   const w = workerOfOwner(status, owner);
@@ -303,6 +318,46 @@ async function checkSlice(c: Check, ctx: RunContext, host: RunnerHost): Promise<
   return { limit: `${budget.limitKB} KiB` };
 }
 
+/**
+ * Re-reads status every 10 s, for a bounded time, until the automatic run can be made: work left by
+ * what ran before, on the station or in the owner's Worker, ends by itself. Returns undefined then,
+ * and otherwise why the run is not made, with every job that remains when the time ran out.
+ */
+async function waitForAutomatic(host: RunnerHost, owner: string): Promise<string | undefined> {
+  const { execution, peer } = host.sandbox;
+  // The reason and the log line list jobs and can be public, so only the sandboxes are named.
+  const names: RepoNames = {
+    owner: execution.split('/')[0] as string,
+    nameable: new Set([execution, peer].map((r) => r.toLowerCase())),
+    seen: new Set(),
+  };
+  const hidden: RunnerHost = { ...host, ghNibfin: async (args) => hideOutput(await host.ghNibfin(args), names) };
+  const start = host.now();
+  let logged = false;
+  const reads = await remoteReads(
+    hidden,
+    DEADLINE.quiesce,
+    10_000,
+    async (): Promise<{ final: boolean; why?: string }> => {
+      const now = await readLocal(hidden);
+      const why = automaticNotReached(now.status, now.budget, owner);
+      if (why === undefined) return { final: true };
+      if (waitingCannotHelp(now.status, now.budget) !== undefined) return { final: true, why };
+      const station = hostText(now.status);
+      const held = [why, workerWork(now, owner), ...(why.includes(station) ? [] : [station])].join('; ');
+      if (!logged)
+        host.log(`the automatic job count (R5.79) waits up to ${DEADLINE.quiesce / 1000} s for an idle station and Worker: ${held}`);
+      logged = true;
+      return { final: false, why: held };
+    },
+    (read) => read.final,
+  );
+  const last = reads.at(-1) as (typeof reads)[number];
+  const { final, why } = last.value;
+  if (why === undefined || final) return why;
+  return `still not idle after ${Math.round((last.at - start) / 1000)} s: ${why}`;
+}
+
 /** What the R5.79 part leaves to the run: the summary text, and the problem of putting the station back, if any. */
 interface Automatic {
   summary?: string;
@@ -313,8 +368,9 @@ interface Automatic {
 
 /**
  * Proposal R5.79 on Linux: `station add claude --jobs auto` computes the job count from the limit
- * status reports. It runs only on an idle station and Worker (Proposal R8.27: the command gives the
- * station `claude` beside `scripted`), and the station is put back to the provisioning count on
+ * status reports. It runs only on an idle station and Worker, which it waits for (Proposal R8.27: the
+ * command gives the station `claude` beside `scripted`), and the station is put back to the
+ * provisioning count on
  * `scripted` before this returns, whatever the run did.
  */
 async function checkAutomatic(
@@ -330,8 +386,7 @@ async function checkAutomatic(
     notReached.push('the automatic job count (R5.79): no directory outside any Repository was recorded to run station add in');
     return {};
   }
-  const first = await readLocal(host);
-  const why = automaticNotReached(first.status, first.budget, login);
+  const why = await waitForAutomatic(host, login);
   if (why !== undefined) {
     notReached.push(`the automatic job count (R5.79): ${why}; station add --jobs auto was not run`);
     return {};
