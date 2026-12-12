@@ -150,7 +150,7 @@
   { "id": "R4.55", "notE2e": "由 Nibfin 自我開發驗證（R8.15）" },
   { "id": "R4.56", "notE2e": "由 Nibfin 自我開發驗證（R8.15）" },
   { "id": "R4.57", "notE2e": "由 Nibfin 自我開發驗證（R8.15）" },
-  { "id": "R4.58", "notE2e": "由 Nibfin 自我開發驗證（R8.15），status 與 Dashboard 的顯示由 R5.44、R9.5 驗" },
+  { "id": "R4.58", "notE2e": "由 Nibfin 自我開發驗證（R8.15），status 與 Dashboard 的顯示由 R5.44、R9.5、R9.76 驗" },
   { "id": "R4.59", "notE2e": "由 Nibfin 自我開發驗證（R8.15）" },
   { "id": "R4.60", "notE2e": "由 Nibfin 自我開發驗證（R8.15）" },
   { "id": "R4.61", "notE2e": "規則已刪除" },
@@ -176,6 +176,7 @@
   { "id": "R4.51", "notE2e": "由 Nibfin 自我開發驗證（R8.15）" },
   { "id": "R4.52", "notE2e": "由 Nibfin 自我開發驗證（R8.15）" },
   { "id": "R4.53", "notE2e": "無法在真實環境故意讓拉映像中斷，由單元測試確保" },
+  { "id": "R4.64", "notE2e": "由 Nibfin 自我開發驗證（R8.15），結果的顯示由 R9.76 驗" },
   { "id": "R5.2", "notE2e": "規則已刪除" },
   { "id": "R5.3", "notE2e": "規則已刪除" },
   { "id": "R5.4", "platforms": ["linux"], "scenarios": ["init-files"] },
@@ -493,5 +494,6 @@
   { "id": "R14.17", "notE2e": "Nibfin MCP 經 Claude 客戶端操作，不在 R8.15 的 e2e 範圍" },
   { "id": "R14.18", "notE2e": "Nibfin MCP 經 Claude 客戶端操作，不在 R8.15 的 e2e 範圍" },
   { "id": "R14.19", "notE2e": "Nibfin MCP 經 Claude 客戶端操作，不在 R8.15 的 e2e 範圍" },
-  { "id": "R14.20", "notE2e": "Nibfin MCP 經 Claude 客戶端操作，不在 R8.15 的 e2e 範圍" }
+  { "id": "R14.20", "notE2e": "Nibfin MCP 經 Claude 客戶端操作，不在 R8.15 的 e2e 範圍" },
+  { "id": "R14.21", "notE2e": "Nibfin MCP 經 Claude 客戶端操作，不在 R8.15 的 e2e 範圍" }
 ]
