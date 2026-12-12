@@ -7,14 +7,20 @@ import {
   actionsConfigChanges,
   checkNoCloudflare,
   checkRegistrations,
+  describeInitSteps,
+  describeSettingReads,
   hostSettings,
   initSettings,
+  initSettingsHold,
   prerequisites,
+  readStepLine,
+  rebaseOnlyProblems,
   registeredHosts,
 } from '../../scenarios/management/init-settings.ts';
 import type { ExecResult } from '../../src/host/exec.ts';
 import type { RunContext } from '../../src/types.ts';
 import { Check } from '../../scenarios/lib/check.ts';
+import { remoteReads } from '../../scenarios/lib/waits.ts';
 import { parseHostStatus } from '../../scenarios/lib/host-status.ts';
 import type { FakeRuleset } from '../host/fakes.ts';
 import { BASE_TREE, EXEC, PEER, mainFiles, setup } from './kit.ts';
@@ -549,4 +555,93 @@ test('a quiesce that fails ends the step with its own reason, and the sandbox is
   await rejects(t.run, /^Error: GitHub GET \/repos\/o\/exec\/actions\/runs\?\S+ returned 403: refused by fake$/);
   equal(inits(t.h), 1);
   t.restored();
+});
+
+const DRIFTED = {
+  delete_branch_on_merge: true,
+  pull_request_creation_policy: 'all',
+  allow_rebase_merge: true,
+  allow_squash_merge: true,
+  allow_merge_commit: true,
+};
+const HELD = {
+  delete_branch_on_merge: false,
+  pull_request_creation_policy: 'collaborators_only',
+  allow_rebase_merge: true,
+  allow_squash_merge: false,
+  allow_merge_commit: false,
+};
+
+test('settings that read drifted for a few reads and then hold within the window pass, and no read precedes init', async () => {
+  let sleeps = 0;
+  const t = harness((h, n) => {
+    if (n !== 0) return;
+    const settings = h.repo(EXEC).settings;
+    Object.assign(settings, DRIFTED);
+    const sleep = h.kit.sleep;
+    h.kit.sleep = async (ms) => {
+      await sleep(ms);
+      if (++sleeps === 2) Object.assign(settings, HELD);
+    };
+  });
+  const out = outcome(await t.run());
+  equal(out.status, 'passed', out.reason);
+  // The first read is taken after init returned and sees the drift; the third one holds.
+  equal(sleeps >= 2, true);
+});
+
+test('settings that stay drifted fail R4.14, R5.35 and R5.67 with every read and what init said for its steps', async () => {
+  const t = harness((h, n) => {
+    if (n !== 0) return undefined;
+    Object.assign(h.repo(EXEC).settings, DRIFTED);
+    return {
+      stdout: [
+        'started: set pull requests collaborators_only',
+        '[confirmed] set delete head branches false: off',
+        'allow merge methods: already rebase only',
+      ].join('\n'),
+    };
+  });
+  const { reason } = outcome(await t.run());
+  for (const rule of ['R4.14', 'R5.35', 'R5.67']) match(reason, new RegExp(`${rule}: .*reads after init: \\[`));
+  match(reason, /pull_request_creation_policy is all after init, expected collaborators_only; reads after init: \[/);
+  match(reason, /\d s after init exited\): pull_request_creation_policy all, delete_branch_on_merge true, allow_rebase_merge true, allow_squash_merge true, allow_merge_commit true/);
+  match(reason, /init's output for PR creation: "started: set pull requests collaborators_only" \(init planned and reported a write\)/);
+  match(reason, /init's output for head-branch deletion: "\[confirmed\] set delete head branches false: off" \(init planned no write/);
+  match(reason, /init's output for merge methods: "allow merge methods: already rebase only" \(the Worker found it already set/);
+  match(reason, /R5\.67: o\/exec: allow_squash_merge is true after init --yes on a drift that re-enabled squash and merge commit, expected false \(rebase merge only\); reads after init/);
+});
+
+test('init setting lines are read as already set, a planned write, progress, read-back only or no line', () => {
+  equal(readStepLine('set pull requests collaborators_only: already collaborators_only'), 'already set');
+  equal(readStepLine('set delete head branches false: from true'), 'planned write');
+  equal(readStepLine('done: set pull requests collaborators_only'), 'progress');
+  equal(readStepLine('[not confirmed] allow merge methods rebase only: unread (x)'), 'read-back only');
+  equal(readStepLine('merge methods: rebase only'), undefined);
+  const none = describeInitSteps({ stdout: 'require a pull request, dismiss stale approvals\nrestrict deletions', stderr: 'oops' });
+  match(none, /init's output for PR creation: init's output names no such step; /);
+  match(none, /init's output was: [^]*oops$/);
+  match(none, /init's output for head-branch deletion: init's output names no such step/);
+  doesNotMatch(none, /"require a pull request/);
+  match(describeInitSteps({ stdout: '', stderr: 'done: allow merge methods rebase only' }), /merge methods: "done: allow merge methods rebase only" \(init planned and reported a write\)/);
+  match(describeInitSteps({ stdout: 'set pull requests ghp_' + 'a'.repeat(24), stderr: '' }), /<token>/);
+});
+
+test('the read-back helpers judge settings, list reads and keep the provisioning messages', async () => {
+  equal(initSettingsHold(HELD), true);
+  equal(initSettingsHold({ ...HELD, allow_squash_merge: true }), false);
+  deepEqual(rebaseOnlyProblems(HELD, EXEC, 'x'), []);
+  deepEqual(rebaseOnlyProblems({ ...HELD, allow_merge_commit: undefined }, EXEC, 'after the provisioning init'), [
+    'o/exec: allow_merge_commit is undefined after the provisioning init, expected false (rebase merge only)',
+  ]);
+  match(describeSettingReads([{ at: 4500, value: DRIFTED }], 1000), /^reads after init: \[1970-01-01T00:00:04\.500Z \(3\.5 s after init exited\): pull_request_creation_policy all,/);
+  const h = setup();
+  const start = h.kit.now();
+  let n = 0;
+  const reads = await remoteReads(h.kit, 30_000, 3_000, async () => ++n, (v) => v === 3);
+  deepEqual(reads.map((r) => [r.value, r.at - start]), [[1, 0], [2, 3000], [3, 6000]]);
+  n = 0;
+  const bounded = await remoteReads(h.kit, 9_000, 3_000, async () => ++n, () => false);
+  equal(bounded.length, 4);
+  equal((await remoteReads(h.kit, 0, 3_000, async () => 1, () => false)).length, 1);
 });

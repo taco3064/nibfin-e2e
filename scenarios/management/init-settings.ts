@@ -4,7 +4,7 @@ import { branchProtection, branchRules, describeRulesets, rulesets } from '../..
 import type { BranchRule } from '../../src/host/sandbox.ts';
 import type { ExecResult } from '../../src/host/exec.ts';
 import type { RunContext, Scenario } from '../../src/types.ts';
-import { Check, message, tail, withNote } from '../lib/check.ts';
+import { Check, message, redact as redactOutput, tail, withNote } from '../lib/check.ts';
 import {
   LIBRARY_VARIABLES,
   RULESET_FIELDS,
@@ -17,7 +17,8 @@ import {
 } from '../lib/fixture.ts';
 import { redact } from '../lib/checks.ts';
 import { SETTINGS_FILE } from '../lib/files.ts';
-import { DEADLINE } from '../lib/waits.ts';
+import { DEADLINE, SETTINGS_READ_MS, remoteReads } from '../lib/waits.ts';
+import type { Read } from '../lib/waits.ts';
 import type { RulesetDetail } from '../lib/fixture.ts';
 import { nibfinFacts, repoRefs, whoami } from '../lib/github.ts';
 import type { RepoRefs } from '../lib/github.ts';
@@ -263,17 +264,100 @@ const REBASE_ONLY = { allow_rebase_merge: true, allow_squash_merge: false, allow
 const isRebaseOnly = (s: MergeSettings) => MERGE_KEYS.every((k) => s[k] === REBASE_ONLY[k]);
 const mergeSettings = async (gh: GitHub, repo: string) => (await gh.rest<MergeSettings>('GET', `/repos/${repo}`)).data;
 
+/** What `init` judges on the repository: the settings of Proposal R4.14, R5.35 and R5.67. */
+export interface InitSettingsRead extends MergeSettings {
+  delete_branch_on_merge?: boolean;
+  pull_request_creation_policy?: string;
+}
+
+/** The problems of `s` against rebase merge only (Proposal R5.67), one text per merge method that is wrong. */
+export function rebaseOnlyProblems(s: MergeSettings, repo: string, when: string): string[] {
+  return MERGE_KEYS.filter((k) => s[k] !== REBASE_ONLY[k]).map(
+    (k) => `${repo}: ${k} is ${String(s[k])} ${when}, expected ${REBASE_ONLY[k]} (rebase merge only)`,
+  );
+}
+
 /** `init` allows only rebase merge (Proposal R5.67). */
 async function rebaseOnly(c: Check, gh: GitHub, repo: string, when: string): Promise<void> {
   await c.part('R5.67', async () => {
-    const s = await mergeSettings(gh, repo);
-    for (const k of MERGE_KEYS)
-      c.that(
-        s[k] === REBASE_ONLY[k],
-        'R5.67',
-        `${repo}: ${k} is ${String(s[k])} ${when}, expected ${REBASE_ONLY[k]} (rebase merge only)`,
-      );
+    for (const problem of rebaseOnlyProblems(await mergeSettings(gh, repo), repo, when)) c.fail('R5.67', problem);
   });
+}
+
+/** Whether the repository reads as init leaves it: collaborators-only pull requests, branches kept, rebase merge only. */
+export const initSettingsHold = (s: InitSettingsRead): boolean =>
+  s.pull_request_creation_policy === 'collaborators_only' && s.delete_branch_on_merge === false && isRebaseOnly(s);
+
+const settingValues = (s: InitSettingsRead): string =>
+  [
+    `pull_request_creation_policy ${String(s.pull_request_creation_policy)}`,
+    `delete_branch_on_merge ${String(s.delete_branch_on_merge)}`,
+    ...MERGE_KEYS.map((k) => `${k} ${String(s[k])}`),
+  ].join(', ');
+
+/** Every read of a read-back after init with its time and values, for a failure to name (Proposal R1.14). */
+export function describeSettingReads(reads: Read<InitSettingsRead>[], exitedAt: number): string {
+  const each = reads.map((r) => {
+    const at = Number.isFinite(r.at) ? new Date(r.at).toISOString() : String(r.at);
+    return `${at} (${((r.at - exitedAt) / 1000).toFixed(1)} s after init exited): ${settingValues(r.value)}`;
+  });
+  return `reads after init: [${each.join('; ')}]`;
+}
+
+/** The three setting steps init plans (Proposal R4.14, R5.35, R5.67), with the loose terms that name each on one line. */
+export const SETTING_STEPS = {
+  'PR creation': (line: string) =>
+    /collaborators_only|\bpull requests\b/i.test(line) && !/\brequire\b|ruleset|stale|conversation|force push|deletion/i.test(line),
+  'head-branch deletion': (line: string) => /delete head branch|delete_branch/i.test(line),
+  'merge methods': (line: string) => /merge method/i.test(line) && /\brebase\b/i.test(line),
+} as const;
+export type SettingStep = keyof typeof SETTING_STEPS;
+
+/** What one line of init's output says about a setting step it names. */
+export type StepLine = 'already set' | 'planned write' | 'progress' | 'read-back only';
+
+/**
+ * Reads one line that names a setting step: an `already …` detail means the Worker found it already set, a
+ * `from …` detail means it planned a write, a `started:`/`done:`/`failed:` progress line means init reported a
+ * write, and only a `[confirmed]`/`[not confirmed]` read-back line means init planned no write for it.
+ */
+export function readStepLine(line: string): StepLine | undefined {
+  if (/\balready\b/i.test(line)) return 'already set';
+  if (/\bfrom\s+\S/i.test(line)) return 'planned write';
+  if (/^\s*(?:started|done|failed):/i.test(line)) return 'progress';
+  if (/\[(?:not )?confirmed\]/i.test(line)) return 'read-back only';
+  return undefined;
+}
+
+const STEP_MEANING: Record<StepLine, string> = {
+  'already set': 'the Worker found it already set and skipped the write',
+  'planned write': 'the Worker planned a write',
+  progress: 'init planned and reported a write',
+  'read-back only': 'init planned no write, it only read the value back',
+};
+
+/** The redacted lines of init's stdout and stderr that name `step`, each with its reading. */
+export function stepLines(result: Pick<ExecResult, 'stdout' | 'stderr'>, step: SettingStep): { line: string; reading?: StepLine }[] {
+  return `${result.stdout}\n${result.stderr}`
+    .split(/\r?\n/)
+    .map((l) => redactOutput(l.trim()))
+    .filter((l) => l && SETTING_STEPS[step](l))
+    .map((line) => ({ line, reading: readStepLine(line) }));
+}
+
+/** What init's own output said for each of its setting steps, for a failure to name. */
+export function describeInitSteps(result: Pick<ExecResult, 'stdout' | 'stderr'>): string {
+  let missing = false;
+  const steps = (Object.keys(SETTING_STEPS) as SettingStep[]).map((step) => {
+    const found = stepLines(result, step);
+    if (!found.length) {
+      missing = true;
+      return `init's output for ${step}: init's output names no such step`;
+    }
+    const lines = found.map((f) => `"${f.line}"${f.reading ? ` (${STEP_MEANING[f.reading]})` : ''}`);
+    return `init's output for ${step}: ${lines.join('; ')}`;
+  });
+  return (missing ? [...steps, `init's output was: ${tail(result) || 'empty'}`] : steps).join('; ');
 }
 
 /** One rule of a repository ruleset, as "Get a repository ruleset" returns it. */
@@ -964,19 +1048,29 @@ async function run(ctx: RunContext, kit: Kit) {
     const again = second.result;
     c.that(again.code === 0, 'R5.35', `init --yes on a drifted ${execution} exited ${again.code}: ${tail(again)}`);
     checkNoCloudflare(c, `init --yes on a drifted ${execution}`, again);
-    const { data } = await gh.rest<{ delete_branch_on_merge?: boolean; pull_request_creation_policy?: string }>(
-      'GET',
-      r,
+    // GitHub can read old values for a while after a write, so the settings are read back until they hold, from
+    // the moment init has exited; after a failed init there is nothing to wait for and one read is taken.
+    const exitedAt = kit.now();
+    const settingReads = await remoteReads(
+      kit,
+      again.code === 0 ? DEADLINE.settingsSettle : 0,
+      SETTINGS_READ_MS,
+      async () => (await gh.rest<InitSettingsRead>('GET', r)).data,
+      initSettingsHold,
     );
+    const data = settingReads[settingReads.length - 1]?.value ?? {};
+    const drift = initSettingsHold(data)
+      ? ''
+      : `; ${describeSettingReads(settingReads, exitedAt)}; ${describeInitSteps(again)}`;
     c.that(
       data.pull_request_creation_policy === 'collaborators_only',
       'R4.14',
-      `pull_request_creation_policy is ${String(data.pull_request_creation_policy)} after init, expected collaborators_only`,
+      `pull_request_creation_policy is ${String(data.pull_request_creation_policy)} after init, expected collaborators_only${drift}`,
     );
     c.that(
       data.delete_branch_on_merge === false,
       'R5.35',
-      `delete_branch_on_merge is ${String(data.delete_branch_on_merge)} after init, expected false`,
+      `delete_branch_on_merge is ${String(data.delete_branch_on_merge)} after init, expected false${drift}`,
     );
     c.that(
       (await labels(gh, execution)).includes('request'),
@@ -1021,7 +1115,8 @@ async function run(ctx: RunContext, kit: Kit) {
       `init changed the Podman volumes from [${volsBefore.join(', ')}] to [${volsAfter.join(', ')}]`,
     );
 
-    await rebaseOnly(c, gh, execution, 'after init --yes on a drift that re-enabled squash and merge commit');
+    for (const problem of rebaseOnlyProblems(data, execution, 'after init --yes on a drift that re-enabled squash and merge commit'))
+      c.fail('R5.67', `${problem}${drift}`);
     await c.part('R5.76', async () => {
       const rulesetAfter = (await gh.rest<RulesetDetail>('GET', `${r}/rulesets/${seededId}`)).data;
       const where = `${execution} ruleset ${SEED}`;
