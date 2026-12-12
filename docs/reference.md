@@ -1429,7 +1429,9 @@ scenario requires it to name `station add` and to end `cancelled`, and can pass.
 
 `wording` (R5.19) looks for the whole words Pool, Runner and slot (any case) and the term 工作槽 in every `--help`,
 in the output of each `nibfin` step command and in one `gh nibfin status` text run. Field names such as
-`verificationSlots` are not words. R5.103: the root lists `station` and neither `runner` nor `host`; `station`
+`verificationSlots` are not words. A word that is a segment of a filesystem path (joined to `/` or `\`) is not a
+word either, so a printed path such as the machine user's home directory does not fail R5.19; the rest of that line
+is still checked. R5.103: the root lists `station` and neither `runner` nor `host`; `station`
 lists exactly `add`, `remove`, `code`, `list` and `revoke`; `station add` has `--jobs`, `--memory`,
 `--dedicated`, `--verification-jobs` and `--code`; `station remove` has `--delete-login`.
 `login-command` also judges R5.103: `login codex` on a station without codex fails with `no_stations`.
