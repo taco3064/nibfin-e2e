@@ -698,3 +698,18 @@ test('when the restore fails before its restart, the deferred start leaves the h
   for (const f of t.cleanups) await f();
   equal(t.n.service, 'active');
 });
+
+test('a Worker outside the listed window is run state when the ancestry places it behind', () => {
+  const far = 'f'.repeat(40);
+  const image = { digest: DIGEST, newSha: NEW, commits: [NEWER, NEW, OLD] };
+  const facts = { build: { commit: far }, image, queue: { queued: 2, running: 1 } };
+  const alone = placeUnlisted(facts);
+  equal(alone.behind, false);
+  match(alone.text, /unmatched: f+ is not among the latest 3/);
+  const placed = placeUnlisted({ ...facts, place: { at: 'behind' } });
+  equal(placed.behind, true);
+  match(placed.text, new RegExp(`names the commit ${far}; .*the Worker's place: behind; .*shows 2 queued`));
+  const diverged = placeUnlisted({ ...facts, place: { at: 'unmatched', reason: 'the commits have diverged' } });
+  equal(diverged.behind, false);
+  match(diverged.text, /unmatched: the commits have diverged/);
+});

@@ -1,7 +1,7 @@
 // The Worker's host counts (Proposal R6.33) and build (R5.38) from its public GET /live, read without any credential.
 import { deepEqual, equal, rejects } from 'node:assert/strict';
 import { test } from 'node:test';
-import { readLiveBuild, readWorkerLive } from '../../scenarios/lib/worker-live.ts';
+import { WorkerLiveError, readLiveBuild, readWorkerLive } from '../../scenarios/lib/worker-live.ts';
 
 const workerUrl = 'https://nibfin-42.sub.workers.dev';
 const owner = { workerUrl };
@@ -71,4 +71,14 @@ test('a URL that is not a bare workers.dev origin is refused before any call', a
       message: `"${url}" is not the bare URL of a workers.dev Worker; GET /live was not sent`,
     });
   deepEqual(calls, []);
+});
+
+test('an answer other than 200 carries its HTTP status and keeps its message', async () => {
+  for (const status of [404, 500]) {
+    const error = await readLiveBuild(answering('gone', status).fetchFn, owner).catch((e: unknown) => e);
+    equal(error instanceof WorkerLiveError && error.status, status);
+    equal((error as Error).message, `GET ${workerUrl}/live returned ${status}: gone`);
+  }
+  const noJson = await readLiveBuild(answering('<html>').fetchFn, owner).catch((e: unknown) => e);
+  equal(noJson instanceof WorkerLiveError, false);
 });

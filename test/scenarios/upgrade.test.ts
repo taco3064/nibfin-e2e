@@ -1,11 +1,11 @@
 // The upgrade and image-switch scenarios over a simulated product that follows or breaks the rules
 // (Proposal R5.38, R5.40, R5.55, R5.93, R6.22), and the starting state the harness makes for them.
-import { deepEqual, doesNotMatch, equal, match, ok, throws } from 'node:assert/strict';
+import { deepEqual, doesNotMatch, equal, match, ok, rejects, throws } from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { test } from 'node:test';
 import { Check } from '../../scenarios/lib/check.ts';
-import { placeCommit } from '../../scenarios/lib/image.ts';
+import { compareCommits, placeAgainstImage, placeCommit } from '../../scenarios/lib/image.ts';
 import { missedSwitchReason, unitFile, withUnitImage } from '../../scenarios/lib/host-image.ts';
 import { imageSwitch } from '../../scenarios/management/image-switch.ts';
 import { judgeNoDeploy, judgeUpgradeEnd, upgrade } from '../../scenarios/management/upgrade.ts';
@@ -271,4 +271,59 @@ test('a missed switch reason names how long upgrade ran, how far it got and the 
   const late = missedSwitchReason(hold, job, { startedAt: '2026-12-06T02:00:10.000Z', ended: 'exited 0', endedAt: '2026-12-06T02:05:03.000Z' }, install, NEW_REF);
   match(late, /had been running 290 s; it ended \(exited 0\) at 2026-12-06T02:05:03\.000Z/);
   match(missedSwitchReason(hold, { ...job, completedAt: null }, { startedAt: '2026-12-06T02:00:10.000Z' }, install, NEW_REF, undefined, '2026-12-06T02:01:10.000Z'), /had been running 60 s/);
+});
+
+/** A made-up nibfin-core compare: answers each call with `answer`, which may throw, and records the paths. */
+function compareGithub(answer: { status?: number; data?: object } | Error) {
+  const paths: string[] = [];
+  const github = {
+    rest: async <T>(_method: string, path: string) => {
+      paths.push(path);
+      if (answer instanceof Error) throw answer;
+      return { status: answer.status ?? 200, data: (answer.data ?? {}) as T, headers: new Headers() };
+    },
+  };
+  return { github, paths };
+}
+
+test('compareCommits: nibfin-core ancestry places a commit outside the window, and never guesses', async () => {
+  const worker = 'c'.repeat(40);
+  const place = (answer: Parameters<typeof compareGithub>[0]) => compareCommits(compareGithub(answer).github, worker, NEW_SHA);
+  const call = compareGithub({ data: { status: 'ahead' } });
+  deepEqual(await compareCommits(call.github, worker, NEW_SHA), { at: 'behind' });
+  deepEqual(call.paths, [`/repos/taco3064/nibfin-core/compare/${worker}...${NEW_SHA}?per_page=1`]);
+  deepEqual(await place({ data: { status: 'identical' } }), { at: 'current' });
+  const reason = async (answer: Parameters<typeof compareGithub>[0]) => {
+    const p = await place(answer);
+    return p.at === 'unmatched' ? p.reason : p.at;
+  };
+  match(await reason({ data: { status: 'behind' } }), /^c{40} is ahead of a{40}.*\(compare: behind\)$/);
+  match(await reason({ data: { status: 'diverged', ahead_by: 2, behind_by: 3 } }), /diverged.*ahead_by 2, behind_by 3/);
+  match(await reason({ status: 404 }), /returned 404/);
+  match(await reason(new Error('GitHub returned 500')), /failed: GitHub returned 500/);
+  const stop = new AbortController();
+  stop.abort(new Error('stopped'));
+  await rejects(compareCommits(compareGithub(new Error('stopped')).github, worker, NEW_SHA, stop.signal), /stopped/);
+});
+
+test('placeAgainstImage: the compare is read only for a commit outside the listed window', async () => {
+  const [newer, older] = ['e'.repeat(40), 'd'.repeat(40)];
+  const image = { digest: 'sha256:' + 'd'.repeat(64), newSha: NEW_SHA, commits: [newer, NEW_SHA, older] };
+  const far = 'f'.repeat(40);
+  const inWindow = compareGithub({ data: { status: 'ahead' } });
+  for (const [commit, want] of [
+    [NEW_SHA, 'current'],
+    [older, 'behind'],
+    [newer, 'unmatched'],
+    [null, 'unmatched'],
+    ['abc', 'unmatched'],
+  ] as const)
+    equal((await placeAgainstImage(inWindow.github, { commit }, image))?.at, want, String(commit));
+  deepEqual(inWindow.paths, []);
+  const outside = compareGithub({ data: { status: 'ahead' } });
+  deepEqual(await placeAgainstImage(outside.github, { commit: far }, image), { at: 'behind' });
+  equal(outside.paths.length, 1);
+  equal(await placeAgainstImage(outside.github, { error: 'boom' }, image), undefined);
+  equal(await placeAgainstImage(outside.github, { commit: far }, { error: 'boom' }), undefined);
+  equal(outside.paths.length, 1);
 });

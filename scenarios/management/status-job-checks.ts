@@ -8,6 +8,7 @@ import type { Check } from '../lib/check.ts';
 import { errorLine, parseHostStatus, sameUrl, workerAt, workerRecords } from '../lib/host-status.ts';
 import type { WorkerRecord, WorkerStatus } from '../lib/host-status.ts';
 import { placeBuild } from '../lib/image.ts';
+import type { CommitPlace } from '../lib/image.ts';
 import type { BuildFact, ImageFact } from '../lib/image.ts';
 import type { Read } from './status-view-checks.ts';
 
@@ -444,6 +445,8 @@ export interface UnlistedFacts {
   build: BuildFact;
   image: ImageFact;
   queue: QueueCounts;
+  /** The build's placement from `placeAgainstImage`; the listed window alone when not given. */
+  place?: CommitPlace;
 }
 
 /**
@@ -451,8 +454,8 @@ export interface UnlistedFacts {
  * facts with the Worker's queue counts. Only a Worker shown to be behind explains the missing list as
  * run state (Proposal R5.93); a current one, or one that cannot be placed, does not.
  */
-export function placeUnlisted({ build, image, queue }: UnlistedFacts): { behind: boolean; text: string } {
-  const { behind, text } = placeBuild({ build, image });
+export function placeUnlisted({ build, image, queue, place }: UnlistedFacts): { behind: boolean; text: string } {
+  const { behind, text } = placeBuild({ build, image, ...(place && { place }) });
   const counts =
     'error' in queue
       ? `the Worker's queue counts in ${JSON_COMMAND} could not be read: ${queue.error}`

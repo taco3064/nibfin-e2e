@@ -29,6 +29,8 @@ export interface LiveRunners {
   jobsList: 'absent' | 'malformed' | 'list';
   queued?: number;
   running?: number;
+  /** Which of `queued` and `running` are missing (null or no key), as against given but invalid. */
+  countsAbsent: { queued: boolean; running: boolean };
 }
 
 type Obj = Record<string, unknown>;
@@ -61,6 +63,10 @@ export function liveRunners(snapshot: unknown): LiveRunners | undefined {
     jobsList: Array.isArray(jobs) ? 'list' : jobs === undefined || jobs === null ? 'absent' : 'malformed',
     queued: count(runners.queued),
     running: count(runners.running),
+    countsAbsent: {
+      queued: runners.queued === undefined || runners.queued === null,
+      running: runners.running === undefined || runners.running === null,
+    },
   };
 }
 
@@ -116,7 +122,7 @@ export interface DataProblems {
   problems: string[];
   /**
    * What a snapshot lacks that an older build of the Worker may not send: the station's concurrent
-   * jobs, or any job list for its busy cells. Judged only after the Worker's build is placed against
+   * jobs, the queued and running counts, or any job list for its busy cells. Judged only after the Worker's build is placed against
    * the latest image.
    */
   unlisted: string[];
@@ -138,8 +144,11 @@ export function dataProblems(snapshot: unknown, allowed: string[]): DataProblems
   else
     for (const key of ['total', 'busy'] as const)
       if (r.shared?.[key] === undefined) out.push(`runners.shared has no ${key} that is a non-negative integer`);
-  for (const key of ['queued', 'running'] as const)
-    if (r[key] === undefined) out.push(`the number of ${key} jobs (runners.${key}) is missing or no non-negative integer`);
+  for (const key of ['queued', 'running'] as const) {
+    if (r[key] !== undefined) continue;
+    if (r.countsAbsent[key]) unlisted.push(`the number of ${key} jobs (runners.${key}) is missing`);
+    else out.push(`the number of ${key} jobs (runners.${key}) is no non-negative integer`);
+  }
   if (r.jobsList === 'malformed') out.push('runners.jobs is not a list');
   const grid = cells(r);
   if (grid && r.jobs.length < grid.busy)
@@ -154,34 +163,32 @@ export function dataProblems(snapshot: unknown, allowed: string[]): DataProblems
 }
 
 /**
- * Judges what an older Worker build may not send, given where the Owner's Worker stands against the
- * latest image. A Worker shown to be behind is run state, so R9.57 is not judged for it (Proposal
- * R5.93); otherwise each is a failure. Both name the facts of the placement.
+ * Judges what an older Worker build may not send, given where the production Worker stands against
+ * the latest image. A Worker that is behind, or not deployed yet, is run state (`runState`): production
+ * is deployed only after the gate passes (Proposal R8.39) and `upgrade` never deploys it (R5.93), so
+ * R9.57 is not judged for it; otherwise each is a failure. Both name the facts of the placement.
  */
 export function judgeUnlisted(
   unlisted: string[],
-  place: { behind: boolean; text: string },
+  place: { runState: boolean; text: string },
 ): { problems: string[]; notReached: string[] } {
   const seen = [...new Set(unlisted)];
   if (!seen.length) return { problems: [], notReached: [] };
-  if (!place.behind) return { problems: seen.map((s) => `${s}; ${place.text}`), notReached: [] };
+  if (!place.runState) return { problems: seen.map((s) => `${s}; ${place.text}`), notReached: [] };
   return {
     problems: [],
     notReached: [
-      `R9.57 not judged: the Owner's Worker runs a build behind the latest image, so its Live data lacks part of what R9.57 asks (run state, Proposal R5.93): ${place.text}; observed ${seen.join('; ')}`,
+      `R9.57 not judged: the production Worker is behind the latest image or not deployed yet, so its Live data lacks part of what R9.57 asks (run state, Proposal R5.93, R8.39): ${place.text}; observed ${seen.join('; ')}`,
     ],
   };
 }
 
 /**
- * The URL of the Owner's Nibfin Worker, taken to share the workers.dev subdomain of the Worker the
- * Live page's socket goes to; undefined when the socket host is no `<name>.<subdomain>.workers.dev`.
+ * The production Nibfin Worker's URL, the value `gh nibfin` carries built in (Proposal R2.11;
+ * gh-nibfin's `internal/nibfinapp/values.go`). It serves the Live page's data, and no Worker is
+ * derived per owner.
  */
-export function workerUrlOf(socketUrl: string, ownerId: number): string | undefined {
-  if (!URL.canParse(socketUrl)) return undefined;
-  const subdomain = /^[a-z0-9-]+\.([a-z0-9-]+)\.workers\.dev$/.exec(new URL(socketUrl).hostname)?.[1];
-  return subdomain === undefined ? undefined : `https://nibfin-${ownerId}.${subdomain}.workers.dev`;
-}
+export const PRODUCTION_WORKER_URL = 'https://nibfin-worker.tabacotaco.workers.dev';
 
 /**
  * The jobs of a snapshot the page can be judged for: the page gives its busy cells the jobs in list
