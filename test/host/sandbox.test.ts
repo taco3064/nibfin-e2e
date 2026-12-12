@@ -157,8 +157,8 @@ test('a write that does not stick is reported by the read-back', async () => {
   fake.failures.set('PATCH /repos/o/exec', 200);
   const out = await resetSandbox(deps, 'o/exec', 'public');
   equal(out.length, 2);
-  match(out[0], /^o\/exec: allow_squash_merge is false, expected true; writes: pass 1 at 0s sent true, the answer showed absent; pass 2 at 30s /);
-  match(out[0], /the answer did not include it/);
+  match(out[0] ?? '', /^o\/exec: allow_squash_merge is false, expected true; writes: pass 1 at 0s sent true, the answer showed absent; pass 2 at 30s /);
+  match(out[0] ?? '', /the answer did not include it/);
   equal(out[1], 'o/exec: label scope exists');
 });
 
@@ -217,9 +217,9 @@ test('settings that never read back fail naming the writes, the answers, the rea
   fake.ignoredPatches.set('o/exec', undefined);
   const out = await resetSandbox(deps, 'o/exec', 'public');
   equal(out.length, 1);
-  match(out[0], /^o\/exec: allow_squash_merge is false, expected true; writes: pass 1 at 0s sent true, the answer showed false; pass 2 at /);
-  match(out[0], /pass 3 at 60s sent true, the answer showed false; later reads: 0s false, 3s false, /);
-  match(out[0], /GitHub ignored the write \(its answer kept the old value\)$/);
+  match(out[0] ?? '', /^o\/exec: allow_squash_merge is false, expected true; writes: pass 1 at 0s sent true, the answer showed false; pass 2 at /);
+  match(out[0] ?? '', /pass 3 at 60s sent true, the answer showed false; later reads: 0s false, 3s false, /);
+  match(out[0] ?? '', /GitHub ignored the write \(its answer kept the old value\)$/);
   equal(count(fake.writes, 'PATCH /repos/o/exec'), RESET_PASSES);
   equal(SETTINGS_WAIT_MS, 30_000);
 });
@@ -230,8 +230,8 @@ test('settings whose answers show the new value but whose reads never do are rep
   fake.settingsLag.set('o/exec', undefined);
   const out = await resetSandbox(deps, 'o/exec', 'public');
   equal(out.length, 1);
-  match(out[0], /sent true, the answer showed true; /);
-  match(out[0], /the reads were stale \(the answer showed the new value, later reads did not\)$/);
+  match(out[0] ?? '', /sent true, the answer showed true; /);
+  match(out[0] ?? '', /the reads were stale \(the answer showed the new value, later reads did not\)$/);
 });
 
 test('a GitHub refusal fails with its message', async () => {

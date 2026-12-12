@@ -313,7 +313,7 @@ function recordRead(trail: SettingsTrail, at: number, settings: Record<string, u
 function settingHistory(trail: SettingsTrail, key: string, want: string | boolean): string {
   const writes = trail.writes.filter((w) => key in w.sent);
   if (!writes.length) return '';
-  const t0 = trail.writes[0].at;
+  const t0 = (writes[0] as SettingsWrite).at;
   const secs = (at: number) => `${Math.round((at - t0) / 1000)}s`;
   const shows = (v: unknown) => (v === undefined ? 'absent' : JSON.stringify(v));
   const sentText = writes
