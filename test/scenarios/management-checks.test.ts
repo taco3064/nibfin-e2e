@@ -279,6 +279,19 @@ test('wording: Pool, Runner, slot and 工作槽 as words, any case; identifiers 
   deepEqual(forbiddenLines('verificationSlots: 1\nslotted\nrunnerless\n'), []);
 });
 
+test('wording: a word in a filesystem path segment is not a word; prose on the same line still is', () => {
+  deepEqual(
+    forbiddenLines(
+      '/home/runner/.config/containers/systemd/nibfin-host-1-e2e.container\nC:\\Users\\runner\\AppData\\x\n/srv/my-pool-1/x\n',
+    ),
+    [],
+  );
+  deepEqual(forbiddenLines('wrote /home/runner/x for the Runner\nRunners: /home/x\n'), [
+    'wrote /home/runner/x for the Runner',
+    'Runners: /home/x',
+  ]);
+});
+
 const helpOf = (commands: string[], flags: string[] = []) =>
   `${commands.length ? `Available Commands:\n${commands.map((x) => `  ${x}  does it`).join('\n')}\n\n` : ''}${flags.length ? `Flags:\n${flags.map((f) => `      --${f}   x`).join('\n')}\n` : ''}`;
 const tree = (over: Record<string, string> = {}) =>

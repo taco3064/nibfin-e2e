@@ -6,12 +6,28 @@ import { nibfinFacts } from '../lib/github.ts';
 /** Proposal R5.19: the user-facing terms are station and concurrent jobs, never Pool, Runner or slot (工作槽). */
 const FORBIDDEN = /\b(?:pools?|runners?|slots?)\b|工作槽/i;
 
-/** The lines of `text` that say Pool, Runner, slot or 工作槽 as a word, trimmed. Identifiers such as `verificationSlots` are not words. */
+/**
+ * The lines of `text` that say Pool, Runner, slot or 工作槽 as a word, trimmed. Identifiers such as
+ * `verificationSlots` are not words, and neither is a word inside a filesystem path segment (joined
+ * to a `/` or `\` separator, such as the `runner` in `/home/runner/x`): that is a machine-specific
+ * path, not the product's vocabulary. The rest of a line that has a path is still checked.
+ */
 export function forbiddenLines(text: string): string[] {
+  const global = new RegExp(FORBIDDEN.source, 'gi');
   return text
     .split(/\r?\n/)
-    .filter((l) => FORBIDDEN.test(l))
+    .filter((l) => [...l.matchAll(global)].some((m) => !inPathSegment(l, m.index, m[0].length)))
     .map((l) => l.trim().slice(0, 120));
+}
+
+/** Whether the match at `start` lies in a whitespace-free segment that touches a `/` or `\` separator. */
+function inPathSegment(line: string, start: number, length: number): boolean {
+  const isBreak = (c: string) => /[\s/\\]/.test(c);
+  let from = start;
+  while (from > 0 && !isBreak(line.charAt(from - 1))) from--;
+  let to = start + length;
+  while (to < line.length && !isBreak(line.charAt(to))) to++;
+  return (from > 0 && /[/\\]/.test(line.charAt(from - 1))) || (to < line.length && /[/\\]/.test(line.charAt(to)));
 }
 
 const STATION_COMMANDS = ['add', 'code', 'list', 'remove', 'revoke'];
