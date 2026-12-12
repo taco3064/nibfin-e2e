@@ -17,7 +17,7 @@ Decide by Proposal R8.15:
   - `gh nibfin` commands;
   - installing and removing Nibfin and its Runners, collaborator Runners included;
   - the Dashboard and the website;
-  - the configuration users write themselves, such as `.nibfin.json` or the Runner
+  - the configuration users write themselves, such as `.nibfin/settings.json` or the Runner
     `.env`;
   - the released artifacts users install, such as the image digest and signature and the
     gh-nibfin releases.
