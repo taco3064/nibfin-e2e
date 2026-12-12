@@ -47,3 +47,21 @@ decision:
 The manifest lists the same decision for every rule the request adds or changes. A rule
 that is not e2e still needs its map entry written, so it belongs to an Issue too; one
 Issue may carry several such entries.
+
+## Owner of a product bug
+
+When a request reports a failure caused by the product's code, Plan opens the Issue in the
+repository that owns that code, `taco3064/nibfin-core`, `taco3064/gh-nibfin` or
+`taco3064/nibfin-plugin`. The Investigation reads their code and names the owners.
+
+When its judgment still leaves open which repository must change, or whether one of them
+already provides what another needs, read the code yourself before you return
+`PLAN_BLOCKED` for it. These repositories are public: clone the latest `main` without
+credentials into `/tmp`. For this reading only, this replaces the task's "you cannot read
+GitHub yourself"; every other GitHub fact still comes from the prompt's sections. The code
+confirms a route between these repositories, so no other documentation is needed for it.
+
+Read only as far as the owner. The Issue states the failure, the expected behavior and
+what the code shows about the cause; how to fix it is for Shape. When the owner turns out
+to be a repository without an inventory section, return `PLAN_BLOCKED` naming it, since no
+Issue can be opened there in this run.
