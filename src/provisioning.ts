@@ -2,10 +2,20 @@ import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { removeAppToken, writeAppToken } from './host/app-token.ts';
-import { IMAGE_DIGEST, KNOWN_VISIBILITY, OWNER_PROFILE, SANDBOX, STAGING_APP_CLIENT_ID, requireEnv } from './host/config.ts';
+import {
+  IMAGE_DIGEST,
+  KNOWN_VISIBILITY,
+  OWNER_PROFILE,
+  SANDBOX,
+  STAGING_APP_CLIENT_ID,
+  STAGING_APP_SLUG,
+  STAGING_WORKER_URL,
+  requireEnv,
+} from './host/config.ts';
 import { MAX_REASON } from './gate/file.ts';
 import { mustRun } from './host/exec.ts';
 import type { ExecResult } from './host/exec.ts';
+import { createGitHub } from './host/github.ts';
 import { installGhNibfin } from './host/ghnibfin.ts';
 import {
   baselineOf,
@@ -158,12 +168,19 @@ const STATUS_POLL_MS = 15_000;
  * token. While the staging Worker has another host online it reads again, up to GUARD_WAIT_MS. The
  * Worker lists its hosts only through this machine's own station, so without one (source `gist`)
  * they cannot be counted and the reset goes on. A host list or count that cannot be read throws.
- * Nothing is written.
+ *
+ * The Worker lists only the installations that hold the user's registrations or hosts, so before
+ * anything is registered a gist status shows the staging Worker as one entry with no installation,
+ * no owner and no `reposError` (whatever its `queueError` and `statusError` say). Only then the guard
+ * confirms the installation itself: `GET /user/installations` with E2E_APP_USER_TOKEN must list an
+ * installation of the staging App whose account is the owner. When it does, the reset goes on with
+ * no hosts counted and the result carries `emptyInstallation` (the installation id). When it lists
+ * none or cannot be read, the guard refuses. Nothing is written in any case.
  */
 async function guardProblem(
   host: HostServices,
   wait: Pick<Kit, 'now' | 'sleep' | 'signal'>,
-): Promise<{ problem?: string; hostsCounted?: boolean }> {
+): Promise<{ problem?: string; hostsCounted?: boolean; emptyInstallation?: number }> {
   const status = async () => {
     await waitForCoreLimit(host.github, { log: host.log, what: 'gh nibfin status' });
     return readHostStatus((args) => host.exec(['gh', 'nibfin', ...args], { ghToken: host.ownerToken() }));
@@ -178,6 +195,47 @@ async function guardProblem(
     throw new Error(`${message(error)}; nothing was reset. ${check}`, { cause: error });
   }
   const worker = workerOfOwner(first, OWNER);
+  const entry = first.workers[0];
+  const holdsNothing =
+    first.path === 'worker' &&
+    first.source === 'gist' &&
+    first.error === undefined &&
+    first.workers.length === 1 &&
+    entry !== undefined &&
+    entry.installation === undefined &&
+    entry.owner === undefined &&
+    entry.reposError === undefined &&
+    sameUrl(entry.url, STAGING_WORKER_URL);
+  if (holdsNothing) {
+    const refuse = (what: string) => ({
+      problem:
+        `gh nibfin status --json lists the staging Worker ${STAGING_WORKER_URL} with no installation, and ${what}; ` +
+        `nothing was reset. ${check}`,
+    });
+    let listed: { id: number; app_slug?: string; account?: { login?: string } | null }[];
+    try {
+      listed = await createGitHub(() => requireEnv(host.env, 'E2E_APP_USER_TOKEN'), host.fetch).list(
+        '/user/installations',
+        'installations',
+      );
+    } catch (error) {
+      return refuse(`GET /user/installations with E2E_APP_USER_TOKEN failed: ${message(error)}`);
+    }
+    const found = listed.find(
+      (i) => i.app_slug === STAGING_APP_SLUG && i.account?.login?.toLowerCase() === OWNER.toLowerCase(),
+    );
+    if (!found) {
+      const seen =
+        listed.map((i) => `${i.account?.login ?? 'unknown account'} of ${i.app_slug ?? 'unknown app'}`).join(', ') || 'none';
+      return refuse(
+        `GET /user/installations with E2E_APP_USER_TOKEN lists no installation of the ${STAGING_APP_SLUG} App on ${OWNER} (listed: ${seen})`,
+      );
+    }
+    host.log(
+      `the installation ${found.id} of the staging App on ${OWNER} holds no registration and no host on the staging Worker yet, so no hosts are counted; the reset goes on`,
+    );
+    return { hostsCounted: false, emptyInstallation: found.id };
+  }
   if (first.path !== 'worker' || !worker) {
     const seen = first.workers.map((w) => `${w.url} of ${w.owner ?? 'an unknown owner'}`).join(', ') || 'none';
     const errors = [first.error, ...first.workers.map((w) => w.reposError)].filter((e) => e !== undefined).map(errorLine);
@@ -358,9 +416,9 @@ export function createProvisioning(host: HostServices): ProvisioningStep[] {
       id: 'sandboxes',
       requires: ['gh-nibfin'],
       async run(ctx): Promise<StepOutcome> {
-        const { problem, hostsCounted } = await guardProblem(host, createKit(host, ctx));
+        const { problem, ...guarded } = await guardProblem(host, createKit(host, ctx));
         if (problem !== undefined) return { status: 'failed', reason: problem, facts: { guard: 'refused' } };
-        const facts = { guard: 'passed', hostsCounted };
+        const facts = { guard: 'passed', ...guarded };
         try {
           return { status: 'passed', reason: await resetBoth(host, ctx), facts };
         } catch (error) {

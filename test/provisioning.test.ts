@@ -4,7 +4,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { appTokenFile } from '../src/host/app-token.ts';
-import { requireEnv } from '../src/host/config.ts';
+import { STAGING_WORKER_URL, requireEnv } from '../src/host/config.ts';
 import { CRONTAB_PROBE } from '../src/host/hoststate.ts';
 import { createHostContext } from '../src/host/context.ts';
 import type { Exec, ExecResult } from '../src/host/exec.ts';
@@ -171,6 +171,85 @@ test('sandboxes: without an installation of june-shoal nothing is written, and t
       status: 'passed',
       reason: 'this host did not reset the sandboxes; nothing to clean',
     });
+  }
+});
+
+/** The status of a Worker that lists no installation of the user yet: one entry with no installation, owner or repository error. */
+const emptyStatus = (entry: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) => ({
+  path: 'worker',
+  source: 'gist',
+  host: 'absent',
+  queueError: { code: 'host_missing', message: 'no host' },
+  statusError: { code: 'host_missing', message: 'no host' },
+  workers: [{ url: STAGING_WORKER_URL, repos: [], ...entry }],
+  ...extra,
+});
+const statusExec = (nibfin: unknown) => fakeExec((argv) => (argv[2] === 'status' ? { stdout: JSON.stringify({ host: {}, nibfin }) } : undefined)).exec;
+const installation = (login: string, app_slug = 'nibfin-staging') => ({ id: 191885801, app_id: 1, app_slug, account: { login } });
+
+test('sandboxes: a Worker that lists no installation yet lets the reset run once the owner\'s installation is confirmed', async () => {
+  const h = harness({ exec: statusExec(emptyStatus()) });
+  h.fake.installations.push(installation('june-shoal'));
+  h.repo(PEER).labels.push('scope');
+  const out = await h.runStep('sandboxes');
+  equal(out.status, 'passed', out.reason);
+  deepEqual(out.facts, { guard: 'passed', hostsCounted: false, emptyInstallation: 191885801 });
+  deepEqual(h.repo(PEER).labels, []);
+  match(h.logs.join('\n'), /installation 191885801 of the staging App on june-shoal holds no registration and no host/);
+  equal(h.fake.reads.includes('/user/installations'), true);
+  equal(h.fake.auth.includes('Bearer app-user-token'), true);
+});
+
+test('sandboxes: a Worker that lists no installation yet refuses when the confirmation shows no installation of the owner', async () => {
+  const lists = [[], [installation('someone-else')], [installation('june-shoal', 'other-app')]];
+  for (const list of lists) {
+    const h = harness({ exec: statusExec(emptyStatus()) });
+    h.fake.installations.push(...list);
+    h.repo(PEER).labels.push('scope');
+    const out = await h.runStep('sandboxes');
+    equal(out.status, 'failed');
+    match(out.reason, /^gh nibfin status --json lists the staging Worker .* with no installation, and GET \/user\/installations with E2E_APP_USER_TOKEN lists no installation of the nibfin-staging App on june-shoal \(listed: .*\); nothing was reset\. Check that the staging Nibfin App/);
+    equal(out.reason.includes('app-user-token'), false);
+    deepEqual(out.facts, { guard: 'refused' });
+    deepEqual(h.fake.writes, []);
+    deepEqual(h.repo(PEER).labels, ['scope']);
+    equal((await h.teardown('sandboxes'))?.reason, 'this host did not reset the sandboxes; nothing to clean');
+  }
+});
+
+test('sandboxes: a Worker that lists no installation yet refuses when the confirmation fails, without naming the token', async () => {
+  for (const status of [401, 403]) {
+    const h = harness({ exec: statusExec(emptyStatus()) });
+    h.fake.installations.push(installation('june-shoal'));
+    h.fake.failures.set('GET /user/installations', status);
+    const out = await h.runStep('sandboxes');
+    equal(out.status, 'failed');
+    match(out.reason, new RegExp(`and GET /user/installations with E2E_APP_USER_TOKEN failed: .*${status}.*; nothing was reset\\. Check that`));
+    equal(out.reason.includes('app-user-token'), false);
+    deepEqual(out.facts, { guard: 'refused' });
+    deepEqual(h.fake.writes, []);
+  }
+});
+
+test('sandboxes: other statuses that lack an installation refuse without reading the installations', async () => {
+  const error = { code: 'user_token_refused', message: 'refused' };
+  const answers = [
+    emptyStatus({ url: 'https://other.workers.dev' }),
+    emptyStatus({}, { workers: [{ url: STAGING_WORKER_URL, repos: [] }, { url: STAGING_WORKER_URL, repos: [] }] }),
+    emptyStatus({ reposError: { code: 'repos_unread', message: 'not read' } }),
+    emptyStatus({}, { error }),
+    emptyStatus({ owner: 'someone-else' }),
+  ];
+  for (const nibfin of answers) {
+    const h = harness({ exec: statusExec(nibfin) });
+    h.fake.installations.push(installation('june-shoal'));
+    h.repo(PEER).labels.push('scope');
+    const out = await h.runStep('sandboxes');
+    equal(out.status, 'failed');
+    match(out.reason, /^gh nibfin status --json lists no installation of june-shoal: /);
+    equal(h.fake.reads.includes('/user/installations'), false);
+    deepEqual(h.fake.writes, []);
+    deepEqual(h.repo(PEER).labels, ['scope']);
   }
 });
 

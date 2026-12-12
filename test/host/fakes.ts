@@ -126,6 +126,8 @@ export class FakeGitHub {
   repos = new Map<string, FakeRepo>();
   gists: FakeGist[] = [];
   writes: string[] = [];
+  /** What `GET /user/installations` lists: the installations the user token reaches. */
+  installations: { id: number; app_id: number; app_slug: string; account: { login: string } }[] = [];
   auth: string[] = [];
   urls: string[] = [];
   /** "METHOD path" answered with this status and no effect (a 2xx status fakes a write that does not stick). */
@@ -244,6 +246,8 @@ export class FakeGitHub {
             },
           };
     }
+    if (method === 'GET' && path === '/user/installations')
+      return { status: 200, data: { installations: this.installations }, key: 'installations' };
     if (path === '/user') return { status: 200, data: { login: 'owner', id: 1 } };
     if (method === 'GET' && path === '/gists')
       return {
