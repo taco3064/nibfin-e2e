@@ -13,6 +13,7 @@ import {
   REFUSED_PAUSE_MS,
   RESET_PASSES,
   resetSandbox,
+  SETTINGS_WAIT_MS,
   treeSha,
   VISIBILITY_WAIT_MS,
 } from '../../src/host/sandbox.ts';
@@ -154,10 +155,83 @@ test('a write that does not stick is reported by the read-back', async () => {
   repo.settings.allow_squash_merge = false;
   fake.failures.set('DELETE /repos/o/exec/labels/scope', 204);
   fake.failures.set('PATCH /repos/o/exec', 200);
-  deepEqual(await resetSandbox(deps, 'o/exec', 'public'), [
-    'o/exec: allow_squash_merge is false, expected true',
-    'o/exec: label scope exists',
+  const out = await resetSandbox(deps, 'o/exec', 'public');
+  equal(out.length, 2);
+  match(out[0], /^o\/exec: allow_squash_merge is false, expected true; writes: pass 1 at 0s sent true, the answer showed absent; pass 2 at 30s /);
+  match(out[0], /the answer did not include it/);
+  equal(out[1], 'o/exec: label scope exists');
+});
+
+test('a settings write whose first reads are stale is read again until it shows, with no second write', async () => {
+  const { fake, repo, deps, clock, logs } = setup();
+  repo.settings.allow_merge_commit = false;
+  repo.settings.allow_squash_merge = false;
+  fake.settingsLag.set('o/exec', 3);
+  deepEqual(await resetSandbox(deps, 'o/exec', 'public'), []);
+  equal(count(fake.writes, 'PATCH /repos/o/exec'), 1);
+  equal(clock.sleeps, 3);
+  deepEqual(logs, [
+    'o/exec: settings allow_merge_commit, allow_squash_merge',
+    'o/exec: settings allow_merge_commit, allow_squash_merge read back after waiting 9s',
   ]);
+});
+
+test('a settings PATCH that GitHub ignores is sent again, with only the settings that still differ', async () => {
+  const { fake, repo, deps, logs } = setup();
+  repo.settings.allow_merge_commit = false;
+  repo.settings.allow_squash_merge = false;
+  fake.ignoredPatches.set('o/exec', 1);
+  deepEqual(await resetSandbox(deps, 'o/exec', 'public'), []);
+  equal(count(fake.writes, 'PATCH /repos/o/exec'), 2);
+  equal(logs.some((l) => l.includes('still read back old values') && l.includes('(pass 2 of 3)')), true);
+});
+
+test('a setting that reads back correctly is not written again while another one is', async () => {
+  const { fake, repo, deps } = setup();
+  repo.settings.allow_merge_commit = false;
+  repo.settings.allow_squash_merge = false;
+  // The first PATCH applies only allow_merge_commit.
+  const patched: Record<string, unknown>[] = [];
+  const inner = fake.fetch;
+  const wrapped: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (init?.method === 'PATCH' && url.pathname === '/repos/o/exec') {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      patched.push(body);
+      if (patched.length === 1) {
+        const rest = { ...body };
+        delete rest.allow_squash_merge;
+        return inner(input, { ...init, body: JSON.stringify(rest) });
+      }
+    }
+    return inner(input, init);
+  };
+  deps.github = createGitHub(() => 'tok', wrapped);
+  deepEqual(await resetSandbox(deps, 'o/exec', 'public'), []);
+  deepEqual(patched, [{ allow_merge_commit: true, allow_squash_merge: true }, { allow_squash_merge: true }]);
+});
+
+test('settings that never read back fail naming the writes, the answers, the reads with times and that GitHub ignored the write', async () => {
+  const { fake, repo, deps } = setup();
+  repo.settings.allow_squash_merge = false;
+  fake.ignoredPatches.set('o/exec', undefined);
+  const out = await resetSandbox(deps, 'o/exec', 'public');
+  equal(out.length, 1);
+  match(out[0], /^o\/exec: allow_squash_merge is false, expected true; writes: pass 1 at 0s sent true, the answer showed false; pass 2 at /);
+  match(out[0], /pass 3 at 60s sent true, the answer showed false; later reads: 0s false, 3s false, /);
+  match(out[0], /GitHub ignored the write \(its answer kept the old value\)$/);
+  equal(count(fake.writes, 'PATCH /repos/o/exec'), RESET_PASSES);
+  equal(SETTINGS_WAIT_MS, 30_000);
+});
+
+test('settings whose answers show the new value but whose reads never do are reported as stale reads', async () => {
+  const { fake, repo, deps } = setup();
+  repo.settings.allow_squash_merge = false;
+  fake.settingsLag.set('o/exec', undefined);
+  const out = await resetSandbox(deps, 'o/exec', 'public');
+  equal(out.length, 1);
+  match(out[0], /sent true, the answer showed true; /);
+  match(out[0], /the reads were stale \(the answer showed the new value, later reads did not\)$/);
 });
 
 test('a GitHub refusal fails with its message', async () => {

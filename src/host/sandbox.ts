@@ -240,7 +240,9 @@ export interface IssueCheck {
  * Everything that differs from the known state; an empty list means clean. With `issues`, a
  * listed Issue whose deletion the reset confirmed by its node is not counted, since the
  * Issue listing can still show it for a while; a deleted Issue whose node still resolves is
- * reported with what was read and how long the reset waited.
+ * reported with what was read and how long the reset waited. With `trail`, a setting the reset
+ * wrote adds what each write answered and each later read showed, and whether GitHub ignored
+ * the write or the reads were stale.
  */
 export function differences(
   repo: string,
@@ -248,10 +250,12 @@ export function differences(
   visibility: Visibility,
   tree: string,
   issues?: IssueCheck,
+  trail?: SettingsTrail,
 ): string[] {
   const out: string[] = [];
   for (const [k, v] of Object.entries(settingsDiff(state, visibility))) {
-    out.push(`${repo}: ${k} is ${JSON.stringify(state.settings[k])}, expected ${JSON.stringify(v)}`);
+    const history = trail ? settingHistory(trail, k, v) : '';
+    out.push(`${repo}: ${k} is ${JSON.stringify(state.settings[k])}, expected ${JSON.stringify(v)}${history}`);
   }
   if (state.mainTree === undefined) out.push(`${repo}: branch main does not exist`);
   else if (state.mainTree !== tree)
@@ -277,6 +281,63 @@ export function differences(
   if (state.protection) out.push(`${repo}: branch main has branch protection`);
   for (const t of state.tags) out.push(`${repo}: tag ${t} exists`);
   return out;
+}
+
+/** One settings PATCH a reset sent. */
+interface SettingsWrite {
+  pass: number;
+  /** Milliseconds on the reset's clock. */
+  at: number;
+  sent: Record<string, string | boolean>;
+  /** The answer's value for each sent key; undefined when the answer lacks it. */
+  answered: Record<string, unknown>;
+}
+
+/**
+ * What one reset wrote to the repository settings and read back since, kept across its passes
+ * so a failure can say whether GitHub ignored a write or a read returned stale values.
+ */
+export interface SettingsTrail {
+  writes: SettingsWrite[];
+  /** Every read of the repository after the first write, with the values of every key sent so far. */
+  reads: { at: number; values: Record<string, unknown> }[];
+}
+
+function recordRead(trail: SettingsTrail, at: number, settings: Record<string, unknown>): void {
+  if (!trail.writes.length) return;
+  const values: Record<string, unknown> = {};
+  for (const w of trail.writes) for (const k of Object.keys(w.sent)) values[k] = settings[k];
+  trail.reads.push({ at, values });
+}
+
+function settingHistory(trail: SettingsTrail, key: string, want: string | boolean): string {
+  const writes = trail.writes.filter((w) => key in w.sent);
+  if (!writes.length) return '';
+  const t0 = trail.writes[0].at;
+  const secs = (at: number) => `${Math.round((at - t0) / 1000)}s`;
+  const shows = (v: unknown) => (v === undefined ? 'absent' : JSON.stringify(v));
+  const sentText = writes
+    .map(
+      (w) =>
+        `pass ${w.pass} at ${secs(w.at)} sent ${JSON.stringify(w.sent[key])}, the answer showed ${shows(w.answered[key])}`,
+    )
+    .join('; ');
+  const readText = trail.reads
+    .filter((r) => key in r.values)
+    .map((r) => `${secs(r.at)} ${shows(r.values[key])}`)
+    .join(', ');
+  const kinds = new Set(
+    writes.map((w) => (w.answered[key] === undefined ? 'absent' : w.answered[key] === want ? 'new' : 'old')),
+  );
+  const verdict =
+    kinds.size > 1
+      ? 'the answers differ between writes (some kept the old value, some showed the new one or left it out), so the cause is not one of the two'
+      : kinds.has('old')
+        ? 'GitHub ignored the write (its answer kept the old value)'
+        : kinds.has('new')
+          ? 'the reads were stale (the answer showed the new value, later reads did not)'
+          : 'the answer did not include it, so an ignored write and stale reads cannot be told apart';
+  return `; writes: ${sentText}; later reads: ${readText || 'none'}; ${verdict}`;
 }
 
 /** One file of a tree written through the Git Data API: a regular file, or a symlink whose content is its target. */
@@ -414,6 +475,10 @@ export const RESET_PASSES = 3;
 export const VISIBILITY_WAIT_MS = 60_000;
 /** How often the pass reads the visibility again while it waits. */
 const VISIBILITY_POLL_MS = 3_000;
+/** How long a pass waits in all, after it writes repository settings, for them to read back. */
+export const SETTINGS_WAIT_MS = 30_000;
+/** How often the pass reads the settings again while it waits. */
+const SETTINGS_POLL_MS = 3_000;
 /** The pause before the pass that follows a 403 after a visibility change, so the passes do not all fall in one settling window. */
 export const REFUSED_PAUSE_MS = 5_000;
 
@@ -468,10 +533,21 @@ export async function resetSandbox(deps: SandboxDeps, repo: string, visibility: 
   // Kept across passes, so a later pass whose listing still shows a deleted Issue neither
   // deletes it again nor counts it once its node read back gone.
   const issues: DeletedIssues = { deleted: new Map(), confirmed: new Set() };
+  // The settings writes and the reads after them, for the failure message.
+  const trail: SettingsTrail = { writes: [], reads: [] };
+  const now = deps.now ?? Date.now;
   for (let pass = 1; ; pass++) {
     try {
       const s = await read(deps.github, repo);
-      return await convergePass(deps, repo, visibility, tree, s, pass, (c) => void (changed ??= c), issues);
+      recordRead(trail, now(), s.settings);
+      const done = await convergePass(deps, repo, visibility, tree, s, pass, (c) => void (changed ??= c), issues, trail);
+      if (done.settingsDiffer && pass < RESET_PASSES) {
+        deps.log(
+          `${repo}: settings ${done.settingsDiffer.join(', ')} still read back old values; reading the sandbox again and converging (pass ${pass + 1} of ${RESET_PASSES})`,
+        );
+        continue;
+      }
+      return done.differences;
     } catch (err) {
       if (changed && err instanceof GitHubError && err.status === 403) {
         refused++;
@@ -521,7 +597,8 @@ async function convergePass(
   pass: number,
   onVisibility: (change: VisibilityChange) => void,
   issues: DeletedIssues,
-): Promise<string[]> {
+  trail: SettingsTrail,
+): Promise<{ differences: string[]; settingsDiffer?: string[] }> {
   const { github: gh, log } = deps;
   const r = `/repos/${repo}`;
   if (s.mainCommit === undefined)
@@ -530,12 +607,17 @@ async function convergePass(
   const settings = settingsDiff(s, visibility);
   if (Object.keys(settings).length) {
     log(`${repo}: settings ${Object.keys(settings).join(', ')}`);
-    await gh.rest('PATCH', r, settings);
+    const at = (deps.now ?? Date.now)();
+    const { data: answer } = await gh.rest<Record<string, unknown> | undefined>('PATCH', r, settings);
+    const answered: Record<string, unknown> = {};
+    for (const k of Object.keys(settings)) answered[k] = answer?.[k];
+    trail.writes.push({ pass, at, sent: settings, answered });
     if ('visibility' in settings) {
       const change = { from: String(s.settings.visibility), to: visibility, pass };
       onVisibility(change);
       await visibilitySettled(deps, repo, change);
     }
+    await settingsSettled(deps, repo, settings, trail);
   }
   // Both policies go before the commit on main, so neither can refuse it.
   for (const rs of s.rulesets) await gh.rest('DELETE', `${r}/rulesets/${rs.id}`);
@@ -571,7 +653,13 @@ async function convergePass(
   }
 
   const check = await issuesGone(deps, repo, issues);
-  return differences(repo, await read(gh, repo), visibility, tree, check);
+  const final = await read(gh, repo);
+  recordRead(trail, (deps.now ?? Date.now)(), final.settings);
+  const left = Object.keys(settingsDiff(final, visibility));
+  return {
+    differences: differences(repo, final, visibility, tree, check, trail),
+    settingsDiffer: left.length ? left : undefined,
+  };
 }
 
 const ISSUE_NODE = 'query($id: ID!) { node(id: $id) { id } }';
@@ -659,6 +747,37 @@ async function visibilitySettled(deps: SandboxDeps, repo: string, change: Visibi
           'no write after the change was sent; rerun the sandboxes step, and if this repeats, check the repository\'s visibility on GitHub',
       );
     await sleep(Math.min(VISIBILITY_POLL_MS, VISIBILITY_WAIT_MS - waited));
+    slept = true;
+  }
+}
+
+/**
+ * Reads the repository back after a settings write, every SETTINGS_POLL_MS for up to
+ * SETTINGS_WAIT_MS, until each written setting reads its written value. It does not fail when
+ * the wait ends: the pass goes on, and its read-back and the next pass deal with what remains.
+ */
+async function settingsSettled(
+  deps: SandboxDeps,
+  repo: string,
+  sent: Record<string, string | boolean>,
+  trail: SettingsTrail,
+): Promise<void> {
+  const now = deps.now ?? Date.now;
+  const sleep = sleeper(deps);
+  const start = now();
+  // Only a read that follows a poll sleep counts as a wait; the first read's own round trip does not.
+  let slept = false;
+  for (;;) {
+    const { data } = await deps.github.rest<Record<string, unknown>>('GET', `/repos/${repo}`);
+    const at = now();
+    recordRead(trail, at, data);
+    const waited = at - start;
+    if (Object.entries(sent).every(([k, v]) => data[k] === v)) {
+      if (slept) deps.log(`${repo}: settings ${Object.keys(sent).join(', ')} read back after waiting ${Math.round(waited / 1000)}s`);
+      return;
+    }
+    if (waited >= SETTINGS_WAIT_MS) return;
+    await sleep(Math.min(SETTINGS_POLL_MS, SETTINGS_WAIT_MS - waited));
     slept = true;
   }
 }
