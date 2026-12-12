@@ -33,7 +33,8 @@ function coloursOf(l: Locator, what: { text: boolean; fill: boolean }): Promise<
   return l.first().evaluate(
     inPage((root, arg: { text: boolean; fill: boolean }, read) => {
       const win = globalThis as unknown as { getComputedStyle(e: ReadElement): ColourStyle };
-      const clear = (c: string) => !c || c === 'none' || c === 'transparent' || /(?:,\s*|\/\s*)0\)$/.test(c);
+      // Fully transparent: a zero alpha, as `rgba(…, 0)` or `… / 0)`. The last part of `rgb(…)` is blue.
+      const clear = (c: string) => !c || c === 'none' || c === 'transparent' || /^rgba\(.*,\s*0\)$|\/\s*0%?\)$/.test(c);
       const r = root as ReadElement;
       const out: string[] = [];
       for (const e of [r, ...Array.from(r.querySelectorAll('*'))]) {

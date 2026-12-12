@@ -920,7 +920,8 @@ text only, and the Dashboard's responses are never mocked or intercepted.
   - the run statistics never count it as failed, and a row that names the stop with failure wording
     fails R9.1. The other buckets may together exceed the run strips by at most the number of such
     runs, since no rule says where they are counted.
-  No scenario creates such a run yet, so these readings are covered by unit tests only.
+  `issue-closed-run` creates such a run, after `dashboard-views` in the run order, and judges it
+  (below); the readings here cover a record an earlier run left, and are unit tested.
 
 ### What `live-page` judges about stations
 
@@ -1287,6 +1288,41 @@ for the connection and idle slots; the hold ends by itself within 600 s. A defer
 Reasons and log lines name only the sandboxes. Taking work back after the offline limit is not tested
 (R4.23, R8.15).
 
+### The `issue-closed-run` scenario
+
+`issue-closed-run` (`scenarios/dashboard/issue-closed.ts`, Linux) checks that `gh nibfin status` and the
+Dashboard show a run that stopped because its Issue was closed as the neutral 「已停止：Issue 已關閉」
+(or an English text that says it stopped and the Issue closed), without failure colour or wording and
+outside the failure count (R9.76).
+
+**How the run is made, without a real AI.** A hold (`scenarios/lib/hold.ts`) of 240 s opens a fixture
+Issue on the execution sandbox whose `scripted` Shape only waits, and adds `pause`. While that job runs
+the harness closes the Issue, opens the Dashboard, waits for the job to end and reads the Worker's record
+of it. After the light it opens the Issue again (`pause` stays, so no stage starts) to read the views that
+list open Issues, and closes it at the end, also when the scenario is cut off.
+
+**Not a verdict.** `precondition not reached`, naming what was read, when a slot is not on `scripted`
+(nothing is written then), the job no longer ran after the close, or the Worker's record of it is missing
+or has another result than `ISSUE_CLOSED`. A product that does not yet record `ISSUE_CLOSED` for this run
+ends here.
+
+**What is judged.**
+
+- `gh nibfin status -R <execution>`: the `shape` job line under the Issue, and the `last job:` line when it
+  names this run. A bare `ISSUE_CLOSED` does not show the run as stopped.
+- The person view: the bar of the Issue's run strip and the row of its run list, in wording and in colour.
+  The colours of their text, background and borders must not equal the one the page's "Run colors" list
+  gives to "Failed".
+- The Runs tile: its failed count is not above the number of real failures in the listed Issues' run lists.
+  A lower count is left to `dashboard-views`.
+- The repo view's Nibfin run light, only while `status` and the Dashboard's own read still give this job
+  as the latest one. Closing the Issue and adding `pause` queue `route` jobs behind the held job, and their
+  record soon takes that place, so the light is often not exercised; the reason then says so in a note,
+  without failing.
+
+A line, bar, row, count or "Failed" colour that is missing is `precondition not reached` for that part;
+problems found in the other parts are still reported.
+
 ### The `config-rejections` scenario
 
 `config-rejections` (Linux) checks what happens to the settings files the user writes, `.nibfin/settings.json` and
@@ -1556,6 +1592,8 @@ Dashboard scenarios. `runner-add-login` runs alone after them: it starts a Codex
 login through `station add codex`, abandons it at the guide (Proposal R5.30),
 removes what the attempt created with `station remove codex --delete-login` and waits until nibfin-host
 serves the station it had (the same providers and the same fixed job count).
+`issue-closed-run` runs after `dashboard-views` and `dashboard-operations`, alone, with the station on
+`scripted`.
 `runner-remove` comes last because it removes the station's last provider, nibfin-host's host key and the login volume,
 and then restores the Owner's station.
 
