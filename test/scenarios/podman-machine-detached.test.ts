@@ -5,6 +5,7 @@ import {
   machineState,
   parseProcesses,
   parseTaskRun,
+  provisioningAdd,
   strandedConsoles,
   taskEnded,
   unitDetached,
@@ -232,7 +233,7 @@ function detached(platform: 'linux' | 'windows', o: { onStart?: (start: () => vo
   const ctx = context(h.kit.github, {
     exec: (argv, opts) => h.kit.exec(argv, opts),
     target: { ghNibfinCommit: 'a'.repeat(40), platform, realAi: false },
-    facts: () => ({ commands: [{ args: ['runner', 'add', 'claude'], code: 0 }], imageDigest: 'sha256:x', runnerCount: 2, hostBefore }),
+    facts: () => ({ commands: [{ args: ['station', 'add', 'claude', '--jobs', '2', '--yes'], code: 0 }], imageDigest: 'sha256:x', runnerCount: 2, hostBefore }),
     defer: ((fn: () => Promise<void>) => void deferred.push(fn)) as RunContext['defer'],
   });
   const ran = (command: string) => h.calls.filter((c) => c.argv.join(' ') === command).length;
@@ -267,7 +268,7 @@ test('podman-machine-detached on Windows does not stop the machine while a slot 
 
   const down = detached('windows');
   down.h.nibfin.link = { state: 'connecting' };
-  match((await down.run()).reason, /after the runner add that started the machine exited \(code 0\): its link to the Worker is connecting; nibfin-host desk/);
+  match((await down.run()).reason, /after the station add that started the machine exited \(code 0\): its link to the Worker is connecting; nibfin-host desk/);
   equal(down.ran('podman machine stop'), 0);
 });
 
@@ -295,4 +296,12 @@ test('podman-machine-detached on Windows starts a machine the task left stopped,
   equal(t.ran('podman machine start'), 1);
   equal(failures, -1);
   equal(t.h.nibfin.machine, 'running');
+});
+
+test('provisioning add: only a first recorded station add with an exit code started the machine', () => {
+  const add = { args: ['station', 'add', 'claude', '--jobs', '2', '--yes'], code: 0 };
+  equal(provisioningAdd([add]), add);
+  equal(provisioningAdd([]), undefined);
+  equal(provisioningAdd([{ args: ['runner', 'add', 'claude'], code: 0 }]), undefined);
+  equal(provisioningAdd([{ args: ['station', 'list'], code: 0 }, add]), undefined);
 });

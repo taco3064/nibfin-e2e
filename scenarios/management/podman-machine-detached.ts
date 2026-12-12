@@ -16,7 +16,7 @@ import { waitFor } from '../lib/wait.ts';
 import { hostRun, newTasks } from './runner-add-setup.ts';
 
 // Proposal R5.12: `podman machine` must not depend on the terminal or program that started
-// it. Windows: the machine outlives the provisioning `runner add` and the R5.13 start task.
+// it. Windows: the machine outlives the provisioning `station add` and the R5.13 start task.
 // Linux has no machine (R5.10): nibfin-host's unit runs under the user manager, not a session.
 
 const RULE = 'R5.12';
@@ -178,6 +178,12 @@ const taskEnv = (fullName: string) => {
 
 const failed = (what: string, r: ExecResult) => new Error(`${what} exited ${r.code}: ${tail(r, 400)}`);
 
+/** The first recorded provisioning command when it is the `station add` that started the machine and has a numeric exit code. */
+export function provisioningAdd<T extends { args: string[]; code: number }>(commands: T[]): T | undefined {
+  const add = commands[0];
+  return add && add.args.slice(0, 2).join(' ') === 'station add' && typeof add.code === 'number' ? add : undefined;
+}
+
 async function readTaskRun(run: HostRun, task: string): Promise<TaskRun> {
   const r = await run([...PS, TASK_RUN], taskEnv(task));
   if (r.code !== 0) throw failed(`reading task ${task}`, r);
@@ -229,15 +235,15 @@ async function windowsLeg(
     if (state !== 'running') await ctx.exec(['podman', 'machine', 'start']);
   });
 
-  // Leg 1: the provisioning runner add, which started the machine (R5.27), has exited.
+  // Leg 1: the provisioning station add, which started the machine (R5.27), has exited.
   await c.part(RULE, async () => {
     const add = facts.commands[0];
-    const exited = !!add && add.args.slice(0, 2).join(' ') === 'runner add' && typeof add.code === 'number';
+    const exited = provisioningAdd(facts.commands) !== undefined;
     if (
       !c.that(
         exited,
         RULE,
-        `the provisioning runner add has no recorded exit (first command: ${add?.args.join(' ') ?? 'none'})`,
+        `the provisioning station add has no recorded exit (first command: ${add?.args.join(' ') ?? 'none'})`,
       ) ||
       !add
     )
@@ -246,13 +252,13 @@ async function windowsLeg(
     c.that(
       state === 'running',
       RULE,
-      `podman machine is ${state} although the runner add that started it exited (code ${add.code})`,
+      `podman machine is ${state} although the station add that started it exited (code ${add.code})`,
     );
     const problem = await notServing(host);
     c.that(
       problem === undefined,
       RULE,
-      `nibfin-host does not serve its slots after the runner add that started the machine exited (code ${add.code}): ${problem ?? ''}`,
+      `nibfin-host does not serve its slots after the station add that started the machine exited (code ${add.code}): ${problem ?? ''}`,
     );
   });
 
@@ -412,7 +418,7 @@ export function createPodmanMachineDetached(deps: DetachedDeps = {}): Scenario {
       const before = facts.hostBefore;
       if (now.platform !== ctx.target.platform || before.platform !== ctx.target.platform) {
         return precondition(
-          `host state is ${now.platform} now and ${before.platform} before runner add, target ${ctx.target.platform}`,
+          `host state is ${now.platform} now and ${before.platform} before station add, target ${ctx.target.platform}`,
         );
       }
       if (now.platform === 'linux') {
@@ -423,7 +429,7 @@ export function createPodmanMachineDetached(deps: DetachedDeps = {}): Scenario {
         const { summary, pre } = await windowsLeg(ctx, host, c, run, before, now, facts);
         if (pre && !c.problems.length) return precondition(pre);
         if (pre) c.fail(RULE, `precondition not reached: ${pre}`);
-        return c.outcome(`podman machine ran after runner add exited; ${summary ?? 'task restart not checked'}`);
+        return c.outcome(`podman machine ran after station add exited; ${summary ?? 'task restart not checked'}`);
       }
       return precondition(`platform ${ctx.target.platform} is not covered`);
     },
