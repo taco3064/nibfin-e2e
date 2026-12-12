@@ -142,6 +142,18 @@ export class FakeGitHub {
   visibilityLag = new Map<string, number | undefined>();
   private lagging = new Map<string, { previous: unknown; reads?: number }>();
   /**
+   * Repository full name → how many reads of `GET /repos/{repo}` after a settings PATCH still
+   * show the previous values of the keys it changed (`undefined`: every read). The PATCH
+   * applies at once and its answer shows the new values.
+   */
+  settingsLag = new Map<string, number | undefined>();
+  private settingsLagging = new Map<string, { previous: Record<string, unknown>; reads?: number }>();
+  /**
+   * Repository full name → how many `PATCH /repos/{repo}` calls GitHub ignores: they change
+   * nothing and answer the current settings (`undefined`: every call).
+   */
+  ignoredPatches = new Map<string, number | undefined>();
+  /**
    * Repository full name → how many list reads of `GET /repos/{repo}/issues` after a
    * deleteIssue still list the deleted Issue, as while GitHub's listing lags behind the
    * delete (`undefined`: every read). The delete itself applies at once, so a node read
@@ -193,11 +205,31 @@ export class FakeGitHub {
       return json(fail, fail < 300 ? {} : { message: 'refused by fake' });
     }
     const name = /^\/repos\/([^/]+\/[^/]+)$/.exec(path)?.[1];
+    if (name !== undefined && method === 'PATCH' && this.ignoredPatches.has(name)) {
+      const left = this.ignoredPatches.get(name);
+      if (left === undefined || left > 0) {
+        if (left !== undefined) this.ignoredPatches.set(name, left - 1);
+        return json(200, this.repos.get(name)?.settings);
+      }
+    }
+    const settingsBefore =
+      name !== undefined && this.settingsLag.has(name) ? { ...this.repos.get(name)?.settings } : undefined;
     const lag = name !== undefined && this.visibilityLag.has(name);
     const before = lag ? this.repos.get(name)?.settings.visibility : undefined;
     const out = this.route(method, path, url.searchParams, body);
     if (lag && method === 'PATCH' && body?.visibility !== undefined && body.visibility !== before)
       this.lagging.set(name, { previous: before, reads: this.visibilityLag.get(name) });
+    if (name !== undefined && settingsBefore && method === 'PATCH') {
+      const previous: Record<string, unknown> = {};
+      for (const k of Object.keys(body ?? {})) if (body?.[k] !== settingsBefore[k]) previous[k] = settingsBefore[k];
+      if (Object.keys(previous).length)
+        this.settingsLagging.set(name, { previous, reads: this.settingsLag.get(name) });
+    }
+    const stale = name !== undefined && method === 'GET' ? this.settingsLagging.get(name) : undefined;
+    if (stale && (stale.reads === undefined || stale.reads > 0)) {
+      if (stale.reads !== undefined) stale.reads--;
+      return json(out.status, { ...(out.data as object), ...stale.previous });
+    }
     const pending = lag && method === 'GET' ? this.lagging.get(name) : undefined;
     if (pending && (pending.reads === undefined || pending.reads > 0)) {
       if (pending.reads !== undefined) pending.reads--;
