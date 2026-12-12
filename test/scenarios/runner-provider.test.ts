@@ -322,9 +322,7 @@ test('restoreOwnerSlots ends nibfin-host and adds it again for each gap', async 
 
 test('restoreOwnerSlots writes the Claude login back between station remove and station add', async () => {
   const order: string[] = [];
-  // eslint-disable-next-line prefer-const
-  let h: ReturnType<typeof setup>;
-  h = setup({
+  const h: ReturnType<typeof setup> = setup({
     claudeLogin: async () => {
       order.push(...cli(h));
       return 'nibfin-home-claude/settings.json has the token in env';
