@@ -59,6 +59,8 @@ test('with any one scenario scored high, the fixed places hold on each leg', () 
         for (const id of ['setup', 'upgrade', 'image-switch']) ok(order.indexOf(id) < order.indexOf('image-digest'), why);
         ok(order.indexOf('dashboard-resolution') > order.indexOf('dashboard-views'), why);
         ok(order.indexOf('dashboard-resolution') > order.indexOf('dashboard-operations'), why);
+        ok(order.indexOf('issue-closed-run') > order.indexOf('dashboard-views'), why);
+        ok(order.indexOf('issue-closed-run') > order.indexOf('dashboard-operations'), why);
       }
     }
   }
