@@ -261,7 +261,6 @@ export const CI_HISTORY_NOTE =
 const MERGE_KEYS = ['allow_rebase_merge', 'allow_squash_merge', 'allow_merge_commit'] as const;
 type MergeSettings = Partial<Record<(typeof MERGE_KEYS)[number], boolean>>;
 const REBASE_ONLY = { allow_rebase_merge: true, allow_squash_merge: false, allow_merge_commit: false } as const;
-const isRebaseOnly = (s: MergeSettings) => MERGE_KEYS.every((k) => s[k] === REBASE_ONLY[k]);
 const mergeSettings = async (gh: GitHub, repo: string) => (await gh.rest<MergeSettings>('GET', `/repos/${repo}`)).data;
 
 /** What `init` judges on the repository: the settings of Proposal R4.14, R5.35 and R5.67. */
@@ -269,6 +268,26 @@ export interface InitSettingsRead extends MergeSettings {
   delete_branch_on_merge?: boolean;
   pull_request_creation_policy?: string;
 }
+
+/** What the drift step seeds: the settings drifted from init's. The seeding writes these and reads them back. */
+const SEEDED_SETTINGS = {
+  delete_branch_on_merge: true,
+  pull_request_creation_policy: 'all',
+  allow_squash_merge: true,
+  allow_merge_commit: true,
+} as const;
+/** What init sets (Proposal R4.14, R5.35, R5.67), which the restore writes and reads back. */
+const INIT_SETTINGS = {
+  delete_branch_on_merge: false,
+  pull_request_creation_policy: 'collaborators_only',
+  ...REBASE_ONLY,
+} as const;
+
+/** The settings of `want` that `s` does not show, each with the value read and the value expected. */
+const differing = (s: InitSettingsRead, want: InitSettingsRead): string[] =>
+  (Object.keys(want) as (keyof InitSettingsRead)[])
+    .filter((k) => s[k] !== want[k])
+    .map((k) => `${k} is ${String(s[k])}, expected ${String(want[k])}`);
 
 /** The problems of `s` against rebase merge only (Proposal R5.67), one text per merge method that is wrong. */
 export function rebaseOnlyProblems(s: MergeSettings, repo: string, when: string): string[] {
@@ -285,8 +304,7 @@ async function rebaseOnly(c: Check, gh: GitHub, repo: string, when: string): Pro
 }
 
 /** Whether the repository reads as init leaves it: collaborators-only pull requests, branches kept, rebase merge only. */
-export const initSettingsHold = (s: InitSettingsRead): boolean =>
-  s.pull_request_creation_policy === 'collaborators_only' && s.delete_branch_on_merge === false && isRebaseOnly(s);
+export const initSettingsHold = (s: InitSettingsRead): boolean => !differing(s, INIT_SETTINGS).length;
 
 const settingValues = (s: InitSettingsRead): string =>
   [
@@ -295,14 +313,29 @@ const settingValues = (s: InitSettingsRead): string =>
     ...MERGE_KEYS.map((k) => `${k} ${String(s[k])}`),
   ].join(', ');
 
+/** Each read with its time, its offset from the moment `since`, which `event` names, and its setting values. */
+const eachRead = (reads: Read<InitSettingsRead>[], since: number, event: string): string =>
+  reads
+    .map((r) => {
+      const at = Number.isFinite(r.at) ? new Date(r.at).toISOString() : String(r.at);
+      return `${at} (${((r.at - since) / 1000).toFixed(1)} s after ${event}): ${settingValues(r.value)}`;
+    })
+    .join('; ');
+
 /** Every read of a read-back after init with its time and values, for a failure to name (Proposal R1.14). */
 export function describeSettingReads(reads: Read<InitSettingsRead>[], exitedAt: number): string {
-  const each = reads.map((r) => {
-    const at = Number.isFinite(r.at) ? new Date(r.at).toISOString() : String(r.at);
-    return `${at} (${((r.at - exitedAt) / 1000).toFixed(1)} s after init exited): ${settingValues(r.value)}`;
-  });
-  return `reads after init: [${each.join('; ')}]`;
+  return `reads after init: [${eachRead(reads, exitedAt, 'init exited')}]`;
 }
+
+/** What GitHub answered to a settings write, and when the answer arrived (the caller's clock, ms). */
+export interface SettingsAnswer {
+  status: number;
+  settings: InitSettingsRead;
+  at: number;
+}
+
+const describeAnswer = (a: { status: number; settings: InitSettingsRead }): string =>
+  `${a.status}: ${settingValues(a.settings)}`;
 
 /** The three setting steps init plans (Proposal R4.14, R5.35, R5.67), with the loose terms that name each on one line. */
 export const SETTING_STEPS = {
@@ -792,24 +825,19 @@ async function deleteCovering(gh: GitHub, repo: string, why: string): Promise<vo
  * from init's, no `request` label, no ruleset covering main, then exactly one default-branch
  * ruleset (the Proposal leaves several open) that lacks most of R5.76 and requires branches to
  * be up to date, and classic protection that also requires it, each with one rule R5.76 and
- * R5.68 do not name. Returns the seeded ruleset's id. The settings `PATCH`, the deletes and the
- * protection `PUT` are resent after a transient 5xx; the ruleset `POST` creates a new ruleset
- * on each send, so it is sent once.
+ * R5.68 do not name. Returns the seeded ruleset's id and the answer to the settings write, timed
+ * by `now`. The settings `PATCH`, the deletes and the protection `PUT` are resent after a
+ * transient 5xx; the ruleset `POST` creates a new ruleset on each send, so it is sent once.
  */
-export async function seedDrift(gh: GitHub, repo: string): Promise<number> {
+export async function seedDrift(
+  gh: GitHub,
+  repo: string,
+  now: () => number,
+): Promise<{ seededId: number; write: SettingsAnswer }> {
   const r = `/repos/${repo}`;
-  await gh.rest(
-    'PATCH',
-    r,
-    {
-      delete_branch_on_merge: true,
-      pull_request_creation_policy: 'all',
-      allow_squash_merge: true,
-      allow_merge_commit: true,
-    },
-    [],
-    REPEATABLE,
-  );
+  const patched = await gh.rest<InitSettingsRead | undefined>('PATCH', r, SEEDED_SETTINGS, [], REPEATABLE);
+  // An answer without a body names no values; it is only reported, never judged.
+  const write: SettingsAnswer = { status: patched.status, settings: patched.data ?? {}, at: now() };
   await gh.rest('DELETE', `${r}/labels/request`, undefined, [404], REPEATABLE);
   await deleteCovering(gh, repo, 'before seeding');
   const seededId = (
@@ -851,7 +879,7 @@ export async function seedDrift(gh: GitHub, repo: string): Promise<number> {
     [],
     REPEATABLE,
   );
-  return seededId;
+  return { seededId, write };
 }
 
 export function initSettings(kitFor: KitFor): Scenario {
@@ -1010,10 +1038,22 @@ async function run(ctx: RunContext, kit: Kit) {
   let seededId: number | undefined;
   let failure: unknown;
   try {
-    seededId = await seedDrift(gh, execution);
-    const drifted = await mergeSettings(gh, execution);
-    if (drifted.allow_squash_merge !== true || drifted.allow_merge_commit !== true)
-      throw new Error(`seeding squash and merge commit on ${execution} did not take: ${show(drifted)}`);
+    const seeding = await seedDrift(gh, execution, kit.now);
+    seededId = seeding.seededId;
+    // GitHub can read old values for a while after a write, so init is started only once the seeded settings
+    // read back. One that never does is a failed setup of this scenario, not a verdict on init.
+    const seededReads = await remoteReads(
+      kit,
+      DEADLINE.settingsSettle,
+      SETTINGS_READ_MS,
+      async () => (await gh.rest<InitSettingsRead>('GET', r)).data,
+      (s) => !differing(s, SEEDED_SETTINGS).length,
+    );
+    const notTaken = differing(seededReads[seededReads.length - 1]?.value ?? {}, SEEDED_SETTINGS);
+    if (notTaken.length)
+      throw new Error(
+        `seeding the settings on ${execution} did not take: ${notTaken.join('; ')}; GitHub answered the settings write with ${describeAnswer(seeding.write)}; reads after the write: [${eachRead(seededReads, seeding.write.at, "the write's answer")}]`,
+      );
     const rulesetBefore = (await gh.rest<RulesetDetail>('GET', `${r}/rulesets/${seededId}`)).data;
     const seededTypes = rulesOf(rulesetBefore)
       .map((x) => x.type)
@@ -1168,28 +1208,34 @@ async function run(ctx: RunContext, kit: Kit) {
     if ((await branchProtection(gh, execution)) !== undefined)
       await gh.rest('DELETE', `${r}/branches/main/protection`, undefined, [404], REPEATABLE);
     const left = await removeInitWrites(kit, execution, refs);
-    const { data } = await gh.rest<
-      { delete_branch_on_merge?: boolean; pull_request_creation_policy?: string } & MergeSettings
-    >('GET', r);
-    if (
-      data.delete_branch_on_merge !== false ||
-      data.pull_request_creation_policy !== 'collaborators_only' ||
-      !isRebaseOnly(data)
-    ) {
-      await gh.rest(
-        'PATCH',
-        r,
-        { delete_branch_on_merge: false, pull_request_creation_policy: 'collaborators_only', ...REBASE_ONLY },
-        [],
-        REPEATABLE,
-      );
-    }
+    // Written without reading first: one read can be old and show init's values on a drifted repository.
+    const patched = await gh.rest<InitSettingsRead | undefined>('PATCH', r, INIT_SETTINGS, [], REPEATABLE);
     if (!(await labels(gh, execution)).includes('request')) await gh.rest('POST', `${r}/labels`, { name: 'request' });
     for (const d of initRulesets) await gh.rest('POST', `${r}/rulesets`, rulesetBody(d, undefined));
     for (const x of await rulesets(gh, execution))
       if (x.name === SEED || ids.has(x.id)) left.push(`ruleset ${x.name} (id ${x.id})`);
     if ((await branchProtection(gh, execution)) !== undefined) left.push('branch protection on main');
     left.push(...snapshotProblems(initRulesets, (await covering(gh, execution)).details));
+    // A read-back that fails is one more leftover, so the ones already found are still reported. The reads
+    // are only counted: the same reason may also carry the seeding failure and every read of it.
+    try {
+      const from = kit.now();
+      const reads = await remoteReads(
+        kit,
+        DEADLINE.settingsSettle,
+        SETTINGS_READ_MS,
+        async () => (await gh.rest<InitSettingsRead>('GET', r)).data,
+        initSettingsHold,
+      );
+      const last = reads[reads.length - 1];
+      const wrong = differing(last?.value ?? {}, INIT_SETTINGS);
+      if (wrong.length)
+        left.push(
+          `settings not as init set them: ${wrong.join(', ')}; GitHub answered the restore's write with ${describeAnswer({ status: patched.status, settings: patched.data ?? {} })}; ${reads.length} reads over ${(((last?.at ?? from) - from) / 1000).toFixed(1)} s`,
+        );
+    } catch (error) {
+      left.push(`the settings could not be read back: ${message(error)}`);
+    }
     return left;
   };
   const finish = async (step: string, failed: unknown): Promise<void> => {
