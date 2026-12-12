@@ -2,7 +2,7 @@ import { deepEqual, equal, match, ok } from 'node:assert/strict';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { DEADLINE } from '../../scenarios/lib/waits.ts';
-import { ATTEMPT_BOUND, CASES, MARGIN, MAX_ATTEMPTS, REJECTION_WAIT, configRejections, containerlessUnsettled } from '../../scenarios/config-rejections.ts';
+import { ATTEMPT_BOUND, CASES, MARGIN, MAX_ATTEMPTS, REJECTION_WAIT, buildFailureOf, configRejections, containerlessUnsettled } from '../../scenarios/config-rejections.ts';
 import { ACCEPTED, ACCEPTED_CASE, ACCEPTED_CASES, ACCEPTED_CONTAINERFILE, REJECTIONS, caseOf, isAccepted, withAccepted } from './config-cases.ts';
 import { EXEC } from './kit.ts';
 import { ctxFor, simulate, until } from './sim.ts';
@@ -14,6 +14,11 @@ const ALL_NAMES = [...new Set(['.nibfin/settings.json', ...REJECTIONS.flatMap((k
 /** Nibfin's marked pending comment, naming the Job that wrote it (`{job}` becomes the Job's id) and, in `text`, what the diagnostic says. */
 const pendingText = (text: string, code = 'CONFIG_INVALID') =>
   `<!-- nibfin:pending -->\n- Code: ${code}\n- Run: job {job}\n\n${text}`;
+const STEP_LINE = 'Building the image of .nibfin/Containerfile (blob 0123abcd) failed at step build: the step exited 1';
+const BUILD_LINES = Array.from({ length: 30 }, (_, i) => `build output line ${i + 1}`);
+/** A pending comment in Core's documented format whose fenced message is the step line and the given output lines. */
+const buildComment = (out: string[], step = STEP_LINE) =>
+  `<!-- nibfin:pending -->\nNibfin stopped and needs a person.\n\n- Code: \`STAGE_IMAGE_BUILD_FAILED\`\n- Run: job {job}\n\n\`\`\`text\n${[step, ...out].join('\n')}\n\`\`\`\n\nRemove the \`pending\` label to continue.`;
 const REJECTED: JobPlan = { labels: ['pending'], comments: [pendingText(`.nibfin/settings.json ${ALL_NAMES}`)], log: '' };
 const tick = () => new Promise((r) => setImmediate(r));
 /** The scenario's context, whose commit reads are the simulation's stoppable children. */
@@ -953,7 +958,7 @@ test('config-rejections: the accepted Containerfile case passes on a published S
 test('config-rejections: the accepted Containerfile case whose project environment did not build is run state, not an R7.18 failure', async () => {
   const { sim } = byAttempt((name) =>
     name === ACCEPTED_CONTAINERFILE.name
-      ? { labels: ['pending'], comments: [pendingText('building the project environment failed', 'STAGE_IMAGE_BUILD_FAILED')], log: '' }
+      ? { labels: ['pending'], comments: [buildComment(BUILD_LINES)], log: '' }
       : undefined,
   1);
   const out = await configRejections(() => sim.kit).run(ctxOf(sim));
@@ -962,7 +967,41 @@ test('config-rejections: the accepted Containerfile case whose project environme
   equal(fs.length, 2, out.reason);
   for (const [i, rule] of ['R7.1', 'R7.18'].entries())
     match(fs[i] ?? '', new RegExp(`^${esc(rule)}: ${esc(ACCEPTED_CONTAINERFILE.name)}: the case ran \\(observed: run state: the project environment of job [0-9a-f-]{36} did not build \\(STAGE_IMAGE_BUILD_FAILED: R7\\.19-R7\\.22 are not judged here\\)`));
+  for (const f of fs) {
+    ok(f.includes(STEP_LINE), f);
+    ok(f.includes('build output line 30'), f);
+    ok(!f.includes('build output line 5 '), f);
+    ok(f.length < 1500, `${f.length}`);
+  }
   ok(!/the Issue does not get pending/.test(out.reason), out.reason);
+});
+
+test('buildFailureOf: quotes the step line whole and a bounded tail', () => {
+  const r = buildFailureOf(buildComment(BUILD_LINES), []);
+  equal(r?.step, STEP_LINE);
+  ok(r?.tail.endsWith('build output line 30'));
+  ok(!r?.tail.includes('build output line 5\n'));
+  match(r?.tail ?? '', /^\(… 20 earlier lines not quoted\)/);
+  ok((r?.tail.length ?? 0) <= 700);
+});
+
+test('buildFailureOf: a fence line inside the output does not end the message early', () => {
+  const r = buildFailureOf(buildComment(['a', '```', 'b', 'last line']), []);
+  ok(r?.tail.endsWith('last line'));
+});
+
+test('buildFailureOf: redacts secrets before cutting, in the output and in the step line', () => {
+  const secret = 'SECRETVALUE12345';
+  const out = [`${'x'.repeat(560)} ${secret} end`, 'tail'];
+  const r = buildFailureOf(buildComment(out, `${STEP_LINE} ${secret}`), [secret]);
+  const all = JSON.stringify(r);
+  ok(!all.includes('SECRETVALUE'), all);
+  ok(all.includes('secret value removed'), all);
+  ok(!JSON.stringify(buildFailureOf(buildComment([`${'y'.repeat(590)}${secret}`]), [secret])).includes('SECRET'));
+});
+
+test('buildFailureOf: nothing for a body without the message', () => {
+  equal(buildFailureOf('<!-- nibfin:pending -->\n- Code: `X`\n\nThe full message is in the run log.\n', []), undefined);
 });
 
 test('config-rejections: the accepted Containerfile case whose job nibfin-host still runs with no container at the bound is run state naming the job', async (t) => {
