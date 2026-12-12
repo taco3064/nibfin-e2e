@@ -430,7 +430,8 @@ export function buildFailureOf(body: string, secrets: string[]): { step: string;
     const cut = tail.length - BUILD_TAIL_CHARS;
     // A cut at a line start drops whole lines; any other cut leaves the first kept line partly quoted.
     partial = tail[cut - 1] !== '\n';
-    left += tail.slice(0, cut).split('\n').length - (partial ? 1 : 0);
+    // Newlines in the cut prefix count the lines that were dropped whole (a partly cut line has none of its own).
+    left += tail.slice(0, cut).split('\n').length - 1;
     tail = tail.slice(cut);
   }
   const what = left > 0 ? `${left} earlier lines${partial ? ' and the start of a line' : ''}` : partial ? 'the start of a line' : '';

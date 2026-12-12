@@ -991,6 +991,13 @@ test('buildFailureOf: a character cut inside a line is marked, with the dropped 
   ok(r?.tail.endsWith('xxx\nlast'));
 });
 
+test('buildFailureOf: a character cut at a line start counts only the lines it drops', () => {
+  const lines = ['y'.repeat(10), ...Array(8).fill('x'.repeat(66)), 'z'.repeat(64)];
+  const r = buildFailureOf(buildComment(lines), []);
+  match(r?.tail ?? '', /^\(… 1 earlier lines not quoted\)\nx/);
+  ok(r?.tail.endsWith('z'.repeat(64)));
+});
+
 test('buildFailureOf: a fence line inside the output does not end the message early', () => {
   const r = buildFailureOf(buildComment(['a', '```', 'b', 'last line']), []);
   ok(r?.tail.endsWith('last line'));
