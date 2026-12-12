@@ -1148,7 +1148,7 @@ and as text, and compares them with what else shows the same facts:
 | Rule | Compared with |
 | --- | --- |
 | R5.42 | Both sandboxes on GitHub and nibfin-host's `settings.json` before and after the calls. A change while a sandbox job overlapped is measured again, up to three times. [Held jobs of deleted Issues](#held-jobs-of-deleted-issues) are no overlap |
-| R5.43 | `settings.json`, `systemctl --user is-active` and `nibfin host status` on the host |
+| R5.43 | `settings.json`, `systemctl --user is-active` and `nibfin host status` on the host; in the text output the `station:` line must show the JSON's concurrent job count and busy count |
 | R5.44 | The fixture's blockers, the Worker's record of its `route` job and that container's exit code in Podman's event log |
 | R5.46 | The Worker's registrations in the same output, and `GET /repos/{owner}/{repo}` with the same login |
 | R5.49 | The fixture Issues, and the newest of the Worker's records of the Repository |
