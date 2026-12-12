@@ -2,7 +2,7 @@ import { throwIfAborted, untilAborted } from '../src/abort.ts';
 import type { Running } from '../src/host/exec.ts';
 import type { KitFor } from './lib/kit.ts';
 import type { RuleId, Scenario } from '../src/types.ts';
-import { Checks } from './lib/checks.ts';
+import { Checks, redact } from './lib/checks.ts';
 import { json, OLD_SETTINGS_FILE, SETTINGS_FILE } from './lib/files.ts';
 import type { Comment, FixtureFile } from './lib/fixture.ts';
 import { close, comments, labels, prepareFixture, writeFixtureContent } from './lib/fixture.ts';
@@ -400,6 +400,47 @@ const commentOf = (p: PendingComment) => `the pending comment (code ${p.code ?? 
 /** A pending comment's body without its `Code:` and `Run:` lines: what its diagnostic itself says. */
 const diagnostic = (body: string) => body.replace(/^[ \t]*[-*]?[ \t]*(?:Code|Run):.*\n?/gm, '');
 
+/** The most output lines and characters of a build failure's tail that a report quotes. */
+const BUILD_TAIL_LINES = 10;
+const BUILD_TAIL_CHARS = 600;
+
+/**
+ * What Core's pending comment says about a failed project-environment build: the `Building the image of ...
+ * failed at step ...` line in full and a bounded tail of the build output after it. The message is read as Core
+ * reads it: from the first line that is exactly a text fence to the last line that is exactly a closing fence.
+ * Secret values are redacted before anything is cut. Undefined when the comment holds no such message.
+ */
+export function buildFailureOf(body: string, secrets: string[]): { step: string; tail: string } | undefined {
+  const lines = body.split('\n').map((l) => l.replace(/\r$/, ''));
+  const open = lines.indexOf('```text');
+  const close = lines.lastIndexOf('```');
+  if (open < 0 || close <= open) return undefined;
+  const message = lines.slice(open + 1, close);
+  const at = message.findIndex((l) => l.startsWith('Building the image of '));
+  if (at < 0) return undefined;
+  const rest = redact(message.slice(at).join('\n'), secrets).split('\n');
+  const step = rest[0] ?? '';
+  const output = rest.slice(1);
+  while (output.length > 0 && (output.at(-1) ?? '').trim() === '') output.pop();
+  const kept = output.slice(-BUILD_TAIL_LINES);
+  let tail = kept.join('\n');
+  let left = output.length - kept.length;
+  if (tail.length > BUILD_TAIL_CHARS) {
+    tail = tail.slice(tail.length - BUILD_TAIL_CHARS);
+    left = output.length - tail.split('\n').length;
+  }
+  const lead = left > 0 ? `(… ${left} earlier lines not quoted)\n` : '';
+  return { step, tail: lead + tail };
+}
+
+/** How a report quotes a build-failure pending comment: the step line and the output tail, or the comment start. */
+const buildQuote = (body: string, secrets: string[]): string => {
+  const f = buildFailureOf(body, secrets);
+  if (!f) return `${describeComments([{ body: diagnostic(body) }])} (the comment holds no build message; the job log has it)`;
+  const out = f.tail === '' ? '(no build output)' : f.tail.replace(/\n/g, ' ⏎ ');
+  return `failing step: ${f.step}; build output tail: ${out}`;
+};
+
 /** What an attempt's final read of its Issue showed, as the case's checks judge it. */
 interface Judged {
   /** The attempt's Issue, its job and its commit. */
@@ -628,7 +669,7 @@ async function runAttempt(
     if (o.expect === 'accepted' && read.pending?.code === 'STAGE_IMAGE_BUILD_FAILED')
       return {
         kind: 'failed',
-        error: `run state: the project environment of job ${named ?? 'unknown'} did not build (STAGE_IMAGE_BUILD_FAILED: R7.19-R7.22 are not judged here): ${describeComments([{ body: diagnostic(read.pending.body) }])}; ${when}`,
+        error: `run state: the project environment of job ${named ?? 'unknown'} did not build (STAGE_IMAGE_BUILD_FAILED: R7.19-R7.22 are not judged here): ${buildQuote(read.pending.body, kit.secrets())}; ${when}`,
         caseIndex: c,
         at,
       };
