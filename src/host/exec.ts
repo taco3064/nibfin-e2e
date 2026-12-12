@@ -32,7 +32,7 @@ export interface ExecOptions {
   /**
    * Runs the command under a pseudo-terminal (util-linux `script`, Linux only), so a program
    * that asks only on a terminal asks. The harness answers its cursor-position queries, writes
-   * `answer` once after `after` first matches the output, and ends the run (its process group)
+   * `answer` once, on its own, after `after` has matched, every query is answered and the output is quiet, and ends the run (its process group)
    * with code 124 after `timeoutMs`. Every word of the argv must be shell-safe. Output is the
    * raw terminal stream, in `stdout`; `input` is not used.
    */
@@ -56,28 +56,52 @@ export function shellJoin(words: string[]): string {
 /** The terminal's reply to a cursor-position query (`ESC[6n`): row 24, column 1. */
 export const CURSOR_REPORT = '\u001b[24;1R';
 
+/** How long the output must stay quiet before the answer is written (well under any run's bound). */
+export const ANSWER_SETTLE_MS = 300;
+
+export interface TerminalDriver {
+  /** Records a chunk of output; returns the cursor reports to write for its new queries (empty when none). */
+  output(chunk: string): string;
+  /** True while the answer is not written yet and `after` has matched. */
+  pending(): boolean;
+  /** True when the answer may be written now: pending, and every query seen is answered. */
+  answerDue(): boolean;
+  /** Marks the answer as written. */
+  answered(): void;
+  state(): { queriesSeen: number; repliesWritten: number; answerWritten: boolean };
+}
+
 /**
- * What the harness writes into a pseudo-terminal as output arrives: one cursor report for each
- * new cursor-position query, then the answer once, the first time `after` matches. Returns the
- * text to write for this chunk (empty when none).
+ * What the harness writes into a pseudo-terminal: one cursor report for each cursor-position
+ * query the child prints, and the answer once, on its own, after `after` has matched and every
+ * query seen so far is answered. A prompt library may read each report with a reader that drops
+ * the bytes after it, so the answer is never joined with a report; the caller writes it only
+ * after the output has been quiet for a short time.
  */
-export function createTerminalDriver(terminal: Pick<TerminalRun, 'answer' | 'after'>): (chunk: string) => string {
+export function createTerminalDriver(terminal: Pick<TerminalRun, 'answer' | 'after'>): TerminalDriver {
+  const after = new RegExp(terminal.after.source, terminal.after.flags.replace(/[gy]/g, ''));
   let seen = '';
   let queries = 0;
-  let answered = false;
-  return (chunk) => {
-    seen += chunk;
-    let reply = '';
-    const total = seen.split('\u001b[6n').length - 1;
-    if (total > queries) {
-      reply += CURSOR_REPORT.repeat(total - queries);
+  let replies = 0;
+  let matched = false;
+  let written = false;
+  return {
+    output(chunk) {
+      seen += chunk;
+      if (!matched && after.test(seen)) matched = true;
+      const total = seen.split('\u001b[6n').length - 1;
+      const fresh = total - queries;
+      if (fresh <= 0) return '';
       queries = total;
-    }
-    if (!answered && new RegExp(terminal.after.source, terminal.after.flags.replace(/[gy]/g, '')).test(seen)) {
-      answered = true;
-      reply += terminal.answer;
-    }
-    return reply;
+      replies += fresh;
+      return CURSOR_REPORT.repeat(fresh);
+    },
+    pending: () => !written && matched,
+    answerDue: () => !written && matched && replies === queries,
+    answered() {
+      written = true;
+    },
+    state: () => ({ queriesSeen: queries, repliesWritten: replies, answerWritten: written }),
   };
 }
 
@@ -122,10 +146,22 @@ function execTerminal(
       child.kill(sig);
     };
     child.stdin.on('error', () => {});
+    const started = Date.now();
+    let answeredAfter = 0;
+    let settle: NodeJS.Timeout | undefined;
     child.stdout.setEncoding('utf8').on('data', (d: string) => {
       stdout += d;
-      const reply = drive(d);
-      if (reply !== '' && !done) child.stdin.write(reply);
+      if (done) return;
+      const reply = drive.output(d);
+      if (reply !== '') child.stdin.write(reply);
+      clearTimeout(settle);
+      if (!drive.pending()) return;
+      settle = setTimeout(() => {
+        if (done || !drive.answerDue()) return;
+        drive.answered();
+        answeredAfter = Date.now() - started;
+        child.stdin.write(options.terminal.answer);
+      }, ANSWER_SETTLE_MS);
     });
     child.stderr.setEncoding('utf8').on('data', (d: string) => (stderr += d));
     let killTimer: NodeJS.Timeout | undefined;
@@ -137,14 +173,20 @@ function execTerminal(
     child.on('error', (error) => {
       clearTimeout(timer);
       clearTimeout(killTimer);
+      clearTimeout(settle);
       reject(new Error(`cannot run script: ${error.message}`));
     });
     child.on('close', (code, sig) => {
       done = true;
+      clearTimeout(settle);
       clearTimeout(timer);
       clearTimeout(killTimer);
       child.stdin.destroy();
-      if (timedOut) stderr += `\ntimed out after ${options.terminal.timeoutMs} ms under a pseudo-terminal\n`;
+      if (timedOut) {
+        const st = drive.state();
+        const answer = st.answerWritten ? `answer written after ${answeredAfter} ms` : 'answer not written';
+        stderr += `\ntimed out after ${options.terminal.timeoutMs} ms under a pseudo-terminal; ${answer}; cursor queries seen ${st.queriesSeen}, answered ${st.repliesWritten}\n`;
+      }
       resolve({ code: timedOut ? 124 : (code ?? (sig ? 128 : 1)), stdout, stderr });
     });
   });

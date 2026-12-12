@@ -1423,9 +1423,12 @@ The scenario id stays; it judges `station add` (Proposal R5.103), the first comm
 `confirm-preview` (Proposal R5.21) runs `station add claude` without `--yes` under a pseudo-terminal, because gh-nibfin
 shows its plan and asks "Apply this plan?" only on a terminal (it refuses with `confirmation_required` through a
 pipe). On Linux the harness runs the command through util-linux `script -q -e -c` (output to `/dev/null`, so no file
-is written), answers each cursor-position query (`ESC[6n`) that gh's prompt library makes with a position report,
-and sends "n" once after "Apply this plan?" appears. The run has a time bound (90 s); a child that does not end is
-stopped with its whole process group and the run is reported as a failure naming the timeout. The terminal control
+is written), answers each cursor-position query (`ESC[6n`) that gh's prompt library makes with a position report
+of its own (never joined with the answer, because the library drops the bytes that follow a report), and sends "n"
+in its own write once "Apply this plan?" has appeared, every query has been answered and the output has been
+quiet for a short time. The run has a time bound (90 s); a child that does not end is
+stopped with its whole process group and the run is reported as a failure naming the timeout, whether the answer
+was written (and when) and how many cursor queries were seen and answered. The terminal control
 sequences and carriage returns are stripped from the output before it is judged. The scenario requires the plan
 (`station add will:` and the question) to name `station add` or `claude`, the run to end `cancelled` with a non-zero
 exit, and the station (job count, automatic flag, providers, name) to be unchanged. If gh still refuses with
