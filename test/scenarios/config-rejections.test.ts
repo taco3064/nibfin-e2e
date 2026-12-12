@@ -992,12 +992,12 @@ test('buildFailureOf: a fence line inside the output does not end the message ea
 
 test('buildFailureOf: redacts secrets before cutting, in the output and in the step line', () => {
   const secret = 'SECRETVALUE12345';
-  // The raw line is 611 characters: a front cut to 600 made before redaction would keep 'ALUE12345'.
-  const cutInside = buildFailureOf(buildComment([`${secret}${'z'.repeat(595)}`]), [secret]);
+  // The raw line is 606 characters: a front cut to 600 made before redaction would drop the secret's first 6
+  // characters and keep 'UE12345'.
+  const cutInside = buildFailureOf(buildComment([`${secret}${'z'.repeat(590)}`]), [secret]);
   const cutAll = JSON.stringify(cutInside);
   ok(cutInside !== undefined, cutAll);
-  ok(!cutAll.includes('ALUE12345'), cutAll);
-  ok(!cutAll.includes('SECRET'), cutAll);
+  for (const fragment of ['UE12345', '12345', 'SECRET']) ok(!cutAll.includes(fragment), cutAll);
   const inStep = JSON.stringify(buildFailureOf(buildComment(['tail'], `${STEP_LINE} ${secret}`), [secret]));
   ok(!inStep.includes('SECRETVALUE'), inStep);
   ok(inStep.includes('secret value removed'), inStep);
