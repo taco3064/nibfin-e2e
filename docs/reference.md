@@ -1420,12 +1420,17 @@ The scenario id stays; it judges `station add` (Proposal R5.103), the first comm
 
 ### The `confirm-preview` and `wording` scenarios
 
-`confirm-preview` (Proposal R5.21) runs `station add claude` without `--yes` through a pipe. gh-nibfin asks and
-shows its plan only on a terminal; through a pipe it refuses with `confirmation_required: … rerun with --yes`.
-The scenario judges that refusal and that the station (job count, automatic flag, providers, name) is unchanged,
-and reports the plan preview and the refusal by an answer as not exercised, because the harness has no terminal
-driver. It therefore fails on every gate run until one exists; if gh ever shows the plan in this run, the
-scenario requires it to name `station add` and to end `cancelled`, and can pass.
+`confirm-preview` (Proposal R5.21) runs `station add claude` without `--yes` under a pseudo-terminal, because gh-nibfin
+shows its plan and asks "Apply this plan?" only on a terminal (it refuses with `confirmation_required` through a
+pipe). On Linux the harness runs the command through util-linux `script -q -e -c` (output to `/dev/null`, so no file
+is written), answers each cursor-position query (`ESC[6n`) that gh's prompt library makes with a position report,
+and sends "n" once after "Apply this plan?" appears. The run has a time bound (90 s); a child that does not end is
+stopped with its whole process group and the run is reported as a failure naming the timeout. The terminal control
+sequences and carriage returns are stripped from the output before it is judged. The scenario requires the plan
+(`station add will:` and the question) to name `station add` or `claude`, the run to end `cancelled` with a non-zero
+exit, and the station (job count, automatic flag, providers, name) to be unchanged. If gh still refuses with
+`confirmation_required` under the pseudo-terminal, the plan preview and the answer were not exercised and R5.21 fails
+with that reason.
 
 `wording` (R5.19) looks for the whole words Pool, Runner and slot (any case) and the term 工作槽 in every `--help`,
 in the output of each `nibfin` step command and in one `gh nibfin status` text run. Field names such as

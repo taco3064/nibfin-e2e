@@ -29,6 +29,125 @@ export interface ExecOptions {
    * person must act on before it exits.
    */
   onStderrLine?: (line: string) => void;
+  /**
+   * Runs the command under a pseudo-terminal (util-linux `script`, Linux only), so a program
+   * that asks only on a terminal asks. The harness answers its cursor-position queries, writes
+   * `answer` once after `after` first matches the output, and ends the run (its process group)
+   * with code 124 after `timeoutMs`. Every word of the argv must be shell-safe. Output is the
+   * raw terminal stream, in `stdout`; `input` is not used.
+   */
+  terminal?: TerminalRun;
+}
+
+export interface TerminalRun {
+  answer: string;
+  after: RegExp;
+  timeoutMs: number;
+}
+
+const SHELL_SAFE = /^[A-Za-z0-9._/=@+-]+$/;
+
+/** Joins fixed words into one shell string; a word that is not shell-safe throws. */
+export function shellJoin(words: string[]): string {
+  for (const w of words) if (!SHELL_SAFE.test(w)) throw new Error(`exec: ${JSON.stringify(w)} is not a shell-safe word`);
+  return words.join(' ');
+}
+
+/** The terminal's reply to a cursor-position query (`ESC[6n`): row 24, column 1. */
+export const CURSOR_REPORT = '\u001b[24;1R';
+
+/**
+ * What the harness writes into a pseudo-terminal as output arrives: one cursor report for each
+ * new cursor-position query, then the answer once, the first time `after` matches. Returns the
+ * text to write for this chunk (empty when none).
+ */
+export function createTerminalDriver(terminal: Pick<TerminalRun, 'answer' | 'after'>): (chunk: string) => string {
+  let seen = '';
+  let queries = 0;
+  let answered = false;
+  return (chunk) => {
+    seen += chunk;
+    let reply = '';
+    const total = seen.split('\u001b[6n').length - 1;
+    if (total > queries) {
+      reply += CURSOR_REPORT.repeat(total - queries);
+      queries = total;
+    }
+    if (!answered && new RegExp(terminal.after.source, terminal.after.flags.replace(/[gy]/g, '')).test(seen)) {
+      answered = true;
+      reply += terminal.answer;
+    }
+    return reply;
+  };
+}
+
+/** Runs the argv under `script` with a pseudo-terminal; see `ExecOptions.terminal`. */
+function execTerminal(
+  argv: string[],
+  options: ExecOptions & { terminal: TerminalRun },
+  childVars: Env,
+  log: (message: string) => void,
+): Promise<ExecResult> {
+  return new Promise((resolve, reject) => {
+    if (process.platform === 'win32') return reject(new Error('exec: a pseudo-terminal run is Linux only'));
+    let command: string;
+    try {
+      command = shellJoin(argv);
+    } catch (error) {
+      return reject(error);
+    }
+    log(`$ ${argv.join(' ')} (under a pseudo-terminal${options.cwd ? `, in ${options.cwd}` : ''})`);
+    const child = spawn('script', ['-q', '-e', '-c', command, '/dev/null'], {
+      cwd: options.cwd,
+      env: childVars,
+      shell: false,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      detached: true,
+    });
+    const drive = createTerminalDriver(options.terminal);
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let done = false;
+    const signal = (sig: NodeJS.Signals) => {
+      if (child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, sig);
+          return;
+        } catch {
+          // the group is gone; fall back to the child itself
+        }
+      }
+      child.kill(sig);
+    };
+    child.stdin.on('error', () => {});
+    child.stdout.setEncoding('utf8').on('data', (d: string) => {
+      stdout += d;
+      const reply = drive(d);
+      if (reply !== '' && !done) child.stdin.write(reply);
+    });
+    child.stderr.setEncoding('utf8').on('data', (d: string) => (stderr += d));
+    let killTimer: NodeJS.Timeout | undefined;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      signal('SIGTERM');
+      killTimer = setTimeout(() => signal('SIGKILL'), 3000);
+    }, options.terminal.timeoutMs);
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      clearTimeout(killTimer);
+      reject(new Error(`cannot run script: ${error.message}`));
+    });
+    child.on('close', (code, sig) => {
+      done = true;
+      clearTimeout(timer);
+      clearTimeout(killTimer);
+      child.stdin.destroy();
+      if (timedOut) stderr += `\ntimed out after ${options.terminal.timeoutMs} ms under a pseudo-terminal\n`;
+      resolve({ code: timedOut ? 124 : (code ?? (sig ? 128 : 1)), stdout, stderr });
+    });
+  });
 }
 
 /** Runs one child process from an argv array, never through a shell. */
@@ -109,6 +228,7 @@ export function createExec(env: Env, log: (message: string) => void): Exec {
       } catch (error) {
         return reject(error);
       }
+      if (options.terminal) return void execTerminal(argv, { ...options, terminal: options.terminal }, childVars, log).then(resolve, reject);
       log(`$ ${argv.join(' ')}${options.cwd ? ` (in ${options.cwd})` : ''}`);
       const child = spawn(cmd, args, {
         cwd: options.cwd,

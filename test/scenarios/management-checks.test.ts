@@ -40,7 +40,7 @@ import {
 } from '../../scenarios/management/runner-no-periodic.ts';
 import { changedKeys } from '../../scenarios/management/upgrade.ts';
 import { parseHostStatus } from '../../scenarios/lib/host-status.ts';
-import { judgeConfirmPreview } from '../../scenarios/management/labels.ts';
+import { judgeConfirmPreview, stripTerminal } from '../../scenarios/management/labels.ts';
 import { commandTreeProblems, forbiddenLines } from '../../scenarios/management/wording.ts';
 import { context } from './fake.ts';
 import { setup } from './kit.ts';
@@ -320,7 +320,36 @@ const hostStatus = (jobs = 4, providers: string[] = ['scripted'], auto = false) 
     }),
   );
 const PIPE = { code: 1, stdout: '', stderr: 'confirmation_required: station add needs confirmation; rerun with --yes\n' };
-const NOT_EXERCISED = /^not exercised: the plan preview and the "n" answer need a terminal; without one gh refuses with confirmation_required and shows no plan/;
+const NOT_EXERCISED = /^not exercised: gh refused with confirmation_required even under a pseudo-terminal \(util-linux script\), so the plan preview and the "n" answer were not seen/;
+const ESC = '\u001b';
+const PLAN = {
+  code: 1,
+  stdout: `${ESC}[?25l${ESC}[6nstation add will:\r\n  - add claude\r\n${ESC}[1;32m?${ESC}[0m ${ESC}[1mApply this plan?${ESC}[0m ${ESC}[36m(y/N)${ESC}[0m n\r\n`,
+  stderr: '',
+};
+
+test('confirm-preview: a plan with terminal sequences and CRLF that ends cancelled passes', () => {
+  const ended = { ...PLAN, stdout: `${PLAN.stdout}station add cancelled\r\n` };
+  deepEqual(judgeConfirmPreview(ended, hostStatus(), hostStatus()), []);
+  equal(stripTerminal(`${ESC}[1;32m?${ESC}[0m a\r\n${ESC}]0;title\u0007b`), '? a\nb');
+});
+
+test('confirm-preview: a plan that does not end cancelled, or beside a changed station, fails', () => {
+  const open = judgeConfirmPreview(PLAN, hostStatus(), hostStatus());
+  equal(open.length, 1);
+  match(open[0] as string, /^answering no to the plan did not end cancelled: /);
+  const changed = judgeConfirmPreview({ ...PLAN, stdout: `${PLAN.stdout}station add cancelled\r\n` }, hostStatus(4), hostStatus(5));
+  equal(changed.length, 1);
+  match(changed[0] as string, /^station add claude without --yes changed the station from /);
+  match(judgeConfirmPreview({ ...PLAN, stdout: `station add will:\r\n${ESC}[1mApply this plan?${ESC}[0m\r\nstation add cancelled` }, hostStatus(), hostStatus()).join(';'), /^$/);
+});
+
+test('confirm-preview: a run that hit the time bound fails with the timeout named', () => {
+  const stuck = { code: 124, stdout: PLAN.stdout, stderr: '\ntimed out after 90000 ms under a pseudo-terminal\n' };
+  const problems = judgeConfirmPreview(stuck, hostStatus(), hostStatus());
+  equal(problems.length, 1);
+  match(problems[0] as string, /did not end after the "n" answer and was stopped at the time bound: [\s\S]*timed out after 90000 ms/);
+});
 
 test('confirm-preview: a pipe shows no plan, so the preview half is reported not exercised and nothing else', () => {
   const problems = judgeConfirmPreview(PIPE, hostStatus(), hostStatus());
