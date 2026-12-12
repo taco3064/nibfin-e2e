@@ -2,7 +2,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { tail } from '../lib/check.ts';
 import type { Check } from '../lib/check.ts';
-import { downProblem, errorLine, jobListProblem, listsRepo, sameUrl, workerAt, workerRecords } from '../lib/host-status.ts';
+import { busyTotal, downProblem, errorLine, jobListProblem, listsRepo, sameUrl, slotTotal, workerAt, workerRecords } from '../lib/host-status.ts';
 import type { HostStatus, StatusError, WorkerRecord, WorkerStatus } from '../lib/host-status.ts';
 import { workerFor } from '../lib/issue-jobs.ts';
 import type { IssueJob } from '../lib/issue-jobs.ts';
@@ -227,7 +227,7 @@ export function parseHostFeed(stdout: string): HostFeed {
 
 /** What the host itself shows of nibfin-host, beside `status`. */
 export interface HostReads {
-  /** The slots the `nibfin` step added. */
+  /** The station's concurrent jobs the `nibfin` step added. */
   count: number;
   settings: Read<HostSettings | undefined>;
   /** The user service's state, and the command that gave it. */
@@ -238,7 +238,7 @@ export interface HostReads {
   feedCommand: string;
 }
 
-/** R5.43 in one JSON view: the host, nibfin-host, its slots, the logins and the Worker's connection and queue. */
+/** R5.43 in one JSON view: the host, nibfin-host, its station (concurrent jobs and busy jobs), the logins and the Worker's connection and queue. */
 export function judgeHost(c: Check, v: View, host: HostReads): void {
   const fail = (problem: string) => c.fail('R5.43', `${v.command}: ${problem}`);
   const that = (ok: boolean, problem: string) => c.that(ok, 'R5.43', `${v.command}: ${problem}`);
@@ -261,7 +261,7 @@ export function judgeHost(c: Check, v: View, host: HostReads): void {
   that(h.error === undefined, `host.nibfinHost.error is ${h.error ? errorLine(h.error) : ''}`);
 
   const total = h.slots.reduce((n, s) => n + s.total, 0);
-  that(total === host.count, `host.nibfinHost.slots total ${total}, expected the ${host.count} that runner add was given`);
+  that(total === host.count, `host.nibfinHost.slots gives the station ${total} concurrent jobs, expected the ${host.count} that station add was given`);
   if ('error' in host.settings) fail(`host.nibfinHost was not compared with settings.json: ${host.settings.error}`);
   else if (!host.settings.value) fail('host.nibfinHost was not compared with settings.json: the file does not exist');
   else {
@@ -278,7 +278,7 @@ export function judgeHost(c: Check, v: View, host: HostReads): void {
       const entry = providers[p];
       const want = entry ? (entry.slots ?? set.slots ?? 0) : 0;
       const got = h.slots.find((s) => s.provider === p)?.total ?? 0;
-      that(got === want, `host.nibfinHost.slots gives ${p} a total of ${got}, but settings.json has ${String(want)}`);
+      that(got === want, `host.nibfinHost.slots gives ${p} ${got} concurrent jobs, but settings.json has ${String(want)}`);
     }
   }
 
@@ -291,7 +291,7 @@ export function judgeHost(c: Check, v: View, host: HostReads): void {
 
   const feeds: HostFeed[] = [];
   for (const f of host.feeds) {
-    if ('error' in f) fail(`host.nibfinHost.link and slots were not compared with the host: ${f.error}`);
+    if ('error' in f) fail(`host.nibfinHost.link and busy jobs were not compared with the host: ${f.error}`);
     else feeds.push(f.value);
   }
   if (feeds.length === host.feeds.length) {
@@ -305,7 +305,7 @@ export function judgeHost(c: Check, v: View, host: HostReads): void {
       const got = h.slots.find((s) => s.provider === p)?.busy ?? 0;
       that(
         feeds.some((f) => (f.busy[p] ?? 0) === got),
-        `host.nibfinHost.slots shows ${got} busy ${p} slot(s), but ${host.feedCommand} printed ${feeds.map((f) => f.busy[p] ?? 0).join(' before and ')} after the status calls`,
+        `host.nibfinHost.slots shows ${got} busy ${p} jobs, but ${host.feedCommand} printed ${feeds.map((f) => f.busy[p] ?? 0).join(' before and ')} after the status calls`,
       );
     }
   }
@@ -334,11 +334,18 @@ export function judgeHostText(c: Check, command: string, text: string, status: H
     name !== undefined && lines.some((l) => /nibfin-host/i.test(l) && l.includes(name)),
     `has no nibfin-host line with the host's name ${name ?? '(missing in the JSON too)'}`,
   );
-  for (const s of h.slots.filter((x) => x.total > 0))
-    that(
-      lines.some((l) => /\bslots\b/i.test(l) && l.includes(s.provider) && new RegExp(`(?<!\\d)${s.total}(?!\\d)`).test(l)),
-      `has no slots line with the ${s.total} ${s.provider} slot(s)`,
-    );
+  const jobs = slotTotal(status);
+  const busy = busyTotal(h);
+  if (jobs > 0) {
+    const expected = `expected ${jobs} concurrent jobs, ${busy} busy as in the JSON`;
+    const station = lines.find((l) => /^\s*station:/i.test(l));
+    if (station === undefined) that(false, `has no station line; ${expected}`);
+    else
+      that(
+        new RegExp(`(?<!\\d)${jobs} concurrent jobs?(?!\\w)`, 'i').test(station) && new RegExp(`(?<!\\d)${busy} busy(?!\\w)`, 'i').test(station),
+        `has the station line "${station.trim()}", ${expected}`,
+      );
+  }
   const url = h.worker?.replace(/\/$/, '');
   // A Worker's own lines end where the next Worker's begin.
   const starts = (l: string) => /\bWorker\s+https?:/i.test(l);

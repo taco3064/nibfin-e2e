@@ -331,7 +331,7 @@ export const slotTotal = (status: HostStatus): number =>
   status.nibfinHost?.shared?.total ?? (status.nibfinHost?.slots ?? []).reduce((n, s) => n + s.total, 0);
 
 /** How many of the station's concurrent jobs are taken. */
-const busyTotal = (h: NibfinHost): number => h.shared?.busy ?? h.slots.reduce((n, s) => n + s.busy, 0);
+export const busyTotal = (h: NibfinHost): number => h.shared?.busy ?? h.slots.reduce((n, s) => n + s.busy, 0);
 
 /** Whether this machine has nibfin-host settings for the user; an unreadable host counts as not known to be missing. */
 export const isInstalled = (status: HostStatus): boolean =>

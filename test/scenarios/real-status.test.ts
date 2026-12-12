@@ -1,10 +1,11 @@
 // status-views' parsing on a recorded `gh nibfin status` text and the `status --json` read with it.
 import { deepEqual, equal, ok } from 'node:assert/strict';
 import { test } from 'node:test';
+import { Check } from '../../scenarios/lib/check.ts';
 import { parseHostStatus } from '../../scenarios/lib/host-status.ts';
 import { issuesOf } from '../../scenarios/management/status-no-host.ts';
 import type { PersonView } from '../../scenarios/management/status-view-checks.ts';
-import { findRepoSection, repoSection, textIssueNumbers } from '../../scenarios/management/status-view-checks.ts';
+import { findRepoSection, judgeHostText, repoSection, textIssueNumbers } from '../../scenarios/management/status-view-checks.ts';
 import { contextOf, realSamples } from '../fixtures/real/load.ts';
 
 const real = realSamples('status-views');
@@ -40,4 +41,10 @@ test("real status: the section's Issue numbers are the JSON's, and another repos
 test('real status: the recorded JSON parses as the host status', () => {
   const status = parseHostStatus(json);
   ok(status.workers.length > 0);
+});
+
+test('real status: the text shows the station with the JSON\'s concurrent jobs and busy count', () => {
+  const c = new Check();
+  judgeHostText(c, 'gh nibfin status', text, parseHostStatus(json));
+  deepEqual(c.problems, []);
 });

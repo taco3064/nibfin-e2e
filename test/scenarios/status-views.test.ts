@@ -128,9 +128,11 @@ function harness() {
     return v;
   };
   const text = (repo: string | undefined) => {
-    const slots = Object.entries(n.slots()).map(([p, t]) => `  slots ${p}: ${t} (${n.busyOf(p)} busy)`);
+    const per = Object.keys(n.slots()).map((p) => `${p} ${n.busyOf(p)}`);
+    const shared = (n.status() as { host: { nibfinHost: { shared?: { total: number; busy: number } } } }).host.nibfinHost.shared;
+    const station = `  station: ${shared?.total ?? 0} concurrent jobs (fixed), ${shared?.busy ?? 0} busy (${per.join(', ')})`;
     return hooks.text([
-      `nibfin-host: ${n.name}, service ${n.service}, image ${n.image}`, ...slots,
+      `nibfin-host: ${n.name}, service ${n.service}, image ${n.image}`, station,
       `Nibfin Worker ${n.worker} (build ${BUILD})`, `  queue: ${n.queued} queued, ${n.running} running`,
       // As gh nibfin prints them: the person view names the registration before its Issue sections.
       ...(repo === undefined ? [`  registered: ${EXEC} (by owner at ${iso(0)})`, '', 'scope or request Issues assigned to owner on github.com:'] : []),
@@ -334,7 +336,7 @@ test('R5.43: each wrong, missing or failed host field is named with what it was 
     ['login', host((v) => (v.host.providers = [{ provider: 'claude', loggedIn: false, error: { code: 'image_missing', message: 'no image' } }])), /shows claude not logged in \(image_missing: no image\)/],
     ['name', host((v) => (v.host.nibfinHost.name = 'other')), /nibfinHost\.name is other, but settings\.json has desk-1a2b3c4d/],
     ['image', host((v) => delete v.host.nibfinHost.image), /nibfinHost\.image is missing, but settings\.json has ghcr\.io\/taco3064\/nibfin@sha256:d+/],
-    ['slots', host((v) => (v.host.nibfinHost.slots[0].total = 5)), /slots total 5, expected the 2 .*gives scripted a total of 5, but settings\.json has 2/],
+    ['slots', host((v) => (v.host.nibfinHost.slots[0].total = 5)), /slots gives the station 5 concurrent jobs, expected the 2 .*gives scripted 5 concurrent jobs, but settings\.json has 2/],
     ['link', host((v) => (v.host.nibfinHost.link.since = iso(0))), /nibfinHost\.link is connected since 2026-12-01\S+, but podman exec nibfin-host-1-e2e nibfin host status printed/],
     ['error', host((v) => (v.host.nibfinHost.error = { code: 'podman_failed', message: 'exit 125' })), /nibfinHost\.error is podman_failed: exit 125/],
     ['missing', host((v) => delete v.host.nibfinHost), /nibfin-host is not installed/],
@@ -346,7 +348,9 @@ test('R5.43: each wrong, missing or failed host field is named with what it was 
     ['service', (t) => (t.hooks.exec = (argv) => (argv.includes('is-active') ? { code: 3, stdout: 'failed\n' } : undefined)), /nibfinHost\.service is active, but systemctl --user is-active nibfin-host-1-e2e\.service printed failed/],
     ['service unread', (t) => (t.hooks.exec = (argv) => (argv.includes('is-active') ? { code: 1, stderr: 'Failed to connect to bus' } : undefined)), /exited 1 without a state: Failed to connect to bus/],
     ['feed unread', (t) => (t.hooks.exec = (argv) => (argv.at(-1) === 'status' ? { code: 125, stderr: 'no container' } : undefined)), /not compared with the host: podman exec nibfin-host-1-e2e nibfin host status exited 125: no container/],
-    ['text slots', (t) => (t.hooks.text = (x) => x.replace(/slots scripted: 2/, 'slots scripted: 3')), /text output has no slots line with the 2 scripted/],
+    ['text jobs', (t) => (t.hooks.text = (x) => x.replace(/station: 2 concurrent jobs/, 'station: 3 concurrent jobs')), /text output has the station line "station: 3 concurrent jobs \(fixed\), 0 busy .*", expected 2 concurrent jobs, 0 busy as in the JSON/],
+    ['text busy', (t) => (t.hooks.text = (x) => x.replace(/\), 0 busy/, '), 1 busy')), /text output has the station line "station: 2 concurrent jobs \(fixed\), 1 busy .*", expected 2 concurrent jobs, 0 busy/],
+    ['text station', (t) => (t.hooks.text = (x) => x.replace('station:', 'jobs:')), /text output has no station line; expected 2 concurrent jobs, 0 busy as in the JSON/],
     ['text queue', (t) => (t.hooks.text = (x) => x.replace('queue:', 'jobs:')), /text output has no queue: line under Worker https:\/\/nibfin-1/],
     ['text name', (t) => (t.hooks.text = (x) => x.replace('nibfin-host: desk-1a2b3c4d', 'nibfin-host:')), /text output has no nibfin-host line/],
   ];
@@ -372,7 +376,7 @@ test('R5.43: a job that starts between the two host reads matches either of them
   const out = await t.run();
   equal(out.status, 'passed', out.reason);
   const reason = await failure((x) => (x.hooks.view = (v, repo) => void (repo === EXEC && (v.host.nibfinHost.slots[0].busy = 2))));
-  match(reason, /slots shows 2 busy scripted slot\(s\), but podman exec \S+ nibfin host status printed 0 before and 0 after/);
+  match(reason, /slots shows 2 busy scripted jobs, but podman exec \S+ nibfin host status printed 0 before and 0 after/);
 });
 
 test('R5.44: blockers, a missing or different job, jobsError and a result against the exit code', async () => {
