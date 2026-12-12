@@ -398,7 +398,7 @@ test('confirmedRun with Applying and failed rows but no read-back fails to reach
 
 test('a row failed state with no Applying and no read-back is not a failure end', async (t) => {
   if (skipped) return t.skip(skipped);
-  const d = await dialogWithProgress('<p>Working</p>', 50, false, `${ROWS}<p>Working</p>`);
+  const d = await dialogWithProgress('', null, false, `${ROWS}<p>Working</p>`);
   await rejects(confirmedRun(thePage(), d, 'R9.21', 'station add', { confirmMs: 2000, progressMs: 800 }), (error: Error) => {
     match(error.message, /^R9\.21: expected station add to reach the read-back step; /);
     return true;
