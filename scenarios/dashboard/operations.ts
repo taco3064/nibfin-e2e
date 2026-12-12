@@ -454,10 +454,12 @@ async function readConfirmWaitState(
     confirms > 0 && (await bounded(confirm.first().isVisible(), STATE_READ_MS)) === false;
   const cancel = open ? await bounded(button(d, /^cancel\b/i), STATE_READ_MS) : undefined;
   const segments = open ? ((await bounded(dialogSegments(d), STATE_READ_MS)) ?? []) : [];
-  const failed = CAUSE_CODE.test(text) && FAILED.test(text);
+  const items = open ? ((await bounded(readPreviewItems(d), STATE_READ_MS)) ?? []) : [];
+  // A plan row's "failed" state (for example "State: failed becomes active") is not a failure.
+  const outside = withoutItems(text, items.map((i) => i.text));
+  const failed = CAUSE_CODE.test(outside) && FAILED.test(outside);
   const nextStep = failed ? segments.find((t) => NEXT_STEP.test(t)) : undefined;
   const checking = segments.find((t) => ELAPSED.test(t));
-  const items = open ? ((await bounded(readPreviewItems(d), STATE_READ_MS)) ?? []) : [];
   return {
     open,
     headingBefore,
@@ -466,7 +468,7 @@ async function readConfirmWaitState(
     planning: stillPlanning({ cancel: Boolean(cancel), confirms, items: items.length, checking }),
     checking,
     items,
-    code: failed ? CAUSE_CODE.exec(text)?.[0] : undefined,
+    code: failed ? CAUSE_CODE.exec(outside)?.[0] : undefined,
     nextStep,
     buttons: open
       ? await bounded(d.ariaSnapshot({ timeout: STATE_READ_MS }).then(buttonNamesFromAriaSnapshot), STATE_READ_MS)
@@ -566,10 +568,34 @@ async function dialogText(d: Locator): Promise<string> {
 }
 
 /** Text the dialog shows at the end of a step: every `has` pattern matches and `not`, when given, does not. */
-type DialogEnd = { has: RegExp[]; not?: RegExp };
+type DialogEnd = { has: RegExp[]; not?: RegExp; outsideItems?: true };
 
-const endsIn = (text: string, ends: DialogEnd[]) =>
-  ends.some((e) => e.has.every((r) => r.test(text)) && !(e.not?.test(text) ?? false));
+/**
+ * The dialog text with each plan row's own text (the `[data-item]` rows, read by the same reader
+ * as the dialog) cut out, so a row's state value such as "State: failed becomes active" is not
+ * taken for wording of the dialog itself.
+ */
+export function withoutItems(text: string, rowTexts: string[]): string {
+  let out = text;
+  for (const row of rowTexts) {
+    const at = row === '' ? -1 : out.indexOf(row);
+    if (at >= 0) out = `${out.slice(0, at)} ${out.slice(at + row.length)}`;
+  }
+  return out;
+}
+
+/** A dialog's text, and the same text without its plan rows (see {@link withoutItems}). */
+interface DialogReading {
+  text: string;
+  outside: string;
+}
+
+/** Whether a reading shows one of `ends`: `has` on the outside text for an `outsideItems` end, `not` on the whole text. */
+const endsIn = (r: DialogReading, ends: DialogEnd[]) =>
+  ends.some(
+    (e) =>
+      e.has.every((p) => p.test(e.outsideItems ? r.outside : r.text)) && !(e.not?.test(r.text) ?? false),
+  );
 
 /**
  * Waits, with one bounded Playwright wait (`page.waitForFunction`), until the open dialog's
@@ -580,12 +606,13 @@ const endsIn = (text: string, ends: DialogEnd[]) =>
  * text never ends the wait. Each check looks the dialog up again, as `d` does (the last visible
  * dialog or alertdialog), so a dialog the page re-draws as a new element is still followed.
  */
-async function waitForDialogText(d: Locator, ends: DialogEnd[], timeoutMs: number): Promise<string> {
+async function waitForDialogText(d: Locator, ends: DialogEnd[], timeoutMs: number): Promise<DialogReading> {
   // Regular expressions cannot cross into the page, so each goes as its source and flags.
   type Source = [string, string];
-  const sources: { has: Source[]; not: Source | null }[] = ends.map((e) => ({
+  const sources: { has: Source[]; not: Source | null; outside: boolean }[] = ends.map((e) => ({
     has: e.has.map((r): Source => [r.source, r.flags]),
     not: e.not ? [e.not.source, e.not.flags] : null,
+    outside: e.outsideItems === true,
   }));
   type Shown = ReadElement & { checkVisibility(): boolean };
   // The page calls this with `sources` as its first argument; the reader is built into it.
@@ -597,8 +624,16 @@ async function waitForDialogText(d: Locator, ends: DialogEnd[], timeoutMs: numbe
     const el = open.at(-1);
     if (el === undefined) return false;
     const t = read.text(el);
+    // The text without the plan rows: each row's reading is cut out once, as `withoutItems` does.
+    let o = t;
+    for (const row of Array.from(el.querySelectorAll('[data-item]'), (r) => read.text(r))) {
+      const at = row === '' ? -1 : o.indexOf(row);
+      if (at >= 0) o = o.slice(0, at) + ' ' + o.slice(at + row.length);
+    }
     return list.some(
-      (e) => e.has.every(([s, f]) => new RegExp(s, f).test(t)) && !(e.not && new RegExp(e.not[0], e.not[1]).test(t)),
+      (e) =>
+        e.has.every(([s, f]) => new RegExp(s, f).test(e.outside ? o : t)) &&
+        !(e.not && new RegExp(e.not[0], e.not[1]).test(t)),
     );
   });
   await d
@@ -609,15 +644,28 @@ async function waitForDialogText(d: Locator, ends: DialogEnd[], timeoutMs: numbe
       { timeout: timeoutMs },
     )
     .catch(() => {});
-  return dialogText(d);
+  // One bounded read of both texts, so a redraw between two reads cannot make them disagree.
+  const readBoth = inPage((el, _arg: unknown, r) => {
+    const t = r.text(el as ReadElement);
+    let o = t;
+    for (const row of Array.from((el as ReadElement).querySelectorAll('[data-item]'), (x) => r.text(x))) {
+      const at = row === '' ? -1 : o.indexOf(row);
+      if (at >= 0) o = o.slice(0, at) + ' ' + o.slice(at + row.length);
+    }
+    return { text: t, outside: o };
+  });
+  return (await bounded(d.first().evaluate(readBoth), STATE_READ_MS)) ?? { text: '', outside: '' };
 }
 
 /** The last part of a dialog text for a failure message, or a note that it could not be read. */
 const tail = (t: string) => (t ? t.slice(-400) : 'the dialog text could not be read');
 
-/** A read-back with nothing still applying, and a failure with a cause code. */
+/**
+ * A read-back with nothing still applying, and a failure with a cause code: "failed" or "error"
+ * outside the plan rows with nothing still applying (R9.21, R1.14).
+ */
 const READ_BACK_END: DialogEnd = { has: [READ_BACK], not: APPLYING };
-const FAILED_END: DialogEnd = { has: [CAUSE_CODE, FAILED] };
+const FAILED_END: DialogEnd = { has: [CAUSE_CODE, FAILED], not: APPLYING, outsideItems: true };
 /** The ends of the progress step after Confirm: an item not confirmed (R9.22), a read-back, a failure. */
 const PROGRESS_ENDS: DialogEnd[] = [{ has: [NOT_CONFIRMED] }, READ_BACK_END, FAILED_END];
 
@@ -628,7 +676,8 @@ const PROGRESS_ENDS: DialogEnd[] = [{ has: [NOT_CONFIRMED] }, READ_BACK_END, FAI
  *
  * After Confirm it waits, with one bounded Playwright wait, until the dialog shows one of the
  * end states: an item not confirmed by read-back (fails R9.22), a read-back with nothing still
- * applying (passes), or a cause code with "failed" or "error" (fails `rule`); see
+ * applying (passes), or a cause code with "failed" or "error" outside the plan rows and with nothing
+ * still applying (fails `rule`); see
  * {@link waitForDialogText}. When none appears in time it fails `rule` naming the dialog text at
  * the deadline (R1.14).
  */
@@ -642,10 +691,11 @@ export async function confirmedRun(
   const clicked = await clickPreview(d, rule, `the ${what} dialog`);
   const confirm = await awaitConfirm(page, d, { rule, what, ...clicked, timeoutMs: opts.confirmMs });
   await confirm.click();
-  const text = await waitForDialogText(d, PROGRESS_ENDS, opts.progressMs ?? PROGRESS_WAIT_MS);
+  const reading = await waitForDialogText(d, PROGRESS_ENDS, opts.progressMs ?? PROGRESS_WAIT_MS);
+  const { text } = reading;
   if (NOT_CONFIRMED.test(text)) fail('R9.22', `every ${what} item confirmed by read-back`, tail(text));
-  if (endsIn(text, [READ_BACK_END])) return text;
-  if (endsIn(text, [FAILED_END])) fail(rule, `${what} to apply`, tail(text));
+  if (endsIn(reading, [READ_BACK_END])) return text;
+  if (endsIn(reading, [FAILED_END])) fail(rule, `${what} to apply`, tail(text));
   return fail(rule, `${what} to reach the read-back step`, tail(text));
 }
 
