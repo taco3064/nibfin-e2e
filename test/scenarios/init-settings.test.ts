@@ -645,3 +645,142 @@ test('the read-back helpers judge settings, list reads and keep the provisioning
   equal(bounded.length, 4);
   equal((await remoteReads(h.kit, 0, 3_000, async () => 1, () => false)).length, 1);
 });
+
+/** The message of the failure that ends the scenario. */
+async function thrown(run: () => Promise<unknown>): Promise<string> {
+  let text = '';
+  await rejects(run, (e: Error) => {
+    text = e.message;
+    return true;
+  });
+  return text;
+}
+
+/** Passes every read of the execution sandbox's repository through `change`. */
+function onSettingsReads(h: Harness, change: (data: Record<string, unknown>) => Record<string, unknown>): void {
+  const github = h.kit.github;
+  const rest = github.rest.bind(github);
+  github.rest = (async (method: string, path: string, ...more: unknown[]) => {
+    const got = await (rest as (m: string, p: string, ...r: unknown[]) => Promise<{ data: Record<string, unknown> }>)(method, path, ...more);
+    return method === 'GET' && path === `/repos/${EXEC}` ? { ...got, data: change(got.data) } : got;
+  }) as typeof github.rest;
+}
+
+/** Aborts the run during the first pause for which `when` holds. */
+function abortDuringPause(h: Harness, when: () => boolean): void {
+  const sleep = h.kit.sleep;
+  h.kit.sleep = async (ms) => {
+    await sleep(ms);
+    if (when()) h.abort();
+  };
+}
+
+const execSettings = (h: Harness) => Object.fromEntries(Object.keys(HELD).map((k) => [k, h.repo(EXEC).settings[k]]));
+const SEEDED_KEYS = ['delete_branch_on_merge', 'pull_request_creation_policy', 'allow_squash_merge', 'allow_merge_commit'] as const;
+
+test('seeded settings that read old at first and then hold pass, and init runs only after they read as seeded', async () => {
+  let last: Record<string, unknown> = {};
+  let beforeInit: Record<string, unknown> | undefined;
+  const t = harness((_, n) => {
+    if (n === 0) beforeInit = last;
+    return undefined;
+  });
+  t.h.fake.settingsLag.set(EXEC, 2);
+  onSettingsReads(t.h, (data) => (last = data));
+  const out = outcome(await t.run());
+  equal(out.status, 'passed', out.reason);
+  for (const k of SEEDED_KEYS) equal(beforeInit?.[k], DRIFTED[k], k);
+  t.restored();
+});
+
+for (const key of SEEDED_KEYS) {
+  test(`a seeded ${key} that never reads back stops before init, naming the write's answer and each read`, async () => {
+    const t = harness();
+    onSettingsReads(t.h, (data) => ({ ...data, [key]: HELD[key] }));
+    const reason = await thrown(t.run);
+    const values = (v: Record<string, unknown>) =>
+      `pull_request_creation_policy ${String(v.pull_request_creation_policy)}, delete_branch_on_merge ${String(v.delete_branch_on_merge)}, allow_rebase_merge true, allow_squash_merge ${String(v.allow_squash_merge)}, allow_merge_commit ${String(v.allow_merge_commit)}`;
+    ok(
+      reason.startsWith(
+        `seeding the settings on o/exec did not take: ${key} is ${String(HELD[key])}, expected ${String(DRIFTED[key])}; GitHub answered the settings write with 200: ${values(DRIFTED)}; reads after the write: [`,
+      ),
+      reason,
+    );
+    const stale = values({ ...DRIFTED, [key]: HELD[key] });
+    equal(reason.split(` s after the write's answer): ${stale}`).length - 1, 11, reason);
+    match(reason, /\[\d{4}-\d\d-\d\dT[\d:.]+Z \(0\.0 s after the write's answer\): /);
+    match(reason, / \(30\.0 s after the write's answer\): [^;]*\]$/);
+    doesNotMatch(reason, /visibility|private|R4\.14|R5\.35|R5\.67|after init/);
+    equal(inits(t.h), 0);
+    deepEqual(execSettings(t.h), HELD);
+    t.restored();
+  });
+}
+
+test("the restore writes init's settings although reads still show them on a drifted sandbox", async () => {
+  const t = harness();
+  // Every read after the seeding write still shows the values from before it, which are init's.
+  t.h.fake.settingsLag.set(EXEC, undefined);
+  const reason = await thrown(t.run);
+  match(reason, /^restoring o\/exec after the drift step did not stick: settings not as init set them: /);
+  match(reason, /; the step had also failed: seeding the settings on o\/exec did not take: /);
+  deepEqual(execSettings(t.h), HELD);
+  equal(inits(t.h), 0);
+});
+
+test('restored settings that read old at first and then hold pass', async () => {
+  const t = harness((h, n) => {
+    if (n !== 1) return undefined;
+    Object.assign(h.repo(EXEC).settings, DRIFTED);
+    h.fake.settingsLag.set(EXEC, 2);
+    return undefined;
+  });
+  const out = outcome(await t.run());
+  equal(out.status, 'passed', out.reason);
+  deepEqual(execSettings(t.h), HELD);
+  t.restored();
+});
+
+test('restored settings that never hold are named next to the other leftovers', async () => {
+  const t = harness((h, n) => {
+    if (n !== 1) return undefined;
+    Object.assign(h.repo(EXEC).settings, DRIFTED);
+    h.fake.ignoredPatches.set(EXEC, undefined);
+    openPull(h, 50);
+    h.fake.failures.set(`PATCH /repos/${EXEC}/pulls/50`, 403);
+    return undefined;
+  });
+  const reason = await thrown(t.run);
+  match(reason, /^restoring o\/exec after the waitForCi step did not stick: o\/exec: pull request #50 is still open /);
+  match(
+    reason,
+    /; settings not as init set them: delete_branch_on_merge is true, expected false, pull_request_creation_policy is all, expected collaborators_only, allow_squash_merge is true, expected false, allow_merge_commit is true, expected false; GitHub answered the restore's write with 200: pull_request_creation_policy all, delete_branch_on_merge true, allow_rebase_merge true, allow_squash_merge true, allow_merge_commit true; 11 reads over 30\.0 s/,
+  );
+});
+
+test('an abort while the seeded settings are awaited ends the wait, and the sandbox is still restored', async () => {
+  const t = harness();
+  t.h.fake.settingsLag.set(EXEC, undefined);
+  abortDuringPause(t.h, () => true);
+  const reason = await thrown(t.run);
+  match(reason, /the settings could not be read back: harness budget of 190 min ran out/);
+  match(reason, /; the step had also failed: harness budget of 190 min ran out/);
+  equal(inits(t.h), 0);
+  deepEqual(execSettings(t.h), HELD);
+});
+
+test('an abort while the restored settings are awaited ends the wait and keeps the other leftovers', async () => {
+  let restoring = false;
+  const t = harness((h, n) => {
+    if (n !== 1) return undefined;
+    restoring = true;
+    Object.assign(h.repo(EXEC).settings, DRIFTED);
+    h.fake.ignoredPatches.set(EXEC, undefined);
+    openPull(h, 50);
+    h.fake.failures.set(`PATCH /repos/${EXEC}/pulls/50`, 403);
+    return undefined;
+  });
+  abortDuringPause(t.h, () => restoring);
+  const reason = await thrown(t.run);
+  match(reason, /pull request #50 is still open .*; the settings could not be read back: harness budget of 190 min ran out/);
+});

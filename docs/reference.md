@@ -1445,6 +1445,15 @@ exercised: the gate cannot uninstall the staging App. When the owner's installat
 sandboxes, the reason ends with a note that says so. A sandbox it does not cover is `run state`,
 because the provisioning `init` required it, and there is no note.
 
+GitHub can read old values for a while after a write. After the scenario drifts the settings, it
+therefore reads them back for up to 30 s, every 3 s, and runs `init` only once
+`allow_squash_merge`, `allow_merge_commit`, `delete_branch_on_merge` and
+`pull_request_creation_policy` all read as seeded. When they never do, the failure names the settings
+that differ, what GitHub answered to the write, and the time and values of each read. It is a failed
+setup, not a verdict on `init`. After every step the restore writes `init`'s settings without reading
+them first and reads them back for the same window; settings that do not read back are named with the
+other leftovers.
+
 ### The `runner-add-setup` scenario
 
 The scenario id stays; it judges `station add` (Proposal R5.103), the first command of the `nibfin` step.
