@@ -93,6 +93,7 @@ import type { AutoShown, Dashboard, PageRead, Secrets, View } from './support.ts
 import { repoOperation, STATION_ADD, STATION_LOGIN, STATION_REMOVE, STATION_SETUP, STATION_UPGRADE } from './operations.ts';
 import { judgeViewWorker, peakOf, runnerViewProblems, stationStatusOf, stationTileProblems } from './runner-checks.ts';
 import type { StationStatus, StationViewRead } from './runner-checks.ts';
+import { namesStoppedRun } from './stopped-run.ts';
 import { inPage, pageReader, visibleText, visibleTexts } from './visible-text.ts';
 import type { ReadElement } from './visible-text.ts';
 
@@ -308,9 +309,12 @@ async function searchSet(ctx: RunContext): Promise<Listed> {
   };
 }
 
-const CONCLUSIONS: [string, RegExp][] = [
+// The first entry that matches is the conclusion, so failure wording on a stopped run still reads as
+// a failure, and a stopped run that also has a cancelled or skipped badge reads as stopped.
+const CONCLUSIONS: [string, Pick<RegExp, 'test'>][] = [
   ['success', /\b(success|succeeded|passed)\b/i],
   ['failure', /\b(failure|failed)\b/i],
+  ['stopped', { test: namesStoppedRun }],
   ['cancelled', /\b(cancelled|canceled)\b/i],
   ['skipped', /\bskipped\b/i],
   ['in progress', /\b(in progress|running|queued)\b/i],
@@ -359,6 +363,14 @@ export function runConclusion(parts: string[]): string {
   return CONCLUSIONS.find(([, re]) => re.test(text))?.[0] ?? `unknown:${text.slice(-80)}`;
 }
 
+/** The texts of the run rows that name a run stopped by its closed Issue and yet read as a failure. */
+export function stoppedShownAsFailure(rows: string[][]): string[] {
+  return rows
+    .filter((parts) => runConclusion(parts) === 'failure')
+    .map((parts) => parts.join(' ').replace(/\s+/g, ' ').trim())
+    .filter(namesStoppedRun);
+}
+
 /** A control's accessible name as the reader gives it: its aria-label, else the text it shows. */
 const controlName = inPage((e, _a: unknown, read) => read.label(e as ReadElement));
 
@@ -404,6 +416,8 @@ interface StripView {
   name?: string;
   /** The open dialog's texts other than its headings, description and run rows. */
   notes?: string[];
+  /** Run rows that name a stopped run but read as a failure. */
+  stoppedAsFailure?: string[];
 }
 
 /**
@@ -424,7 +438,7 @@ async function stripConclusions(page: Page, el: Locator): Promise<StripView> {
   const rows = await runRowParts(shown);
   await closeDialog(page);
   await page.keyboard.press('Escape');
-  return { strip, conclusions: rows.map(runConclusion), name, notes };
+  return { strip, conclusions: rows.map(runConclusion), name, notes, stoppedAsFailure: stoppedShownAsFailure(rows) };
 }
 
 /**
@@ -471,7 +485,13 @@ async function readStrips(page: Page, listed: Issue[]): Promise<StripRead[]> {
       continue;
     }
     const part = stripPart(view.name ?? '', view.conclusions.length, view.notes ?? []);
-    out.push({ issue, conclusions: view.conclusions, ...(part === undefined ? {} : { part }) });
+    const { stoppedAsFailure } = view;
+    out.push({
+      issue,
+      conclusions: view.conclusions,
+      ...(part === undefined ? {} : { part }),
+      ...(stoppedAsFailure?.length ? { stoppedAsFailure } : {}),
+    });
   }
   return out;
 }

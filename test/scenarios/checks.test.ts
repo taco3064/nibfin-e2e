@@ -610,6 +610,24 @@ test('the Nibfin-run light is the result of the latest job (R9.15)', () => {
   ok(lightProblem('nibfinRun', succeeded, noResult, OPTS)?.includes('not judged'));
 });
 
+test('a latest job ended ISSUE_CLOSED is a neutral stop, never a failure or a success (R9.76, R4.58)', () => {
+  const stopped = runLight('ISSUE_CLOSED');
+  equal(stateOfLight(stopped), 'stopped');
+  for (const label of [
+    'Nibfin runs 已停止：Issue 已關閉',
+    'Nibfin runs Stopped: Issue closed shape of #7: ISSUE_CLOSED',
+    'Nibfin runs No result to report',
+  ])
+    equal(lightProblem('nibfinRun', label, stopped, OPTS), undefined, label);
+  for (const label of ['The latest job failed', 'The latest job succeeded']) {
+    const text = `Nibfin runs ${label}`;
+    const p = lightProblem('nibfinRun', text, stopped, OPTS);
+    ok(p?.includes('/lastJob/result="ISSUE_CLOSED"') && p.includes('→ stopped') && p.includes(`"${text}"`), p);
+  }
+  ok(lightProblem('nibfinRun', 'Nibfin runs Reading the last job…', stopped, OPTS)?.includes('not judged'));
+  equal(stateOfLight(runLight('PLAN_ISSUE_CLOSED')), 'bad');
+});
+
 test('a light whose data changed while the view was read passes when it agrees with either status', () => {
   const [success, fail1] = [runLight('success'), runLight('AGENT_RUN_FAILED')];
   const text = 'Nibfin runs The latest job failed shape of #7: AGENT_RUN_FAILED';
@@ -699,6 +717,26 @@ test('each finished job needs a run row of its own, without any link (R9.2, R4.5
   deepEqual(runRowsMissing([route, route], rows), [route]);
   deepEqual(runRowsMissing([{ stage: 'shape', result: 'success' }], rows), [{ stage: 'shape', result: 'success' }]);
   deepEqual(runRowsMissing([route], []), [route]);
+});
+
+test('a finished ISSUE_CLOSED job is found by its stage with the code or the stopped wording (R9.2, R9.76)', () => {
+  const stopped = { stage: 'shape', result: 'ISSUE_CLOSED' };
+  for (const row of [
+    'shape · ISSUE_CLOSED · on host 1 Dec 2026, 10:05 o/r',
+    'shape 已停止：Issue 已關閉 on host',
+    'shape Stopped: Issue closed on host',
+  ])
+    deepEqual(runRowsMissing([stopped], [row]), [], row);
+  for (const row of [
+    'deliver 已停止：Issue 已關閉 on host',
+    'shape · on host 1 Dec 2026, 10:05 o/r',
+    'shape Stopped on host',
+    'shape · PLAN_ISSUE_CLOSED · on host',
+  ])
+    deepEqual(runRowsMissing([stopped], [row]), [stopped], row);
+  const other = { stage: 'shape', result: 'AGENT_RUN_FAILED' };
+  deepEqual(runRowsMissing([other], ['shape Stopped: Issue closed']), [other]);
+  deepEqual(runRowsMissing([stopped, stopped], ['shape Stopped: Issue closed']), [stopped]);
 });
 
 test('the session comes from the exchange response body or header', () => {

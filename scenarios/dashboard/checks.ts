@@ -5,6 +5,7 @@ import { PENDING_MARKER } from '../lib/marks.ts';
 import { causeCodes } from '../lib/joblog.ts';
 import { briefRecord, labelAddedAt, RESOLUTION_CLASSES, resolutionRecord } from '../lib/resolution.ts';
 import type { ResolutionRecord } from '../lib/resolution.ts';
+import { namesStoppedRun, STOPPED_RESULT } from './stopped-run.ts';
 
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -1543,8 +1544,12 @@ function numberedNames(issues: ShownIssue[]): string {
 /** The repo view's three health lights (Proposal R9.4). */
 export type LightKey = 'nibfinRun' | 'image' | 'worker';
 
-/** The state a light should show: `neutral` is neither healthy nor a problem (for example no job yet). */
-export type LightState = 'good' | 'bad' | 'neutral';
+/**
+ * The state a light should show: `neutral` is neither healthy nor a problem (for example no job yet)
+ * and must only not read as good; `stopped` is the neutral state of a run stopped because its Issue
+ * was closed, which must not read as bad either (Proposal R9.76).
+ */
+export type LightState = 'good' | 'bad' | 'neutral' | 'stopped';
 
 /**
  * What `status --json` says a light should show: the fields read (each as `path=value`) and the
@@ -1624,8 +1629,8 @@ const given = (v: unknown) => v !== undefined && v !== null;
  * says whether the schema defines a path; a light whose fields the schema lacks gives `missing`
  * with those paths and nothing is guessed.
  *
- * - Nibfin run (the repository's latest finished job): result `success` is good; another result, or
- *   an error reading it, is bad; no job is neutral.
+ * - Nibfin run (the repository's latest finished job): result `success` is good; `ISSUE_CLOSED` is
+ *   stopped; another result, or an error reading it, is bad; no job is neutral.
  * - Image (what this host's nibfin-host runs): no image is bad; without a latest image to compare
  *   with it is neutral; the same reference is good and another one bad.
  * - Worker connection (nibfin-host's link): `connected` is good; any other state, or none, is bad.
@@ -1641,13 +1646,16 @@ export function expectedLights(
     if (missing.length) return { missing };
     const fields = paths.map((p) => fieldRead(p, fieldAt(doc, p)));
     const s = state();
-    return s === 'good' || s === 'bad' || s === 'neutral' ? { fields, state: s } : { fields, unreadable: s };
+    return s === 'good' || s === 'bad' || s === 'neutral' || s === 'stopped'
+      ? { fields, state: s }
+      : { fields, unreadable: s };
   };
   return {
     nibfinRun: derive('nibfinRun', () => {
       if (!given(at('lastJob'))) return given(at('lastJobError')) ? 'bad' : 'neutral';
       const result = at('lastJob', 'result');
       if (typeof result !== 'string' || !result) return 'status --json gives a /lastJob without a result';
+      if (result === STOPPED_RESULT) return 'stopped';
       return result === 'success' ? 'good' : 'bad';
     }),
     image: derive('image', () => {
@@ -1667,8 +1675,8 @@ export function expectedLights(
  * `waitedMs`; `schemaPath` names the schema file read. Checked in this order: a light whose
  * fields the schema lacks or whose fields give no state is not judged; text still loading is
  * never judged good or bad; a good state needs good wording and no bad wording; a bad state
- * needs bad wording; a neutral state must not read as good. Every failure names the fields read,
- * the derived state and the light text shown.
+ * needs bad wording; a neutral state must not read as good; a stopped state must have neither good
+ * nor bad wording. Every failure names the fields read, the derived state and the light text shown.
  */
 export function lightProblem(
   key: LightKey,
@@ -1687,7 +1695,13 @@ export function lightProblem(
     return `${label}: still loading after ${seconds(o.waitedMs)}, not judged; ${derived}; ${says}`;
   const bad = badWording.test(text);
   const good = goodWording.test(text) && !bad;
-  const agrees = expected.state === 'good' ? good : expected.state === 'bad' ? bad : !good;
+  const agreement: Record<LightState, boolean> = {
+    good,
+    bad,
+    neutral: !good,
+    stopped: !bad && !goodWording.test(text),
+  };
+  const agrees = agreement[expected.state];
   return agrees ? undefined : `${label}: ${derived}; ${says}`;
 }
 
@@ -1845,13 +1859,18 @@ export function listedJobs(doc: unknown, number: number): { jobs: ListedJob[]; p
   };
 }
 
-/** The jobs of `jobs` without a run row of their own in `rows`: each row stands for one job and names its stage and result. */
+/**
+ * The jobs of `jobs` without a run row of their own in `rows`: each row stands for one job and names
+ * its stage and result. A job stopped because its Issue was closed may show the stopped wording in
+ * place of its result code (Proposal R9.76).
+ */
 export function runRowsMissing(jobs: ListedJob[], rows: string[]): ListedJob[] {
   const left = [...rows];
   const names = (text: string, word: string) =>
     new RegExp(`(?<![\\w-])${escapeRe(word)}(?![\\w-])`, 'i').test(text);
   return jobs.filter((j) => {
-    const at = left.findIndex((row) => names(row, j.stage) && names(row, j.result));
+    const showsResult = (row: string) => (j.result === STOPPED_RESULT ? namesStoppedRun(row) : names(row, j.result));
+    const at = left.findIndex((row) => names(row, j.stage) && showsResult(row));
     if (at >= 0) left.splice(at, 1);
     return at < 0;
   });
@@ -1961,13 +1980,15 @@ export const quote = (t: string, max = 200) => `"${t.replace(/\s+/g, ' ').trim()
 /**
  * What the harness read from one listed Issue's run strip. `issue` is `repo#number`.
  * `notRead` says why no conclusions were read; `part` says why the read covers only part of
- * the Issue's runs.
+ * the Issue's runs; `stoppedAsFailure` holds the texts of rows that name a run stopped because
+ * its Issue was closed and yet read as a failure.
  */
 export interface StripRead {
   issue: string;
   conclusions: string[];
   notRead?: string;
   part?: string;
+  stoppedAsFailure?: string[];
 }
 
 // Dialog notes that say the list holds only part of the Issue's runs.
@@ -2056,14 +2077,18 @@ function stripCounts(r: StripRead): string {
   const parts = RUN_BUCKETS.map(([name, , names]) => [name, r.conclusions.filter((c) => names.includes(c)).length] as const)
     .filter(([, n]) => n > 0)
     .map(([name, n]) => `${name} ${n}`);
-  const other = r.conclusions.filter((c) => !RUN_BUCKETS.some(([, , names]) => names.includes(c))).length;
-  if (other) parts.push(`other ${other}`);
+  // Unknown conclusions fail before any tally is quoted, so only stopped runs are in no bucket.
+  const stopped = r.conclusions.filter((c) => c === 'stopped').length;
+  if (stopped) parts.push(`stopped ${stopped}`);
   return `${r.issue} ${parts.length ? parts.join(', ') : 'no runs'}`;
 }
 
 /**
  * The R9.1 run statistics: every listed Issue's strip was read, every run shows a known
- * conclusion, and each Runs tile bucket equals the strips' tally. A mismatch names each
+ * conclusion, no run stopped by its closed Issue is shown as a failure, and each Runs tile bucket
+ * equals the strips' tally. Stopped runs have no bucket of their own and no rule says where they
+ * are counted, only that they are not counted as failed (Proposal R9.76): the other buckets may
+ * together exceed their tally by at most the number of stopped runs. A mismatch names each
  * Issue's counts, the Issues read in part and whether the tile called its counts a lower bound.
  */
 export function checkRunStats(reads: StripRead[], tile: RunsTile): void {
@@ -2083,17 +2108,34 @@ export function checkRunStats(reads: StripRead[], tile: RunsTile): void {
   for (const r of reads) for (const c of r.conclusions) tally.set(c, (tally.get(c) ?? 0) + 1);
   const unknown = [...tally.keys()].filter((c) => c.startsWith('unknown:'));
   check(!unknown.length, 'R9.1', 'each listed run to show its conclusion', unknown.join(' | '));
+  const stoppedRows = reads.flatMap((r) => (r.stoppedAsFailure ?? []).map((row) => `${r.issue} ${quote(row)}`));
+  check(
+    !stoppedRows.length,
+    'R9.1',
+    'no run stopped because its Issue was closed to be shown as a failure (R9.76)',
+    () => listWithin(stoppedRows, DETAIL_MAX, 'rows'),
+  );
+  const stopped = tally.get('stopped') ?? 0;
+  // How many runs the buckets judged so far hold above their tally; only stopped runs may be there.
+  let excess = 0;
   const part = reads.filter((r) => r.part !== undefined);
   for (const [name, , names] of RUN_BUCKETS) {
     const want = names.reduce((n, c) => n + (tally.get(c) ?? 0), 0);
     const got = tile.counts[name];
-    if (want || got !== undefined)
+    if (want || got !== undefined) {
+      const extra = (got ?? 0) - want;
+      const spare = name === 'failed' ? 0 : stopped - excess;
       check(
-        (got ?? 0) === want,
+        extra >= 0 && extra <= spare,
         'R9.1',
         `the run statistics to show ${want} ${name} (from the listed Issues' run strips)`,
         () => {
+          const elsewhere =
+            name === 'failed'
+              ? `${stopped} stopped run(s), never counted as failed (R9.76)`
+              : `${stopped} stopped run(s) may be counted in buckets other than failed (R9.76), ${excess} of them in the buckets judged before this one`;
           const detail = [
+            ...(stopped ? [elsewhere] : []),
             `strips: ${listWithin(reads.map(stripCounts), DETAIL_MAX, 'Issues')}`,
             `read in part: ${part.length ? listWithin(part.map((r) => `${r.issue} (${r.part})`), DETAIL_MAX, 'Issues') : 'none'}`,
             `the tile ${tile.lowerBound ? 'says' : 'does not say'} its counts are a lower bound`,
@@ -2104,6 +2146,8 @@ export function checkRunStats(reads: StripRead[], tile: RunsTile): void {
           return `${got} (tile: ${quote(tile.text)}); ${detail.join('; ')}`;
         },
       );
+      excess += extra;
+    }
   }
 }
 

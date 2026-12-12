@@ -9,7 +9,15 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import type { BrowserContext, Locator, Page } from 'playwright-core';
 import { browserLaunchOptions, issueElement, registerIssueEngine } from '../../scenarios/dashboard/support.ts';
-import { issueFeatures, runConclusion, runRowParts, runStrip, runsMissing, textPieces } from '../../scenarios/dashboard/views.ts';
+import {
+  issueFeatures,
+  runConclusion,
+  runRowParts,
+  runStrip,
+  runsMissing,
+  stoppedShownAsFailure,
+  textPieces,
+} from '../../scenarios/dashboard/views.ts';
 import type { Issue } from '../../scenarios/dashboard/github.ts';
 import { childEnv } from '../../src/host/exec.ts';
 
@@ -187,6 +195,17 @@ test('each run row without a link reads its conclusion as a word of its own, nex
     'in progress',
     'unknown:Done 28 Nov 2026, 10:00',
   ]);
+});
+
+test('drawn rows of a run stopped by its closed Issue read as stopped, or as a failure when they say so (R9.76)', async (t) => {
+  const p = await render(t, `<ul>${['Stopped: Issue closed', '已停止：Issue 已關閉', 'failure'].map(runRow).join('')}</ul>`);
+  if (!p) return;
+  const rows = await runRowParts(p.locator('li'));
+  deepEqual(rows.map(runConclusion), ['stopped', 'stopped', 'failure']);
+  deepEqual(stoppedShownAsFailure(rows), []);
+  const failed = await render(t, `<ul>${runRow('<span>ISSUE_CLOSED</span> <span>failure</span>')}</ul>`);
+  if (!failed) return;
+  equal(stoppedShownAsFailure(await runRowParts(failed.locator('li'))).length, 1);
 });
 
 test('a run row leaves out hidden text (R9.1)', async (t) => {

@@ -150,6 +150,36 @@ test('equal buckets pass, and an unknown conclusion still fails as before', () =
   );
 });
 
+test('a stopped run may be left out of every bucket or held in one other than failed (R9.76)', () => {
+  const reads = [read('o/r#1', ['success', 'success', 'failure', 'stopped'])];
+  checkRunStats(reads, runsTile(TILE));
+  checkRunStats(reads, runsTile('Runs 4 runs Succeeded 2 Failed 1 Running 0 Skipped or cancelled 1'));
+  checkRunStats(reads, runsTile('Runs 4 runs Succeeded 3 Failed 1 Running 0'));
+});
+
+test('a stopped run counted as failed, or an excess above the stopped runs, is a mismatch (R9.76)', () => {
+  const reads = [read('o/r#1', ['success', 'success', 'failure', 'stopped'])];
+  const failed = failure(() => checkRunStats(reads, runsTile('Runs 4 runs Succeeded 2 Failed 2')));
+  match(failed, /^R9\.1: expected the run statistics to show 1 failed .*observed 2/);
+  match(failed, /1 stopped run\(s\), never counted as failed \(R9\.76\)/);
+  match(failed, /strips: o\/r#1 succeeded 2, failed 1, stopped 1/);
+  const twice = failure(() =>
+    checkRunStats(reads, runsTile('Runs 5 runs Succeeded 3 Failed 1 Skipped or cancelled 1')),
+  );
+  match(twice, /to show 0 skipped or cancelled .*observed 1/);
+  match(twice, /1 stopped run\(s\) may be counted in buckets other than failed \(R9\.76\), 1 of them/);
+  throws(() => checkRunStats(reads, runsTile('Runs 4 runs Succeeded 4 Failed 1')), /show 2 succeeded/);
+  throws(() => checkRunStats(reads, runsTile('Runs 4 runs Succeeded 1 Failed 1')), /show 2 succeeded/);
+});
+
+test('a stopped run shown as a failure is reported even when the failed count agrees with it (R9.76)', () => {
+  const row = 'shape · ISSUE_CLOSED · on host failure';
+  const reads = [read('o/r#7', ['success', 'success', 'failure'], { stoppedAsFailure: [row] })];
+  const msg = failure(() => checkRunStats(reads, runsTile(TILE)));
+  match(msg, /^R9\.1: expected no run stopped because its Issue was closed to be shown as a failure \(R9\.76\)/);
+  match(msg, /o\/r#7 "shape · ISSUE_CLOSED · on host failure"/);
+});
+
 test('many Issues are shortened and end with how many were left out', () => {
   const reads = Array.from({ length: 200 }, (_, i) => read(`owner/repository#${i + 1}`, ['success']));
   const msg = failure(() => checkRunStats(reads, runsTile('Runs 1 runs Succeeded 1')));
