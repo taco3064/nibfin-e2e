@@ -162,11 +162,14 @@ test('a job that leaves between reads is dropped, one that stays unshown is a pr
   deepEqual(pageStep(stays, [card], station(1, 0, [])), { waiting: [], shown: 1 });
 });
 
-test('a failure names only jobs of the three public Repositories', () => {
+test('a failure names only jobs of the R9.40 Repositories', () => {
   const other: LiveJob = { ...job, repo: 'someone/secret', title: 'Hidden' };
   equal(jobName(other, NIBFIN_REPOS), 'a job of another Repository');
   equal(jobName({ ...job, repo: 'other/nibfin-core' }, NIBFIN_REPOS), 'a job of another Repository');
   equal(jobName({ ...commit, repo: 'github.com/taco3064/gh-nibfin' }, NIBFIN_REPOS), 'a commit job of taco3064/gh-nibfin');
+  deepEqual([...NIBFIN_REPOS].sort(), ['gh-nibfin', 'nibfin-core', 'nibfin-e2e', 'nibfin-plugin']);
+  match(jobName({ ...job, repo: 'taco3064/nibfin-plugin' }, NIBFIN_REPOS), /^the job of taco3064\/nibfin-plugin#/);
+  equal(jobName({ ...job, repo: 'someone/nibfin-plugin' }, NIBFIN_REPOS), 'a job of another Repository');
   const said = [
     ...data(station(1, 1, [{ ...other, stage: undefined }])),
     ...pageProblems(pageStep(watchJobs([other]), [], station(1, 1, [other])), NIBFIN_REPOS),

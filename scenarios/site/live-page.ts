@@ -32,12 +32,12 @@ import {
 import type { PageWatch } from './live-runners.ts';
 
 export const LIVE_URL = 'https://taco3064.github.io/gh-nibfin/live/';
-export const NIBFIN_REPOS = ['nibfin-core', 'gh-nibfin', 'nibfin-e2e'];
+export const NIBFIN_REPOS = ['nibfin-core', 'gh-nibfin', 'nibfin-e2e', 'nibfin-plugin'];
 const OWNER = 'taco3064';
 /** How long the page has to show the grid and a job of the latest data. */
 const PAGE_JOB_MS = 10_000;
 
-/** Self-hosted runner names from the three repositories' recent Nibfin job records. */
+/** Self-hosted runner names from the R9.40 repositories' recent Nibfin job records. */
 async function selfHostedRunnerNames(gh: GitHub): Promise<string[]> {
   const names = new Set<string>();
   for (const repo of NIBFIN_REPOS) {
@@ -139,7 +139,7 @@ export function failureReason(failures: string[], notReached: string[]): string 
 
 export const livePage = defineScenario({
   id: 'live-page',
-  // Only reads taco3064/gh-nibfin's workflows, runs and jobs and the public Live page in its own browser
+  // Only reads the R9.40 repositories' open Issues, Actions runs and jobs and the public Live page in its own browser
   // profile; it writes no Issue, Runner, label, setting or branch, so it runs alongside the other site scenario.
   concurrent: true,
   rules: ['R9.40', 'R9.44', 'R9.11', 'R9.57'],
@@ -289,7 +289,7 @@ export const livePage = defineScenario({
       mismatch.join('; '),
     );
 
-    // R9.40: read-only repo views of exactly the three repositories.
+    // R9.40: read-only repo views of exactly the four R9.40 repositories.
     const repos = snapshotRepos(snapshots[0]?.data);
     check(
       repos.join(',') === [...NIBFIN_REPOS].sort().join(','),
@@ -333,6 +333,6 @@ export const livePage = defineScenario({
     failed('R9.11', 'no station or host name in the Live data or page', leaks);
     const reason = failureReason(failures, runnerData.notReached);
     if (reason !== undefined) throw new Error(reason);
-    return `Live page: ${frames.length} messages (${checked.length} checked) from ${new URL(sockets[0] as string).host}; three read-only repo views; open Issues match; no token, station or host names (${runnerNames.length} self-hosted runner names checked); ${runnerSummary(received, Boolean(judged), gridMatched)}`;
+    return `Live page: ${frames.length} messages (${checked.length} checked) from ${new URL(sockets[0] as string).host}; ${NIBFIN_REPOS.length} read-only repo views; open Issues match; no token, station or host names (${runnerNames.length} self-hosted runner names checked); ${runnerSummary(received, Boolean(judged), gridMatched)}`;
   },
 });

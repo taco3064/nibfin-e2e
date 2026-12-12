@@ -947,8 +947,8 @@ text only, and the Dashboard's responses are never mocked or intercepted.
   [an unexercised situation fails](#issue-fixture-kit-scenarioslibissue-kitts): e2e must not give the Owner's stations
   work (R8.29), so when no cell is busy while the scenario watches, it can pass, and its result says that
   the busy part was not seen. The result also says when jobs were seen but the page was not judged.
-- A failure names the Repository, Issue number and title only of jobs of nibfin-core, gh-nibfin and
-  nibfin-e2e.
+- A failure names the Repository, Issue number and title only of jobs of the R9.40 Repositories (nibfin-core,
+  gh-nibfin, nibfin-e2e and nibfin-plugin).
 
 ## Coverage map
 
