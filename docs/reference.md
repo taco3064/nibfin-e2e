@@ -1105,6 +1105,47 @@ cursor was not followed, and when every Issue state was read, so the unread mark
 Names of the account's other repositories are hidden in reasons and samples. While the Worker does not
 implement R14.27, `initialize` gets 401: the scenario is a precondition not reached and writes nothing.
 
+**`mcp-issue-card`** (Linux, R14.20) judges the data behind the MCP App's Issue card and the answer it
+writes. As the card does, it reads `view_repo` for the execution sandbox and answers a waiting choice
+through `exclusion`: a preview with `option` or `reply`, then the same with the preview's `ref` and
+`yes: true`. The `answer` tool is not used: it refuses an Issue that has an exclusion record, which a
+waiting choice always has. It needs the `nibfin` step and, before any write, a session whose `tools/list`
+names both tools and every Runner slot on `scripted`.
+
+It files these fixtures, assigned to the test owner, and closes them as not planned:
+
+| Fixture | How it is made |
+|---|---|
+| blocker-open, blocker-closed | no labels, so no Job runs; the second is closed |
+| blocked | `scope` and `pause`, with a `blocked_by` edge to each blocker |
+| choose-option, choose-words | the [product-decision fixture](#dashboard-and-site-scenarios) of `dashboard-resolution` (`decisionFixture`, `decisionBody`, `awaitDecisionStop`), each with its own title and code file, waited for until its record is finished (`awaitRecord`) |
+| auto | the same fixture with its scripted repair held 20 min, filed after the two records are finished, so it stays 自動排除中 |
+
+- **The card's data:** `view_repo` gives each fixture (the blockers apart) GitHub's title and URL and the
+  stage its labels give. Every Issue's `openBlockers` is the count of `OPEN` entries in its `blockedBy`,
+  and the blocked fixture's is 1 with both blockers listed. The two choices and the auto fixture have
+  their `jobs` newest first, the newest one equal to the Worker's newest record
+  (`gh nibfin status --json`); the held repair is in `liveJobs` with `latestRun` `running`.
+- **The options:** `view_repo` (`repair.state` `choose`, with the record's URL) and the `exclusion` read
+  (`waiting-for-choice`, with a `ref` and `can_answer`) list the two scripted options with only the first
+  recommended.
+- **自動排除中:** shown as `repairing` with its reason and no options. An answer is refused with
+  `NOT_WAITING_FOR_CHOICE` and writes nothing. The fixture is then closed, which stops its held Job.
+- **The answers:** one choice is answered with the recommended option, the other in words unique to the
+  run. A preview writes nothing and shows the decision comment and the removal of `pending`. After the
+  confirm, GitHub has that comment by the test owner and no `pending`, and the tool's `read_back` agrees.
+  Each answered fixture is then paused.
+
+A check is a precondition not reached, never a pass, when the slots are not all on `scripted`; when a
+`blocked_by` edge does not read back; when a choice does not reach a finished record with options; when
+the auto fixture is not seen in 自動排除中, or its record finishes early; when the Worker's records or the
+running jobs were not read or changed around the view; and when someone else changed a fixture. A reason
+of a run that reached the views ends with two notes: 需要你處理 is not exercised (its content-only display
+shares the refusal above, and its fixture needs an invalid `.nibfin/settings.json` on `main`), and the
+refusal below write access (R9.56) is not exercised (R8.32). It also names any fixture job still running
+5 min after the fixtures were closed. While the Worker does not implement R14.27, `initialize` gets 401:
+the scenario is a precondition not reached and writes nothing.
+
 ## Coverage map
 
 `coverage-map.json` lists every Proposal rule, in Proposal order, by its `R` id:

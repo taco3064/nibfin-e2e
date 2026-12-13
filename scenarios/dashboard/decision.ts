@@ -82,12 +82,12 @@ export function decisionScript(slug: string): Script {
   };
 }
 
-/** The fixture body for the files under `src/<slug>.js`; it names no rounding rule and carries its script. */
-export function decisionBody(slug: string): string {
-  return withScript(
-    changeRequest(slug, 'roundHalf(x)', 'rounds a number to the nearest integer', DECISION_EXTRA),
-    decisionScript(slug),
-  );
+/**
+ * The fixture body for the files under `src/<slug>.js`; it names no rounding rule and carries its script,
+ * which a caller may replace, for example to hold the repair longer.
+ */
+export function decisionBody(slug: string, script: Script = decisionScript(slug)): string {
+  return withScript(changeRequest(slug, 'roundHalf(x)', 'rounds a number to the nearest integer', DECISION_EXTRA), script);
 }
 
 /** The product-decision fixture: `scope`, the Owner as Assignee. */
