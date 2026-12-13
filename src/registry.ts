@@ -63,8 +63,8 @@ const late = (s: Scenario, after: string[] = []) => ordered(s, { after: [...MANA
 // without `scope`. Then the scenarios of scenarios/index.ts, the site and the Dashboard scenarios,
 // which need earlier work in the sandboxes to have settled. live-page, which only reads
 // gh-nibfin and the public Live page, follows them; the scenarios on either side of it are not
-// concurrent. mcp-auth, which only reads the staging Worker's /mcp, comes next to it. runner-add-login (alone, with no fixture waiting for a Runner)
-// starts a Codex login and abandons it at the guide. runner-remove, which removes the station,
+// concurrent. mcp-auth, which only reads the staging Worker's /mcp, comes right after live-page.
+// runner-add-login (alone, with no fixture waiting for a Runner) starts a Codex login and abandons it at the guide. runner-remove, which removes the station,
 // its host key and the login volume and then restores the station, runs last. Each dependency is declared in `order` (see
 // `Scenario.order`): a leg ordered by failure history (`orderScenarios`) moves scenarios only as
 // far as those declarations allow, and with no history runs this list as it is.
