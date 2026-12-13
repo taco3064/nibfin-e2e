@@ -1196,6 +1196,62 @@ or R14.31, for which nibfin-core names none yet; and each other tool's own behav
 scenario. While the Worker does not implement R14.27, `initialize` gets 401: the scenario is a
 precondition not reached and writes nothing.
 
+**`mcp-planning`** (Linux, R14.18) judges what the server owns of planning in a chat. It needs the
+`nibfin` step. It reads `tools/list` before any write, which must mark `scope_guide`, `repo_tree`,
+`repo_read`, `code_search`, `issue_search` and `publish_plan` `readOnlyHint: true` and `publish_apply`
+`false`.
+
+- **The guide:** `scope_guide` has non-empty `scope_skill`, `shape_investigation`, `writing_rules` and
+  `chat_steps`. When `build` is a commit, the first is `skills/scope/SKILL.md` of nibfin-core at that
+  commit exactly, and the second the lines of its `skills/shape/SKILL.md` from
+  `## Investigation for Scope` up to the next `## ` heading. Only `build` and the four lengths are
+  sampled.
+- **The valid manifest** has a manual Issue `a` and an automatic Issue `b` blocked by it, both in the
+  execution sandbox and assigned to the test owner, under the plan id `e2e-mcp-planning-<tag>`. `b` gets
+  `scope` but stays blocked by the open `a`, so no Job starts.
+
+Each refusal is one `publish_plan` call on a manifest with one fault, which must answer `refused` with
+the code of that fault naming the culprit, and with no other check code (`PLAN_LOOKUP_INCOMPLETE` is
+never one by itself):
+
+| Case | Change from the valid manifest | Code |
+|---|---|---|
+| sections | `b` without `## Estimate and disclosure` | `SECTION_MISSING` |
+| assignee | `b` assigned to `octocat` | `NOT_ASSIGNABLE` |
+| repository | `a` in an unregistered repository | `REPO_NOT_REGISTERED` |
+| cycle | `a` also blocked by `b` | `CYCLE` |
+| blocker | `b` also blocked by a paused fixture Issue (`hold`) | `BLOCKER_NOT_IN_DELIVERY` |
+| duplicate | after publication, a new plan with only `a`'s title | `PLAN_CONFLICT` |
+
+The unregistered repository is the first of the owner's own (`GET /user/repos?affiliation=owner`) that
+is not archived, has Issues, can be pushed to, is no sandbox and is not among `view_hosts`'s `repos`.
+The duplicate case requires `PLAN_CONFLICT`, which the Worker finds by listing the owner's Issues, and
+tolerates `DUPLICATE_ISSUE` beside it, which needs GitHub's search to have indexed `a`. Names of the
+owner's repositories other than the sandboxes are hidden in reasons and samples.
+
+- **Publication:** the preview lists `a` before `b` and the steps to create both, add the edge and add
+  `scope` to `b`, and writes nothing. `publish_apply` is called again while it answers `partial`, at most
+  4 more times. GitHub then has both Issues open with the planned titles, bodies (`{{a}}` replaced, the
+  last line `Plan: <id>`), the owner as Assignee, `scope` on `b` only, and `b` Blocked by `a`.
+- **Rerun:** `publish_plan` answers the same hash and URLs with nothing left, `publish_apply` answers
+  `published` with those URLs, `a` gets no `scope`, and GitHub lists one Issue per title with the plan
+  line.
+
+`hold` and the published Issues are closed as not planned, `b` before `a`. A deferred sweep also closes
+every open Issue of the owner whose plan line names this run, as a failed publication may not name what
+it created.
+
+A check is a precondition not reached, never a pass, when its tool is not listed; when the Worker's
+`build` is no commit or nibfin-core cannot be read there (the exact guide comparison); when no
+unregistered writable repository exists, `view_hosts` cannot tell the registered ones, or the Worker
+answers `REPO_WRITE_REQUIRED` for the chosen one; when `octocat` can be assigned; when a GitHub read
+fails; when an Issue already has a planned title; when the plan was not published (the read-back, rerun
+and duplicate); and when someone else changed a fixture. A reason of a run that opened the session ends
+with notes: the model's Plan, `PLAN_READY` and the client's confirmation are not judged; a publication
+failing part-way is not exercised (unless an answer was `partial`); and the read tools' own answers are
+not judged. While the Worker does not implement R14.27, `initialize` gets 401: the scenario is a
+precondition not reached and writes nothing.
+
 ## Coverage map
 
 `coverage-map.json` lists every Proposal rule, in Proposal order, by its `R` id:

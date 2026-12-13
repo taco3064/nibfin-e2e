@@ -40,6 +40,7 @@ import { mcpAuth } from '../scenarios/mcp/auth.ts';
 import { mcpHosts } from '../scenarios/mcp/hosts.ts';
 import { mcpIssueCard } from '../scenarios/mcp/issue-card.ts';
 import { mcpOperations } from '../scenarios/mcp/operations.ts';
+import { mcpPlanning } from '../scenarios/mcp/planning.ts';
 import { mcpStatus } from '../scenarios/mcp/status.ts';
 
 // Creating the services touches nothing: the environment is read and `.e2e-work/` is
@@ -77,6 +78,9 @@ const late = (s: Scenario, after: string[] = []) => ordered(s, { after: [...MANA
 // and it too ends its Jobs and closes its fixtures before those three.
 // mcp-operations files fixture Issues but starts no Job, so it comes after the same scenarios and
 // mcp-issue-card, and it closes its fixtures before those three.
+// mcp-planning publishes fixture Issues but starts no agent Job, because its `scope` Issue stays blocked
+// by an open manual Issue, so it comes after the same scenarios and mcp-operations, and it closes its
+// fixtures before those three.
 // runner-add-login (alone, with no fixture waiting for a Runner) starts a Codex login and abandons it at the guide. runner-remove, which removes the station,
 // its host key and the login volume and then restores the station, runs last. Each dependency is declared in `order` (see
 // `Scenario.order`): a leg ordered by failure history (`orderScenarios`) moves scenarios only as
@@ -139,6 +143,7 @@ export const scenarios: Scenario[] = [
   late(mcpHosts(services), ['dashboard-views', 'dashboard-operations', 'issue-closed-run', 'dashboard-resolution', 'mcp-status']),
   late(mcpIssueCard(services), ['dashboard-views', 'dashboard-operations', 'issue-closed-run', 'dashboard-resolution', 'mcp-status', 'mcp-hosts']),
   late(mcpOperations(services), ['dashboard-views', 'dashboard-operations', 'issue-closed-run', 'dashboard-resolution', 'mcp-status', 'mcp-hosts', 'mcp-issue-card']),
+  late(mcpPlanning(services), ['dashboard-views', 'dashboard-operations', 'issue-closed-run', 'dashboard-resolution', 'mcp-status', 'mcp-hosts', 'mcp-issue-card', 'mcp-operations']),
   late(dashboardLoginRelay),
   late(runnerAddLogin),
   // Alone, with no Job on the Claude login volume: starts a Claude re-login, abandons it at the guide.
