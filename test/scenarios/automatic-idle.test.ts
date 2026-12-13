@@ -48,3 +48,22 @@ test('the entry of the owner is read, not another installation of the same Worke
   match(work(other, entry({ queue: queue(1, 0), jobs: [{ repo: 'o/exec', issue: 1, stage: 'shape' }] })), /; listed: shape job of o\/exec#1$/);
   equal(work(other), 'status lists no Worker of O, so its jobs are not known');
 });
+
+test('without an entry of the owner, the errors of the entries that name no owner are quoted, not their jobs', () => {
+  const keys = { code: 'podman_failed', message: 'connection keys unreadable' };
+  const unkeyed = entry({ owner: undefined, queue: undefined, queueError: keys, statusError: keys, reposError: keys });
+  equal(
+    work(unkeyed),
+    `status lists no Worker of O, so its jobs are not known; the Worker entry ${URL_} names no owner and reports podman_failed: connection keys unreadable`,
+  );
+  const unlisted = entry({
+    owner: undefined,
+    queue: queue(1, 0),
+    jobs: [{ repo: 'other/x', issue: 9, stage: 'shape' }],
+    reposError: { code: 'github_unreachable', message: 'installations could not be listed' },
+  });
+  equal(
+    work(entry({ owner: 'other', reposError: { code: 'not_read', message: 'of another owner' } }), unlisted),
+    `status lists no Worker of O, so its jobs are not known; the Worker entry ${URL_} names no owner and reports github_unreachable: installations could not be listed`,
+  );
+});
