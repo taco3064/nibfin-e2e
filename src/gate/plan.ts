@@ -1,5 +1,4 @@
 import { computeCoverage } from '../coverage.ts';
-import { WATCHED_REPOS } from '../host/config.ts';
 import type { GitHub } from '../host/github.ts';
 import { select } from '../select.ts';
 import { isExcluded } from '../types.ts';
@@ -12,7 +11,6 @@ import type { LegPlatform, PlanHistory, ScenarioRestriction } from '../plan-file
 import type { Selection } from '../select.ts';
 import { mergeAttributions } from './attribution.ts';
 import type { Attribution } from './attribution.ts';
-import { authorityCitations } from './citations.ts';
 import { decisionTable } from './decisions.ts';
 import { cap, fence } from './file.ts';
 import { HISTORY_WINDOW_DAYS, readFailureHistory } from './history.ts';
@@ -20,6 +18,8 @@ import type { Decision } from './decisions.ts';
 import { listDeliveredSince, readImpact } from './impact.ts';
 import type { ChangeContext, DeliveredWithin, ImpactSource, IssueRef } from './impact.ts';
 import type { Resume } from './interrupted.ts';
+import { openScopeRules } from './waiting.ts';
+import type { WaitingSource } from './waiting.ts';
 
 /** `preface` holds decisions made before planning, such as how `since` was found; they lead the summary. */
 export type PlanRequest =
@@ -103,29 +103,6 @@ export interface Plan {
   execute: boolean;
   decisions: Decision[];
   summary: string;
-}
-
-interface ScopeIssue {
-  html_url?: string;
-  body?: string | null;
-  pull_request?: unknown;
-}
-
-/** Rules cited by open `scope` Issues in the watched repositories: the Proposal is ahead of the implementation. */
-async function openScopeCitations(gh: GitHub, entries: MapEntry[]): Promise<Map<RuleId, string[]>> {
-  const out = new Map<RuleId, string[]>();
-  for (const repo of WATCHED_REPOS) {
-    const issues = await gh.list<ScopeIssue>(`/repos/${repo}/issues?state=open&labels=scope`);
-    for (const issue of issues) {
-      if (issue.pull_request) continue;
-      for (const id of authorityCitations(issue.body ?? '', entries).ids) {
-        const list = out.get(id) ?? [];
-        if (issue.html_url && !list.includes(issue.html_url)) list.push(issue.html_url);
-        out.set(id, list);
-      }
-    }
-  }
-  return out;
 }
 
 /** The decision that an `--all` run without real AI cannot release (Proposal R8.16, R8.27). */
@@ -222,7 +199,7 @@ export async function makePlan(
   }
 
   const byId = new Map(entries.map((e) => [e.id, e]));
-  const cited = ids.length ? await openScopeCitations(gh, entries) : new Map<RuleId, string[]>();
+  const listed = ids.length ? await openScopeRules(gh) : new Map<RuleId, WaitingSource[]>();
   const waiting: WaitingRule[] = [];
   const excluded: Plan['excluded'] = [];
   const unknown: RuleId[] = [];
@@ -234,10 +211,12 @@ export async function makePlan(
       decisions.push({ subject: id, decision: 'not run', reason: `the coverage map does not test it: ${entry.notE2e}` });
       continue;
     }
-    const issues = cited.get(id);
-    if (issues) {
-      waiting.push({ id, issues });
-      decisions.push({ subject: id, decision: 'waiting', reason: `cited by open scope Issue ${issues.join(', ')}` });
+    const sources = listed.get(id);
+    if (sources) {
+      waiting.push({ id, issues: sources.map((s) => s.url) });
+      const where = sources.map((s) => `${s.url} (${s.line} line)`).join(', ');
+      const reason = `in the Proposal rules: line of open scope Issue ${where}`;
+      decisions.push({ subject: id, decision: 'waiting', reason });
       continue;
     }
     if (!entry) {

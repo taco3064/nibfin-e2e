@@ -59,7 +59,10 @@ export interface ScenarioResult extends ScenarioOutcome {
 /** The most text one sample keeps; a longer one is cut and marked `truncated`. */
 export const SAMPLE_CAP = 64 * 1024;
 
-/** A selected rule that an open `scope` Issue still cites: the Proposal is ahead of the implementation (Proposal R8.20). */
+/**
+ * A selected rule listed in the `Proposal rules:` line of an open `scope` Issue, or of its approved
+ * Shape: the Proposal is ahead of the implementation (Proposal R8.20).
+ */
 export interface WaitingRule {
   id: RuleId;
   issues: string[];

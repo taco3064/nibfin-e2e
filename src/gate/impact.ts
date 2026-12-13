@@ -115,6 +115,20 @@ interface Comment {
 const labelNames = (issue: Issue) => (issue.labels ?? []).map((l) => (typeof l === 'string' ? l : (l.name ?? '')));
 
 /**
+ * The Issue's approved Shape comments: those that start with the Shape marker and are by
+ * `login`, the token account. Only a single one counts as the approved Shape.
+ */
+export async function approvedShapes(
+  gh: GitHub,
+  repo: string,
+  number: number,
+  login: string | undefined,
+): Promise<Comment[]> {
+  const comments = await gh.list<Comment>(`/repos/${repo}/issues/${number}/comments`);
+  return comments.filter((c) => (c.body ?? '').startsWith(SHAPE_MARKER) && c.user?.login === login);
+}
+
+/**
  * The rules a delivered Issue affects: the approved Shape's `Proposal rules:` line, or,
  * without a usable line, the Issue's authority citations. A nibfin-e2e Issue adds the
  * rules its merged pull requests' changed files affect (`readChanges`). Everything is read
@@ -144,8 +158,7 @@ export async function readImpact(
   }
 
   const { data: me } = await gh.rest<{ login?: string }>('GET', '/user');
-  const comments = await gh.list<Comment>(`/repos/${ref.repo}/issues/${ref.number}/comments`);
-  const shapes = comments.filter((c) => (c.body ?? '').startsWith(SHAPE_MARKER) && c.user?.login === me.login);
+  const shapes = await approvedShapes(gh, ref.repo, ref.number, me.login);
 
   let state: ImpactState;
   let ids: RuleId[] = [];
