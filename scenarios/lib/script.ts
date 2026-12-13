@@ -17,12 +17,14 @@ export type ScriptRole =
 /**
  * One role's entry: `delay` holds the role like a slow agent (whole seconds, 0–3600), `result`
  * is the role's `nibfin-result` JSON as the agent would write it, and `fail` makes the agent
- * call fail. A role the script does not name takes its default, which completes the Issue.
+ * call fail with that error code; only a usage limit takes a `reset`, a UTC time to the whole
+ * second (the `fail` row of nibfin-core's src/stages/README.md). A role the script does not name
+ * takes its default, which completes the Issue.
  */
 export interface ScriptEntry {
   delay?: number;
   result?: Record<string, unknown>;
-  fail?: 'AGENT_RUN_FAILED' | 'AGENT_USAGE_LIMIT';
+  fail?: { code: 'AGENT_RUN_FAILED' } | { code: 'AGENT_USAGE_LIMIT'; reset?: string };
 }
 
 export type Script = Partial<Record<ScriptRole, ScriptEntry>>;
