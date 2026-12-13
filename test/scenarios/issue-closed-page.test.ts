@@ -80,6 +80,21 @@ test('the "Failed" colour is that of its swatch, not of its name', async (t) => 
   deepEqual(await failedColours(p), []);
 });
 
+test('the "Failed" colour is waited for, for a bounded time, until the "Run colors" list is drawn', async (t) => {
+  const p = await render(
+    t,
+    `<div id="slot"></div><script>setTimeout(() => {
+      document.getElementById('slot').innerHTML = ${JSON.stringify(LEGEND)};
+    }, 300)</script>`,
+  );
+  if (!p) return;
+  deepEqual(await failedColours(p, 5000), ['rgb(200, 0, 0)']);
+  await p.setContent('<p>Reading runs…</p>');
+  const started = Date.now();
+  deepEqual(await failedColours(p, 300), []);
+  ok(Date.now() - started >= 250);
+});
+
 test('a bar or row drawn in the "Failed" colour by background, text or border is found', async (t) => {
   const p = await render(
     t,
