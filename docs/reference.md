@@ -249,14 +249,18 @@ after the Owner approves it (see Release below).
   selected rules only real-AI smoke scenarios cover when the run has no real AI. A delivered Issue selects the
   ids of its approved Shape's `Proposal rules:` line; a Shape without the line,
   with a malformed line, or no single Shape falls back to the `R` ids, ranges and
-  `§` sections under the Issue's `## Authority`, and the decisions say so. A
+  `§` sections the Issue cites as its authority (below), and the decisions say so. A
   nibfin-e2e Issue also selects from the files its merged PRs (branches
   `nibfin/issue-<n>` and `nibfin/issue-<n>-cd-<k>`) changed: a `scenarios/**`
   file selects the rules of the scenarios defined in it or in a file importing
   it; `src/**` outside `src/gate/`, or `sandbox-template/**`, selects every rule;
   docs, tests, gate code and configuration select nothing. An
   Issue not closed with `delivered` selects nothing. A rule cited by an open
-  `scope` Issue in nibfin-core or gh-nibfin is `waiting`. Selected rules without a
+  `scope` Issue in nibfin-core or gh-nibfin is `waiting`. For both the fallback and
+  `waiting`, an Issue's citations are read only from the text under a `## Authority`
+  heading (up to the next `## ` heading) and from a paragraph that starts a line with
+  `Authority:` or `Authority (…):` (up to the next blank line or `## ` heading);
+  ids mentioned elsewhere in the body do not count. Selected rules without a
   scenario are `gaps`; other uncovered rules (every one in `--all`) are
   `unselectedGaps` and only listed.
 - `report --plan <path> --results <dir>`: reads every `*.json` result under
