@@ -325,7 +325,9 @@ async function runIssueClosed(ctx: RunContext, secrets: Secrets): Promise<string
     const el = issueElement(page, title);
     if (!(await el.count())) throw new Error(`the person view draws no element of ${repo}#${issue}`);
     const strip = await runStrip(el);
-    let failed = await failedColours(page);
+    // Read while no dialog is open (a modal one hides the page from role queries) and outside the
+    // run list part, so a problem there does not leave the colour unread.
+    let failed = await failedColours(page, DRAW_WAIT_MS);
 
     await part('the run strip', async () => {
       const bars = el.first().getByRole('img', { name: /\bshape\b/i });
@@ -356,7 +358,6 @@ async function runIssueClosed(ctx: RunContext, secrets: Secrets): Promise<string
         judge(shownProblem(what, text));
         drawn.push({ what, colours: await drawnColours(rows.nth(i)) });
       }
-      if (!failed.length) failed = await failedColours(page);
       await closeDialog(page);
       await page.keyboard.press('Escape');
       if (!seen) throw new Error(`the run list of #${issue} has no row of its shape run`);
@@ -376,6 +377,11 @@ async function runIssueClosed(ctx: RunContext, secrets: Secrets): Promise<string
       if (count.unread !== undefined) throw new Error(count.unread);
     });
 
+    if (!failed.length) {
+      // The runs may have finished loading only after the waits above ended.
+      await closeDialog(page);
+      failed = await failedColours(page);
+    }
     if (!failed.length)
       throw new Error('the page gives no colour to "Failed" in a "Run colors" list, so no colour was compared');
     for (const d of drawn) judge(colourProblem(d.what, d.colours, failed));

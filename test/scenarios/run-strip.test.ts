@@ -36,9 +36,11 @@ const issueA: Issue = {
 };
 const WAIT = { timeoutMs: 1500, everyMs: 100 };
 
-const card = (strip: string) =>
-  `<article><h3>${A}</h3><a href="${URL_A}">#1</a><ol><li>Shape</li><li>Deliver</li><li>Done</li></ol>` +
-  `<div id="strip">${strip}</div><button>Resume</button></article>`;
+const card = (strip: string, title?: string, blocker?: string) =>
+  `<article><h3>${title === undefined ? A : `<a href="${URL_A}">${title}</a>`}</h3><a href="${URL_A}">#1</a>` +
+  `<ol><li>Shape</li><li>Deliver</li><li>Done</li></ol><div id="strip">${strip}</div>` +
+  `${blocker === undefined ? '' : `<p>Waiting on <a href="https://github.com/o/r/issues/9">#9 ${blocker}</a></p>`}` +
+  `<button>Resume</button></article>`;
 
 let context: BrowserContext | undefined;
 let page: Page | undefined;
@@ -157,6 +159,7 @@ test('a strip that swaps from loading to its controls between the reads of one p
   let swapped = false;
   const controls = {
     or: () => controls,
+    and: () => controls,
     first: () => controls,
     count: async () => {
       if (swapped) return 1;
@@ -166,13 +169,57 @@ test('a strip that swaps from loading to its controls between the reads of one p
   };
   const fake = {
     getByRole: () => controls,
-    locator: () => ({ count: async () => (swapped ? 0 : 1) }),
+    locator: () => ({ count: async () => (swapped ? 0 : 1), evaluateAll: async () => [] }),
     getAttribute: async () => null,
     first: () => ({ evaluate: async () => (swapped ? 'Latest run: success' : 'Reading runs…') }),
   } as unknown as Locator;
   const s = await runStrip(fake, WAIT);
   equal(s.state, 'shown');
   ok(s.waitedMs < WAIT.timeoutMs, `waited ${s.waitedMs} ms`);
+});
+
+/** A title with "Runner" in it, as the hold fixture's has. */
+const HOLD = 'e2e hold: keep one Runner slot busy for 240 s';
+/** Draws the strip's button shortly after the page is rendered. */
+const LATER = `<script>setTimeout(() => {
+  document.getElementById('strip').innerHTML =
+    '<button aria-label="Run history of #1 (2 runs)" onclick="this.dataset.clicked = 1">runs</button>';
+}, 300)</script>`;
+
+for (const [what, title, blocker] of [
+  ['title link', HOLD, undefined],
+  ['blocker link', 'Fixture', HOLD],
+] as const) {
+  test(`a ${what} naming "Runner" does not end the wait while the runs load`, async (t) => {
+    const p = await render(t, card('<span>Reading runs…</span>', title, blocker) + LATER);
+    if (!p) return;
+    const el = issueElement(p, title);
+    const s = await runStrip(el, WAIT);
+    equal(s.state, 'shown');
+    ok(s.strip, 'the strip button');
+    await s.strip.click();
+    equal(await el.locator('#strip button').getAttribute('data-clicked'), '1');
+  });
+}
+
+test('an Issue titled with "Runner" whose runs keep loading is still loading, and one with no control has none', async (t) => {
+  for (const [strip, state] of [
+    ['<span>Reading runs…</span>', 'loading'],
+    ['', 'none'],
+  ] as const) {
+    const p = await render(t, card(strip, HOLD, HOLD));
+    if (!p) return;
+    equal((await runStrip(issueElement(p, HOLD), WAIT)).state, state);
+  }
+});
+
+test('a title that reads like loading runs does not hold the wait', async (t) => {
+  const title = 'Stop loading runs twice';
+  const p = await render(t, card('', title));
+  if (!p) return;
+  const s = await runStrip(issueElement(p, title), WAIT);
+  equal(s.state, 'none');
+  ok(s.waitedMs < WAIT.timeoutMs / 2, `waited ${s.waitedMs} ms`);
 });
 
 /** A run row whose conclusion badge sits right before the start time and repository, as the Dashboard draws it; a Nibfin job has no link. */

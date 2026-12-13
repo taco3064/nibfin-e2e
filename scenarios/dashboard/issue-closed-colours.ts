@@ -2,6 +2,7 @@
 // a stopped run with the colour the page's own "Run colors" list gives to "Failed" (Proposal R9.76),
 // so no colour value or Dashboard attribute is fixed here.
 import type { Locator, Page } from 'playwright-core';
+import { reaches } from './support.ts';
 import { inPage } from './visible-text.ts';
 import type { ReadElement } from './visible-text.ts';
 
@@ -59,13 +60,16 @@ export const drawnColours = (l: Locator) => coloursOf(l, { text: true, fill: fal
 /**
  * The colour the "Run colors" list gives to "Failed": the colour of that entry's swatch, so its
  * background, border or fill and not the colour of its name. Empty when the page shows no such list
- * or entry, or its swatch has no colour.
+ * or entry, or its swatch has no colour. With `waitMs`, first waits up to that long for the entry,
+ * which the Dashboard draws only once the runs are read.
  */
-export async function failedColours(page: Page): Promise<string[]> {
+export async function failedColours(page: Page, waitMs = 0): Promise<string[]> {
   const entry = page
     .getByRole('list', { name: /^\s*run colou?rs\s*$/i })
     .first()
     .getByRole('listitem')
     .filter({ hasText: /\bfail(ed|ure)?\b|失敗/i });
+  // Playwright reads a zero timeout as no bound, so no wait is made then.
+  if (waitMs > 0) await reaches(entry.first(), 'attached', waitMs);
   return (await entry.count()) ? coloursOf(entry, { text: false, fill: true }) : [];
 }

@@ -146,18 +146,25 @@ export interface RunStrip {
 
 // A control named after runs, unless its name itself says the runs are still loading.
 const RUN_CONTROL = /^(?!.*\b(?:reading|loading|fetching)\b.*\bruns?\b).*run/is;
+/** A link that leads to a run. A link that only names an Issue (its title, a blocker) never does. */
+const RUN_LINK = 'a[href*="/actions/runs/"]';
+/** A link to an Issue, whose text is that Issue's title or number rather than the strip's state. */
+const ISSUE_LINK = 'a[href^="https://github.com/"][href*="/issues/"]';
 // Loading text tied to the word "run", so unrelated loading text does not hold the wait.
 const RUNS_LOADING = [/\b(?:reading|loading|fetching)\b[^\n]{0,20}\bruns?\b/i, /\bruns?\b[^\n]{0,20}\bloading\b/i];
 
 /**
  * Waits a bounded time until the element offers a run control or no longer shows its runs
  * loading (an `aria-busy` marker or loading text about runs), so a strip still loading is
- * not mistaken for a missing one. The controls are counted again after the loading reads,
- * so a strip that swaps between loading and its controls within one read is never `none`.
+ * not mistaken for a missing one. A run control is a button whose name matches `RUN_CONTROL`,
+ * or a link with such a name that leads to a run: an Issue's title may itself contain "run", so
+ * a link's name alone does not decide. For the same reason the Issue links' text is left out of
+ * the loading text. The controls are counted again after the loading reads, so a strip that
+ * swaps between loading and its controls within one read is never `none`.
  */
 export async function runStrip(el: Locator, wait: RunStripWait = RUN_STRIP_WAIT): Promise<RunStrip> {
   const buttons = el.getByRole('button', { name: RUN_CONTROL });
-  const controls = buttons.or(el.getByRole('link', { name: RUN_CONTROL }));
+  const controls = buttons.or(el.getByRole('link', { name: RUN_CONTROL }).and(el.locator(RUN_LINK)));
   const start = Date.now();
   const last = await until(
     async () => {
@@ -165,7 +172,11 @@ export async function runStrip(el: Locator, wait: RunStripWait = RUN_STRIP_WAIT)
       if (count > 0) return { controls: count, loading: false };
       const busy =
         (await el.locator('[aria-busy="true"]').count()) > 0 || (await el.getAttribute('aria-busy')) === 'true';
-      const text = await visibleText(el);
+      let text = await visibleText(el);
+      // Longest first, so a short link such as `#1` does not break up a title before it is removed.
+      // The newline keeps the loading patterns from matching across the removed text.
+      const names = (await visibleTexts(el.locator(ISSUE_LINK))).filter(Boolean);
+      for (const name of names.sort((a, b) => b.length - a.length)) text = text.replace(name, () => '\n');
       // Count again: the strip may have swapped from loading to its controls during the
       // loading reads, which would otherwise read as finished with no control.
       const again = await controls.count();
