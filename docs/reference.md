@@ -1221,8 +1221,9 @@ precondition not reached and writes nothing.
   `## Investigation for Scope` up to the next `## ` heading. Only `build` and the four lengths are
   sampled.
 - **The valid manifest** has a manual Issue `a` and an automatic Issue `b` blocked by it, both in the
-  execution sandbox and assigned to the test owner, under the plan id `e2e-mcp-planning-<tag>`. `b` gets
-  `scope` but stays blocked by the open `a`, so no Job starts.
+  execution sandbox and assigned to the test owner, under the plan id `e2e-mcp-planning-<tag>`. `b`'s
+  `## Outcome and ownership` has the line `Proposal rules: none` (R3.74); the manual `a` has no such
+  line. `b` gets `scope` but stays blocked by the open `a`, so no Job starts.
 
 Each refusal is one `publish_plan` call on a manifest with one fault, which must answer `refused` with
 the code of that fault naming the culprit, and with no other check code (`PLAN_LOOKUP_INCOMPLETE` is

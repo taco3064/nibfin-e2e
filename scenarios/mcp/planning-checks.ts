@@ -145,8 +145,18 @@ export interface Manifest {
   edges: Edge[];
 }
 
+const FILLER = 'A fixture of the release gate. It asks for no work.';
+
 const body = (sections: readonly string[], text: Partial<Record<string, string>> = {}) =>
-  sections.map((s) => `## ${s}\n\n${text[s] ?? 'A fixture of the release gate. It asks for no work.'}`).join('\n\n');
+  sections.map((s) => `## ${s}\n\n${text[s] ?? FILLER}`).join('\n\n');
+
+/**
+ * The body of an automatic Issue. Publishing refuses one without exactly one `Proposal rules:` line at
+ * the start of a line, naming rule ids or `none` (Proposal R3.74); a manual Issue needs none. `none`
+ * names no rule to look up in the sandbox's Proposal.
+ */
+const automaticBody = (text: Partial<Record<string, string>> = {}, sections: readonly string[] = AUTOMATIC_SECTIONS) =>
+  body(sections, { 'Outcome and ownership': `${FILLER}\n\nProposal rules: none`, ...text });
 
 /**
  * The valid plan: a manual Issue `a` and an automatic Issue `b` blocked by it. While `a` is open,
@@ -169,7 +179,7 @@ export function manifestFor({ plan, repo, owner, tag }: { plan: string; repo: st
         key: 'b',
         repository: repo,
         title: `[e2e mcp-planning] Planned automatic step (${tag})`,
-        body: body(AUTOMATIC_SECTIONS, { Inputs: 'The result of {{a}}.' }),
+        body: automaticBody({ Inputs: 'The result of {{a}}.' }),
         assignees: [owner],
       },
     ],
@@ -190,6 +200,8 @@ const CHECK_CODES = [
   'DUPLICATE_ISSUE',
   'PLAN_CONFLICT',
   'MANIFEST_INVALID',
+  'RULES_LINE_INVALID',
+  'RULE_UNKNOWN',
 ];
 
 export interface ExpectedRefusal {
@@ -222,7 +234,7 @@ const withIssue = (m: Manifest, key: string, change: Partial<PlannedIssue>) =>
 
 export function sectionsCase(valid: Manifest): RefusalCase {
   const section = 'Estimate and disclosure';
-  const short = body(AUTOMATIC_SECTIONS.filter((s) => s !== section), { Inputs: 'The result of {{a}}.' });
+  const short = automaticBody({ Inputs: 'The result of {{a}}.' }, AUTOMATIC_SECTIONS.filter((s) => s !== section));
   return {
     name: 'sections',
     manifest: variant(valid, 'sections', { issues: withIssue(valid, 'b', { body: short }) }),
@@ -251,7 +263,7 @@ export function cycleCase(valid: Manifest): RefusalCase {
     name: 'cycle',
     // Neither body may name the other Issue: with a cycle there is no creation order.
     manifest: variant(valid, 'cycle', {
-      issues: withIssue(valid, 'b', { body: body(AUTOMATIC_SECTIONS) }),
+      issues: withIssue(valid, 'b', { body: automaticBody() }),
       edges: [...valid.edges, { blocked: 'a', blocked_by: 'b' }],
     }),
     expected: { codes: ['CYCLE'], subject: [] },
