@@ -1252,6 +1252,40 @@ failing part-way is not exercised (unless an answer was `partial`); and the read
 not judged. While the Worker does not implement R14.27, `initialize` gets 401: the scenario is a
 precondition not reached and writes nothing.
 
+**`mcp-docs-usage`** (Linux, R14.24, R14.25) judges the doc tools and the token usage tools. It needs
+the `nibfin` step. It reads `tools/list` before any write, which must mark `docs_search`, `docs_read`,
+`usage_summary` and `issue_usage` `readOnlyHint: true`.
+
+- **The query word** comes from the public `llms-full.txt`
+  (`https://taco3064.github.io/gh-nibfin/llms-full.txt`, read without a credential): a word of an
+  anchored section heading that the file holds nowhere but on that heading's line. The Worker scores a
+  section by the word's hits in it and by the word in its page title and heading, so only that section
+  can score. Without such a word, the first heading's rarest one is searched and the exact first result
+  is not reached.
+- **Docs:** `docs_search` answers 1 to 8 results, each with a title, URL, excerpt and a heading or
+  `null`, mapping to a page and heading of the file; the word's own section is the first and only one.
+  `docs_read` of that page returns the file's text line for line, with agreeing line counts. While a
+  comparison differs, both calls and the file are read again every 30 s for up to 6 min, as the Worker
+  keeps its copy of the file for 300 s.
+- **The forged comment:** it files one paused fixture without `scope`, so no Job runs, and the test owner
+  posts on it a comment in Core's usage format with a model unique to the run. It is not the App bot's,
+  so it must be counted nowhere (R4.60).
+- **Periods:** `usage_summary` refuses 7 days and 1 s with `INVALID_ARGUMENT`, and answers exactly 7 days
+  with the documented fields, token counts only. An incomplete answer is followed by its cursor, at most
+  3 times. Neither the forged model nor the fixture appears in it.
+- **One Issue:** `issue_usage` for the fixture answers state `OPEN`, `usage: null`, `delivered: null` and
+  lists the forged comment under `skipped.other_author`. When the summary counts an Issue, `issue_usage`
+  for the first of `top_tokens` returns usage whose total matches the summary's.
+
+The fixture is closed as not planned. A check is a precondition not reached, never a pass, when its tool
+is not listed; when the public file cannot be read or the Worker's results lie off the public site (the
+fields are still judged); when no heading word is unique to its line; when the forged comment cannot be
+written or someone else changed the fixture; when the summary counts no Issue, or a Job updated that
+Issue's usage comment in between. A reason of a run that opened the session ends with notes: the
+guidance to the model is not judged (R14.26), and the over-limit cursor is not exercised, as no
+deterministic trigger exists (unless a summary was incomplete). While the Worker does not implement
+R14.27, `initialize` gets 401: the scenario is a precondition not reached and writes nothing.
+
 ## Coverage map
 
 `coverage-map.json` lists every Proposal rule, in Proposal order, by its `R` id:
