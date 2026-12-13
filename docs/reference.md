@@ -973,6 +973,46 @@ text only, and the Dashboard's responses are never mocked or intercepted.
 - A failure names the Repository, Issue number and title only of jobs of the R9.40 Repositories (nibfin-core,
   gh-nibfin, nibfin-e2e and nibfin-plugin).
 
+## MCP scenarios
+
+e2e calls the Nibfin MCP tools directly on the staging Worker's `/mcp` with the test owner's App user
+token, and judges only the data the tools return (Proposal R14.27, R8.15). The in-chat card UI, the
+Claude client and its authorization flow are not tested.
+
+**The client** (`createMcpClient`, `scenarios/lib/mcp.ts`) gives `initialize`, `listTools`, `callTool`
+and, for a call with another Bearer, `post`. It sends one JSON-RPC 2.0 message per `POST /mcp`
+(MCP Streamable HTTP, asking for protocol version `2025-06-18`):
+
+- headers `Content-Type: application/json`, `Accept: application/json, text/event-stream`,
+  `Authorization: Bearer <token>` and `User-Agent: nibfin-e2e`; after `initialize` also
+  `MCP-Protocol-Version` and, when the server gave one, `Mcp-Session-Id`;
+- an answer as `application/json` or as `text/event-stream`;
+- 60 s for each call, answer included; no redirect is followed; a URL that is not the bare origin of a
+  `workers.dev` Worker is refused before anything is sent;
+- every error about an answer names the call, the HTTP status (or why no response came) and the start
+  of the answer, at most 200 characters;
+- the token is never logged or sampled: it goes only into the header, and it is taken out of every
+  error and returned value;
+- a tool refusal and a JSON-RPC error of `tools/call` are returned for the scenario to judge.
+
+**The credential** is `E2E_APP_USER_TOKEN`, [the owner's App user token](#the-owners-profile-and-app-user-token).
+It does not expire, and the client sends it to the staging Worker only. The client makes no GitHub call.
+
+**`mcp-auth`** (Linux, R14.27) reads only and needs no provisioning step:
+
+- with the token, `initialize` and `tools/list` succeed, the list names `whoami` and `view_hosts`, and
+  `whoami` reports the test account and an installation on it;
+- a malformed Bearer and a random, well-formed `ghu_` token each get HTTP 401 (the body is not judged);
+- `view_hosts` for `taco3064/nibfin-core`, whose owner `whoami` does not list among the token's
+  installations, is refused with `NOT_INSTALLED` and shows no station, queue or record. This is the
+  installation scope of R14.1 that R14.27 inherits. When the token does reach that account, the check
+  is a precondition not reached.
+
+Its reason always ends with a note that the expired-token half of R14.27 was not exercised, which is
+not a pass of that half. While the Worker does not implement R14.27, the token gets 401: the scenario
+fails under R14.27, quoting the status and the start of the answer, and the [gate](#gate) reports the
+rule `waiting` while an open nibfin-core `scope` Issue cites it.
+
 ## Coverage map
 
 `coverage-map.json` lists every Proposal rule, in Proposal order, by its `R` id:
@@ -1092,6 +1132,8 @@ Scenarios that run fixture Issues use the shared library in `scenarios/lib/`:
   `readLiveBuild` makes the same call and returns the commit the Worker was built from;
   `readLiveSummary` returns the call, the start of the answer, the build and the whole JSON object, which
   `live-page` reads the staging station summary from.
+- `createMcpClient` (`mcp.ts`) calls the staging Worker's `/mcp` with the App user token; see
+  [MCP scenarios](#mcp-scenarios).
 - `readHostPorts` (`listeners.ts`) reads what nibfin-host's container publishes
   (`HostConfig.NetworkMode` and `HostConfig.PortBindings` only) and which TCP sockets listen inside it
   (`/proc/net/tcp` and `/proc/net/tcp6`). With the host's network the sockets cannot be told apart,
