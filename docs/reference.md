@@ -1146,6 +1146,56 @@ refusal below write access (R9.56) is not exercised (R8.32). It also names any f
 5 min after the fixtures were closed. While the Worker does not implement R14.27, `initialize` gets 401:
 the scenario is a precondition not reached and writes nothing.
 
+**`mcp-operations`** (Linux, R14.3) judges the tools for the `gh nibfin` commands and Dashboard
+operations. It needs the `nibfin` step. It reads `tools/list` before any write; each operation needs its
+tools:
+
+| Operation | Tools |
+|---|---|
+| the three status views | `view_person`, `view_repo`, `view_hosts` |
+| `init` | `init` |
+| `setup`'s install link | `setup` |
+| station list, code and revoke | `stations`, `station_code`, `station_revoke` |
+| `pause` / `resume` | `pause`, `resume` |
+| exclusion | `exclusion` |
+| answering `pending` | `answer` |
+| opening `request` | `request` |
+| publishing planned Issues (R14.18) | `publish_plan`, `publish_apply` |
+| Proposal read, search, edit, export, versions and import | `proposal_read`, `proposal_search`, `proposal_edit`, `proposal_export`, `proposal_versions`, `import_proposal` |
+| doc tools (R14.24) | `docs_search`, `docs_read` |
+| token usage | `usage_summary`, `issue_usage` |
+| delivery trend (R14.28) | `view_delivered` |
+
+`pause` and `resume` must take no `confirm` or `yes` argument, and `request` must take `confirm`.
+
+It files three fixtures in the execution sandbox and closes them as not planned. None has `scope` or
+`request` when filed, and the one that gets `request` keeps `pause`, so no Job runs:
+
+| Fixture | Labels when filed |
+|---|---|
+| pause-a | none |
+| pause-b | `pause`, `pending` |
+| request | `pause`, no Assignee |
+
+- **`pause` and `resume`:** one `pause` call on pause-a adds `pause`; one `resume` call on both removes
+  `pause` and `pending`. Each applies without a preview or a confirmation, and the answer's `paused` and
+  `pending` agree with the labels GitHub then reads.
+- **The changing tool** is `request`: its change stays in the sandbox and goes away by closing an Issue.
+  It is called with the title GitHub returned for the request fixture, so it takes that open Issue of
+  the user's instead of filing one. Without `confirm` the preview names the fixture, the `request` label
+  and the Assignee it would add, and nothing changes. The confirm is sent only when the preview reuses
+  the fixture, which is still open with `pause`. It adds `request` and the test owner, answers
+  `existing: true`, and its read-back agrees with GitHub. Should the confirm take another Issue (the
+  fixture was closed just before it), that Issue is paused and closed at once, and the run fails.
+
+A check is a precondition not reached, never a pass: when `tools/list` lacks `pause`, `resume` or
+`request` (the list itself then fails), when someone else changed a fixture, when a GitHub read fails,
+and when the preview offers a new Issue or another one. A run that opened the session ends with three
+notes: a new `request` Issue is not filed (it would start Scope, R3.2); no tool is checked for R14.30
+or R14.31, for which nibfin-core names none yet; and each other tool's own behaviour belongs to its own
+scenario. While the Worker does not implement R14.27, `initialize` gets 401: the scenario is a
+precondition not reached and writes nothing.
+
 ## Coverage map
 
 `coverage-map.json` lists every Proposal rule, in Proposal order, by its `R` id:
