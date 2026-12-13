@@ -65,8 +65,8 @@ const SPECS: Spec[] = [
 const BODY = 'A status fixture of the release gate. It asks for no work.';
 /** Every run of the Shape Author and of the repair agent fails, so the Issue ends stopped with `pending`. */
 const FAILED_BODY = withScript(BODY, {
-  'shape-author': { fail: 'AGENT_RUN_FAILED' },
-  repair: { fail: 'AGENT_RUN_FAILED' },
+  'shape-author': { fail: { code: 'AGENT_RUN_FAILED' } },
+  repair: { fail: { code: 'AGENT_RUN_FAILED' } },
 });
 
 /** A filed fixture with the labels it should still carry when the views are judged. */

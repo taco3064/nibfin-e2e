@@ -20,9 +20,9 @@ test('scriptBlock fences the JSON with an exact nibfin-script opening line; with
     scriptBlock({ 'shape-author': { delay: 5 } }),
     '```nibfin-script\n{\n  "shape-author": {\n    "delay": 5\n  }\n}\n```',
   );
-  const body = withScript('Do it.\n\n', { repair: { fail: 'AGENT_RUN_FAILED' } });
+  const body = withScript('Do it.\n\n', { repair: { fail: { code: 'AGENT_RUN_FAILED' } } });
   match(body, /^Do it\.\n\n```nibfin-script\n/);
-  deepEqual(scriptOf(body), { repair: { fail: 'AGENT_RUN_FAILED' } });
+  deepEqual(scriptOf(body), { repair: { fail: { code: 'AGENT_RUN_FAILED' } } });
 });
 
 test('scriptBlock refuses a delay outside 0–3600 whole seconds and a backtick', () => {
