@@ -1104,10 +1104,18 @@ fixture's code, and repository, stage and result for each fixture) and unfiltere
 
 A check is a precondition not reached, never a pass, when the slots are not all on `scripted` (the
 existing records are still judged) or a fixture could not be set up; when the `summary` changed on every
-try (the filtered summaries and totals are then not compared) or during the cursor walk (the walked
-count); when the registered Repositories or a fixture's Issue state could not be read; and when someone
-else changed a fixture Issue's state. A reason ends with a note when no list had a second page, so the
-cursor was not followed, and when every Issue state was read, so the unread mark was not exercised.
+try (the filtered summaries and totals are then not compared); when the registered Repositories or a
+fixture's Issue state could not be read; and when someone else changed a fixture Issue's state. A
+reason ends with a note when no list had a second page, so the cursor was not followed, and when every
+Issue state was read, so the unread mark was not exercised.
+
+The cursor walk is tried up to 3 times, until the unfiltered `summary` read after it equals the one on
+the first page of the walked list; a retry reads that first page again. When the `summary` changed
+during every walk, the walked count is not compared with `recordsTotal`: this is not a precondition not
+reached, and the reason ends with a note naming the paged call, the number of walks and the summaries
+before and after the last walk. A page-order or cursor problem is an R14.22 failure on the walk that
+shows it.
+
 Names of the account's other repositories are hidden in reasons and samples. While the Worker does not
 implement R14.27, `initialize` gets 401: the scenario is a precondition not reached and writes nothing.
 
