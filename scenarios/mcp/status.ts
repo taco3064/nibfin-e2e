@@ -31,7 +31,6 @@ import {
 } from './status-checks.ts';
 import type { Fixture, Judged, Need, Stage, View } from './status-checks.ts';
 
-const ID = 'mcp-status';
 const MIN = 60_000;
 /** How long the failed fixture's runs, its reruns and its repair job may take to end. */
 const SETTLE_MS = 30 * MIN;
@@ -133,7 +132,7 @@ function dataOf(a: McpToolAnswer): Record<string, unknown> | string {
 
 export function mcpStatus(host: HostServices): Scenario {
   return {
-    id: ID,
+    id: 'mcp-status',
     rules: ['R14.17', 'R14.19', 'R14.23'],
     platforms: ['linux'],
     requires: ['nibfin'],
@@ -179,7 +178,7 @@ export function mcpStatus(host: HostServices): Scenario {
       let fixtures: Filed[] = [];
       for (const s of specs) {
         const issue = await kit.file(repo, {
-          scenario: ID,
+          scenario: 'mcp-status',
           title: `status fixture ${s.key}`,
           body: s.need === 'failed' ? FAILED_BODY : BODY,
           labels: s.labels,
