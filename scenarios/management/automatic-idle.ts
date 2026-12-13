@@ -20,12 +20,27 @@ function jobLine(j: ListedJob): string {
 }
 
 /**
+ * Why `status` may list no Worker of the owner: an entry it could not tie to an owner carries the
+ * error, such as unreadable connection keys or installations that could not be listed. The jobs of
+ * such an entry are not named, because they can be another installation's.
+ */
+function ownerlessErrors(status: HostStatus): string[] {
+  return status.workers
+    .filter((w) => w.owner === undefined)
+    .flatMap((w) => {
+      const errors = [w.queueError, w.statusError, w.reposError].filter((e) => e !== undefined).map(errorLine);
+      return errors.length ? [`the Worker entry ${w.url} names no owner and reports ${[...new Set(errors)].join(', ')}`] : [];
+    });
+}
+
+/**
  * The counts of queued and running jobs of the Worker of `owner` in one `status --json` read, and
  * each job it lists. A list that is missing or incomplete is said to be so, never shown as no jobs.
  */
 export function workerWork(read: { stdout: string; status: HostStatus }, owner: string): string {
   const worker = workerOfOwner(read.status, owner);
-  if (!worker) return `status lists no Worker of ${owner}, so its jobs are not known`;
+  if (!worker)
+    return redact([`status lists no Worker of ${owner}, so its jobs are not known`, ...ownerlessErrors(read.status)].join('; '));
   // The parsed Workers keep the printed order; one shared Worker is listed once for each installation.
   const printed = (JSON.parse(read.stdout) as { nibfin: { workers: Record<string, unknown>[] } }).nibfin.workers;
   const raw = printed[read.status.workers.indexOf(worker)] as Record<string, unknown>;

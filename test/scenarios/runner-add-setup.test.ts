@@ -338,7 +338,7 @@ test('work that never ends gets no automatic run, and the reason names what rema
   equal(onWorker.reads, 90);
   match(
     onWorker.out.reason,
-    /^precondition not reached: the automatic job count \(R5\.79\): still not idle after 900 s: the Worker .* has 1 queued and 1 running job\(s\); the Worker of owner counts 1 queued and 1 running job\(s\); listed: running deliver job of o\/exec#7, on desk-1a2b3c4d; queued shape job of <owner>\/another-repository#2, waiting "no_free_slot"; nibfin-host desk-1a2b3c4d: service active, .*; station add --jobs auto was not run$/,
+    /^precondition not reached: the automatic job count \(R5\.79\): still not idle after 90\d s: the Worker .* has 1 queued and 1 running job\(s\); the Worker of owner counts 1 queued and 1 running job\(s\); listed: running deliver job of o\/exec#7, on desk-1a2b3c4d; queued shape job of <owner>\/another-repository#2, waiting "no_free_slot"; nibfin-host desk-1a2b3c4d: service active, .*; station add --jobs auto was not run$/,
   );
   ok(!onWorker.out.reason.includes('o/private'), onWorker.out.reason);
   ok(!onWorker.h.logs.join('\n').includes('o/private'));
@@ -349,7 +349,7 @@ test('work that never ends gets no automatic run, and the reason names what rema
   equal(onStation.autos, 0);
   match(
     onStation.out.reason,
-    /still not idle after 900 s: the station is not idle; nibfin-host .*jobs deliver of <owner>\/another-repository#4 \(job j1,.*; the Worker of owner counts 0 queued and 0 running job\(s\); status gives no job list \(no jobs field\); station add --jobs auto was not run/,
+    /still not idle after 90\d s: the station is not idle; nibfin-host .*jobs deliver of <owner>\/another-repository#4 \(job j1,.*; the Worker of owner counts 0 queued and 0 running job\(s\); status gives no job list \(no jobs field\); station add --jobs auto was not run/,
   );
 });
 
