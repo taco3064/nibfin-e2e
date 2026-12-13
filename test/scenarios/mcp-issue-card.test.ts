@@ -95,6 +95,16 @@ test('the latest job is the newest record and a running job is shown', () => {
   match(jobProblems(running, f, [], [], idle).problems.join(), /no job of it runs/);
 });
 
+test('the card job and the record are compared by the whole second of their end', () => {
+  const ended = (endedAt: string, more: Partial<IssueJob> = {}): IssueJob => ({ ...record(5), endedAt, ...more });
+  const view = viewOf({ jobs: [job(5, { endedAt: '2026-12-13T10:05:00.661Z' })] });
+  const judge = (before: IssueJob, after = before) => jobProblems(view, f, [before], [after], idle);
+  deepEqual(judge(record(5)), { problems: [], notReached: [] });
+  deepEqual(judge(record(5), ended('2026-12-13T10:05:00.999Z')), { problems: [], notReached: [] });
+  for (const other of [ended('2026-12-13T10:05:01Z'), ended(at(5), { stage: 'repair' }), ended(at(5), { result: 'X' })])
+    match(judge(other).problems.join(), /o\/exec#7 \(blocked\) has newest job .*10:05:00\.661Z.*newest Worker record is /);
+});
+
 const options = (recommended: number[]) => DECISION_OPTIONS.map((o, i) => ({ title: o.title, recommended: recommended.includes(i + 1) }));
 const chooseView = (repair: Json = {}, more: Json = {}) =>
   viewOf({ pending: true, repair: { state: 'choose', record: 'r', options: options([1]), ...repair } }, { state: 'choose' }, more);
