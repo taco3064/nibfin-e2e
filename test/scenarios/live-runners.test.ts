@@ -88,7 +88,23 @@ test('a busy cell needs its job and a job needs each of its facts', () => {
   deepEqual(data(station(1, 1, [{ provider: 'claude', title: ' ' }])), [
     'a job of another Repository lacks its Repository, Issue number, Issue title, stage',
   ]);
-  deepEqual(data(station(1, 1, [{ ...job, title: undefined }])), ['the job of taco3064/nibfin-core#891 lacks its Issue title']);
+  for (const title of [undefined, null])
+    deepEqual(dataProblems(station(1, 1, [{ ...job, title }]), NIBFIN_REPOS), {
+      problems: [],
+      unlisted: ['the job of taco3064/nibfin-core#891 lacks its Issue title'],
+    });
+  // A title that is given but blank or no string is malformed data, a problem by itself.
+  for (const title of ['', ' ', 7, {}])
+    deepEqual(dataProblems(station(1, 1, [{ ...job, title }]), NIBFIN_REPOS), {
+      problems: ['the job of taco3064/nibfin-core#891 lacks its Issue title'],
+      unlisted: [],
+    });
+  // The other facts of an untitled job fail by themselves; only the title waits for the placement.
+  deepEqual(dataProblems(station(1, 1, [{ ...job, title: undefined, stage: undefined }]), NIBFIN_REPOS), {
+    problems: ['the job of taco3064/nibfin-core#891 lacks its stage'],
+    unlisted: ['the job of taco3064/nibfin-core#891 lacks its Issue title'],
+  });
+  deepEqual(dataProblems(station(1, 1, [commit]), NIBFIN_REPOS), { problems: [], unlisted: [] });
   // An entry beyond the busy cells is still judged for its facts.
   match(data(station(1, 0, [{ ...job, stage: '' }])).join(), /lacks its stage/);
 });
@@ -316,6 +332,62 @@ test('a production Worker that answers 404 on /live is not deployed yet: run sta
   deepEqual(out.problems.filter((p) => /runners\.shared|busy cell/.test(p)), []);
   const [reason = ''] = out.notReached;
   for (const fact of [PRODUCTION_WORKER_URL, '404', 'not deployed yet', DIGEST, NEW, 'R8.39']) ok(reason.includes(fact), fact);
+});
+
+const untitled = { ...job, title: undefined };
+const NO_TITLE = 'the job of taco3064/nibfin-core#891 lacks its Issue title';
+
+test('a job without its Issue title is run state while the production Worker is behind or not deployed', async () => {
+  for (const [over, why] of [
+    [{}, /place: behind/],
+    [{ live: 404 }, /answers 404 on \/live; it is not deployed yet/],
+  ] as const) {
+    const r = reads(over);
+    const s = station(1, 1, [untitled]);
+    const out = await judgeData([s, s], r.reads);
+    deepEqual(out.problems, []);
+    equal(out.notReached.length, 1);
+    const [reason = ''] = out.notReached;
+    match(reason, /^R9\.57 not judged: the production Worker/);
+    match(reason, why);
+    equal(reason.split(NO_TITLE).length, 2, reason);
+    equal(r.calls.filter((c) => c === `${PRODUCTION_WORKER_URL}/live`).length, 1);
+  }
+});
+
+test('a job without its Issue title fails a production Worker that is current or cannot be placed', async () => {
+  for (const [over, why] of [
+    [{ build: NEW }, /place: current/],
+    [{ live: 500 }, /returned 500.*unmatched/],
+  ] as const) {
+    const out = await judgeData([station(1, 1, [untitled])], reads(over).reads);
+    deepEqual(out.notReached, []);
+    equal(out.problems.length, 1);
+    ok(out.problems[0]?.startsWith(`${NO_TITLE}; `), out.problems[0]);
+    match(out.problems[0] ?? '', why);
+  }
+});
+
+test('a production Worker that is behind excuses only the absent title', async () => {
+  const stageless = await judgeData([station(1, 1, [{ ...untitled, stage: undefined }])], reads().reads);
+  deepEqual(stageless.problems, ['the job of taco3064/nibfin-core#891 lacks its stage']);
+  match(stageless.notReached.join(), /observed the job of taco3064\/nibfin-core#891 lacks its Issue title$/);
+
+  const quiet = reads();
+  const blank = await judgeData([station(1, 1, [{ ...job, title: ' ' }])], quiet.reads);
+  deepEqual(blank, { problems: [NO_TITLE], notReached: [] });
+  deepEqual(quiet.calls, []);
+
+  const other = await judgeData([station(1, 1, [{ ...untitled, repo: 'someone/secret' }])], reads().reads);
+  match(other.notReached.join(), /observed a job of another Repository lacks its Issue title$/);
+  equal(/secret|891/.test(other.notReached.join()), false);
+});
+
+test('a current staging Worker whose busy job lacks its Issue title fails R9.57', async () => {
+  const out = await judgeStagingData(reads({ staging: summary(1, 1, [untitled]) }).reads, []);
+  deepEqual(out.notReached, []);
+  equal(out.problems.length, 1);
+  ok(out.problems[0]?.startsWith(`${NO_TITLE}; `), out.problems[0]);
 });
 
 test('every /live read goes to the shared production Worker, never to a derived or socket host', async () => {

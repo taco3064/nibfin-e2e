@@ -176,7 +176,7 @@ export async function judgeStagingData(reads: PlaceReads, runnerNames: string[])
 /**
  * The R9.57 verdict on the data of every snapshot: what fails it, and what was not judged because the
  * production Worker is behind or not deployed. The Worker is placed once, and only when a snapshot lacks
- * station fields an older build does not send.
+ * something an older build may not send: a station field or a job's Issue title.
  */
 export async function judgeData(
   snapshots: unknown[],

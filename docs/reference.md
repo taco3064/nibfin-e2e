@@ -944,9 +944,13 @@ text only, and the Dashboard's responses are never mocked or intercepted.
   names the staging URL, what `/live` answered, its commit, the latest image and its commit, and what was
   missing.
 - **The data on the production page.** The same judgement runs on the snapshots of the production Live
-  page. Malformed data is a failure. When a snapshot lacks fields an older build does not send and the
-  production Worker (`PRODUCTION_WORKER_URL`) is behind or answers 404, this part is not judged: the
-  passing result says so and names the production placement, and it does not fail the scenario.
+  page. Malformed data is a failure, a title that is blank or no string included. What an older build may
+  not send is judged only after the production Worker (`PRODUCTION_WORKER_URL`) is placed against the
+  latest image: the station fields, and a job's Issue title (the key is absent or null). When the Worker
+  is behind or answers 404, these are not judged: a passing result says so, names the production
+  placement and what was lacking (for a title, the job), and they do not fail the scenario. When it is
+  current or cannot be placed, each is an R9.57 failure. A job's other missing facts (Repository, Issue
+  number, stage) fail whatever the placement.
 - **The grid (R9.57).** The page's "Capacity" region must show one cell for each concurrent job, as
   many of them busy as the data says. It has 10 seconds a try to agree with the latest data, and passes
   when any read agreed. A page without that region fails.

@@ -15,6 +15,8 @@ export interface LiveJob {
   issue?: number;
   sha?: string;
   title?: string;
+  /** Set when the entry has no title (null or no key), as against one that is blank or not a string. */
+  titleAbsent?: boolean;
   stage?: string;
 }
 
@@ -46,6 +48,7 @@ function liveJob(entry: unknown): LiveJob {
     issue: count(o.issue) || undefined,
     sha: filled(o.sha),
     title: filled(o.title),
+    titleAbsent: o.title === undefined || o.title === null,
     stage: filled(o.stage),
   };
 }
@@ -122,8 +125,8 @@ export interface DataProblems {
   problems: string[];
   /**
    * What a snapshot lacks that an older build of the Worker may not send: the station's concurrent
-   * jobs, the queued and running counts, or any job list for its busy cells. Judged only after the Worker's build is placed against
-   * the latest image.
+   * jobs, the queued and running counts, any job list for its busy cells, or a job's Issue title. Judged
+   * only after the Worker's build is placed against the latest image.
    */
   unlisted: string[];
 }
@@ -132,7 +135,9 @@ export interface DataProblems {
  * What the station data of one snapshot lacks (Proposal R9.57): the concurrent jobs and how many are
  * busy, the queued and running counts, and a job for each busy cell. `busy` above `total`, or more
  * `jobs` entries than busy cells, is no problem by itself: a host may lower its count while jobs still
- * run. The per-provider `slots` are not judged: each provider repeats the station's shared count.
+ * run. The per-provider `slots` are not judged: each provider repeats the station's shared count. A job
+ * without its Issue title is listed apart from its other missing facts, in `unlisted`; a title that is
+ * blank or not a string is a problem like them.
  */
 export function dataProblems(snapshot: unknown, allowed: string[]): DataProblems {
   const r = liveRunners(snapshot);
@@ -156,7 +161,11 @@ export function dataProblems(snapshot: unknown, allowed: string[]): DataProblems
       `${grid.busy} busy cell(s) and ${listed(r)}, so the Repository, Issue number, Issue title and stage of a busy cell are missing`,
     );
   for (const job of r.jobs) {
-    const missing = lacking(job);
+    let missing = lacking(job);
+    if (job.titleAbsent && missing.includes('Issue title')) {
+      unlisted.push(`${jobName(job, allowed)} lacks its Issue title`);
+      missing = missing.filter((fact) => fact !== 'Issue title');
+    }
     if (missing.length) out.push(`${jobName(job, allowed)} lacks its ${missing.join(', ')}`);
   }
   return { problems: out, unlisted };
