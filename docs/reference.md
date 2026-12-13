@@ -1819,6 +1819,11 @@ The scenario id stays; it judges `station add` (Proposal R5.103), the first comm
   Before that, it re-reads `status --json` every 10 s for up to 15 minutes until the station has no job and no
   busy place and the owner's Worker has nothing queued or running; the first read that finds it busy is logged.
   A budget of another kind, or no installed nibfin-host, ends the wait at once, since waiting cannot change it.
+  So does, with the station idle, Worker work that is all held for another host: every counted job is listed,
+  and each one is running on a host other than this machine's nibfin-host that is offline (`HOST_OFFLINE`), or
+  is queued (`EARLIER_JOB`) behind such a job of the same Issue, commit or verification line. The Worker keeps
+  that work until the offline limit (R4.23, `offlineRequeueMinutes`, default 60 minutes), so the reason names
+  each job and that limit.
   Without an idle station and Worker or a limit to compute from, `station add --jobs auto` is not run and the
   reason says why. After a wait that ran out it gives the time waited, the last cause, the queued and running
   counts, each listed job's state, stage, Repository with Issue or commit, host and waiting reason, and the

@@ -353,6 +353,25 @@ test('work that never ends gets no automatic run, and the reason names what rema
   );
 });
 
+test('work held only for another, offline host ends the wait at once and is named', async () => {
+  const r = await waiting((h) => {
+    h.nibfin.queued = 1;
+    h.nibfin.running = 1;
+    h.nibfin.workerJobs = () => [
+      { repo: 'o/private', issue: 2, stage: 'shape', state: 'running', host: 'gone-1a2b', online: false, waiting: 'HOST_OFFLINE' },
+      { repo: 'o/private', issue: 2, stage: 'route', state: 'queued', waiting: 'EARLIER_JOB' },
+    ];
+  });
+  equal(r.autos, 0);
+  equal(r.reads, 0);
+  match(
+    r.out.reason,
+    /the automatic job count \(R5\.79\): the Worker of owner has only work held for an offline host: running shape job of <owner>\/another-repository#2, on gone-1a2b, waiting "HOST_OFFLINE"; queued route job of <owner>\/another-repository#2, waiting "EARLIER_JOB"; .*; station add --jobs auto was not run/,
+  );
+  ok(!r.out.reason.includes('o/private'), r.out.reason);
+  ok(!r.h.logs.some((l) => l.includes('waits up to 900 s')));
+});
+
 test('a reason waiting cannot change is reported without waiting', async () => {
   const r = await waiting((h) => {
     h.nibfin.memory = mem('none', 16 * GIB_KB);

@@ -1,7 +1,7 @@
 // The text runner-add-setup gives of the work left on the owner's Worker.
 import { equal, match } from 'node:assert/strict';
 import { test } from 'node:test';
-import { workerWork } from '../../scenarios/management/automatic-idle.ts';
+import { heldForOfflineHosts, heldWork, workerWork } from '../../scenarios/management/automatic-idle.ts';
 import { parseHostStatus } from '../../scenarios/lib/host-status.ts';
 
 const URL_ = 'https://nibfin.test.workers.dev';
@@ -66,4 +66,55 @@ test('without an entry of the owner, the errors of the entries that name no owne
     work(entry({ owner: 'other', reposError: { code: 'not_read', message: 'of another owner' } }), unlisted),
     `status lists no Worker of O, so its jobs are not known; the Worker entry ${URL_} names no owner and reports github_unreachable: installations could not be listed`,
   );
+});
+
+const HELD = { repo: 'o/exec', issue: 3, stage: 'shape', state: 'running', host: 'gone', online: false, waiting: 'HOST_OFFLINE' };
+const BEHIND = { repo: 'O/Exec', issue: 3, stage: 'route', state: 'queued', waiting: 'earlier_job' };
+
+function held(jobs: unknown, queued: number, running: number, more: Record<string, unknown> = {}, host: unknown = { installed: true, name: 'desk', slots: [], jobs: [] }) {
+  const workers = [entry({ queue: queue(queued, running), jobs, ...more })];
+  const stdout = JSON.stringify({ host: { nibfinHost: host }, nibfin: { path: 'worker', host: 'present', workers } });
+  return heldForOfflineHosts({ stdout, status: parseHostStatus(stdout) }, 'O');
+}
+
+test('a Worker whose only work is held for another, offline host is told apart, with the jobs behind it', () => {
+  equal(held([HELD], 0, 1)?.length, 1);
+  const both = held([HELD, BEHIND], 1, 1);
+  equal(both?.length, 2);
+  const text = heldWork(both ?? [], 'o');
+  match(text, /: running shape job of o\/exec#3, on gone, waiting "HOST_OFFLINE"; queued route job of O\/Exec#3, waiting "earlier_job"; /);
+  match(text, /R4\.23; offlineRequeueMinutes, default 60 minutes, R7\.14/);
+  // A commit's job and a verification line's job have no Issue.
+  const commit = { ...HELD, issue: undefined, sha: 'abc' };
+  equal(held([commit, { ...BEHIND, issue: undefined, sha: 'abc' }], 1, 1)?.length, 2);
+  const line = { ...HELD, issue: undefined, stage: 'verify' };
+  equal(held([line, { ...BEHIND, issue: undefined, stage: 'verify' }], 1, 1)?.length, 2);
+  equal(held([commit, { ...BEHIND, issue: undefined, sha: 'def' }], 1, 1), undefined);
+});
+
+test('any other work, alone or beside held jobs, is left to the bounded wait', () => {
+  const beside = (job: Record<string, unknown>) => held([HELD, job], job.state === 'queued' ? 1 : 0, job.state === 'queued' ? 1 : 2);
+  const running = { repo: 'o/peer', issue: 1, stage: 'deliver', state: 'running' };
+  equal(beside({ ...running, host: 'desk', online: true }), undefined);
+  equal(beside({ ...running, host: 'desk', online: false, waiting: 'HOST_OFFLINE' }), undefined);
+  equal(beside({ ...running, host: 'other', online: true }), undefined);
+  // An older gh-nibfin prints neither `online` nor `waiting`.
+  equal(beside({ ...running, host: 'other' }), undefined);
+  equal(beside({ repo: 'o/peer', issue: 1, stage: 'shape', state: 'queued', waiting: 'NO_FREE_SLOT' }), undefined);
+  equal(beside({ ...BEHIND, issue: 4 }), undefined);
+  equal(beside({ ...BEHIND, repo: 'o/peer' }), undefined);
+  // EARLIER_JOB behind a job that is not held.
+  equal(held([{ ...running, host: 'other', online: true }, { ...BEHIND, repo: 'o/peer', issue: 1 }], 1, 1), undefined);
+  equal(held([BEHIND], 1, 0), undefined);
+});
+
+test('a missing or incomplete job list, or unknown counts or host name, never ends the wait', () => {
+  equal(held(undefined, 0, 1), undefined);
+  equal(held({}, 0, 1), undefined);
+  equal(held([], 0, 0), undefined);
+  equal(held([HELD], 0, 1, { jobsError: { code: 'invalid_jobs', message: '1 left out' } }), undefined);
+  equal(held([HELD, {}], 0, 1), undefined);
+  equal(held([HELD], 1, 1), undefined);
+  equal(held([HELD], 0, 1, { queue: undefined, queueError: { code: 'http_502', message: 'bad gateway' } }), undefined);
+  equal(held([HELD], 0, 1, {}, { installed: true, slots: [], jobs: [] }), undefined);
 });
