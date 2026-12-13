@@ -448,6 +448,7 @@
   { "id": "R9.75", "notE2e": "網站文字" },
   { "id": "R9.76", "platforms": ["linux"], "scenarios": ["issue-closed-run"] },
   { "id": "R9.77", "notE2e": "網站" },
+  { "id": "R9.78", "notE2e": "網站文字" },
   { "id": "R9.47", "notE2e": "網站部署" },
   { "id": "R9.48", "notE2e": "網站部署由驗證線啟動，由 Nibfin 自我開發驗證（R8.15）" },
   { "id": "R9.49", "notE2e": "網站文字" },
@@ -500,5 +501,7 @@
   { "id": "R14.21", "notE2e": "Nibfin MCP 經 Claude 客戶端操作，不在 R8.15 的 e2e 範圍" },
   { "id": "R14.22", "notE2e": "Nibfin MCP 經 Claude 客戶端操作，不在 R8.15 的 e2e 範圍" },
   { "id": "R14.23", "notE2e": "Nibfin MCP 經 Claude 客戶端操作，不在 R8.15 的 e2e 範圍" },
-  { "id": "R14.24", "notE2e": "Nibfin MCP 經 Claude 客戶端操作，不在 R8.15 的 e2e 範圍" }
+  { "id": "R14.24", "notE2e": "Nibfin MCP 經 Claude 客戶端操作，不在 R8.15 的 e2e 範圍" },
+  { "id": "R14.25", "notE2e": "Nibfin MCP 經 Claude 客戶端操作，不在 R8.15 的 e2e 範圍" },
+  { "id": "R14.26", "notE2e": "Nibfin MCP 經 Claude 客戶端操作，不在 R8.15 的 e2e 範圍" }
 ]
