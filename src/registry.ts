@@ -37,6 +37,7 @@ import { imageSwitch } from '../scenarios/management/image-switch.ts';
 import { wording } from '../scenarios/management/wording.ts';
 import { livePage } from '../scenarios/site/live-page.ts';
 import { mcpAuth } from '../scenarios/mcp/auth.ts';
+import { mcpHosts } from '../scenarios/mcp/hosts.ts';
 import { mcpStatus } from '../scenarios/mcp/status.ts';
 
 // Creating the services touches nothing: the environment is read and `.e2e-work/` is
@@ -68,6 +69,8 @@ const late = (s: Scenario, after: string[] = []) => ordered(s, { after: [...MANA
 // mcp-status files fixture Issues and runs scripted Jobs, so it comes after the scenarios whose counts
 // or quiet checks those would disturb; it ends its Jobs and closes its fixtures before
 // dashboard-login-relay, runner-add-login and login-command, which need no fixture waiting for a Runner.
+// mcp-hosts also files fixtures and runs scripted Jobs, so it comes after the same scenarios and after
+// mcp-status, and it too ends its Jobs and closes its fixtures before those three.
 // runner-add-login (alone, with no fixture waiting for a Runner) starts a Codex login and abandons it at the guide. runner-remove, which removes the station,
 // its host key and the login volume and then restores the station, runs last. Each dependency is declared in `order` (see
 // `Scenario.order`): a leg ordered by failure history (`orderScenarios`) moves scenarios only as
@@ -127,6 +130,7 @@ export const scenarios: Scenario[] = [
   // dashboard-operations restored: the provisioned number online, all on the scripted provider (R8.27).
   late(dashboardResolution, ['dashboard-views', 'dashboard-operations']),
   late(mcpStatus(services), ['dashboard-views', 'dashboard-operations', 'issue-closed-run', 'dashboard-resolution']),
+  late(mcpHosts(services), ['dashboard-views', 'dashboard-operations', 'issue-closed-run', 'dashboard-resolution', 'mcp-status']),
   late(dashboardLoginRelay),
   late(runnerAddLogin),
   // Alone, with no Job on the Claude login volume: starts a Claude re-login, abandons it at the guide.

@@ -1063,6 +1063,48 @@ R14.17 is not exercised (the gate has only the test account, R8.32), and the car
 cap are not judged (R8.15). While the Worker does not implement R14.27, `initialize` gets 401: the
 scenario is a precondition not reached, quoting the status, and writes nothing.
 
+**`mcp-hosts`** (Linux, R14.21, R14.22) calls `view_hosts` for the sandboxes' account and judges the data
+it returns. It needs the `nibfin` step.
+
+It runs three fixture Jobs in the execution sandbox on the `scripted` provider (R8.26), and closes their
+Issues as not planned:
+
+| Fixture | How it is made | Record of its `shape` Job | Issue at the views |
+|---|---|---|---|
+| failed | a `scope` Issue whose script fails `shape-author` with `AGENT_RUN_FAILED`; `pause` once the failure is recorded | a failure code | open |
+| success | a hold of 90 s (`startHold`, `finishHold`), which leaves it paused | `success` | open |
+| stopped | a hold whose Issue is closed while it runs (`closeWhileRunning`, `stoppedRecord`) | `ISSUE_CLOSED` | closed, not planned |
+
+It then waits until no fixture job runs or is held, nothing is queued in the Worker and no new fixture
+record appears for 1 min. After 10 min without that it closes the failed fixture, waits up to 5 min
+more, and ends its reason with a note; that fixture is then expected closed.
+
+The views are called unfiltered, with each filter (`repo`, `jobStage`, each result class, the failed
+fixture's code, and repository, stage and result for each fixture) and unfiltered again. When the
+`summary` of the two unfiltered answers differs, all are read again, up to 3 times.
+
+- **R14.22:** the answer has `hosts`, `jobs`, `queue.queued`, `queue.running`, `recordsTotal` and `repos`
+  with the sandbox among them; `recent` holds the newest 20 records (or all); `records` is newest first,
+  50 with a `next` cursor or all without one; without filters no record is a `success`, and with filters
+  every record matches them; the `summary` does not change under filters; every record of an Issue has
+  its `issueUrl`. The first list with a `next` cursor is followed to its end, and the pages must be in
+  order and hold `recordsTotal` records.
+- **R14.21:** `summary` counts `success`, `failed` and `ISSUE_CLOSED` apart, and each count is the
+  `recordsTotal` of its filter (the unfiltered total is `failed` + `ISSUE_CLOSED`); every record of an
+  Issue has `issueState` `open`, or `closed` with `issueStateReason`, or else `issueStateError`.
+- **Fixtures:** each is listed where its result belongs (the success one not in an unfiltered list, the
+  stopped one not under `failed`), with the state and close reason that GitHub's REST API reads for its
+  Issue right after the views.
+
+A check is a precondition not reached, never a pass, when the slots are not all on `scripted` (the
+existing records are still judged) or a fixture could not be set up; when the `summary` changed on every
+try (the filtered summaries and totals are then not compared) or during the cursor walk (the walked
+count); when the registered Repositories or a fixture's Issue state could not be read; and when someone
+else changed a fixture Issue's state. A reason ends with a note when no list had a second page, so the
+cursor was not followed, and when every Issue state was read, so the unread mark was not exercised.
+Names of the account's other repositories are hidden in reasons and samples. While the Worker does not
+implement R14.27, `initialize` gets 401: the scenario is a precondition not reached and writes nothing.
+
 ## Coverage map
 
 `coverage-map.json` lists every Proposal rule, in Proposal order, by its `R` id:
