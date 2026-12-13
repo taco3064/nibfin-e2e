@@ -29,14 +29,34 @@ export function parseShapeLine(body: string): ShapeLine {
   return { state: 'line', ids: [...new Set(line.slice(PREFIX.length + 1).split(', '))] };
 }
 
-/** The text under the `## Authority` heading, up to the next `## ` heading or the end; undefined without the heading. */
-export function authoritySection(body: string): string | undefined {
+const HEADING = /^## Authority\s*$/;
+/** `Authority:` or `Authority (<note>):` from the first column. */
+const LEAD_IN = /^Authority(?: \([^)]*\))?:/;
+
+/**
+ * The text in which an Issue body names its authority, from both body forms: the lines under
+ * a `## Authority` heading, up to the next `## ` heading or the end; and a paragraph starting
+ * `Authority (…):`, after that colon up to the next blank line, `## ` heading or the end.
+ * Every match of either form is joined; undefined when the body has neither.
+ */
+export function authorityText(body: string): string | undefined {
   const lines = body.split('\n').map((l) => l.replace(/\r$/, ''));
-  const start = lines.findIndex((l) => /^## Authority\s*$/.test(l));
-  if (start < 0) return undefined;
-  const rest = lines.slice(start + 1);
-  const end = rest.findIndex((l) => l.startsWith('## '));
-  return (end < 0 ? rest : rest.slice(0, end)).join('\n');
+  const parts: string[] = [];
+  /** The lines from `from` up to the first one that ends the block. */
+  const until = (from: number, ends: (line: string) => boolean) => {
+    const rest = lines.slice(from);
+    const end = rest.findIndex(ends);
+    return end < 0 ? rest : rest.slice(0, end);
+  };
+  lines.forEach((line, i) => {
+    if (HEADING.test(line)) {
+      parts.push(...until(i + 1, (l) => l.startsWith('## ')));
+      return;
+    }
+    const lead = LEAD_IN.exec(line);
+    if (lead) parts.push(line.slice(lead[0].length), ...until(i + 1, (l) => l.trim() === '' || l.startsWith('## ')));
+  });
+  return parts.length ? parts.join('\n') : undefined;
 }
 
 const CITATION = /(?<![A-Za-z0-9])R(\d+)\.(\d+)(?:\s*[–-]\s*R(\d+)\.(\d+))?|§\s?(\d+)(?:\s*[–-]\s*§\s?(\d+))?/g;
@@ -49,12 +69,12 @@ export interface Citations {
 }
 
 /**
- * Collects the rules an Issue cites under `## Authority`: `R<s>.<n>` ids, ranges
+ * Collects the rules an Issue cites as its authority (`authorityText`): `R<s>.<n>` ids, ranges
  * `R<s>.<a>–R<s>.<b>` (expanded to the map ids of that section with a ≤ n ≤ b), and
  * `§<n>` or `§<a>–§<b>` (expanded to every map id in those sections).
  */
 export function authorityCitations(body: string, entries: MapEntry[]): Citations {
-  const text = authoritySection(body) ?? '';
+  const text = authorityText(body) ?? '';
   const ids = new Set<string>();
   const sections: number[] = [];
   const inMap = (pred: (p: { section: number; n: number }) => boolean) => {

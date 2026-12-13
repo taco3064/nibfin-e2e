@@ -77,7 +77,7 @@ export interface ImpactSource {
   shape?: string;
   /** The malformed `Proposal rules:` line, quoted. */
   malformed?: string;
-  /** Set when the selection fell back to the Issue's `## Authority` citations. */
+  /** Set when the selection fell back to the Issue's authority citations. */
   fallback?: { ids: RuleId[]; sections: number[] };
   /** For a nibfin-e2e Issue, the merged pull requests whose changed files were read. */
   pulls?: string[];
@@ -116,7 +116,7 @@ const labelNames = (issue: Issue) => (issue.labels ?? []).map((l) => (typeof l =
 
 /**
  * The rules a delivered Issue affects: the approved Shape's `Proposal rules:` line, or,
- * without a usable line, the Issue's `## Authority` citations. A nibfin-e2e Issue adds the
+ * without a usable line, the Issue's authority citations. A nibfin-e2e Issue adds the
  * rules its merged pull requests' changed files affect (`readChanges`). Everything is read
  * from GitHub now, so a stale or repeated dispatch selects from the current state (Proposal R1.11).
  */
@@ -201,7 +201,7 @@ export async function readImpact(
     ids = cited.ids;
     decisions.push({
       subject: name,
-      decision: "fell back to the Issue's ## Authority",
+      decision: "fell back to the Issue's authority citations",
       reason: cited.ids.length
         ? `cited: ${cited.ids.join(', ')}${cited.sections.length ? ` (sections ${cited.sections.map((s) => `§${s}`).join(', ')})` : ''}`
         : 'it cites no rule or section',

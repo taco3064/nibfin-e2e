@@ -57,6 +57,20 @@ test('a delivered Issue selects the Shape line; rules cited by open scope Issues
   match(p.summary, /\| R3\.2 \| waiting \|/);
 });
 
+test('a rule cited by the authority paragraph of an open scope Issue waits', async () => {
+  const gh = new FakeGate();
+  gh.addIssue(CORE, {
+    title: 'scope',
+    labels: ['scope'],
+    body: '## Outcome and ownership\n\nAuthority (approved): R3.2 (see R5.13).\n\n## Inputs\n\n- R3.1',
+  });
+  const p = await plan(gh, { mode: 'all' });
+  deepEqual(p.waiting, [
+    { id: 'R3.2', issues: ['https://github.com/taco3064/nibfin-core/issues/1'] },
+    { id: 'R5.13', issues: ['https://github.com/taco3064/nibfin-core/issues/1'] },
+  ]);
+});
+
 test('`none` selects nothing and does not execute; unselected gaps are listed only', async () => {
   const gh = new FakeGate();
   delivered(gh, '## Authority\nR3.1', [shape('Proposal rules: none')]);
@@ -68,7 +82,7 @@ test('`none` selects nothing and does not execute; unselected gaps are listed on
   deepEqual(p.unselectedGaps, [{ id: 'R5.14', missingPlatforms: ['macos'] }]);
 });
 
-test('a missing, malformed, absent or duplicated Shape falls back to ## Authority and says so', async () => {
+test('a missing, malformed, absent or duplicated Shape falls back to the Issue\'s authority citations and says so', async () => {
   const cases: [ReturnType<typeof shape>[], string][] = [
     [[shape('no line')], 'missing-line'],
     [[shape('Proposal rules: R3.1–R3.2')], 'malformed-line'],
@@ -83,7 +97,7 @@ test('a missing, malformed, absent or duplicated Shape falls back to ## Authorit
     equal(p.source?.state, state);
     deepEqual(p.source?.fallback, { ids: ['R3.1', 'R5.13', 'R5.14'], sections: [5] });
     deepEqual(p.selection, { all: false, rules: ['R3.1', 'R5.13', 'R5.14'] });
-    match(p.summary, /fell back to the Issue's ## Authority/);
+    match(p.summary, /fell back to the Issue's authority citations/);
     if (state === 'malformed-line') {
       equal(p.source?.malformed, 'Proposal rules: R3.1–R3.2');
       match(p.summary, /malformed Shape line \| treated like a missing line: Proposal rules: R3\.1–R3\.2/);
