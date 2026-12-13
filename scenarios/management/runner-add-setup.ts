@@ -27,7 +27,7 @@ import { hostUnit, latestProviderRestart, restartHost, runnerHostOf } from '../l
 import type { RunnerHost } from '../lib/runners.ts';
 import { startTask } from '../lib/start-task.ts';
 import { DEADLINE, remoteReads, remoteWait } from '../lib/waits.ts';
-import { workerWork } from './automatic-idle.ts';
+import { heldForOfflineHosts, heldWork, workerWork } from './automatic-idle.ts';
 import { hideOutput } from './status-view-checks.ts';
 import type { RepoNames } from './status-view-checks.ts';
 
@@ -207,14 +207,21 @@ function waitingCannotHelp(status: HostStatus, budget: Budget): string | undefin
   return undefined;
 }
 
-/** Why the automatic run is not made now (it needs an idle station and Worker and a limit to compute from), or undefined when it can be. */
-export function automaticNotReached(status: HostStatus, budget: Budget, owner: string): string | undefined {
+/** Why the budget or this machine's station keeps the automatic run from being made now, or undefined when only the Worker could. */
+function stationNotReached(status: HostStatus, budget: Budget): string | undefined {
   const never = waitingCannotHelp(status, budget);
   if (never !== undefined) return never;
   const h = status.nibfinHost;
   if (!h || downProblem(status) !== undefined) return notServing(status);
   if (h.error) return `nibfin-host reports ${errorLine(h.error)}`;
   if (h.jobs.length || (h.shared?.busy ?? 0) > 0) return `the station is not idle; ${hostText(status)}`;
+  return undefined;
+}
+
+/** Why the automatic run is not made now (it needs an idle station and Worker and a limit to compute from), or undefined when it can be. */
+export function automaticNotReached(status: HostStatus, budget: Budget, owner: string): string | undefined {
+  const station = stationNotReached(status, budget);
+  if (station !== undefined) return station;
   const w = workerOfOwner(status, owner);
   if (!w?.queue) return `the queue of the Worker of ${owner} is not known${w?.queueError ? `: ${errorLine(w.queueError)}` : ''}`;
   if (w.queue.queued > 0 || w.queue.running > 0)
@@ -321,7 +328,8 @@ async function checkSlice(c: Check, ctx: RunContext, host: RunnerHost): Promise<
 /**
  * Re-reads status every 10 s, for a bounded time, until the automatic run can be made: work left by
  * what ran before, on the station or in the owner's Worker, ends by itself. Returns undefined then,
- * and otherwise why the run is not made, with every job that remains when the time ran out.
+ * and otherwise why the run is not made, with every job that remains when the time ran out. It does
+ * not wait when the Worker's only work is held for another, offline host, and names that work.
  */
 async function waitForAutomatic(host: RunnerHost, owner: string): Promise<string | undefined> {
   const { execution, peer } = host.sandbox;
@@ -343,6 +351,9 @@ async function waitForAutomatic(host: RunnerHost, owner: string): Promise<string
       const why = automaticNotReached(now.status, now.budget, owner);
       if (why === undefined) return { final: true };
       if (waitingCannotHelp(now.status, now.budget) !== undefined) return { final: true, why };
+      // With the station ready, work the Worker keeps for another, offline host is not waited for.
+      const offline = stationNotReached(now.status, now.budget) === undefined ? heldForOfflineHosts(now, owner) : undefined;
+      if (offline) return { final: true, why: heldWork(offline, owner) };
       const station = hostText(now.status);
       const held = [why, workerWork(now, owner), ...(why.includes(station) ? [] : [station])].join('; ');
       if (!logged)
