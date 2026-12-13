@@ -1013,6 +1013,56 @@ not a pass of that half. While the Worker does not implement R14.27, the token g
 fails under R14.27, quoting the status and the start of the answer, and the [gate](#gate) reports the
 rule `waiting` while an open nibfin-core `scope` Issue cites it.
 
+**`mcp-status`** (Linux, R14.17, R14.19, R14.23) calls `view_person` and `view_repo` (for the execution
+sandbox) and judges the data they return. It needs the `nibfin` step.
+
+It files these fixture Issues, assigned to the test owner, and closes them as not planned at its end:
+
+| Fixture | Labels | Expected `stage` | Needs the user |
+|---|---|---|---|
+| `none` | — | `null` | no (control) |
+| `request` | `request`, `pause` | `scope` | not judged |
+| `no-scope` | `shaped`, `delivered` | `null` | no (control) |
+| `shape` | `scope`, `pause` | `shape` | yes, `pause` |
+| `deliver` | `scope`, `shaped`, `pause` | `deliver` | not judged |
+| `done` | `scope`, `shaped`, `delivered`, `pause` | `done` | not judged |
+| `pending` | `scope`, `pending` | `shape` | yes, `pending` |
+| `failed` | `scope` | `shape` | yes, failed latest job |
+
+`view_person` lists only those with `scope`; it is read again every 15 s for up to 3 min until they all
+appear, as GitHub's search may lag.
+
+The `failed` fixture's `nibfin-script` fails every `shape-author` and `repair` run on the `scripted`
+provider (R8.26), and is filed only when every Runner slot is on `scripted`. The scenario waits up to
+30 min until it has stopped: open with `pending`, no job of it running or held, nothing queued in the
+Worker, its newest record (`gh nibfin status --json`) failed, and all of that still so 2 min later.
+
+- **R14.17:** each answer is compatible with gh-nibfin's `schema/status.schema.json` (R5.47): every
+  field the schema has keeps its definition; added fields are allowed; of the view's required fields only
+  those that are not about the local machine are required (`repos`, `truncated`, `nibfinRepos`, or
+  `repo`, `issues`, `permission`, `nibfinRepos`), and `status.Issue`'s all are. There is no top-level
+  `host` or `latestImage` and no `memory` or `image` field at any depth. A refusal or JSON-RPC error of
+  either tool, or a tool `tools/list` does not name, also fails this rule.
+- **R14.23:** every Issue of both answers, not only the fixtures, has the `stage` its labels give,
+  `runs: null` and no `runs…Error` field; each fixture has the stage of the table.
+- **R14.19:** `summary.open` and `summary.stages` agree with the Issues returned, each `summary.issues`
+  entry has its Issue's `stage` and `repair.state`, and the station (`summary.stations`) and queue
+  (`health.worker.queue`) numbers, when returned, are non-negative integers with busy ≤ total and online ≤
+  total stations. The `pause` fixture has `pause: true`; the `pending` one has `pending: true` outside
+  `repairing`; the `failed` one has a failed newest job agreeing with the Worker record and `latestRun`
+  `failed`; the controls have neither label and no failed `latestRun`.
+
+A check is a precondition not reached, never a pass, when the slots are not all on `scripted` or the
+`failed` fixture does not stop in time; when a fixture is closed or relabelled during the run; when a
+fixture is missing from a list that says it is `truncated` or has an `issuesError`; when the `pending`
+state or the jobs were not read; and when the schema cannot be read. A fixture missing from a whole
+list is a failure.
+
+A reason of a run that reached the views ends with two notes: the admin/member scope difference of
+R14.17 is not exercised (the gate has only the test account, R8.32), and the card UI and its five-Issue
+cap are not judged (R8.15). While the Worker does not implement R14.27, `initialize` gets 401: the
+scenario is a precondition not reached, quoting the status, and writes nothing.
+
 ## Coverage map
 
 `coverage-map.json` lists every Proposal rule, in Proposal order, by its `R` id:
