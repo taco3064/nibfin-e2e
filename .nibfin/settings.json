@@ -6,6 +6,6 @@
     "shape": { "mode": "extend", "path": ".nibfin/product-bug-owner.md" }
   },
   "models": {
-    "claude": { "deliver": "sonnet" }
+    "claude": { "deliver": "sonnet", "accept": "sonnet" }
   }
 }
