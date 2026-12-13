@@ -255,13 +255,18 @@ after the Owner approves it (see Release below).
   file selects the rules of the scenarios defined in it or in a file importing
   it; `src/**` outside `src/gate/`, or `sandbox-template/**`, selects every rule;
   docs, tests, gate code and configuration select nothing. An
-  Issue not closed with `delivered` selects nothing. A rule cited by an open
-  `scope` Issue in nibfin-core or gh-nibfin is `waiting`. For both the fallback and
-  `waiting`, an Issue's citations are read only from the text under a `## Authority`
-  heading (up to the next `## ` heading) and from a paragraph that starts a line with
-  `Authority:` or `Authority (…):` (up to the next blank line or `## ` heading);
-  ids mentioned elsewhere in the body do not count. Selected rules without a
-  scenario are `gaps`; other uncovered rules (every one in `--all`) are
+  Issue not closed with `delivered` selects nothing. For the fallback, an Issue's
+  citations are read only from the text under a `## Authority` heading (up to the
+  next `## ` heading) and from a paragraph that starts a line with `Authority:` or
+  `Authority (…):` (up to the next blank line or `## ` heading); ids mentioned
+  elsewhere in the body do not count. A selected rule is `waiting` only when an open
+  `scope` Issue in nibfin-core or gh-nibfin lists it in its `Proposal rules:` line
+  (from the first column: comma and space separated ids without ranges). An Issue
+  with a single approved Shape is read from the Shape's line instead. A missing,
+  malformed, repeated or `none` line marks nothing waiting, and so does an Issue
+  with more than one Shape; no other part of the body is read. The decision names
+  each Issue and whether its line came from the Issue or its Shape. Selected rules
+  without a scenario are `gaps`; other uncovered rules (every one in `--all`) are
   `unselectedGaps` and only listed.
 - `report --plan <path> --results <dir>`: reads every `*.json` result under
   `<dir>` (validated against the registry and the map; anything else counts as no
@@ -1011,7 +1016,8 @@ It does not expire, and the client sends it to the staging Worker only. The clie
 Its reason always ends with a note that the expired-token half of R14.27 was not exercised, which is
 not a pass of that half. While the Worker does not implement R14.27, the token gets 401: the scenario
 fails under R14.27, quoting the status and the start of the answer, and the [gate](#gate) reports the
-rule `waiting` while an open nibfin-core `scope` Issue cites it.
+rule `waiting` while an open nibfin-core `scope` Issue lists it in its `Proposal rules:` line
+(or its Shape's).
 
 **`mcp-status`** (Linux, R14.17, R14.19, R14.23) calls `view_person` and `view_repo` (for the execution
 sandbox) and judges the data they return. It needs the `nibfin` step.

@@ -31,9 +31,9 @@ const ref = { mode: 'delivered' as const, ref: { repo: CORE, number: 1 } };
 test('a delivered Issue selects the Shape line; rules cited by open scope Issues wait; uncovered selected rules are gaps', async () => {
   const gh = new FakeGate();
   delivered(gh, '## Authority\nR5.13', [shape('Proposal rules: R0.1, R3.1, R3.2, R5.14, R9.9')]);
-  gh.addIssue(GH, { title: 'scope', labels: ['scope'], body: '## Authority\nProposal R3.2' });
-  gh.addIssue(GH, { title: 'a PR', labels: ['scope'], body: '## Authority\nR3.1', pull_request: true });
-  gh.addIssue(CORE, { title: 'closed scope', state: 'closed', labels: ['scope'], body: '## Authority\nR3.1' });
+  gh.addIssue(GH, { title: 'scope', labels: ['scope'], body: 'Proposal rules: R3.2' });
+  gh.addIssue(GH, { title: 'a PR', labels: ['scope'], body: 'Proposal rules: R3.1', pull_request: true });
+  gh.addIssue(CORE, { title: 'closed scope', state: 'closed', labels: ['scope'], body: 'Proposal rules: R3.1' });
   const p = await plan(gh, ref);
   equal(p.mode, 'delivered');
   equal(p.source?.state, 'line');
@@ -57,18 +57,74 @@ test('a delivered Issue selects the Shape line; rules cited by open scope Issues
   match(p.summary, /\| R3\.2 \| waiting \|/);
 });
 
-test('a rule cited by the authority paragraph of an open scope Issue waits', async () => {
+const scopeUrl = 'https://github.com/taco3064/nibfin-core/issues/1';
+
+async function scopePlan(body: string, comments: FakeIssue['comments'] = []): Promise<Plan> {
   const gh = new FakeGate();
-  gh.addIssue(CORE, {
-    title: 'scope',
-    labels: ['scope'],
-    body: '## Outcome and ownership\n\nAuthority (approved): R3.2 (see R5.13).\n\n## Inputs\n\n- R3.1',
-  });
+  gh.addIssue(CORE, { title: 'scope', labels: ['scope'], body, comments });
   const p = await plan(gh, { mode: 'all' });
+  equal(gh.writes.length, 0);
+  return p;
+}
+
+const reason = (p: Plan, id: string) => p.decisions.find((d) => d.subject === id && d.decision === 'waiting')?.reason;
+
+test('authority citations of an open scope Issue make no rule wait', async () => {
+  for (const body of [
+    '## Authority\nProposal R3.2, R5.13–R5.14 and §3',
+    '## Outcome and ownership\n\nAuthority (approved): R3.2, R3.1–R3.2 and §5.\n\n## Inputs\n\n- R3.1',
+  ]) {
+    deepEqual((await scopePlan(body)).waiting, []);
+  }
+});
+
+test('the Proposal rules: line of an open scope Issue body makes its rules wait and the decision says so', async () => {
+  const p = await scopePlan('## Outcome and ownership\r\n\r\nProposal rules: R3.2, R5.13\r\n\r\n## Authority\r\nR3.1');
   deepEqual(p.waiting, [
-    { id: 'R3.2', issues: ['https://github.com/taco3064/nibfin-core/issues/1'] },
-    { id: 'R5.13', issues: ['https://github.com/taco3064/nibfin-core/issues/1'] },
+    { id: 'R3.2', issues: [scopeUrl] },
+    { id: 'R5.13', issues: [scopeUrl] },
   ]);
+  equal(reason(p, 'R3.2'), `in the Proposal rules: line of open scope Issue ${scopeUrl} (Issue line)`);
+});
+
+test('an approved Shape line wins over the Issue line; another account\'s marked comment is ignored', async () => {
+  const p = await scopePlan('Proposal rules: R3.2', [shape('Proposal rules: R5.13')]);
+  deepEqual(p.waiting, [{ id: 'R5.13', issues: [scopeUrl] }]);
+  equal(reason(p, 'R5.13'), `in the Proposal rules: line of open scope Issue ${scopeUrl} (Shape line)`);
+  const other = await scopePlan('Proposal rules: R3.2', [shape('Proposal rules: R5.13', 'someone-else')]);
+  deepEqual(other.waiting, [{ id: 'R3.2', issues: [scopeUrl] }]);
+  match(reason(other, 'R3.2') ?? '', /\(Issue line\)/);
+});
+
+test('a rule listed by several open scope Issues names each with its line source', async () => {
+  const gh = new FakeGate();
+  gh.addIssue(CORE, { title: 'scope', labels: ['scope'], body: 'Proposal rules: R3.2' });
+  gh.addIssue(GH, { title: 'shaped', labels: ['scope'], comments: [shape('Proposal rules: R3.2')] });
+  const p = await plan(gh, { mode: 'all' });
+  const ghUrl = 'https://github.com/taco3064/gh-nibfin/issues/1';
+  deepEqual(p.waiting, [{ id: 'R3.2', issues: [scopeUrl, ghUrl] }]);
+  equal(
+    reason(p, 'R3.2'),
+    `in the Proposal rules: line of open scope Issue ${scopeUrl} (Issue line), ${ghUrl} (Shape line)`,
+  );
+});
+
+test('a missing, indented, list-item, malformed, repeated or `none` line marks nothing waiting', async () => {
+  const unusable = [
+    'no line',
+    '  Proposal rules: R3.2',
+    '- Proposal rules: R3.2',
+    'Proposal rules: R3.1–R3.2',
+    'Proposal rules: R3.1\nProposal rules: R3.2',
+    'Proposal rules: none',
+  ];
+  for (const text of unusable) {
+    deepEqual((await scopePlan(text)).waiting, [], text);
+    // A Shape with an unusable line does not fall back to the Issue's line.
+    deepEqual((await scopePlan('Proposal rules: R3.2', [shape(text)])).waiting, [], text);
+  }
+  const two = [shape('Proposal rules: R3.2'), shape('Proposal rules: R3.2')];
+  deepEqual((await scopePlan('Proposal rules: R3.2', two)).waiting, []);
 });
 
 test('`none` selects nothing and does not execute; unselected gaps are listed only', async () => {
@@ -136,7 +192,7 @@ test('an explicit selection files gaps only for selected rules; unknown ids are 
 
 test('--all files no gaps, lists every gap and still marks waiting rules', async () => {
   const gh = new FakeGate();
-  gh.addIssue(CORE, { title: 'scope', labels: ['scope'], body: '## Authority\nR5.13' });
+  gh.addIssue(CORE, { title: 'scope', labels: ['scope'], body: 'Proposal rules: R5.13' });
   const p = await plan(gh, { mode: 'all' });
   deepEqual(p.selection, { all: true });
   deepEqual(p.gaps, []);

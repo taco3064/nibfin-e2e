@@ -12,8 +12,8 @@ export type ShapeLine =
   | { state: 'malformed-line'; text: string };
 
 /**
- * Reads the approved Shape's one `Proposal rules:` line, written from the first column
- * (format set by nibfin-core's `.nibfin/proposal-rules-shape.md`).
+ * Reads the one `Proposal rules:` line, written from the first column, of an approved Shape or
+ * of a `scope` Issue body; both use the same format (Proposal R3.74).
  */
 export function parseShapeLine(body: string): ShapeLine {
   const lines = body
