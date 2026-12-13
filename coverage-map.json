@@ -498,7 +498,7 @@
   { "id": "R14.17", "platforms": ["linux"], "scenarios": ["mcp-status"] },
   { "id": "R14.18", "notE2e": "Nibfin MCP 經 Claude 客戶端操作，不在 R8.15 的 e2e 範圍" },
   { "id": "R14.19", "platforms": ["linux"], "scenarios": ["mcp-status"] },
-  { "id": "R14.20", "notE2e": "Nibfin MCP 經 Claude 客戶端操作，不在 R8.15 的 e2e 範圍" },
+  { "id": "R14.20", "platforms": ["linux"], "scenarios": ["mcp-issue-card"] },
   { "id": "R14.21", "platforms": ["linux"], "scenarios": ["mcp-hosts"] },
   { "id": "R14.22", "platforms": ["linux"], "scenarios": ["mcp-hosts"] },
   { "id": "R14.23", "platforms": ["linux"], "scenarios": ["mcp-status"] },

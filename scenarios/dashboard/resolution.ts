@@ -397,7 +397,7 @@ class StateWatcher {
 export type IssueRead = { state: string; labels: string[]; comments: Comment[]; record: ResolutionRecord | undefined };
 
 /** The Issue's state, labels and comments, and its latest resolution record after `pendingAt`. */
-function issueRead(k: Kit, n: number, pendingAt: number): () => Promise<IssueRead> {
+export function issueRead(k: Kit, n: number, pendingAt: number): () => Promise<IssueRead> {
   return async () => {
     const { data } = await k.gh.rest<{ state: string; labels: { name: string }[] }>(
       'GET',
