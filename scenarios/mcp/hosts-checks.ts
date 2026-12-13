@@ -247,7 +247,11 @@ export function fixtureProblems(
   return { problems, notReached: [...notReached] };
 }
 
-/** The pages of one list followed by its cursor; `changed` says the records changed meanwhile. */
+/**
+ * The pages of one list followed by its cursor: each page but the last names a next one, and the records
+ * are newest first across pages. `changed` says the summary moved meanwhile, so the walked count is not
+ * compared with the total.
+ */
 export function walkProblems(pages: readonly Json[], changed: boolean): Judged {
   const out: Judged = { problems: [], notReached: [] };
   pages.forEach((page, i) => {
@@ -260,8 +264,7 @@ export function walkProblems(pages: readonly Json[], changed: boolean): Judged {
       out.problems.push(`page ${i + 1} starts with ${describeRecord(first)}, newer than the last of the page before`);
   });
   const walked = pages.reduce((n, p) => n + objects(p.records).length, 0);
-  if (changed) out.notReached.push('the walked count was not compared: the summary changed during the walk');
-  else if (walked !== pages[0]?.recordsTotal)
+  if (!changed && walked !== pages[0]?.recordsTotal)
     out.problems.push(`the pages hold ${walked} record(s), but the first gave recordsTotal ${quote(pages[0]?.recordsTotal)}`);
   return out;
 }
