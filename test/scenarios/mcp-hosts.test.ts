@@ -162,9 +162,9 @@ test('the walked pages are in order, end without a cursor and hold the total', (
   match(walkProblems([pages[0] as Json, { records: [record(0)] }], false).problems.join(), /newer than the last/);
   match(walkProblems([{ ...pages[0], recordsTotal: 2 }], false).problems.join(), /still names a next page/);
   match(walkProblems([{ ...pages[0], recordsTotal: 4 }, pages[1] as Json], false).problems.join(), /hold 3 record/);
-  const changed = walkProblems([{ ...pages[0], recordsTotal: 4 }, pages[1] as Json], true);
-  deepEqual(changed.problems, []);
-  equal(changed.notReached.length, 1);
+  deepEqual(walkProblems([{ ...pages[0], recordsTotal: 4 }, pages[1] as Json], true), { problems: [], notReached: [] });
+  match(walkProblems([pages[0] as Json, { records: [record(0)] }], true).problems.join(), /newer than the last/);
+  match(walkProblems([{ records: [record(1)] }, pages[1] as Json], true).problems.join(), /no next cursor/);
 });
 
 /** `view_hosts` over `records` (newest first), filtered and paged as the Worker does. */
@@ -244,4 +244,64 @@ test('a summary that follows the filters fails, and too few records leave the cu
   match(out.reason, /^R14.22: view_hosts .*"result":"success".*but unfiltered it is/);
   match(out.reason, /following a page cursor was not exercised: the largest matching total was 2 /);
   ok(!out.reason.includes('o/private'), out.reason);
+});
+
+const seventy = Array.from({ length: 70 }, (_, i) => record(i, i % 10 ? {} : { result: 'success' }));
+/** The calls from the first that follows a cursor on. */
+const fromWalk = (calls: Json[]) => calls.slice(calls.findIndex((a) => a.cursor !== undefined));
+
+test('a walk over a stable summary is read once and its count is judged', async () => {
+  const { out, calls } = await run((args) => hostsData(seventy, args));
+  deepEqual(fromWalk(calls), [{ org: 'o', cursor: '50' }, { org: 'o' }]);
+  ok(!out.reason.includes('summary changed'), out.reason);
+  const short = await run((args) => {
+    const data = hostsData(seventy, args);
+    return args.cursor === undefined ? data : { ...data, records: (data.records as Json[]).slice(1) };
+  });
+  match(short.out.reason, /the pages hold 62 record\(s\), but the first gave recordsTotal 63/);
+});
+
+test('a summary that moves during the first walk only is walked again from the first page', async () => {
+  let walked = false;
+  let moved = false;
+  const { out, calls } = await run((args) => {
+    const data = hostsData(seventy, args);
+    if (args.cursor !== undefined) walked = true;
+    else if (walked && !moved) {
+      moved = true;
+      return { ...data, summary: { success: 8, failed: 63, ISSUE_CLOSED: 0 } };
+    }
+    return data;
+  });
+  const walk = [{ org: 'o', cursor: '50' }, { org: 'o' }];
+  deepEqual(fromWalk(calls), [...walk, { org: 'o' }, ...walk]);
+  ok(!out.reason.includes('walk'), out.reason);
+});
+
+test('a summary that moves during every walk is noted, not a precondition of the walk', async () => {
+  const served: string[] = [];
+  const { out, calls } = await run((args) => {
+    const data = hostsData(seventy, args);
+    if (Object.keys(args).join() !== 'org') return data;
+    const summary = { success: 7 + served.length, failed: 63, ISSUE_CLOSED: 0 };
+    served.push(JSON.stringify(summary));
+    return { ...data, summary };
+  });
+  equal(calls.filter((a) => a.cursor !== undefined).length, 3);
+  const [verdict, note] = out.reason.split('; note: ') as [string, string];
+  ok(!verdict.includes('walk'), out.reason);
+  const walkNote =
+    'view_hosts {"org":"o"}: the walked count was not compared with recordsTotal: the summary changed during each of ' +
+    `3 walks, last from ${served.at(-2)} to ${served.at(-1)}`;
+  ok(note.includes(walkNote), out.reason);
+});
+
+test('a walk out of order fails on its first try', async () => {
+  const { out, calls } = await run((args) => {
+    const data = hostsData(seventy, args);
+    if (args.cursor === undefined) return data;
+    return { ...data, records: [record(-5), ...(data.records as Json[]).slice(1)] };
+  });
+  match(out.reason, /R14\.22: view_hosts \{"org":"o"\}: page 2 starts with .*newer than the last/);
+  equal(calls.filter((a) => a.cursor !== undefined).length, 1);
 });

@@ -51,7 +51,7 @@ const FALLBACK_MS = 5 * MIN;
 const READ_MS = 30_000;
 /** How long the quiet state must hold, so a rerun not yet dispatched is not taken for the end. */
 const QUIET_HOLD_MS = MIN;
-/** How often the views are read again while their summary changes between the first and last call. */
+/** How often the views are read, or a list's cursor walked, while the summary changes between the first and last call. */
 const ATTEMPTS = 3;
 /** The most record problems one rule lists, as every record of the installation is judged. */
 const MAX_RECORD_PROBLEMS = 10;
@@ -312,6 +312,7 @@ export function mcpHosts(host: HostServices): Scenario {
       }
 
       let cursorNote: string | undefined;
+      let walkNote: string | undefined;
       if (first) {
         const head = first.pages[0] as Json;
         const all = [first, ...listings.values(), ...(again ? [again] : [])];
@@ -355,11 +356,27 @@ export function mcpHosts(host: HostServices): Scenario {
 
         const paged = [first, listings.get('success'), ...listings.values()].find((l) => l?.pages[0]?.next !== undefined);
         if (paged) {
-          await follow(paged);
-          const after = await view('view-after-walk', {});
-          const walk = walkProblems(paged.pages, !after || !isDeepStrictEqual(after.pages[0]?.summary, head.summary));
-          fail('R14.22', paged.call, walk.problems);
-          notReached.push(...walk.notReached.map((n) => `${paged.call}: ${n}`));
+          // Other Jobs add records at any time, so the count is compared only on a walk the summary held still over.
+          for (let i = 0; i < ATTEMPTS; i++) {
+            if (i > 0) {
+              const reread = await view(paged.key, paged.filters);
+              if (!reread) break;
+              judgePage(reread.call, paged.filters, reread.pages[0] as Json, true);
+              paged.pages = reread.pages;
+            }
+            const before = paged.pages[0]?.summary;
+            await follow(paged);
+            const after = await view('view-after-walk', {});
+            const changed = !after || !isDeepStrictEqual(after.pages[0]?.summary, before);
+            const walk = walkProblems(paged.pages, changed);
+            fail('R14.22', paged.call, walk.problems);
+            if (after && changed && i === ATTEMPTS - 1)
+              walkNote =
+                `${paged.call}: the walked count was not compared with recordsTotal: the summary changed during each of ` +
+                `${ATTEMPTS} walks, last from ${JSON.stringify(before)} to ${JSON.stringify(after.pages[0]?.summary)}`;
+            // A walk with a problem is reported from the try that found it, so no later try hides it.
+            if (walk.problems.length || !changed || !after) break;
+          }
         } else {
           const largest = Math.max(0, ...all.map((l) => Number(l.pages[0]?.recordsTotal) || 0));
           cursorNote = `following a page cursor was not exercised: the largest matching total was ${largest} (≤ ${PAGE_SIZE})`;
@@ -418,6 +435,7 @@ export function mcpHosts(host: HostServices): Scenario {
       );
       const notes = [
         cursorNote,
+        walkNote,
         fallback,
         first && !unread ? "R14.21's unread mark was not exercised: every Issue state was read" : undefined,
       ].filter((n) => n !== undefined);
