@@ -113,6 +113,8 @@ test('each refusal case passes on its own code only, naming the culprit', () => 
     match(problems(refused(['PLAN_LOOKUP_INCOMPLETE', 'unread'])), new RegExp(`has no ${reason[0]}`), name);
     const extra = name === 'cycle' ? 'SECTION_MISSING' : 'CYCLE';
     match(problems(refused(reason, [extra, 'x'])), new RegExp(`more than its own fault: ${extra}`), name);
+    for (const code of ['RULES_LINE_INVALID', 'RULE_UNKNOWN'])
+      match(problems(refused(reason, [code, 'x'])), new RegExp(`more than its own fault: ${code}`), name);
     if (expected.subject.length) match(problems(refused([reason[0], 'something else'])), /names no/, name);
   }
 });
@@ -129,6 +131,18 @@ test('each refusal variant changes only its own part', () => {
   equal(cycleCase(valid).manifest.edges.length, 2);
   for (const section of AUTOMATIC_SECTIONS) ok(valid.issues[1]?.body.includes(`## ${section}`), section);
   deepEqual(duplicateCase(valid, url(1)).manifest.issues.map((i) => i.key), ['a']);
+});
+
+const rulesLines = (body: string) => body.split('\n').filter((line) => line.startsWith('Proposal rules:'));
+
+test('each automatic body has one rules line in Outcome and ownership, and the manual one has none', () => {
+  for (const manifest of [valid, sectionsCase(valid).manifest, cycleCase(valid).manifest]) {
+    const body = manifest.issues[1]?.body as string;
+    deepEqual(rulesLines(body), ['Proposal rules: none'], manifest.plan);
+    const outcome = /^## Outcome and ownership\n([\s\S]*?)\n## /m.exec(body)?.[1];
+    ok(outcome?.split('\n').includes('Proposal rules: none'), manifest.plan);
+  }
+  deepEqual(rulesLines(valid.issues[0]?.body as string), []);
 });
 
 test('REPO_WRITE_REQUIRED for the chosen repository is not reached, not failed', () => {
@@ -271,6 +285,9 @@ function simulated(opts: { duplicates?: boolean; partial?: boolean } = {}) {
     const out: [string, string][] = [];
     const [a, b] = m.issues;
     const name = m.plan.split('-').at(-1);
+    for (const e of m.issues)
+      if (!e.manual && rulesLines(e.body).length !== 1)
+        out.push(['RULES_LINE_INVALID', `${e.key}: the body lacks the line "Proposal rules: …"`]);
     if (name === 'sections') out.push(['SECTION_MISSING', 'b: the body lacks the section "Estimate and disclosure"']);
     if (name === 'assignee') out.push(['NOT_ASSIGNABLE', `${b?.assignees[0]} cannot be assigned in o/exec.`]);
     if (name === 'repository') out.push(['REPO_NOT_REGISTERED', `${a?.repository} is not registered`]);
