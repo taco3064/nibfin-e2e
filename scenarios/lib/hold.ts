@@ -82,7 +82,7 @@ export function earlyEnd(hold: Hold, job: HoldJob): string | undefined {
 }
 
 /** Why a hold cannot start: it must never run on a real AI, so every slot has to be on `scripted`. */
-function slotProblem(status: HostStatus): string | undefined {
+export function slotProblem(status: HostStatus): string | undefined {
   const slots = (status.nibfinHost?.slots ?? []).filter((s) => s.total > 0);
   if (slots.length && slots.every((s) => s.provider === 'scripted')) return undefined;
   return `the hold fixture needs every Runner slot on scripted: ${hostText(status)}`;

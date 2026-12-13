@@ -1,0 +1,292 @@
+// Proposal R14.17, R14.19 and R14.23: the status data the MCP tools `view_person` and `view_repo`
+// return for fixture Issues of the execution sandbox. The one fixture Job that must fail runs on the
+// test-only `scripted` provider (R8.26). Only the data is judged, never the in-chat card (R8.15).
+import { throwIfAborted } from '../../src/abort.ts';
+import { STAGING_WORKER_URL, requireEnv } from '../../src/host/config.ts';
+import type { HostServices } from '../../src/host/services.ts';
+import type { RunContext, Scenario } from '../../src/types.ts';
+import { Check, message, outcomeOf, precondition, redact, withNote } from '../lib/check.ts';
+import { close } from '../lib/fixture.ts';
+import { slotProblem } from '../lib/hold.ts';
+import { readHostStatus } from '../lib/host-status.ts';
+import { kitFor } from '../lib/issue-kit.ts';
+import { describeJob, readFinishedJobs } from '../lib/issue-jobs.ts';
+import type { IssueJob } from '../lib/issue-jobs.ts';
+import { createKit } from '../lib/kit.ts';
+import type { Kit } from '../lib/kit.ts';
+import { createMcpClient } from '../lib/mcp.ts';
+import type { McpToolAnswer } from '../lib/mcp.ts';
+import { readStatusSchema } from '../lib/schema.ts';
+import { withScript } from '../lib/script.ts';
+import { remoteReads } from '../lib/waits.ts';
+import {
+  compatibleValidator,
+  failedResult,
+  fixtureStageProblems,
+  issueProblems,
+  issuesOf,
+  localOnlyProblems,
+  needsYouProblems,
+  summaryProblems,
+} from './status-checks.ts';
+import type { Fixture, Judged, Need, Stage, View } from './status-checks.ts';
+
+const ID = 'mcp-status';
+const MIN = 60_000;
+/** How long the failed fixture's runs, its reruns and its repair job may take to end. */
+const SETTLE_MS = 30 * MIN;
+const SETTLE_READ_MS = 30_000;
+/** How long the settled state must hold, so a rerun not yet dispatched is not taken for the end. */
+const SETTLE_HOLD_MS = 2 * MIN;
+/** How long GitHub's search, which the person view lists from, may take to return a new Issue. */
+const SEARCH_MS = 3 * MIN;
+const SEARCH_READ_MS = 15_000;
+const NOTES =
+  "R14.17's admin/member scope difference is not exercised: the gate has only the test account (R8.32); " +
+  "R14.19's card UI and five-Issue cap are not judged (R8.15)";
+
+interface Spec {
+  key: string;
+  labels: string[];
+  stage: Stage;
+  need?: Need;
+}
+
+const SPECS: Spec[] = [
+  { key: 'none', labels: [], stage: null, need: 'control' },
+  { key: 'request', labels: ['request', 'pause'], stage: 'scope' },
+  { key: 'no-scope', labels: ['shaped', 'delivered'], stage: null, need: 'control' },
+  { key: 'shape', labels: ['scope', 'pause'], stage: 'shape', need: 'pause' },
+  { key: 'deliver', labels: ['scope', 'shaped', 'pause'], stage: 'deliver' },
+  { key: 'done', labels: ['scope', 'shaped', 'delivered', 'pause'], stage: 'done' },
+  { key: 'pending', labels: ['scope', 'pending'], stage: 'shape', need: 'pending' },
+  { key: 'failed', labels: ['scope'], stage: 'shape', need: 'failed' },
+];
+
+const BODY = 'A status fixture of the release gate. It asks for no work.';
+/** Every run of the Shape Author and of the repair agent fails, so the Issue ends stopped with `pending`. */
+const FAILED_BODY = withScript(BODY, {
+  'shape-author': { fail: 'AGENT_RUN_FAILED' },
+  repair: { fail: 'AGENT_RUN_FAILED' },
+});
+
+/** A filed fixture with the labels it should still carry when the views are judged. */
+type Filed = Fixture & { labels: string[] };
+
+/**
+ * Waits until the failed fixture has stopped: open with `pending`, no job of it running or held,
+ * nothing queued in the Worker (status does not say whose job is queued) and its newest record a
+ * failed one, and still so `SETTLE_HOLD_MS` later. Returns the records then read, or why not.
+ */
+async function settle(
+  ctx: RunContext,
+  host: Kit,
+  f: Filed,
+  since: number,
+): Promise<{ records: IssueJob[] } | { why: string }> {
+  const kit = kitFor(ctx);
+  const end = host.now() + SETTLE_MS;
+  let stoppedAt: number | undefined;
+  let last = 'nothing was read';
+  const why = (what: string) => ({ why: `${what}; last read: ${redact(last)}` });
+  for (;;) {
+    throwIfAborted(ctx.signal);
+    try {
+      const s = await kit.obs.fresh();
+      const issue = kit.issue(s, f.repo, f.number);
+      const labels = kit.labels(s, f.repo, f.number);
+      const jobs = s.jobs.filter(kit.jobsOf(f.repo, f.number));
+      const records = (await readFinishedJobs(host, [f.repo], since)).filter(
+        (j) => j.repo === f.repo && j.issue === f.number,
+      );
+      const record = [...records].sort((a, b) => Date.parse(b.endedAt ?? '') - Date.parse(a.endedAt ?? ''))[0];
+      last =
+        `${issue ? issue.state : 'not listed'}, labels [${labels.join(', ')}]; ` +
+        `jobs: ${jobs.map(describeJob).join(', ') || 'none'}; records: ${records.map(describeJob).join(', ') || 'none'}; ` +
+        `queued: ${s.queued ?? `not read (${s.queueError ?? 'no reason'})`}`;
+      if (issue?.state === 'closed') return why('it was closed');
+      if (labels.includes('pause')) return why('it got pause, which the scenario did not add');
+      const stopped =
+        issue?.state === 'open' &&
+        labels.includes('pending') &&
+        !jobs.some((j) => j.state !== 'done') &&
+        s.queued === 0 &&
+        failedResult(record?.result);
+      stoppedAt = stopped ? (stoppedAt ?? host.now()) : undefined;
+      if (stoppedAt !== undefined && host.now() - stoppedAt >= SETTLE_HOLD_MS) return { records };
+    } catch (error) {
+      throwIfAborted(ctx.signal);
+      stoppedAt = undefined;
+      last = message(error);
+    }
+    if (host.now() >= end) return why(`it had not stopped with a failed job after ${SETTLE_MS / MIN} min`);
+    await host.sleep(SETTLE_READ_MS);
+  }
+}
+
+/** The answer's data, or why the tool gave none, quoted. */
+function dataOf(a: McpToolAnswer): Record<string, unknown> | string {
+  if (a.error) return `${a.call} returned the JSON-RPC error ${a.error.code}: ${redact(a.error.message).slice(0, 200)}`;
+  if (a.isError) return `${a.call} returned a refusal: ${redact(a.text).slice(0, 200)}`;
+  return a.structuredContent ?? `${a.call} returned no structuredContent: ${a.start}`;
+}
+
+export function mcpStatus(host: HostServices): Scenario {
+  return {
+    id: ID,
+    rules: ['R14.17', 'R14.19', 'R14.23'],
+    platforms: ['linux'],
+    requires: ['nibfin'],
+    limitMs: 45 * MIN,
+    async run(ctx) {
+      let token: string;
+      try {
+        token = requireEnv(host.env, 'E2E_APP_USER_TOKEN');
+      } catch (error) {
+        return precondition(message(error));
+      }
+      const client = createMcpClient({ fetch: host.fetch, workerUrl: STAGING_WORKER_URL, token, signal: ctx.signal });
+      const c = new Check();
+      const notReached: string[] = [];
+
+      // Before any write, so a Worker that refuses the token leaves the sandbox as it was.
+      let names: string[];
+      try {
+        await client.initialize();
+        names = (await client.listTools()).map((t) => t.name);
+      } catch (error) {
+        throwIfAborted(ctx.signal);
+        return precondition(`the MCP session did not open (mcp-auth judges R14.27): ${message(error)}`);
+      }
+      const unlisted = ['view_person', 'view_repo'].filter((t) => !names.includes(t));
+      if (unlisted.length) {
+        c.fail('R14.17', `POST /mcp tools/list does not name ${unlisted.join(' and ')}; it names ${names.join(', ') || 'no tool'}`);
+        return c.outcome('');
+      }
+
+      const repo = ctx.sandbox.execution;
+      const base = createKit(host, ctx);
+      const kit = kitFor(ctx);
+      const since = base.now() - MIN;
+      const owner = await ctx.ownerLogin();
+
+      let specs = SPECS;
+      const slots = slotProblem(await readHostStatus(base.ghNibfin));
+      if (slots) {
+        notReached.push(`the failed-job fixture was not filed: ${slots}`);
+        specs = specs.filter((s) => s.need !== 'failed');
+      }
+      let fixtures: Filed[] = [];
+      for (const s of specs) {
+        const issue = await kit.file(repo, {
+          scenario: ID,
+          title: `status fixture ${s.key}`,
+          body: s.need === 'failed' ? FAILED_BODY : BODY,
+          labels: s.labels,
+          assignees: [owner],
+        });
+        ctx.defer(() => close(base, repo, issue.number));
+        fixtures.push({ ...s, repo, number: issue.number });
+      }
+
+      let records: IssueJob[] = [];
+      const failed = fixtures.find((f) => f.need === 'failed');
+      if (failed) {
+        const settled = await settle(ctx, base, failed, since);
+        // The stopped Issue carries `pending`; one that did not settle is left out of every fixture check.
+        if ('records' in settled) {
+          records = settled.records;
+          failed.labels = ['scope', 'pending'];
+        } else {
+          notReached.push(`the failed latest job of ${repo}#${failed.number} was not checked: ${settled.why}`);
+          fixtures = fixtures.filter((f) => f !== failed);
+        }
+      }
+
+      const answers: { view: View; call: string; data: Record<string, unknown> }[] = [];
+      const keep = (view: View, name: string, a: McpToolAnswer) => {
+        const data = dataOf(a);
+        if (typeof data === 'string') {
+          c.fail('R14.17', data);
+          return;
+        }
+        ctx.sample?.(name, a.call, JSON.stringify(data));
+        answers.push({ view, call: a.call, data });
+      };
+      await c.part('R14.17', async () => {
+        keep('RepoView', 'mcp-view-repo', await client.callTool('view_repo', { repo }));
+      });
+      await c.part('R14.17', async () => {
+        const scoped = fixtures.filter((f) => f.labels.includes('scope'));
+        const reads = await remoteReads(
+          base,
+          SEARCH_MS,
+          SEARCH_READ_MS,
+          () => client.callTool('view_person'),
+          (a) => {
+            const data = dataOf(a);
+            if (typeof data === 'string') return true;
+            const listed = issuesOf(data, 'PersonView');
+            return scoped.every((f) =>
+              listed.some((i) => i.repo.toLowerCase() === f.repo.toLowerCase() && i.issue.number === f.number),
+            );
+          },
+        );
+        const last = reads.at(-1);
+        if (last) keep('PersonView', 'mcp-view-person', last.value);
+      });
+
+      // A fixture someone closed or relabelled meanwhile no longer is the condition its checks need.
+      const unchanged: Filed[] = [];
+      for (const f of fixtures) {
+        const { data } = await ctx.github.rest<{ state: string; labels: { name: string }[] }>(
+          'GET',
+          `/repos/${f.repo}/issues/${f.number}`,
+        );
+        const labels = data.labels.map((l) => l.name);
+        if (data.state === 'open' && [...labels].sort().join() === [...f.labels].sort().join()) unchanged.push(f);
+        else
+          notReached.push(
+            `the ${f.key} fixture ${f.repo}#${f.number} changed during the run: ${data.state}, labels [${labels.join(', ')}]`,
+          );
+      }
+
+      for (const { view, call, data } of answers) {
+        const fail = (rule: string, problems: string[]) => {
+          for (const p of problems) c.fail(rule, `${call}: ${p}`);
+        };
+        const judged = (rule: string, j: Judged) => {
+          fail(rule, j.problems);
+          notReached.push(...j.notReached.map((n) => `${call}: ${n}`));
+        };
+        try {
+          const validate = compatibleValidator(readStatusSchema(ctx.workPath('gh-nibfin')), view);
+          fail('R14.17', validate(data).map((p) => `is not compatible with the R5.47 schema: ${p}`));
+        } catch (error) {
+          notReached.push(`${call}: not validated against the R5.47 schema: ${message(error)}`);
+        }
+        fail('R14.17', localOnlyProblems(data));
+        for (const { repo: of, issue } of issuesOf(data, view)) {
+          const key = unchanged.find((f) => f.repo.toLowerCase() === of.toLowerCase() && f.number === issue.number)?.key;
+          fail('R14.23', issueProblems(issue).map((p) => `${of}#${String(issue.number)}${key ? ` (${key})` : ''} ${p}`));
+        }
+        // view_person lists only the `scope` Issues.
+        const expected = view === 'PersonView' ? unchanged.filter((f) => f.labels.includes('scope')) : unchanged;
+        judged('R14.23', fixtureStageProblems(data, view, expected));
+        fail('R14.19', summaryProblems(data, view));
+        judged('R14.19', needsYouProblems(data, view, expected, records));
+      }
+
+      return withNote(
+        outcomeOf(
+          c,
+          notReached,
+          'view_person and view_repo return R5.47-compatible data without local image or memory data; every Issue has the ' +
+            'stage its labels give and runs null; the summary counts agree with the Issues; the pause, pending and ' +
+            'failed-job fixtures are marked as needing the user and the controls are not',
+        ),
+        NOTES,
+      );
+    },
+  };
+}
