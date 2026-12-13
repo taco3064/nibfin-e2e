@@ -112,8 +112,12 @@ export function blockerCountProblems(view: Json): string[] {
 }
 
 const endOf = (j: { endedAt?: unknown }) => Date.parse(String(j.endedAt));
-const newest = (records: IssueJob[]): IssueJob | undefined => [...records].sort((a, b) => endOf(b) - endOf(a))[0];
-const recordKey = (j: IssueJob | undefined) => (j ? [j.stage, j.result, endOf(j)] : []);
+// The card gives end times in milliseconds and `gh nibfin status --json` in whole seconds with the
+// fraction dropped, so a job is held to its record by the whole second, the precision both share.
+const endSecond = (j: { endedAt?: unknown }) => Math.floor(endOf(j) / 1000);
+const newest = (records: IssueJob[]): IssueJob | undefined => [...records].sort((a, b) => endSecond(b) - endSecond(a))[0];
+const jobKey = (j: { stage?: unknown; result?: unknown; endedAt?: unknown } | undefined) =>
+  j ? [j.stage, j.result, endSecond(j)] : [];
 
 /** What the observer saw of one fixture's running job: its stage, or undefined when none was running. */
 export type Running = string | undefined;
@@ -146,11 +150,10 @@ export function jobProblems(
         say(`has a job without a stage, result and ISO times: ${quote(j)}`);
     if (jobs.some((j, i) => i > 0 && endOf(j) > endOf(jobs[i - 1] as Json))) say(`has jobs not newest first: ${quote(jobs)}`);
     const [a, b] = [newest(before), newest(after)];
-    if (!isDeepStrictEqual(recordKey(a), recordKey(b))) unread('its newest Worker record changed while the view was read');
+    if (!isDeepStrictEqual(jobKey(a), jobKey(b))) unread('its newest Worker record changed while the view was read');
     else {
       const shown = jobs[0];
-      const key = shown ? [shown.stage, shown.result, endOf(shown)] : [];
-      if (!isDeepStrictEqual(key, recordKey(a)))
+      if (!isDeepStrictEqual(jobKey(shown), jobKey(a)))
         say(
           `has newest job ${quote(shown)}, but the newest Worker record is ` +
             quote(a && { stage: a.stage, result: a.result, endedAt: a.endedAt }),
