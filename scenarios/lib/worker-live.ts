@@ -36,7 +36,7 @@ export class WorkerLiveError extends Error {
 }
 
 /** The code, or else the message, of the innermost error in a chain of causes. */
-function lowestCause(error: unknown): string {
+export function lowestCause(error: unknown): string {
   let e = error as { code?: unknown; message?: unknown; cause?: unknown };
   while (e.cause !== null && typeof e.cause === 'object') e = e.cause;
   // A timeout's `code` is a legacy number that says nothing; its message does.
@@ -44,7 +44,7 @@ function lowestCause(error: unknown): string {
 }
 
 /** Whether a URL is the bare origin of a `workers.dev` Worker, with at most a trailing slash. */
-function isWorkersDevOrigin(url: string): boolean {
+export function isWorkersDevOrigin(url: string): boolean {
   if (!URL.canParse(url)) return false;
   const u = new URL(url);
   return u.protocol === 'https:' && u.port === '' && u.hostname.endsWith('.workers.dev') && u.origin === url.replace(/\/$/, '');
