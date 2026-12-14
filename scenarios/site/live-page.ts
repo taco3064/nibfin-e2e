@@ -372,7 +372,7 @@ export const livePage = defineScenario({
       if (observed.length) failures.push(`${rule}: expected ${expected}; observed ${[...new Set(observed)].join('; ')}`);
     };
     const received = frames.filter((f) => messageKind(f.data) === 'snapshot').map((f) => f.data);
-    const reads = { github: ctx.github, fetch, signal: ctx.signal };
+    const reads = { github: ctx.github, fetch: ctx.quota?.fetch ?? fetch, signal: ctx.signal };
     const runnerNames = await selfHostedRunnerNames(ctx.github);
     // The station data is judged on the staging Worker's /live, which exists before production does.
     const staging = await judgeStagingData(reads, runnerNames);

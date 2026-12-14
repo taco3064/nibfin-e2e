@@ -19,6 +19,7 @@ export function createHostContext(host: HostServices): HostContext {
     ...createHostOperations(host),
     sandbox: { ...SANDBOX },
     signal: NEVER,
+    ...(host.quota ? { quota: { fetch: host.fetch, ghNibfin: host.quota.ghNibfin } } : {}),
     executionDir,
     ghNibfin: async (args, { limitWaited, ...options } = {}) => {
       // A caller that already waited right before (limitWaited) runs the command at once.

@@ -306,6 +306,7 @@ export const dashboard: Scenario = {
           body: body === undefined ? undefined : JSON.stringify(body),
         });
         const text = await res.text();
+        ctx.quota?.ghNibfin(text, `gh nibfin dashboard ${method} ${path}`);
         if (!res.ok) throw new Error(`Dashboard ${method} ${path} returned ${res.status}: ${text.slice(0, 200)}`);
         return JSON.parse(text) as unknown;
       };

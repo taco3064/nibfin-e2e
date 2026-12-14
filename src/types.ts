@@ -63,6 +63,12 @@ export interface HostContext extends HostOperations {
    * stuck work unwinds. Teardown gets a signal that never aborts.
    */
   signal: AbortSignal;
+  /**
+   * For reads a scenario makes itself, so that a used-up Cloudflare quota stops the run (Proposal R8.40):
+   * `fetch` watches the staging Worker's answers, and `ghNibfin` scans an answer `gh nibfin`'s Dashboard API
+   * returned, named by `where`. Absent in fakes.
+   */
+  quota?: { fetch: typeof fetch; ghNibfin(text: string, where: string): void };
   /** The clone of the execution sandbox, where `init` ran. */
   executionDir: string;
   /** Runs `gh nibfin …` in the execution clone (or in `cwd`), logged in with the owner token. */
