@@ -156,7 +156,8 @@ export async function runStatusViews(
     ghNibfin: (args, options) => ctx.ghNibfin(args, options),
     gh: (args, options) => ctx.gh(args, options),
   },
-  fetchFn: typeof fetch = fetch,
+  // The run's watched fetch, so a used-up Cloudflare quota on `/live` stops the run (Proposal R8.40).
+  fetchFn: typeof fetch = ctx.quota?.fetch ?? fetch,
 ): Promise<ScenarioOutcome> {
   const { execution, peer } = ctx.sandbox;
   const names: RepoNames = {

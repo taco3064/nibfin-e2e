@@ -487,8 +487,20 @@ function scenario(opts: { list?: boolean } = {}) {
     deepEqual([EXEC, PEER].flatMap((r) => h.repo(r).issues.filter((i) => i.state === 'open')), []);
   };
   const commands = () => h.calls.map((c) => c.argv.join(' ')).filter((c) => /^systemctl --user (stop|start|restart) /.test(c));
-  return { h, n, ctx, world, schema, live, run, clean, cleanups, commands, hold: () => hold };
+  /** Runs as the registered scenario does, where the only fetch given is the run's watched one. */
+  const runWatched = () => {
+    ctx.quota = { fetch: fetchFn, ghNibfin: () => {} };
+    return runStatusJobs(ctx, h.kit);
+  };
+  return { h, n, ctx, world, schema, live, run, runWatched, clean, cleanups, commands, hold: () => hold };
 }
+
+test('R8.40: /live is read through the watched fetch, so a used-up quota there is seen', async () => {
+  const t = scenario({ list: false });
+  await t.runWatched();
+  equal(t.live.reads.filter((r) => r.endsWith('/live')).length, 3);
+  await t.clean();
+});
 
 test('the scenario passes when all three jobs are listed, and leaves the host as it was', async () => {
   const t = scenario();

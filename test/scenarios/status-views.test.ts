@@ -209,8 +209,20 @@ function harness() {
   };
   /** No reason and no log line names a repository that is private or another owner's. */
   const nameless = (said: string) => ok(!/secret-plan|hidden-thing/i.test(said), said);
-  return { samples, h, n, work, builds, envs, ghCalls, table, calls, hooks, schema, run, abort: h.abort, logs: h.logs };
+  /** Runs as the registered scenario does, where the only fetch given is the run's watched one. */
+  const runWatched = () => {
+    ctx.quota = { fetch: live, ghNibfin: () => {} };
+    return runStatusViews(ctx, host);
+  };
+  return { samples, h, n, work, builds, envs, ghCalls, table, calls, hooks, schema, run, runWatched, abort: h.abort, logs: h.logs };
 }
+
+test('R8.40: /live is read through the watched fetch, so a used-up quota there is seen', async () => {
+  const t = harness();
+  t.builds[0] = 503;
+  const out = await t.runWatched();
+  match(out.reason, /\/live returned 503: down$/);
+});
 
 /** Runs the harness after `change` and returns the reason of the failure it must give. */
 async function failure(change: (t: ReturnType<typeof harness>) => void): Promise<string> {
