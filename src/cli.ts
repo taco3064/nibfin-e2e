@@ -1,7 +1,7 @@
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { computeCoverage, crossCheck, loadMap, validateRegistry } from './coverage.ts';
-import { collaboratorRun, host, provisioning, scenarios } from './registry.ts';
+import { collaboratorRun, host, provisioning, quota, scenarios } from './registry.ts';
 import { detectPlatform, run } from './run.ts';
 import type { RunResult, WaitingRule } from './run.ts';
 import { LEG_PLATFORMS, parsePlan } from './plan-file.ts';
@@ -33,11 +33,13 @@ export interface CliDeps {
   runner?: string | null;
   /** Reads the `--plan` file. */
   readFile?: (path: string) => string;
+  /** Aborts when the Cloudflare quota is used up, which stops the run (see `RunInput.quota`). */
+  quota?: AbortSignal;
   /** Epoch ms the harness started; the budget counts from it (default: when `main` starts). */
   startedAt?: number;
   /**
-   * Called with the exit code after the result was written when a budget limit cut work
-   * off, so work that never settled cannot keep the process alive past the job timeout.
+   * Called with the exit code after the result was written when a budget limit, an interruption or a used-up
+   * quota cut work off, so work that never settled cannot keep the process alive past the job timeout.
    */
   exit?: (code: number) => void;
   /** Overrides the budget's teardown reserve and settle time (tests). */
@@ -74,11 +76,12 @@ export const USAGE = `usage: npm run e2e -- <selection> [--list | --uncovered | 
   --result <path>       write the result to <path> instead of stdout: a checkpoint marked "interrupted" before the
                         first step and after each finished step, scenario and teardown, then the final result; each
                         write replaces the file whole (written to <path>.tmp, then renamed)
-  SIGINT or SIGTERM during a run stops it: the result so far, marked "interrupted", is written and the exit code is 1`;
+  SIGINT or SIGTERM during a run stops it: the result so far, marked "interrupted", is written and the exit code is 1
+  A used-up Cloudflare quota stops the run: teardown runs, the result records "quotaStop" and the exit code is 1`;
 
 /**
- * Runs the CLI and returns the exit code: 0 ok, 1 a scenario, a teardown or the gate failed or the
- * run was interrupted, 2 usage or validation error.
+ * Runs the CLI and returns the exit code: 0 ok, 1 a scenario, a teardown or the gate failed, the
+ * run was interrupted or a used-up Cloudflare quota stopped it, 2 usage or validation error.
  */
 export async function main(argv: string[], deps: CliDeps): Promise<number> {
   const print = (doc: unknown) => deps.stdout(JSON.stringify(doc, null, 2) + '\n');
@@ -275,6 +278,7 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     onLimit: () => (limitHit = true),
     onProgress: resultPath === undefined ? undefined : checkpoint,
     interrupt: interrupt.signal,
+    quota: deps.quota,
   });
   let written = true;
   try {
@@ -284,9 +288,9 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     deps.stderr(`cannot write the result to ${resultPath}: ${(error as Error).message}\n`);
   }
   const anyFailed = [...result.scenarios, ...result.teardown].some((s) => s.status === 'failed');
-  const code = !written || result.interrupted || anyFailed || result.gate?.passed === false ? 1 : 0;
-  // Work an interruption or a budget limit cut off may still hold the event loop; exit once the result is written.
-  if (limitHit || result.interrupted) deps.exit?.(code);
+  const code = !written || result.interrupted || result.quotaStop || anyFailed || result.gate?.passed === false ? 1 : 0;
+  // Work an interruption, a budget limit or a quota stop cut off may still hold the event loop; exit once the result is written.
+  if (limitHit || result.interrupted || result.quotaStop) deps.exit?.(code);
   return code;
 }
 
@@ -312,6 +316,7 @@ if (import.meta.main) {
     steps: provisioning,
     collaborator: collaboratorRun,
     host,
+    quota,
     nodePlatform: process.platform,
     stdout: (t) => process.stdout.write(t),
     stderr: (t) => process.stderr.write(t),

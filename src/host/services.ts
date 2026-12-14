@@ -5,9 +5,12 @@ import { createExec, createStart } from './exec.ts';
 import type { Env, Exec, Start } from './exec.ts';
 import { createGitHub } from './github.ts';
 import type { GitHub } from './github.ts';
+import { createQuotaWatch } from '../quota.ts';
+import type { QuotaWatch } from '../quota.ts';
 import type { PeerHandle } from './peer.ts';
 import { createRateLimitTracker } from './ratelimit.ts';
 import type { RateLimitTracker } from './ratelimit.ts';
+import { secretValuesOf } from './secrets.ts';
 
 /** The collaborator's account as whoever starts the collaborator scenarios gives it (Proposal R8.32). */
 export interface CollaboratorAccount {
@@ -28,6 +31,8 @@ export interface HostServices {
   github: GitHub;
   /** Records the rate-limit waits of `github`'s reads made inside its `observe`; absent in fakes. */
   rateLimits?: RateLimitTracker;
+  /** Watches `exec`, `start` and `fetch` for a used-up Cloudflare quota (Proposal R8.40); absent in fakes. */
+  quota?: QuotaWatch;
   repoRoot: string;
   /** `<repo root>/.e2e-work/`: deleted and recreated on first use in this process. */
   workDir(): string;
@@ -69,11 +74,14 @@ export function createServices(
     return token;
   };
   const rateLimits = createRateLimitTracker();
-  return {
+  // The secret values are read at each report, as the collaborator's token is set later.
+  const quota = createQuotaWatch(log, () => secretValuesOf(services));
+  const services: HostServices = {
     env,
-    exec: createExec(env, log),
-    start: createStart(env, log),
-    fetch,
+    exec: quota.wrapExec(createExec(env, log)),
+    start: quota.wrapStart(createStart(env, log)),
+    fetch: quota.wrapFetch(fetch),
+    quota,
     github: createGitHub(ownerToken, fetch, undefined, { log, onWait: rateLimits.record }, { log }),
     rateLimits,
     repoRoot,
@@ -91,4 +99,5 @@ export function createServices(
     appGithub: createGitHub(appReadToken, fetch, undefined, { log }, { log }),
     log,
   };
+  return services;
 }

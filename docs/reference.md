@@ -180,6 +180,22 @@ requests with the rules. A wait of the issue-fixture kit also fails as soon as t
 show its goal is out of reach (`gave up waiting for …`), and after 20 minutes
 without sandbox activity (`no sandbox activity for N min while waiting for …`).
 
+A used-up Cloudflare quota stops the whole run at once (R8.40). The harness reads the output
+of every `gh nibfin` command (also the collaborator's), every answer of the staging Worker it
+requests itself and the answers of the Dashboard's API. It recognises `gh nibfin`'s
+`worker_quota_exceeded`, the Worker's `CLOUDFLARE_QUOTA_EXCEEDED` (also as the MCP error's
+data) and a failed answer with Cloudflare's error 1027. It does not read Dashboard pages
+opened in a browser or the production Worker. On the first report:
+
+- The work in progress fails with `stopped: the Cloudflare quota is used up; it recovers …`
+  and has 2 minutes to unwind. No later step or scenario starts; each is `failed` with
+  `not run: the Cloudflare quota is used up; it recovers …`.
+- Teardown runs as usual. A report first seen during teardown does not skip the other
+  teardowns.
+- The result has `quotaStop: { source, where, message, recovery, seenAt, during, reason }`.
+  It has no `interrupted` field unless the run was also interrupted. The `--all` gate fails
+  with `stopped: …` as its first reason, and the harness exits `1`.
+
 `--result <path>` writes the result to `<path>` instead of stdout, and a stderr line names
 the path. The harness writes a checkpoint before the first step and after each provisioning
 step, scenario and teardown that finishes, then the final result. Each write goes to

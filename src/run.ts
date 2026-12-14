@@ -2,6 +2,8 @@ import { redact } from '../scenarios/lib/check.ts';
 import { redact as redactSecrets } from '../scenarios/lib/checks.ts';
 import { computeCoverage } from './coverage.ts';
 import { orderScenarios } from './order.ts';
+import { quotaStopOf } from './quota.ts';
+import type { QuotaStop } from './quota.ts';
 import type { ScenarioOrdering } from './order.ts';
 import type { PlanHistory } from './plan-file.ts';
 import type { Coverage } from './coverage.ts';
@@ -90,6 +92,11 @@ export interface RunResult {
   gate?: { passed: boolean; reasons: string[] };
   /** Present only when the result is partial: the run stopped before its end (see `Interrupted`). */
   interrupted?: Interrupted;
+  /**
+   * Present only when the Cloudflare quota was reported used up (Proposal R8.40). The run then stopped at once;
+   * the result is still complete, unless `interrupted` says otherwise.
+   */
+  quotaStop?: QuotaStop;
 }
 
 /**
@@ -156,6 +163,12 @@ export interface RunInput {
    * at once with the interrupted result.
    */
   interrupt?: AbortSignal;
+  /**
+   * When it aborts with a `QuotaError`, the Cloudflare quota is used up: the run-wide signal aborts with that
+   * reason so in-flight work unwinds, no later step or scenario starts, teardown still runs, and the result
+   * carries `quotaStop` (Proposal R8.40).
+   */
+  quota?: AbortSignal;
 }
 
 /** What `attempt` keeps of an outcome; steps drop `causedBy` and scenarios drop `facts`. */
@@ -422,11 +435,25 @@ export async function run(input: RunInput): Promise<RunResult> {
   const controller = new AbortController();
   let settleBy = 0;
   const pastWork = () => controller.signal.aborted || (workEndsAt !== undefined && Date.now() >= workEndsAt);
-  const notRun = (): Outcome => ({ status: 'failed', reason: `not run: harness budget of ${workBudget} ran out` });
+  /** Set once when `input.quota` aborts. */
+  let quotaStop: QuotaStop | undefined;
+  /** True when the quota stop, not the work limit, aborted the run-wide signal. */
+  const stoppedByQuota = () => quotaStopOf(controller.signal) !== undefined;
+  let endQuotaWait: (cut: undefined) => void = () => {};
+  const quotaCut = new Promise<undefined>((resolve) => (endQuotaWait = resolve));
+  /** The steps, scenarios and teardowns in flight, which a quota stop names. */
+  const inFlight = new Set<string>();
+  /** How many scenarios a quota stop kept from starting. */
+  let notRunByQuota = 0;
+  const notRun = (): Outcome => ({
+    status: 'failed',
+    reason: stoppedByQuota() ? `not run: ${quotaStop?.reason}` : `not run: harness budget of ${workBudget} ran out`,
+  });
   /**
    * Runs work until the work limit. When the limit comes first, the run-wide signal aborts (once) and the work gets until the shared settle time to unwind.
    * With `limit`, whose end comes before the work limit (or there is no budget), the work also stops at that end: then only `limit.own`
    * aborts, the work gets the settle time from then, and it fails with `limit.reason()`; the run-wide signal is not touched.
+   * A quota stop also cuts the work off, with or without a budget, and gives it the settle time from the stop.
    */
   const bounded = async (
     label: string,
@@ -435,9 +462,19 @@ export async function run(input: RunInput): Promise<RunResult> {
     limit?: OwnLimit,
   ): Promise<Attempted> => {
     const work = attempt(fn);
+    // The work's outcome, or nothing as soon as a quota stop aborts the run.
+    const ended = Promise.race([work, quotaCut]);
+    const cutByQuota = async (): Promise<Attempted> => {
+      if (!(await before(work, settleBy))) {
+        input.log(`${label} did not settle within ${Math.round(settleMs / 1000)} s after the quota stop`);
+        input.onLimit?.();
+      }
+      return { status: 'failed', reason: `stopped: ${quotaStop?.reason}` };
+    };
     if (limit && (workEndsAt === undefined || limit.endsAt < workEndsAt)) {
-      const got = await before(work, limit.endsAt);
-      if (got && !controller.signal.aborted) return got.value;
+      const got = await before(ended, limit.endsAt);
+      if (stoppedByQuota()) return cutByQuota();
+      if (got?.value && !controller.signal.aborted) return got.value;
       // When the run-wide signal aborted first, the work was cut off by the work limit: the run-wide path below reports it.
       if (!got && !controller.signal.aborted) {
         input.log(`time limit of ${minutes(limit.limitMs)} ran out during ${label}`);
@@ -452,10 +489,14 @@ export async function run(input: RunInput): Promise<RunResult> {
         return { status: 'failed', reason: ownReason };
       }
     }
-    if (workEndsAt === undefined) return work;
-    const got = await before(work, workEndsAt);
+    if (workEndsAt === undefined) {
+      await ended;
+      return stoppedByQuota() ? cutByQuota() : work;
+    }
+    const got = await before(ended, workEndsAt);
+    if (stoppedByQuota()) return cutByQuota();
     // Work that ended only because another piece of work's cut-off aborted the signal was cut off too.
-    if (got && !controller.signal.aborted) return got.value;
+    if (got?.value && !controller.signal.aborted) return got.value;
     if (!controller.signal.aborted) {
       input.log(`harness budget of ${workBudget} ran out during ${label}`);
       settleBy = Date.now() + settleMs;
@@ -574,6 +615,7 @@ export async function run(input: RunInput): Promise<RunResult> {
       rulesWithoutScenarioOnPlatform,
       notInMode: selected.notInMode,
       coverage,
+      ...(quotaStop ? { quotaStop: { ...quotaStop, during: [...quotaStop.during] } } : {}),
     };
     if (stop !== undefined) {
       const recorded = new Set(provisioning.map((p) => p.id));
@@ -595,6 +637,10 @@ export async function run(input: RunInput): Promise<RunResult> {
     }
     if (input.selection.all) {
       const reasons: string[] = [];
+      if (quotaStop) {
+        const count = `${notRunByQuota} scenario${notRunByQuota === 1 ? '' : 's'}`;
+        reasons.push(`stopped: ${quotaStop.reason} (reported by ${quotaStop.where}); ${count} not run`);
+      }
       if (result.interrupted) {
         const n = result.interrupted.notRun.scenarios.length;
         reasons.push(`run interrupted: ${stop}; ${n} scenario${n === 1 ? '' : 's'} not run`);
@@ -630,6 +676,23 @@ export async function run(input: RunInput): Promise<RunResult> {
     settle(build(stopped));
   };
 
+  // A quota stop aborts the run-wide signal unless the work limit already did; the run then goes on to record what it
+  // no longer runs and to tear down. A report that comes after the work limit or during teardown is only recorded.
+  const onQuota = () => {
+    const found = quotaStopOf(input.quota);
+    if (!found || quotaStop || stopped !== undefined) return;
+    quotaStop = { ...found, during: [...inFlight] };
+    const during = quotaStop.during.join(', ') || 'no step or scenario';
+    input.log(
+      `Cloudflare quota used up (reported by ${quotaStop.where} during ${during}): ${quotaStop.message}; ` +
+        `it recovers ${quotaStop.recovery}; stopping the run`,
+    );
+    if (controller.signal.aborted) return;
+    settleBy = Date.now() + settleMs;
+    controller.abort(input.quota?.reason);
+    endQuotaWait(undefined);
+  };
+
   const body = async (): Promise<RunResult> => {
     progress();
     for (const step of input.steps) {
@@ -637,12 +700,15 @@ export async function run(input: RunInput): Promise<RunResult> {
       const blocked = blocker(step.requires ?? [], results);
       let outcome: StepOutcome;
       let began: number | undefined;
-      if (blocked) outcome = blocked;
+      // After a quota stop, the stop is why nothing runs, also for a step whose required step it cut off.
+      if (stoppedByQuota()) outcome = notRun();
+      else if (blocked) outcome = blocked;
       else if (pastWork()) outcome = notRun();
       else {
         input.log(`provisioning ${step.id}`);
         began = Date.now();
         ran.push(step);
+        inFlight.add(`step ${step.id}`);
         outcome = stepPlain(
           await bounded(
             `step ${step.id}`,
@@ -651,6 +717,7 @@ export async function run(input: RunInput): Promise<RunResult> {
           ),
         );
         await runCleanups(cleanups, `step ${step.id}`, cleanupTimeoutMs, input.log);
+        inFlight.delete(`step ${step.id}`);
       }
       const r = { id: step.id, ...outcome };
       provisioning.push(r);
@@ -660,14 +727,18 @@ export async function run(input: RunInput): Promise<RunResult> {
     }
 
     const runScenario = async (s: Scenario, next: number): Promise<ScenarioResult> => {
-      let outcome: (ScenarioOutcome & { blockedBy?: string }) | undefined = blocker(s.requires ?? [], results);
-      if (!outcome && pastWork()) outcome = notRun();
+      let outcome: (ScenarioOutcome & { blockedBy?: string }) | undefined;
+      if (stoppedByQuota()) {
+        outcome = notRun();
+        notRunByQuota++;
+      } else outcome = blocker(s.requires ?? [], results) ?? (pastWork() ? notRun() : undefined);
       let began: number | undefined;
       let samples: Sample[] | undefined;
       const kept = new Map<string, Sample>();
       let frozen = false;
       if (!outcome) {
         input.log(`scenario ${s.id}`);
+        inFlight.add(`scenario ${s.id}`);
         const own: (() => Promise<unknown>)[] = [];
         // The scenario's own signal follows the run-wide one and also aborts at its own time limit, which leaves the run-wide signal alone.
         const ownAbort = new AbortController();
@@ -712,6 +783,7 @@ export async function run(input: RunInput): Promise<RunResult> {
           ),
         );
         await runCleanups(own, `scenario ${s.id}`, cleanupTimeoutMs, input.log);
+        inFlight.delete(`scenario ${s.id}`);
         frozen = true;
         if (kept.size) samples = [...kept.values()];
       }
@@ -754,6 +826,7 @@ export async function run(input: RunInput): Promise<RunResult> {
       }
       input.log(`teardown ${step.id}`);
       const began = Date.now();
+      inFlight.add(`teardown ${step.id}`);
       const work = (async () => {
         const out = plain(await attempt(() => fn.call(step, tearCtx)));
         await runCleanups(tearCleanups, `teardown ${step.id}`, cleanupTimeoutMs, input.log);
@@ -772,6 +845,7 @@ export async function run(input: RunInput): Promise<RunResult> {
           reason: `did not finish before the harness's final limit of ${finalBudget}`,
         };
       }
+      inFlight.delete(`teardown ${step.id}`);
       teardown.push(done);
       verdict('teardown', step.id, done, began);
       progress();
@@ -779,11 +853,15 @@ export async function run(input: RunInput): Promise<RunResult> {
     return build();
   };
 
+  // Before the interrupt's, so that an interrupted result keeps a quota stop when both came before the run started.
+  if (input.quota?.aborted) onQuota();
+  else input.quota?.addEventListener('abort', onQuota, { once: true });
   if (input.interrupt?.aborted) onInterrupt();
   else input.interrupt?.addEventListener('abort', onInterrupt, { once: true });
   try {
     return await Promise.race([body(), interrupted]);
   } finally {
     input.interrupt?.removeEventListener('abort', onInterrupt);
+    input.quota?.removeEventListener('abort', onQuota);
   }
 }

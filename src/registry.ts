@@ -172,5 +172,8 @@ export const collaboratorRun = {
   },
 };
 
+/** Aborts when the staging Worker or `gh nibfin` reports the Cloudflare quota used up (Proposal R8.40). */
+export const quota = services.quota?.signal;
+
 /** The host and sandboxes scenarios reach through their context. */
 export const host = createHostContext(services);
