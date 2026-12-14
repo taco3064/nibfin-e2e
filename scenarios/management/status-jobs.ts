@@ -56,7 +56,8 @@ export const WAITING_TITLE = 'e2e status jobs: wait for a free slot';
 export async function runStatusJobs(
   ctx: RunContext,
   base: RunnerHost = runnerHostOf(ctx),
-  fetchFn: typeof fetch = fetch,
+  // The run's watched fetch, so a used-up Cloudflare quota on `/live` stops the run (Proposal R8.40).
+  fetchFn: typeof fetch = ctx.quota?.fetch ?? fetch,
 ): Promise<ScenarioOutcome> {
   const { execution, peer } = ctx.sandbox;
   const names: RepoNames = {
