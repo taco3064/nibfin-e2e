@@ -344,8 +344,8 @@ const SITUATIONS = {
   other: {
     repo: EXEC,
     model: 'claude-opus-5-5',
-    models: { claude: { deliver: 'sonnet' }, codex: { shape: 'fable' } },
-    sources: `the station's NIBFIN_MODEL not set, .nibfin/settings.json models {"claude":{"deliver":"sonnet"},"codex":{"shape":"fable"}}, Repository variable haiku, Core's default opus`,
+    models: { claude: { deliver: 'sonnet' } },
+    sources: `the station's NIBFIN_MODEL not set, .nibfin/settings.json models {"claude":{"deliver":"sonnet"}}, Repository variable haiku, Core's default opus`,
     name: 'default otherwise',
     rules: ['R7.11', 'R6.27'],
   },

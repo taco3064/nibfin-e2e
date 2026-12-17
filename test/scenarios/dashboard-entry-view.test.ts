@@ -20,12 +20,12 @@ test('the entry view is settled once two consecutive reads mark the expected vie
   equal(entryViewSettled(seq('station', undefined, 'station'), 'station'), false);
 });
 
-const STEPS = ['Run gh nibfin setup once', 'Run gh nibfin station add <claude|codex>', 'Run gh nibfin init in each repository'];
+const STEPS = ['Run gh nibfin setup once', 'Run gh nibfin station add <claude|other>', 'Run gh nibfin init in each repository'];
 const STATUS = 'nibfin-host desk-1a2b3c4d: service inactive, link none, concurrent jobs 0 (0 busy) on no provider, jobs none';
 const state = { text: 'This host has no station yet', lists: [['Person', 'Repositories'], STEPS], status: STATUS };
 
 test('a guide that still says runner add is not the guide of the station view', () => {
-  const old = ['Run gh nibfin setup once', 'Run gh nibfin runner add <claude|codex>', 'Run gh nibfin init in each repository'];
+  const old = ['Run gh nibfin setup once', 'Run gh nibfin runner add <claude|other>', 'Run gh nibfin init in each repository'];
   const m = describeEntryView('station', seq('person'), 20_000, { ...state, lists: [old] });
   match(m, /guide steps shown: setup → init; /);
   doesNotMatch(m, /station add/);

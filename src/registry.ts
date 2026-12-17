@@ -26,7 +26,6 @@ import { loginCommand } from '../scenarios/management/login-command.ts';
 import { podmanMachineDetached } from '../scenarios/management/podman-machine-detached.ts';
 import { runnerAddSetup } from '../scenarios/management/runner-add-setup.ts';
 import { runnerAlwaysOn } from '../scenarios/management/runner-always-on.ts';
-import { runnerAddLogin } from '../scenarios/management/runner-add-login.ts';
 import { runnerNoPeriodic } from '../scenarios/management/runner-no-periodic.ts';
 import { runnerRemove } from '../scenarios/management/runner-remove.ts';
 import { setup } from '../scenarios/management/setup.ts';
@@ -72,19 +71,19 @@ const late = (s: Scenario, after: string[] = []) => ordered(s, { after: [...MANA
 // concurrent. mcp-auth, which only reads the staging Worker's /mcp, comes right after live-page.
 // mcp-status files fixture Issues and runs scripted Jobs, so it comes after the scenarios whose counts
 // or quiet checks those would disturb; it ends its Jobs and closes its fixtures before
-// dashboard-login-relay, runner-add-login and login-command, which need no fixture waiting for a Runner.
+// dashboard-login-relay and login-command, which need no fixture waiting for a Runner.
 // mcp-hosts also files fixtures and runs scripted Jobs, so it comes after the same scenarios and after
-// mcp-status, and it too ends its Jobs and closes its fixtures before those three.
+// mcp-status, and it too ends its Jobs and closes its fixtures before those two.
 // mcp-issue-card also files fixtures and runs scripted Jobs, so it comes after the same scenarios and mcp-hosts,
-// and it too ends its Jobs and closes its fixtures before those three.
+// and it too ends its Jobs and closes its fixtures before those two.
 // mcp-operations files fixture Issues but starts no Job, so it comes after the same scenarios and
-// mcp-issue-card, and it closes its fixtures before those three.
+// mcp-issue-card, and it closes its fixtures before those two.
 // mcp-planning publishes fixture Issues but starts no agent Job, because its `scope` Issue stays blocked
 // by an open manual Issue, so it comes after the same scenarios and mcp-operations, and it closes its
-// fixtures before those three.
+// fixtures before those two.
 // mcp-docs-usage files one paused fixture without `scope` and starts no Job, so it comes after the same
-// scenarios and mcp-planning, closes its fixture before those three, and is not concurrent.
-// runner-add-login (alone, with no fixture waiting for a Runner) starts a Codex login and abandons it at the guide. runner-remove, which removes the station,
+// scenarios and mcp-planning, closes its fixture before those two, and is not concurrent.
+// runner-remove, which removes the station,
 // its host key and the login volume and then restores the station, runs last. Each dependency is declared in `order` (see
 // `Scenario.order`): a leg ordered by failure history (`orderScenarios`) moves scenarios only as
 // far as those declarations allow, and with no history runs this list as it is.
@@ -149,7 +148,6 @@ export const scenarios: Scenario[] = [
   late(mcpPlanning(services), ['dashboard-views', 'dashboard-operations', 'issue-closed-run', 'dashboard-resolution', 'mcp-status', 'mcp-hosts', 'mcp-issue-card', 'mcp-operations']),
   late(mcpDocsUsage(services), ['dashboard-views', 'dashboard-operations', 'issue-closed-run', 'dashboard-resolution', 'mcp-status', 'mcp-hosts', 'mcp-issue-card', 'mcp-operations', 'mcp-planning']),
   late(dashboardLoginRelay),
-  late(runnerAddLogin),
   // Alone, with no Job on the Claude login volume: starts a Claude re-login, abandons it at the guide.
   late(loginCommand),
   ordered(runnerRemove, { last: true }),

@@ -728,13 +728,13 @@ test('a group without the chosen option names its options read as shown, badges 
   const p = await render(
     t,
     `<div role="dialog"><div role="radiogroup" aria-label="Provider">
-      <button type="button" role="radio" aria-checked="true"><span>codex</span><span>default</span></button>
+      <button type="button" role="radio" aria-checked="true"><span>other</span><span>default</span></button>
       <button type="button" role="radio" aria-checked="false"><span>gemini</span><span hidden>secret</span><span>beta</span></button>
     </div></div>`,
   );
   if (!p) return;
   await rejects(setField(p.getByRole('dialog'), /provider/i, 'claude'), (error: Error) => {
-    equal(error.message, 'the /provider/i group has no "claude" option; options: "codex default", "gemini beta"');
+    equal(error.message, 'the /provider/i group has no "claude" option; options: "other default", "gemini beta"');
     return true;
   });
 });

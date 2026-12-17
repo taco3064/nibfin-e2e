@@ -81,7 +81,7 @@ interface Situation {
   /** The model in the station's provider setting (NIBFIN_MODEL), when set. */
   runner?: string;
   /** The `models` block of the fixture's `.nibfin/settings.json`; without one the fixture has no such file. */
-  models?: Partial<Record<'claude' | 'codex', Record<string, string>>>;
+  models?: Partial<Record<'claude', Record<string, string>>>;
   expected: string;
   /** The rules the model decides, each with what it says here. */
   holds: [RuleId, string][];
@@ -99,15 +99,14 @@ const REPOSITORY: Situation = {
   expected: 'sonnet',
   holds: [['R7.11', "without a model in the station's provider setting, the Shape ran the model of models.claude.shape, Sonnet"]],
 };
-/** The `codex` model is one Claude accepts, so a wrong use of it shows in the session line instead of failing the Job. */
 const OTHER_ITEMS: Situation = {
   name: 'default otherwise',
   key: 'default',
   sandbox: 'execution',
-  models: { claude: { deliver: 'sonnet' }, codex: { shape: 'fable' } },
+  models: { claude: { deliver: 'sonnet' } },
   expected: DEFAULT,
   holds: [
-    ['R7.11', 'the models of another claude item and of codex were not used for the Shape on Claude, which ran Opus'],
+    ['R7.11', 'the model of another claude item was not used for the Shape on Claude, which ran Opus'],
     ['R6.27', 'with models naming none for the Shape on Claude, the Shape ran the Claude default, Opus'],
   ],
 };

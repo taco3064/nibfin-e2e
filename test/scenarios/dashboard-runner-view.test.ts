@@ -94,7 +94,7 @@ function view(
   const p = { ...PARTS, ...parts };
   return {
     text: `${p.machine} ${p.link} Claude Logged in Nibfin Worker of o ${WORKER} ${p.queue} ${p.chart}`,
-    sections: o.sections ?? { claude: 'Claude Logged in Log in…', codex: 'Codex Not logged in Log in…' },
+    sections: o.sections ?? { claude: 'Claude Logged in Log in…', other: 'Other Not logged in Log in…' },
     ...('count' in parts ? (parts.count === undefined ? {} : { count: parts.count }) : { count: p.count }),
     chart: p.chart,
     running: o.running ?? [],
@@ -356,11 +356,11 @@ test('each provider login must be the one status reports (R9.17)', () => {
   const problem = (sections: StationViewRead['sections'], change?: (h: FakeNibfinHost) => void) =>
     runnerViewProblems(view({}, { sections }), [host(change)]).join('; ');
   match(
-    problem({ claude: 'Claude Not logged in', codex: 'Codex Not logged in' }),
+    problem({ claude: 'Claude Not logged in', other: 'Other Not logged in' }),
     /^R9\.17: claude is logged in in status and shows "Claude Not logged in"$/,
   );
-  match(problem({ claude: 'Claude Logged in', codex: 'Codex Logged in' }), /codex is not logged in in status and shows "Codex Logged in"/);
-  match(problem({ claude: 'Claude Logged in' }), /no section of codex is shown/);
+  match(problem({ claude: 'Claude Logged in', other: 'Other Logged in' }), /other is not logged in in status and shows "Other Logged in"/);
+  match(problem({ claude: 'Claude Logged in' }), /no section of other is shown/);
   const failed = (h: FakeNibfinHost) => {
     h.logins = { claude: false };
     h.loginErrors = { claude: { code: 'login_unreadable', message: 'no volume' } };
@@ -381,7 +381,7 @@ test('the view agrees when it matches the status read before or after it, and a 
 });
 
 const SETUP = 'Run gh nibfin setup once for your account: it creates your Nibfin App. Already done? Go on with step 2. Set up…';
-const ADD = 'Run gh nibfin station add <claude|codex> on this machine. Add Claude… Add Codex…';
+const ADD = 'Run gh nibfin station add <claude|other> on this machine. Add Claude… Add Other…';
 const INIT = 'Run gh nibfin init in each repository that should use Nibfin.';
 
 test('the guide is setup, station add, init in this order, from its own steps (R9.18)', () => {
@@ -395,7 +395,7 @@ test('the guide is setup, station add, init in this order, from its own steps (R
   equal(steps(), undefined);
   equal(guideInOrder(undefined), false);
   // The old runner add wording is no step of the guide.
-  const old = 'Run gh nibfin runner add <claude|codex> in the repository. Add Claude Runners…';
+  const old = 'Run gh nibfin runner add <claude|other> in the repository. Add Claude Runners…';
   equal(guideInOrder(steps(SETUP, old, INIT)), false);
   deepEqual(steps(SETUP, old, INIT), ['setup', 'init']);
   deepEqual(steps('Run gh nibfin setup', 'Add to station…', 'gh nibfin init'), ['setup', 'station add', 'init']);

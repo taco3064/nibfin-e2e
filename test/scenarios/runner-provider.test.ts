@@ -23,7 +23,7 @@ import { EXEC, setup } from './kit.ts';
 test('withProviderSlots writes the station form with that provider alone and keeps its model, the limits, other fields and the order', () => {
   const settings = {
     worker: 'https://w',
-    providers: { codex: { slots: 1 }, claude: { slots: 2, model: 'haiku' } },
+    providers: { other: { slots: 1 }, claude: { slots: 2, model: 'haiku' } },
     limits: { enabled: false },
     later: { added: true },
   };
@@ -38,11 +38,11 @@ test('withProviderSlots writes the station form with that provider alone and kee
 });
 
 test('withModel sets and removes one provider\'s model and keeps everything else and the order', () => {
-  const settings = { worker: 'w', providers: { codex: { slots: 1, model: 'c' }, claude: { slots: 2, later: 1 } }, limits: { enabled: false } };
+  const settings = { worker: 'w', providers: { other: { slots: 1, model: 'c' }, claude: { slots: 2, later: 1 } }, limits: { enabled: false } };
   const set = withModel(settings, 'claude', 'sonnet');
   equal(
     JSON.stringify(set),
-    '{"worker":"w","providers":{"codex":{"slots":1,"model":"c"},"claude":{"slots":2,"later":1,"model":"sonnet"}},"limits":{"enabled":false}}',
+    '{"worker":"w","providers":{"other":{"slots":1,"model":"c"},"claude":{"slots":2,"later":1,"model":"sonnet"}},"limits":{"enabled":false}}',
   );
   equal(JSON.stringify(withModel(set, 'claude', undefined)), JSON.stringify(settings));
   equal(JSON.stringify(withModel(settings, 'claude', undefined)), JSON.stringify(settings));
@@ -387,16 +387,16 @@ test('slotsToClaude moves the station to claude by default, or keeps scripted be
   // From the earlier form, with a count per provider (Proposal R5.105), and from the station form.
   for (const extra of [{}, { slots: 4 }]) {
     const h = setup({ runners: 4 });
-    h.nibfin.install({ codex: 0, claude: 0, scripted: 4 }, { limits: { enabled: false } });
+    h.nibfin.install({ other: 0, claude: 0, scripted: 4 }, { limits: { enabled: false } });
     const settings = h.nibfin.settings();
-    settings.providers = { codex: { slots: 0 }, claude: { slots: 0, model: 'haiku' }, scripted: { slots: 4 } };
+    settings.providers = { other: { slots: 0 }, claude: { slots: 0, model: 'haiku' }, scripted: { slots: 4 } };
     if (extra.slots) settings.providers = { claude: { model: 'haiku' }, scripted: {} };
     writeFileSync(h.nibfin.file, JSON.stringify({ ...settings, ...extra }));
     await slotsToClaude(h.kit, 1);
     deepEqual(h.nibfin.settings(), { ...settings, slots: 4, providers: { claude: { model: 'haiku' }, scripted: {} } });
     await slotsToClaude(h.kit);
     deepEqual(h.nibfin.settings(), { ...settings, slots: 4, providers: { claude: { model: 'haiku' } } });
-    deepEqual(h.nibfin.loaded, { codex: 0, claude: 0, scripted: 4 });
+    deepEqual(h.nibfin.loaded, { other: 0, claude: 0, scripted: 4 });
     equal(h.calls.some((c) => c.argv[0] === 'systemctl'), false);
 
     const before = readFileSync(h.nibfin.file, 'utf8');

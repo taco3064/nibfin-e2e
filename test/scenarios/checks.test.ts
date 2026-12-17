@@ -134,19 +134,19 @@ test('command inputs keep only those with a param; dialog fields are compared by
           { name: 'count', param: 'count', required: false },
           { name: 'yes', param: '' },
         ],
-        args: [{ name: 'provider', param: 'provider', required: true, values: ['claude', 'codex'] }],
+        args: [{ name: 'provider', param: 'provider', required: true, values: ['claude', 'other'] }],
       },
     ],
   });
   deepEqual(schema.get('runner add'), [
     { name: 'count', required: false, values: [] },
-    { name: 'provider', required: true, values: ['claude', 'codex'] },
+    { name: 'provider', required: true, values: ['claude', 'other'] },
   ]);
   const fields = fieldsFromAriaSnapshot(
-    '- dialog "Runner add":\n  - combobox "Provider":\n    - option "claude" [selected]\n    - option "codex"\n  - spinbutton "Count"\n  - button "Preview"',
+    '- dialog "Runner add":\n  - combobox "Provider":\n    - option "claude" [selected]\n    - option "other"\n  - spinbutton "Count"\n  - button "Preview"',
   );
   deepEqual(fields, [
-    { role: 'combobox', name: 'Provider', options: ['claude', 'codex'] },
+    { role: 'combobox', name: 'Provider', options: ['claude', 'other'] },
     { role: 'spinbutton', name: 'Count' },
   ]);
   // The required flag comes from the element, as dialogFields reads it.
@@ -171,14 +171,14 @@ test('command inputs keep only those with a param; dialog fields are compared by
     required: f.name === 'Provider',
   }));
   deepEqual(fieldProblems('runner add', schema.get('runner add') ?? [], noChoice), [
-    'runner add: field Provider offers no choice of claude, codex',
+    'runner add: field Provider offers no choice of claude, other',
   ]);
   deepEqual(
     fieldsFromAriaSnapshot(
-      '- radiogroup "Provider":\n  - radio "claude"\n  - radio "codex"\n- checkbox "Delete login"',
+      '- radiogroup "Provider":\n  - radio "claude"\n  - radio "other"\n- checkbox "Delete login"',
     ),
     [
-      { role: 'radiogroup', name: 'Provider', options: ['claude', 'codex'] },
+      { role: 'radiogroup', name: 'Provider', options: ['claude', 'other'] },
       { role: 'checkbox', name: 'Delete login' },
     ],
   );
@@ -192,23 +192,23 @@ test('command inputs keep only those with a param; dialog fields are compared by
   deepEqual(
     fieldProblems(
       'x',
-      [{ name: 'provider', required: true, values: ['claude', 'codex'] }],
+      [{ name: 'provider', required: true, values: ['claude', 'other'] }],
       [{ role: 'combobox', name: 'Provider', required: false, options: ['Claude'] }],
     ),
-    ['x: field Provider is not marked required', 'x: field Provider does not offer codex'],
+    ['x: field Provider is not marked required', 'x: field Provider does not offer other'],
   );
 });
 
 test('a required mark in a dialog field name counts as marked required and plays no part in matching', () => {
   const inputs = [
-    { name: 'provider', required: true, values: ['claude', 'codex'] },
+    { name: 'provider', required: true, values: ['claude', 'other'] },
     { name: 'count', required: false, values: [] },
   ];
   const marked = fieldsFromAriaSnapshot(
-    '- dialog "Runner add":\n  - radiogroup "provider <provider> (required)":\n    - radio "claude"\n    - radio "codex"\n  - spinbutton "count <count>"',
+    '- dialog "Runner add":\n  - radiogroup "provider <provider> (required)":\n    - radio "claude"\n    - radio "other"\n  - spinbutton "count <count>"',
   );
   deepEqual(marked, [
-    { role: 'radiogroup', name: 'provider <provider> (required)', options: ['claude', 'codex'] },
+    { role: 'radiogroup', name: 'provider <provider> (required)', options: ['claude', 'other'] },
     { role: 'spinbutton', name: 'count <count>' },
   ]);
   // The element carries neither `required` nor `aria-required`; the mark in the name shows it.
@@ -223,7 +223,7 @@ test('a required mark in a dialog field name counts as marked required and plays
   // The mark on an optional input is still reported, naming the field as shown.
   deepEqual(
     fieldProblems('runner add', inputs, [
-      { role: 'radiogroup', name: 'provider <provider> (required)', required: false, options: ['claude', 'codex'] },
+      { role: 'radiogroup', name: 'provider <provider> (required)', required: false, options: ['claude', 'other'] },
       { role: 'spinbutton', name: 'count <count> ( Required )', required: false },
     ]),
     ['runner add: field count <count> ( Required ) is marked required, the schema says optional'],
@@ -231,7 +231,7 @@ test('a required mark in a dialog field name counts as marked required and plays
   // A required input whose field shows neither the mark nor an attribute is still reported.
   deepEqual(
     fieldProblems('runner add', inputs, [
-      { role: 'radiogroup', name: 'provider <provider>', required: false, options: ['claude', 'codex'] },
+      { role: 'radiogroup', name: 'provider <provider>', required: false, options: ['claude', 'other'] },
       { role: 'spinbutton', name: 'count <count>', required: false },
     ]),
     ['runner add: field provider <provider> is not marked required'],

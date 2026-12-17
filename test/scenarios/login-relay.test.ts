@@ -122,7 +122,7 @@ test('an "already logged in" dialog without a LOGIN_URL: the reason quotes that 
 });
 
 const noClaude =
-  '<select aria-label="Provider"><option>codex</option></select><button>Close</button>';
+  '<select aria-label="Provider"><option>other</option></select><button>Close</button>';
 
 test('a provider field that cannot be set does not stop a dialog that relays a LOGIN_URL', async (t) => {
   const d = await render(t, `${noClaude}<a href="${LOGIN_URL}">Open</a>`);
@@ -193,7 +193,7 @@ test('a preview without a confirm control: the reason names the missing confirm 
 /** A provider toggle group drawn as radios, with claude checked or not; clicking an item records it. */
 const providerGroup = (claudeChecked: boolean) => `<div role="radiogroup" aria-label="Provider">
   <button type="button" role="radio" aria-checked="${claudeChecked}" onclick="this.dataset.clicked = 'yes'; this.setAttribute('aria-checked', 'true')">claude</button>
-  <button type="button" role="radio" aria-checked="false" onclick="this.dataset.clicked = 'yes'">codex</button>
+  <button type="button" role="radio" aria-checked="false" onclick="this.dataset.clicked = 'yes'">other</button>
 </div>`;
 
 test('a provider toggle group with claude already checked is left alone', async (t) => {
@@ -211,7 +211,7 @@ test('a provider toggle group with claude not checked gets claude clicked', asyn
   if (!d) return;
   equal(await relayedLoginUrl(d, WAITS), LOGIN_URL);
   equal(await d.getByRole('radio', { name: 'claude' }).getAttribute('data-clicked'), 'yes');
-  equal(await d.getByRole('radio', { name: 'codex' }).getAttribute('data-clicked'), null);
+  equal(await d.getByRole('radio', { name: 'other' }).getAttribute('data-clicked'), null);
 });
 
 test('a URL shown only as text ends at its element, so the control drawn right after it never joins it', async (t) => {

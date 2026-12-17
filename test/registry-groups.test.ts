@@ -25,6 +25,6 @@ test('exactly the login, login-volume and model-choice scenarios are real-AI smo
       .filter((s) => s.realAi)
       .map((s) => s.id)
       .sort(),
-    ['dashboard-login-relay', 'login-command', 'login-volume', 'model-choice', 'runner-add-login'],
+    ['dashboard-login-relay', 'login-command', 'login-volume', 'model-choice'],
   );
 });
