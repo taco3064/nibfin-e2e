@@ -392,7 +392,7 @@ const NOT_AFTER_WAIT = new Set([
   'commit', 'id', 'provider', 'since', 'at', 'started', 'utc', 'ago', 'reason', 'no', 'none', 'yet',
   ...FILLERS,
 ]);
-const PROVIDERS = ['scripted', 'claude', 'codex'];
+const PROVIDERS = ['scripted', 'claude'];
 /** What stands where a known fact was taken out of a line. */
 const FACT = '|';
 const START = String.raw`(?<![\p{L}\p{N}_-])`;

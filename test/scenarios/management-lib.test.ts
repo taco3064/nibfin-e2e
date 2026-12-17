@@ -50,7 +50,7 @@ const D2 = 'sha256:' + '2'.repeat(64);
 const HELP = `Add Runners
 
 Usage:
-  gh nibfin runner add <claude|codex> [flags]
+  gh nibfin runner add <claude> [flags]
 
 Flags:
       --count int     number of Runners (default 2)
@@ -402,17 +402,17 @@ test('waitFor ends with the abort reason once its signal aborts', async () => {
   equal(reads, 2);
 });
 
-// ---- runner-add-login (Proposal R5.30) -------------------------------------------
+// ---- login guide output (Proposal R5.30, R5.34) -------------------------------------------
 
 const CGROUP =
   'WARNING: cgroup v2 delegation is missing; see https://rootlesscontaine.rs/getting-started/common/cgroup2/ for how to enable it.';
 
 test('loginGuide: the open and enter code step lines, across CRLF, interleaved stdout and ANSI colour', () => {
-  const out = `Preview:\r\n  linger: ok\r\n\x1b[1mopen https://auth.openai.com/codex/device\x1b[0m\r\nwaiting for login…\r\n\x1b[33menter code ABCD-12345\x1b[0m\r\n`;
+  const out = `Preview:\r\n  linger: ok\r\n\x1b[1mopen https://auth.example.com/device\x1b[0m\r\nwaiting for login…\r\n\x1b[33menter code ABCD-12345\x1b[0m\r\n`;
   const g = loginGuide(out);
-  equal(g.url, 'https://auth.openai.com/codex/device');
+  equal(g.url, 'https://auth.example.com/device');
   equal(g.code, 'ABCD-12345');
-  deepEqual(g.secrets, ['https://auth.openai.com/codex/device', 'ABCD-12345']);
+  deepEqual(g.secrets, ['https://auth.example.com/device', 'ABCD-12345']);
   equal(loginGuide('a\ropen https://x.example/a\rb').url, 'https://x.example/a');
 });
 
@@ -458,7 +458,7 @@ test('guideTail hides every login value before cutting, and strips ANSI', () => 
 test('SUCCESS_LINE matches a finished login, not "not logged in"', () => {
   equal(SUCCESS_LINE.test('Successfully logged in'), true);
   equal(SUCCESS_LINE.test('login complete'), true);
-  equal(SUCCESS_LINE.test('codex: not logged in'), false);
+  equal(SUCCESS_LINE.test('claude: not logged in'), false);
 });
 
 /** A child whose output and exit the test drives. */
@@ -548,9 +548,9 @@ test("providerSlots sums one provider's nibfin-host slots; untrusted slots are u
   const base = { installed: true, service: 'active', slots: [], jobs: [] };
   const claude = status({ ...base, slots: [{ provider: 'claude', total: 2, busy: 0 }] });
   equal(providerSlots(claude, 'claude'), 2);
-  equal(providerSlots(claude, 'codex'), 0);
-  const zero = status({ ...base, slots: [{ provider: 'codex', total: 0, busy: 0 }] });
-  equal(providerSlots(zero, 'codex'), 0);
+  equal(providerSlots(claude, 'other'), 0);
+  const zero = status({ ...base, slots: [{ provider: 'other', total: 0, busy: 0 }] });
+  equal(providerSlots(zero, 'other'), 0);
   const several = status({
     ...base,
     slots: [
@@ -569,18 +569,18 @@ test('providerLogin: true, false and undefined; claudeLoggedIn keeps its results
   const s = {
     providers: [
       { provider: 'claude', loggedIn: true },
-      { provider: 'codex', loggedIn: false, error: 'x' },
+      { provider: 'other', loggedIn: false, error: 'x' },
     ],
   };
   equal(providerLogin(s, 'claude'), true);
-  equal(providerLogin(s, 'codex'), false);
-  equal(providerLogin({ providers: [{ provider: 'claude', loggedIn: true }] }, 'codex'), undefined);
-  equal(providerLogin({ logins: { codex: { loggedIn: 'not logged in' } } }, 'codex'), false);
-  equal(providerLogin({ logins: { codex: { signedIn: 'yes' } } }, 'codex'), true);
+  equal(providerLogin(s, 'other'), false);
+  equal(providerLogin({ providers: [{ provider: 'claude', loggedIn: true }] }, 'other'), undefined);
+  equal(providerLogin({ logins: { other: { loggedIn: 'not logged in' } } }, 'other'), false);
+  equal(providerLogin({ logins: { other: { signedIn: 'yes' } } }, 'other'), true);
   equal(claudeLoggedIn(s), true);
   equal(claudeLoggedIn({ providers: [{ provider: 'claude', loggedIn: false }] }), false);
   equal(claudeLoggedIn({ claude: { login: 'logged-in' } }), true);
-  equal(claudeLoggedIn({ providers: [{ provider: 'codex', loggedIn: true }] }), false);
+  equal(claudeLoggedIn({ providers: [{ provider: 'other', loggedIn: true }] }), false);
   equal(claudeLoggedIn({}), false);
 });
 
@@ -597,43 +597,43 @@ test('loginGuide: a Claude re-login guide, with the paste prompt left without a 
 });
 
 test('loginRefusal: the no_stations refusal for the named provider, with a non-zero exit and no guide', () => {
-  const refusal = 'no_stations: no codex jobs for me on gate-host; add a station first: gh nibfin station add codex\n';
-  deepEqual(loginRefusal(1, refusal, 'codex'), { refused: true, guide: false, code: true });
-  deepEqual(loginRefusal(0, refusal, 'codex'), { refused: false, guide: false, code: true });
-  deepEqual(loginRefusal(1, 'podman_failed: podman run exited 125: image not known\n', 'codex'), {
+  const refusal = 'no_stations: no claude jobs for me on gate-host; add a station first: gh nibfin station add claude\n';
+  deepEqual(loginRefusal(1, refusal, 'claude'), { refused: true, guide: false, code: true });
+  deepEqual(loginRefusal(0, refusal, 'claude'), { refused: false, guide: false, code: true });
+  deepEqual(loginRefusal(1, 'podman_failed: podman run exited 125: image not known\n', 'claude'), {
     refused: false,
     guide: false,
     code: false,
   });
-  deepEqual(loginRefusal(1, `${refusal}open https://auth.openai.com/codex/device\n`, 'codex'), {
+  deepEqual(loginRefusal(1, `${refusal}open https://auth.example.com/device\n`, 'claude'), {
     refused: false,
     guide: true,
     code: true,
   });
-  deepEqual(loginRefusal(1, `${refusal}paste the code shown in your browser: `, 'codex'), {
+  deepEqual(loginRefusal(1, `${refusal}paste the code shown in your browser: `, 'claude'), {
     refused: false,
     guide: true,
     code: true,
   });
-  deepEqual(loginRefusal(1, '\x1b[31mno_stations: no codex jobs on h;\x1b[0m\r\n', 'codex'), {
+  deepEqual(loginRefusal(1, '\x1b[31mno_stations: no claude jobs on h;\x1b[0m\r\n', 'claude'), {
     refused: true,
     guide: false,
     code: true,
   });
   // Named by the command alone: refused, but without the error code.
-  deepEqual(loginRefusal(1, 'see: gh nibfin station add codex\r\n', 'codex'), { refused: true, guide: false, code: false });
+  deepEqual(loginRefusal(1, 'see: gh nibfin station add claude\r\n', 'claude'), { refused: true, guide: false, code: false });
   // The earlier runner wording names neither the code nor the station command.
   deepEqual(
-    loginRefusal(1, 'no_runners: no codex runners on gate-host; add runners first: gh nibfin runner add codex\n', 'codex'),
+    loginRefusal(1, 'no_runners: no claude runners on gate-host; add runners first: gh nibfin runner add claude\n', 'claude'),
     { refused: false, guide: false, code: false },
   );
-  // The provider argument counts: a claude refusal is no codex refusal.
+  // The provider argument counts: a refusal for another provider is no claude refusal.
   deepEqual(
-    loginRefusal(1, 'no_stations: no claude jobs on h; add a station first: gh nibfin station add claude\n', 'codex'),
+    loginRefusal(1, 'no_stations: no other jobs on h; add a station first: gh nibfin station add other\n', 'claude'),
     { refused: false, guide: false, code: true },
   );
-  // "codexx" is another word.
-  deepEqual(loginRefusal(1, 'no_stations: no codexx jobs\n', 'codex'), { refused: false, guide: false, code: true });
+  // "claudex" is another word.
+  deepEqual(loginRefusal(1, 'no_stations: no claudex jobs\n', 'claude'), { refused: false, guide: false, code: true });
 });
 
 test('volumeExists and volumeContainers read podman through exec', async () => {
@@ -651,12 +651,12 @@ test('volumeExists and volumeContainers read podman through exec', async () => {
   await rejects(volumeContainers(ctx(125), 'v2'), /podman ps -a --filter volume=v2 exited 125/);
 });
 
-// ---- runner-add-login: the login container (Proposal R6.11) -------------------------
+// ---- login-command: the login container (Proposal R6.11) -------------------------
 
 const JOB_IMAGE = 'a'.repeat(64);
 const OTHER_IMAGE = 'b'.repeat(64);
 
-/** A `podman container inspect` document shaped like gh-nibfin's Codex login container. */
+/** A `podman container inspect` document shaped like gh-nibfin's Claude login container. */
 function inspectDoc(
   over: {
     id?: string;
@@ -678,7 +678,7 @@ function inspectDoc(
       ImageDigest: over.digest ?? D1,
       Config: {
         Entrypoint: 'entrypoint' in over ? over.entrypoint : ['/usr/bin/tini', '--'],
-        Cmd: 'cmd' in over ? over.cmd : ['codex', 'login', '--device-auth'],
+        Cmd: 'cmd' in over ? over.cmd : ['claude', 'auth', 'login'],
         Tty: over.tty ?? false,
         OpenStdin: over.stdin ?? true,
         Env: ['PATH=/usr/bin', 'OPENAI_API_KEY=sk-secret-value', 'NIBFIN_GITHUB_TOKEN=ghp_secretsecretsecretsecret'],
@@ -700,14 +700,14 @@ test('projectLogin keeps only the allowlisted fields; Entrypoint as an array or 
     imageName: 'ghcr.io/taco3064/nibfin:main',
     imageId: JOB_IMAGE,
     imageDigest: D1,
-    argv: ['/usr/bin/tini', '--', 'codex', 'login', '--device-auth'],
+    argv: ['/usr/bin/tini', '--', 'claude', 'auth', 'login'],
     tty: false,
     openStdin: true,
     running: true,
     job: false,
   });
   equal(JSON.stringify(c).includes('secret'), false);
-  deepEqual(login({ entrypoint: '/entry.sh', cmd: ['codex', 'login'] }).argv, ['/entry.sh', 'codex', 'login']);
+  deepEqual(login({ entrypoint: '/entry.sh', cmd: ['claude', 'auth', 'login'] }).argv, ['/entry.sh', 'claude', 'auth', 'login']);
   deepEqual(login({ entrypoint: null, cmd: null }).argv, []);
   equal(login({ labels: { [LABEL_REPO]: 'o/r' } }).job, true);
   deepEqual(projectLogin({ Config: null }), {
@@ -725,30 +725,33 @@ test('projectLogin keeps only the allowlisted fields; Entrypoint as an array or 
   equal(projectLogin(null), undefined);
 });
 
-test('isCliLogin: codex login and codex login --device-auth only', () => {
-  equal(isCliLogin(['codex', 'login']), true);
-  equal(isCliLogin(['codex', 'login', '--device-auth']), true);
-  equal(isCliLogin(['/usr/bin/tini', '--', 'codex', 'login', '--device-auth']), true);
-  equal(isCliLogin(['/usr/local/bin/codex', 'login']), true);
-  equal(isCliLogin(['codex', 'login', 'status']), false);
-  equal(isCliLogin(['codex', 'login', '--with-api-key']), false);
-  equal(isCliLogin(['codex', 'login', '--device-auth', 'extra']), false);
-  equal(isCliLogin(['codex', 'exec', 'login']), false);
-  equal(isCliLogin(['claude', 'auth', 'login']), false);
-  equal(isCliLogin(['nibfin-login', 'codex']), false);
-  equal(isCliLogin(['mycodex', 'login']), false);
+test('isCliLogin: claude auth login with its documented flags only', () => {
+  equal(isCliLogin(['claude', 'auth', 'login']), true);
+  equal(isCliLogin(['claude', 'auth', 'login', '--sso']), true);
+  equal(isCliLogin(['claude', 'auth', 'login', '--console', '--email', 'a@example.com']), true);
+  equal(isCliLogin(['/usr/bin/tini', '--', 'claude', 'auth', 'login']), true);
+  equal(isCliLogin(['/usr/local/bin/claude', 'auth', 'login']), true);
+  equal(isCliLogin(['claude', 'auth', 'status']), false);
+  equal(isCliLogin(['claude', 'auth', 'logout']), false);
+  equal(isCliLogin(['claude', 'auth', 'login', '--email']), false);
+  equal(isCliLogin(['claude', 'auth', 'login', '--unknown']), false);
+  equal(isCliLogin(['claude', 'auth', 'login', 'extra']), false);
+  equal(isCliLogin(['claude', 'login']), false);
+  equal(isCliLogin(['claude', 'exec', 'auth', 'login']), false);
+  equal(isCliLogin(['nibfin-login', 'claude']), false);
+  equal(isCliLogin(['myclaude', 'auth', 'login']), false);
   equal(isCliLogin([]), false);
 });
 
-test('pickLogin matches only a non-Job, running, interactive codex login from the Jobs image id', () => {
+test('pickLogin matches only a non-Job, running, interactive claude login from the Jobs image id', () => {
   const ok = login({ id: 'f'.repeat(64) });
   deepEqual(pickLogin([ok], JOB_IMAGE), { match: ok, problems: [] });
   equal(pickLogin([login({ tty: true, stdin: false })], `sha256:${JOB_IMAGE}`).match?.tty, true);
   deepEqual(pickLogin([], JOB_IMAGE), { problems: [] });
 
   const other = login({ id: '1'.repeat(64), image: OTHER_IMAGE });
-  const flat = login({ id: '2'.repeat(64), stdin: false, tty: false, cmd: ['codex', 'login'] });
-  const status = login({ id: '3'.repeat(64), stdin: false, cmd: ['codex', 'login', 'status'] });
+  const flat = login({ id: '2'.repeat(64), stdin: false, tty: false, cmd: ['claude', 'auth', 'login'] });
+  const status = login({ id: '3'.repeat(64), stdin: false, cmd: ['claude', 'auth', 'status'] });
   const job = login({ id: '4'.repeat(64), labels: { [LABEL_REPO]: 'o/r' } });
   const stopped = login({ id: '5'.repeat(64), running: false });
   const r = pickLogin([other, flat, status, job, stopped], JOB_IMAGE);
@@ -756,15 +759,15 @@ test('pickLogin matches only a non-Job, running, interactive codex login from th
   equal(r.problems.length, 5);
   match(
     r.problems[0] ?? '',
-    /^container 111111111111 image ghcr\.io\/taco3064\/nibfin:main \(sha256:1+, id bbbbbbbbbbbb\) command "\/usr\/bin\/tini -- codex login --device-auth" Tty=false OpenStdin=true: image id differs from the Jobs' image id aaaaaaaaaaaa$/,
+    /^container 111111111111 image ghcr\.io\/taco3064\/nibfin:main \(sha256:1+, id bbbbbbbbbbbb\) command "\/usr\/bin\/tini -- claude auth login" Tty=false OpenStdin=true: image id differs from the Jobs' image id aaaaaaaaaaaa$/,
   );
   match(
     r.problems[1] ?? '',
-    /^container 222222222222 .* command "\/usr\/bin\/tini -- codex login" Tty=false OpenStdin=false: not interactive$/,
+    /^container 222222222222 .* command "\/usr\/bin\/tini -- claude auth login" Tty=false OpenStdin=false: not interactive$/,
   );
   match(
     r.problems[2] ?? '',
-    /^container 333333333333 .*"\/usr\/bin\/tini -- codex login status" Tty=false OpenStdin=false: not interactive, not the CLI's own login/,
+    /^container 333333333333 .*"\/usr\/bin\/tini -- claude auth status" Tty=false OpenStdin=false: not interactive, not the CLI's own login/,
   );
   match(r.problems[3] ?? '', /^container 444444444444 .*: carries the Job label io\.github\.taco3064\.nibfin\.repo$/);
   match(r.problems[4] ?? '', /: not running$/);
@@ -779,9 +782,9 @@ test('pickLogin matches only a non-Job, running, interactive codex login from th
 });
 
 test('shapeMiss holds the misses of loginMiss except the image id', () => {
-  const status = login({ stdin: false, cmd: ['codex', 'login', 'status'], image: OTHER_IMAGE });
+  const status = login({ stdin: false, cmd: ['claude', 'auth', 'status'], image: OTHER_IMAGE });
   equal(shapeMiss(login({ image: OTHER_IMAGE })), undefined);
-  equal(shapeMiss(status), "not interactive, not the CLI's own login (codex login [--device-auth])");
+  equal(shapeMiss(status), "not interactive, not the CLI's own login (claude auth login)");
   equal(loginMiss(status, JOB_IMAGE), `${shapeMiss(status)}, image id differs from the Jobs' image id aaaaaaaaaaaa`);
   equal(loginMiss(login(), JOB_IMAGE), undefined);
 });
@@ -790,9 +793,9 @@ test("loginVerdict: a login-shaped candidate from any image other than the Jobs'
   const CUR_IMAGE = 'd'.repeat(64);
   const D3 = 'sha256:' + '3'.repeat(64);
   const ref = `ghcr.io/taco3064/nibfin@${D1}`;
-  const base = { ref, jobImageId: JOB_IMAGE, hostDigest: D1, volume: 'nibfin-codex', waitText: 'within 60 s' };
+  const base = { ref, jobImageId: JOB_IMAGE, hostDigest: D1, volume: 'nibfin-home-claude', waitText: 'within 60 s' };
   const r611 =
-    /^R6\.11: expected an interactive container from the Jobs' image ghcr\.io\/taco3064\/nibfin@sha256:1+ running the CLI's own login \(codex login \[--device-auth\]\) while the guide was shown; observed: /;
+    /^R6\.11: expected an interactive container from the Jobs' image ghcr\.io\/taco3064\/nibfin@sha256:1+ running the CLI's own login \(claude auth login\) while the guide was shown; observed: /;
   const reasons: string[] = [];
   const verdict = (input: Partial<Parameters<typeof loginVerdict>[0]>) => {
     const { failure } = loginVerdict({ ...base, seen: [], ...input });
@@ -853,7 +856,7 @@ test("loginVerdict: a login-shaped candidate from any image other than the Jobs'
     image: CUR_IMAGE,
     digest: D2,
     stdin: false,
-    cmd: ['codex', 'login', 'status'],
+    cmd: ['claude', 'auth', 'status'],
   });
   const notLogin = verdict({ seen: [status], current: { digest: D2, imageId: CUR_IMAGE } });
   match(notLogin, r611);
@@ -862,7 +865,7 @@ test("loginVerdict: a login-shaped candidate from any image other than the Jobs'
   // Nothing seen.
   equal(
     verdict({ waitText: 'before the command exited' }),
-    `R6.11: expected an interactive container from the Jobs' image ${ref} running the CLI's own login (codex login [--device-auth]) while the guide was shown; observed: no running container mounting nibfin-codex before the command exited`,
+    `R6.11: expected an interactive container from the Jobs' image ${ref} running the CLI's own login (claude auth login) while the guide was shown; observed: no running container mounting nibfin-home-claude before the command exited`,
   );
 
   for (const r of reasons) equal(/secret|OPENAI_API_KEY|PATH=/.test(r), false, r);
@@ -888,21 +891,22 @@ test('login-command: start, window and read-back checks (Proposal R5.34, R8.27)'
   const loggedIn = { providers: [{ provider: 'claude', loggedIn: true }] };
   const loggedOut = { providers: [{ provider: 'claude', loggedIn: false }] };
 
-  // 0 claude slots on a scripted host is the gate state, no longer a run-state failure.
+  // 0 claude slots on a scripted host is the gate state the refusal check needs.
   equal(startProblem(scripted, loggedIn), undefined);
+  match(startProblem(onClaude, loggedIn) ?? '', /shows claude on this host.s station \(4 concurrent job/);
   match(startProblem(scripted, loggedOut) ?? '', /not report claude logged in/);
   match(startProblem(unreadable, loggedIn) ?? '', /no readable nibfin-host station/);
 
   equal(windowProblem(onClaude), undefined);
   match(windowProblem(scripted) ?? '', /no claude on this host.s station/);
-  match(
+  equal(
     windowProblem(
       status([
         { provider: 'claude', total: 2, busy: 0 },
-        { provider: 'codex', total: 1, busy: 0 },
+        { provider: 'other', total: 1, busy: 0 },
       ]),
-    ) ?? '',
-    /shows codex on this host.s station \(1 concurrent job/,
+    ),
+    undefined,
   );
 
   deepEqual(readBackProblems(scripted, loggedIn, true), []);

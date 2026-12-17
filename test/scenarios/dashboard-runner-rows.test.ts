@@ -173,7 +173,7 @@ test('the Station view is read with its cards, meter, running items and one sect
     t,
     CARD(1, '<li>claude o/r#7 shape · 3m</li>') +
       '<section role="region" aria-labelledby="c"><h2 id="c">Claude</h2><span>Logged in</span></section>' +
-      '<section role="region" aria-labelledby="x"><h2 id="x">Codex</h2><span>Not logged in</span></section>' +
+      '<section role="region" aria-labelledby="x"><h2 id="x">Other</h2><span>Not logged in</span></section>' +
       '<div><div role="meter" aria-label="Memory budget" aria-valuenow="25" aria-valuemin="0" aria-valuemax="100"></div>' +
       '<p>2.0 GiB used of 8.0 GiB · Podman machine</p></div>' +
       '<section aria-label="Last 24 hours"><p>Peak 1 job at once, first at 10:00.</p>' +
@@ -181,8 +181,8 @@ test('the Station view is read with its cards, meter, running items and one sect
       '<span role="img" title="o/r#7 · shape · success · 10:00–10:08" aria-label="o/r#7 · shape · success · 10:00–10:08"></span>',
   );
   if (!p) return;
-  const v = await readStationView(p, ['claude', 'codex', 'other']);
-  deepEqual(v.sections, { claude: 'Claude Logged in', codex: 'Codex Not logged in', other: undefined });
+  const v = await readStationView(p, ['claude', 'other', 'absent']);
+  deepEqual(v.sections, { claude: 'Claude Logged in', other: 'Other Not logged in', absent: undefined });
   equal(v.count, '1 busy of 2 Fixed');
   deepEqual(v.running, [{ text: 'claude o/r#7 shape · 3m', stage: '' }]);
   equal(v.chart, 'Peak 1 job at once, first at 10:00.');
@@ -210,7 +210,7 @@ test('the guide is read from its own list, not from the commands named elsewhere
     t,
     '<nav><ul><li>Station</li></ul></nav><p>gh nibfin init, then station add, then setup</p><ol>' +
       '<li><p>Run <code>gh nibfin setup</code> once</p><button>Set up…</button></li>' +
-      '<li><p>Run <code>gh nibfin station add &lt;claude|codex&gt;</code></p><ul><li>Add Claude…</li></ul></li>' +
+      '<li><p>Run <code>gh nibfin station add &lt;claude|other&gt;</code></p><ul><li>Add Claude…</li></ul></li>' +
       '<li><p>Run <code>gh nibfin init</code> in each repository</p></li></ol>',
   );
   if (!p) return;

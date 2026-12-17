@@ -164,7 +164,7 @@ export class FakeNibfinHost {
   /** When set, the next read of the Podman event log ends every running Job container with this exit code, as a Job that finishes while it is awaited. */
   endJobsOnEvents?: number;
   /** Which providers are logged in on this machine. */
-  logins: Record<string, boolean> = { claude: true, codex: false };
+  logins: Record<string, boolean> = { claude: true, other: false };
   /** Why a provider's login could not be read; status prints it beside the login. */
   loginErrors: Record<string, { code: string; message: string }> = {};
   /** Whether the Worker revoked this host's key; it then no longer has the host. */

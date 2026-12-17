@@ -90,12 +90,12 @@ follow-up. Every other fixture runs on the defaults.
 Real-AI smoke scenarios carry `realAi: true` because their rules need the real CLI:
 model-choice (the model from the Job log's line `[agent] session started: <id> (<model>)`, which
 Core prints when the CLI session starts, and the agent run's probe line),
-login-volume (the CLI home the observed Shape's agent probes), and runner-add-login,
+login-volume (the CLI home the observed Shape's agent probes), and
 login-command and dashboard-login-relay (the real CLI login guide). They run only with
 `--all --real-ai`; then observed-job and model-choice switch the Runner slots to
 `claude` for their Jobs and back to `scripted` afterwards. `--real-ai` is a usage error
 with any other selection: retests and rule or section runs never use real AI. Without it
-those scenarios are left out, and the rules only they cover (R5.30, R5.34, R6.11, R6.12,
+those scenarios are left out, and the rules only they cover (R5.34, R6.11, R6.12,
 R6.16, R6.26–R6.28, R7.6, R7.11) are listed as `notInMode` (`not run in this mode`) in `--list`,
 the result and the gate's plan and report: never a coverage gap, never filed, and coverage
 still counts them. A selection whose rules are all real-AI-only runs nothing. An `--all`
@@ -109,7 +109,7 @@ provider setting and then with one. Both sandboxes have the Repository variable
 | Station's `NIBFIN_MODEL` | `models` in `.nibfin/settings.json` | The Shape must run |
 | --- | --- | --- |
 | not set | `claude.shape: sonnet` | Sonnet (R7.11) |
-| not set | `claude.deliver: sonnet`, `codex.shape: fable` | Opus, Core's default (R6.27, R7.11) |
+| not set | `claude.deliver: sonnet` | Opus, Core's default (R6.27, R7.11) |
 | not set | no `.nibfin/settings.json` | Opus, Core's default (R6.27) |
 | `sonnet` | `claude.shape: opus` | Sonnet (R6.26) |
 
@@ -1871,7 +1871,7 @@ word either, so a printed path such as the machine user's home directory does no
 is still checked. R5.103: the root lists `station` and neither `runner` nor `host`; `station`
 lists exactly `add`, `remove`, `code`, `list` and `revoke`; `station add` has `--jobs`, `--memory`,
 `--dedicated`, `--verification-jobs` and `--code`; `station remove` has `--delete-login`.
-`login-command` also judges R5.103: `login codex` on a station without codex fails with `no_stations`.
+`login-command` also judges R5.103: `login claude` on the scripted station, which has no claude, fails with `no_stations` and starts nothing.
 
 ### The `setup` scenario
 
@@ -1965,10 +1965,12 @@ image has little time to move after `station add`. `setup` comes before `upgrade
 `upgrade --yes` again once everything is current. `status-jobs` runs alone, like every scenario that is not concurrent: it puts nibfin-host on one slot and
 stops it for a while, and ends only with a connected host and idle slots. `runner-always-on` follows `host-requirements`, `runner-location` and `runner-no-periodic` and adds a 5-minute idle
 wait with no command running (Proposal R5.11). Their fixture Issues are left paused or without `scope`. Then come the Issue #299, site and
-Dashboard scenarios. `runner-add-login` runs alone after them: it starts a Codex
-login through `station add codex`, abandons it at the guide (Proposal R5.30),
-removes what the attempt created with `station remove codex --delete-login` and waits until nibfin-host
-serves the station it had (the same providers and the same fixed job count).
+Dashboard scenarios. `login-command` runs alone after them: it checks that `login claude` is refused on the scripted
+station, then puts the station on claude, runs `login claude` up to the CLI's own login guide (Proposal R5.34) and
+samples the login container while the guide is shown (R6.11: an interactive, non-Job container from the Jobs' image
+running `claude auth login`). It abandons the attempt, never authorizes it, leaves the gate's claude login in place and
+restores the station to `scripted`. R5.30 (the first `station add` guiding a login) is not tested by e2e: the gate
+holds only the claude login its real-AI legs need.
 `issue-closed-run` runs after `dashboard-views` and `dashboard-operations`, alone, with the station on
 `scripted`.
 `runner-remove` comes last because it removes the station's last provider, nibfin-host's host key and the login volume,

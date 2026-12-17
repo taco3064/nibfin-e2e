@@ -29,7 +29,7 @@ import type { LiveJob } from '../../scenarios/site/live-runners.ts';
 const TITLE = 'Take a job back from an idle host that stays offline during review (#12)';
 const job: LiveJob = { provider: 'claude', repo: 'taco3064/nibfin-core', issue: 891, title: TITLE, stage: 'deliver' };
 const commit: LiveJob = { provider: 'claude', repo: 'taco3064/gh-nibfin', sha: 'abc1234', stage: 'cd-failure' };
-const second: LiveJob = { ...job, provider: 'codex', issue: 892, title: 'Show the grid' };
+const second: LiveJob = { ...job, provider: 'other', issue: 892, title: 'Show the grid' };
 /** A station of `total` concurrent jobs shared by two providers, each of which repeats the count. */
 const station = (total: unknown, busy: unknown, jobs?: unknown, rest: object = { queued: 0, running: 1 }) => ({
   event: 'snapshot',
@@ -37,7 +37,7 @@ const station = (total: unknown, busy: unknown, jobs?: unknown, rest: object = {
     runners: {
       online: 1,
       total: 1,
-      slots: ['claude', 'codex'].map((provider) => ({ provider, total, busy })),
+      slots: ['claude', 'other'].map((provider) => ({ provider, total, busy })),
       shared: { total, busy },
       jobs,
       ...rest,

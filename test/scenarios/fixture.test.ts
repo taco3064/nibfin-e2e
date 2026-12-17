@@ -34,7 +34,7 @@ test('runnerSlot reads the slot from the registration suffix only', () => {
   equal(runnerSlot('myhost-1a2b3c4d-claude-1'), 'claude-1');
   equal(runnerSlot('myhost-1a2b3c4d-claude-12'), 'claude-12');
   equal(runnerSlot('claude-1'), undefined);
-  equal(runnerSlot('x-codex-1'), undefined);
+  equal(runnerSlot('x-other-1'), undefined);
   equal(runnerSlot('x-claude-0'), undefined);
   // Names with the running account's User ID keep the slot as the suffix, also without a node part.
   equal(runnerSlot('ip-10-0-128-241-ca1872b2-u333159609-claude-1'), 'claude-1');

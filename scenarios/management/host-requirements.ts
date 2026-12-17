@@ -294,8 +294,7 @@ export function hostRequirements(kitFor: KitFor, fs: HostFs = hostFs, home: stri
       const cliPaths = [
         join(home, '.claude'),
         join(home, '.claude.json'),
-        join(home, '.codex'),
-        ...[kit.env.CLAUDE_CONFIG_DIR, kit.env.CODEX_HOME].filter((p): p is string => !!p),
+        ...[kit.env.CLAUDE_CONFIG_DIR].filter((p): p is string => !!p),
       ];
       const hostMounts = mounts.filter((x) => cliPaths.some((p) => under(x.source, p)));
       c.hold(
