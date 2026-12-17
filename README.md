@@ -67,8 +67,10 @@ The gate writes it like any other workflow that uses Plus's failure filing:
   else. Rows the gate only lists (waiting scenarios, scenarios listed in another
   `Scenario failed` request, work an interruption left undone, jobs a delivery's retest
   cancelled) have no entry. A run with nothing to file writes `"requests": []`. The final
-  report also lists `Job failed` and `Coverage gap` requests; `report --leg` lists only
-  that leg's own.
+  report also lists `Job failed` and `Coverage gap` requests; `report --leg` files
+  nothing and always writes `"requests": []`. When a result carries `quotaStop` (the
+  Cloudflare quota is used up), the final report also writes `"requests": []`, prints a
+  `Cloudflare quota` row with the recovery time and exits 1 (Proposal R8.40).
   - `title`, `body`: the request's title and the text of the new request or comment.
   - `platform`: present for a failure built from leg results (`Scenario failed`,
     `Provisioning failed`, `Teardown failed`), which has one entry per leg. Plus joins the

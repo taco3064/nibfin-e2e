@@ -155,12 +155,13 @@ test('the real coverage map requires no macOS coverage (Proposal R8.24)', () => 
   }
 });
 
-test('the real coverage map marks R8.26, R8.27 and R8.28 not tested by e2e (Proposal R8.26, R8.27, R8.28)', () => {
+test('the real coverage map marks R8.26, R8.27, R8.28 and R8.40 not tested by e2e (Proposal R8.26, R8.27, R8.28, R8.40)', () => {
   const { entries } = loadMap(new URL('../coverage-map.json', import.meta.url));
   const expected: [string, string][] = [
     ['R8.26', 'e2e 自身使用的測試機制'],
     ['R8.27', 'e2e 自身'],
     ['R8.28', 'e2e 自身'],
+    ['R8.40', 'e2e 自身'],
   ];
   for (const [id, reason] of expected) {
     const e = entries.find((x) => x.id === id);
