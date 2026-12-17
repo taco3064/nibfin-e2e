@@ -457,7 +457,7 @@ test('preparePeer: the read-back names another login, a wrong Worker, a sandbox 
 
   const unlisted = world({ peerAnswer: (cmd) => (cmd.includes('-R') ? { stdout: 'ok' } : undefined) });
   unlisted.mine.repos = [EXEC];
-  match(await failure(unlisted.prepare()), /sandbox-peer not registered with https:\/\/nibfin-worker-staging\.june-shoal\.workers\.dev after init; it lists june-shoal\/nibfin-e2e-sandbox; /);
+  match(await failure(unlisted.prepare()), /sandbox-peer not registered with https:\/\/nibfin-worker-staging\.tabacotaco\.workers\.dev after init; it lists june-shoal\/nibfin-e2e-sandbox; /);
   equal(unlisted.facts.registered, undefined);
 
   const taken = world({

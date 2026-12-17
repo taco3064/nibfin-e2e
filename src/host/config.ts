@@ -93,7 +93,7 @@ export const STAGING_APP_SLUG = 'nibfin-staging';
  * `internal/nibfinapp/values.go`, where it is public). No `gh nibfin` command prints the Worker of
  * a profile on its own, so it is repeated here.
  */
-export const STAGING_WORKER_URL = 'https://nibfin-worker-staging.june-shoal.workers.dev';
+export const STAGING_WORKER_URL = 'https://nibfin-worker-staging.tabacotaco.workers.dev';
 
 /** How many Runner slots the collaborator's own nibfin-host gets on the shared machine. */
 export const PEER_RUNNER_COUNT = 1;
