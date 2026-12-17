@@ -195,6 +195,8 @@ opened in a browser or the production Worker. On the first report:
 - The result has `quotaStop: { source, where, message, recovery, seenAt, during, reason }`.
   It has no `interrupted` field unless the run was also interrupted. The `--all` gate fails
   with `stopped: …` as its first reason, and the harness exits `1`.
+- The final `report` then files nothing: its requests file is empty, no existing Issue is
+  commented on, and it fails with a `Cloudflare quota` row that names the recovery time.
 
 `--result <path>` writes the result to `<path>` instead of stdout, and a stderr line names
 the path. The harness writes a checkpoint before the first step and after each provisioning
@@ -298,7 +300,7 @@ after the Owner approves it (see Release below).
   `<file>`; see [Requests file](../README.md#requests-file---requests-out). It files
   nothing itself (see below).
 - An `interrupted` result is a usable result in both `report` and `report --leg`
-  (Proposal R8.28). Its recorded failures are requested with the same titles and
+  (Proposal R8.28). Its recorded failures are decided with the same titles and
   grouping as any other. The steps, scenarios and teardowns it
   did not finish are listed as `not run: interrupted, not filed`: never a failure, never
   a coverage gap. The `result used` decision gives the interruption's reason and the job's
@@ -308,7 +310,7 @@ after the Owner approves it (see Release below).
   when one of the job's ended steps is `cancelled`. A `failure` or `timed_out` job, for
   example a crashed harness or a budget that did not hold, still requests `Job failed`; its
   body says the harness did not reach its end and how many scenarios did not run. A
-  cancelled leg whose interrupted result recorded no failure requests nothing.
+  cancelled leg whose interrupted result recorded no failure decides nothing to file.
 - `report --leg --results <dir>`: the final step of one `run` leg, so that
   leg's failures are collected when it ends instead of after the other leg. It needs
   `RUNNER_NAME` and takes no `--plan`; it reads this run's `plan` artifact only to
@@ -318,12 +320,12 @@ after the Owner approves it (see Release below).
   `Job failed: <job>` for its own job (found by `RUNNER_NAME`, still in
   progress) with the steps that failed so far. Other jobs, plan gaps and the
   coverage check are left to the final `report`, which still runs after both
-  legs and lists every failure of the run, including what no leg reported (a leg
-  whose step did not run or crashed, a job that never reached it). It exits `1`
-  only for the leg's own failures, a failed `--requests-out` write or a failed
-  GitHub read. It takes
-  `--requests-out <file>` like the final `report`, and writes only the leg's own
-  requests there (see [Requests file](../README.md#requests-file---requests-out)).
+  legs and files every failure of the run, including what no leg reported (a leg
+  whose step did not run or crashed, a job that never reached it). The leg lists its
+  decisions and exits `1` only for the leg's own failures, a failed `--requests-out`
+  write or a failed GitHub read, but it files nothing: with
+  `--requests-out <file>` it always writes an empty list there (see
+  [Requests file](../README.md#requests-file---requests-out)).
 - `select --delivered <owner/repo>#<n> --since-last-retest` plans every Issue delivered
   since the baseline: the newest completed retest run of `e2e.yml` that was not cancelled
   and tested its selection. A run tested its selection when it left exactly one valid

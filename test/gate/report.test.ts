@@ -75,7 +75,9 @@ async function decide(input: ReportInput & { gh: FakeGate }) {
     [],
   );
   const requests: ListEntry[] = doc?.requests ?? [];
-  deepEqual(titles(requests), requested(out.output));
+  // A leg files nothing: its list is empty however many failures it decided (Proposal R8.40).
+  if (input.leg) deepEqual(requests, []);
+  else deepEqual(titles(requests), requested(out.output));
   equal('filed' in out.output, false);
   return { ...out, requests };
 }
@@ -292,7 +294,7 @@ test('a missing or unusable plan is a decision and fails the coverage check', as
   }
 });
 
-test('report runs once per leg, then once at the end, each listing its own requests', async () => {
+test('report runs once per leg, which files nothing, then once at the end, which files every failure', async () => {
   const windows = job('run (windows-2025)', null, 'host-w', 'in_progress');
   const ubuntu = job('run (ubuntu-24.04)', null, 'host-l', 'in_progress');
   const select = job('select', 'success', 's');
@@ -308,7 +310,7 @@ test('report runs once per leg, then once at the end, each listing its own reque
     text: result('linux', 'host-l', { provisioning: [{ id: 'host', status: 'failed', reason: 'no podman' }] }),
   };
 
-  // The windows leg ends first and requests its own failures at once.
+  // The windows leg ends first: it decides its failures but files nothing (Proposal R8.40).
   const a = await decide({
     gh: gate([select, windows]),
     env,
@@ -319,10 +321,8 @@ test('report runs once per leg, then once at the end, each listing its own reque
   });
   equal(a.failed, true);
   deepEqual(requested(a.output), ['Provisioning failed: host', 'Teardown failed: host']);
-  const first = a.requests[0]?.body ?? '';
-  match(first, /\*\*Provisioning failed\*\* in 1 leg\./);
-  match(first, /- Job: https:\/\/github.com\/taco3064\/nibfin-e2e\/actions\/runs\/7\/job\/run \(windows-2025\)/);
-  deepEqual(platformsOf(a.requests, a.requests[0]?.title ?? ''), ['windows']);
+  deepEqual(a.requests, []);
+  match(a.output.summary, /\| requests file \| written \| 0 requests: a leg files nothing;/);
   equal(a.output.coverage, null);
   match(a.output.summary, /\| plan \| left to the final report \|/);
   equal(/\| no plan \||\| coverage check \|/.test(a.output.summary), false);
@@ -340,12 +340,7 @@ test('report runs once per leg, then once at the end, each listing its own reque
   });
   equal(b.failed, true);
   deepEqual(requested(b.output), ['Provisioning failed: host']);
-  const second = b.requests[0]?.body ?? '';
-  match(
-    second,
-    /\*\*Provisioning failed\*\* in 1 leg\.\n\n### 1\. linux, runner `host-l`\n\n- Job: https:\/\/github.com\/taco3064\/nibfin-e2e\/actions\/runs\/7\/job\/run \(ubuntu-24\.04\)/,
-  );
-  equal(second.includes('windows'), false);
+  deepEqual(b.requests, []);
 
   // The final report with both results and a plan gap lists them all, merged across legs.
   ubuntu.status = 'completed';
@@ -388,10 +383,7 @@ test('a leg without a usable result requests "Job failed" for its own job; the f
   });
   equal(d.failed, true);
   deepEqual(requested(d.output), ['Job failed: run (windows-2025)']);
-  const body = d.requests[0]?.body ?? '';
-  match(body, /left no usable result; its leg reported this from its final step/);
-  match(body, /- Steps that did not succeed so far:\n\n```text\nRun the harness: failure\n```/);
-  match(body, /- Job: https:\/\/github.com\/taco3064\/nibfin-e2e\/actions\/runs\/7\/job\/run \(windows-2025\)/);
+  deepEqual(d.requests, []);
 
   // The final report sees the failed windows job without a result next to the ubuntu failure.
   windows.status = 'completed';
@@ -549,17 +541,7 @@ test('a scenario whose named cause failed in the same leg is listed in that scen
   });
   equal(leg.failed, true);
   deepEqual(requested(leg.output), ['Scenario failed: collaborator-register', 'Scenario failed: a']);
-  const body = leg.requests[0]?.body ?? '';
-  match(body, /- Related rules: R5\.60, R5\.62, R5\.64, R6\.7, R5\.65, R5\.63\n/);
-  match(body, /```text\nR5\.60: runner add registered nothing\n```/);
-  match(body, /because this scenario failed in the same run.*\(Proposal R8\.20\)/);
-  for (const d of dependents) {
-    match(body, new RegExp(`- Scenario \`${d.id}\`, related rules: ${d.rules.join(', ').replace(/\./g, '\\.')}; actual result:`));
-    match(body, new RegExp(`\`\`\`text\n${d.reason}\n\`\`\``));
-  }
-  match(leg.output.summary, /scenario collaborator-hook \(linux\) \| listed in Scenario failed: collaborator-register \|/);
-
-  // The final report computes the same grouping.
+  deepEqual(leg.requests, []);
   const final = await decide({
     gh: gate([job('run (ubuntu-24.04)', 'failure', 'host-l')]),
     env,
@@ -568,7 +550,15 @@ test('a scenario whose named cause failed in the same leg is listed in that scen
     registry: collab,
   });
   deepEqual(requested(final.output), requested(leg.output));
-  deepEqual(final.requests.map((r) => r.body.split('\n').slice(1)), leg.requests.map((r) => r.body.split('\n').slice(1)));
+  const body = final.requests[0]?.body ?? '';
+  match(body, /- Related rules: R5\.60, R5\.62, R5\.64, R6\.7, R5\.65, R5\.63\n/);
+  match(body, /```text\nR5\.60: runner add registered nothing\n```/);
+  match(body, /because this scenario failed in the same run.*\(Proposal R8\.20\)/);
+  for (const d of dependents) {
+    match(body, new RegExp(`- Scenario \`${d.id}\`, related rules: ${d.rules.join(', ').replace(/\./g, '\\.')}; actual result:`));
+    match(body, new RegExp(`\`\`\`text\n${d.reason}\n\`\`\``));
+  }
+  match(leg.output.summary, /scenario collaborator-hook \(linux\) \| listed in Scenario failed: collaborator-register \|/);
 });
 
 test('a scenario whose named cause passed, waited, is absent, was blocked or loops back is filed on its own', async () => {
@@ -644,6 +634,8 @@ const runningLeg = (harness: string) => ({
   ],
 });
 
+const finalOf = (gh: FakeGate, results: ResultFile[]) =>
+  decide({ gh, env, plan: plan(), results: results.map((r) => ({ ...r, path: 'results/result-ubuntu-24.04/result.json' })), registry: collab });
 const legReport = (gh: FakeGate, results: ResultFile[]) =>
   decide({ gh, env, plan: { error: 'not read in leg mode' }, results, registry: collab, leg: { runner: 'host-l' } });
 
@@ -651,7 +643,8 @@ test('a cancelled leg requests the failures its interrupted result recorded, lis
   const { output, failed, requests } = await legReport(gate([runningLeg('cancelled')]), [interruptedResult()]);
   equal(failed, true);
   deepEqual(requested(output), ['Scenario failed: collaborator-register', 'Scenario failed: a']);
-  const body = requests[0]?.body ?? '';
+  deepEqual(requests, []);
+  const body = (await finalOf(gate([job('run (ubuntu-24.04)', 'cancelled', 'host-l')]), [interruptedResult()])).requests[0]?.body ?? '';
   match(body, /- Scenario `collaborator-status`, related rules: R5\.64; actual result:/);
   match(body, /- Scenario `collaborator-hook`, related rules: R6\.7, R5\.65; actual result:/);
   equal(body.includes('collaborator-remove'), false);
@@ -678,10 +671,10 @@ test('an interrupted result from a leg whose harness step failed, not cancelled,
     'Scenario failed: a',
     'Job failed: run (ubuntu-24.04)',
   ]);
-  const body = requests[2]?.body ?? '';
-  match(body, /harness did not reach its end, and none of the job's steps ended `cancelled` so far; its recorded failures are filed on their own, and 1 scenario did not run/);
+  deepEqual(requests, []);
+  const body = (await finalOf(gate([{ ...runningLeg('failure'), status: 'completed', conclusion: 'failure' }]), [interruptedResult()])).requests[2]?.body ?? '';
+  match(body, /ended with conclusion `failure` before its harness reached its end; its recorded failures are filed on their own, and 1 scenario did not run/);
   match(body, /- Related rules: see the recorded failures, filed on their own\n/);
-  match(body, /```text\nRun the harness: failure\n```/);
   match(output.summary, /no step of its job ended cancelled/);
 
   // A crash before any failure was recorded still files a request.
@@ -924,7 +917,7 @@ test('--requests-out gets every request the final report decides on, in order, a
   match(output.summary, /\| requests file \| written \| 3 requests \|/);
 });
 
-test('--requests-out in leg mode holds only the leg\'s own requests; an empty run writes none', async () => {
+test('--requests-out in leg mode always holds an empty list; an empty final run writes none', async () => {
   const gh = gate([job('run (windows-2025)', null, 'host-w', 'in_progress'), job('linux', 'failure', 'host-l')]);
   const docs: RequestsFile[] = [];
   const results: ResultFile[] = [
@@ -943,11 +936,8 @@ test('--requests-out in leg mode holds only the leg\'s own requests; an empty ru
     requestsOut: (doc) => docs.push(doc),
   });
   equal(leg.failed, true);
-  deepEqual(
-    docs[0]?.requests.map((r) => r.title),
-    ['Teardown failed: host'],
-  );
-  deepEqual(docs[0]?.requests.map((r) => r.platform), ['windows']);
+  deepEqual(docs[0]?.requests, []);
+  match(leg.output.summary, /\| Teardown failed: host \| failure: request \|/);
 
   const empty = await report({ gh: gate(), env, plan: plan(), results: [], registry, requestsOut: (doc) => docs.push(doc) });
   equal(empty.failed, false);

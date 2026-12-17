@@ -16,6 +16,7 @@ import { isRetestRun, laterRetest } from './delivery-retest.ts';
 import type { LaterRetest } from './delivery-retest.ts';
 import { NOT_IN_MAP, releaseCheck } from './plan.ts';
 import type { Gap } from './plan.ts';
+import { quotaReason, readQuotaStop } from './quota-stop.ts';
 import { requestsFile } from './requests.ts';
 import type { RequestsFile } from './requests.ts';
 
@@ -380,15 +381,17 @@ export interface ReportInput {
   results: ResultFile[];
   registry: Registry;
   /**
-   * Leg mode: the final step of one `run` leg, on the runner `RUNNER_NAME` names. It requests that
-   * leg's own failures (or `Job failed` for its own job when it has no usable result) and leaves
-   * other jobs, plan gaps and the coverage check to the final report. `plan` is not used: only the
+   * Leg mode: the final step of one `run` leg, on the runner `RUNNER_NAME` names. It decides and
+   * reports that leg's own failures (or `Job failed` for its own job when it has no usable result)
+   * and leaves other jobs, plan gaps and the coverage check to the final report. A leg files
+   * nothing: its requests file is always empty, and the final report files the run's requests. `plan` is not used: only the
    * Assignee attribution is read, from the run's `plan` artifact.
    */
   leg?: { runner: string };
   /**
    * Receives every request this run decided to open, the only way they leave the run besides the
-   * printed output: Nibfin Plus writes them (Proposal R13.4). When it throws, a `requests file`
+   * printed output: Nibfin Plus writes them (Proposal R13.4). The list is empty in leg mode and in a
+   * final report of a run the Cloudflare quota stopped (Proposal R8.40). When it throws, a `requests file`
    * row says so and the run fails.
    */
   requestsOut?: (doc: RequestsFile) => void;
@@ -541,12 +544,16 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
   const jobOf = (runner: string | null) => (runner === null ? undefined : allJobs.find((j) => j.runner_name === runner));
 
   const usable: UsableResult[] = [];
+  const quotaStops: { platform: string; where: string; recovery: string }[] = [];
   for (const file of input.results) {
     const r =
       file.text === undefined ? { error: file.error ?? 'unreadable' } : validateResult(file.path, file.text, registry);
+    const stop = 'error' in r || file.text === undefined ? undefined : readQuotaStop(file.text);
     if ('error' in r) decisions.push({ subject: file.path, decision: 'no result', reason: r.error });
+    else if (stop && 'error' in stop) decisions.push({ subject: file.path, decision: 'no result', reason: stop.error });
     else {
       usable.push(r);
+      if (stop) quotaStops.push({ platform: r.platform, ...stop });
       let reason = `${r.platform}, runner ${r.runner ?? 'unknown'}`;
       if (r.interrupted) {
         const own = jobOf(leg ? leg.runner : r.runner);
@@ -627,6 +634,16 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
     }
   }
 
+  // A run the Cloudflare quota stopped files nothing, in the final report (Proposal R8.40).
+  const quota = !leg && quotaStops.length > 0;
+  const requestDecision = (decision: string) =>
+    quota ? 'not filed: Cloudflare quota used up (Proposal R8.40)' : decision;
+  if (quota)
+    decisions.push({
+      subject: 'Cloudflare quota',
+      decision: 'stopped: nothing filed',
+      reason: `${quotaReason(quotaStops)} (Proposal R8.40)`,
+    });
   const subjects: Subject[] = [];
   const coverShared: CoverShared = {};
   const runLine = `The release gate run ${runLink} (attempt ${run.run_attempt ?? 1}) reported this.`;
@@ -658,7 +675,7 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
     subjects.push(subject);
     decisions.push({
       subject: title,
-      decision: 'failure: request',
+      decision: requestDecision('failure: request'),
       reason: occurrences.map((o) => `${o.platform}: ${cap(o.reason, 200)}`).join('; '),
     });
     if (scenarioId !== undefined)
@@ -672,7 +689,7 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
             },
       );
     // The final report's list is the first Nibfin Plus reads, so it alone decides the comment target.
-    if (scenarioId === undefined || leg) continue;
+    if (scenarioId === undefined || leg || quota) continue;
     const lookup = await coveringIssue(gh, title, coverShared);
     if ('unreadable' in lookup) {
       decisions.push({ subject: title, decision: 'covering lookup unreadable', reason: cap(lookup.unreadable, 300) });
@@ -728,7 +745,7 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
       subjects.push(subject);
       decisions.push({
         subject: subject.title,
-        decision: 'failure: request',
+        decision: requestDecision('failure: request'),
         reason: left
           ? `conclusion ${job.conclusion}; runner ${runner} left an interrupted result`
           : `conclusion ${job.conclusion}; no result from runner ${job.runner_name ?? 'none'}${filedAnyway(missing)}`,
@@ -762,7 +779,7 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
           subjects.push(subject);
           decisions.push({
             subject: subject.title,
-            decision: 'failure: request',
+            decision: requestDecision('failure: request'),
             reason: `no usable result from runner ${leg.runner}${filedAnyway(check.missing)}`,
           });
         }
@@ -779,7 +796,7 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
         subjects.push(subject);
         decisions.push({
           subject: subject.title,
-          decision: 'failure: request',
+          decision: requestDecision('failure: request'),
           reason: `runner ${leg.runner} left an interrupted result and no step of its job ended cancelled`,
         });
       }
@@ -801,7 +818,7 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
       FOOTER,
     ].join('\n');
     subjects.push({ title, body });
-    decisions.push({ subject: title, decision: 'coverage gap: request', reason: missing });
+    decisions.push({ subject: title, decision: requestDecision('coverage gap: request'), reason: missing });
   }
   for (const r of plan?.notInMode ?? [])
     decisions.push({ subject: r.id, decision: 'not run in this mode, listed only', reason: r.reason });
@@ -817,8 +834,16 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
   let requestsFailed = false;
   if (input.requestsOut) {
     try {
-      input.requestsOut(requestsFile(subjects));
-      decisions.push({ subject: 'requests file', decision: 'written', reason: plural(subjects.length, 'request') });
+      input.requestsOut(requestsFile(quota || leg ? [] : subjects));
+      decisions.push({
+        subject: 'requests file',
+        decision: 'written',
+        reason: quota
+          ? `0 requests: the Cloudflare quota stopped this run (Proposal R8.40); ${subjects.length} not filed`
+          : leg
+            ? "0 requests: a leg files nothing; the final report files this run's requests"
+            : plural(subjects.length, 'request'),
+      });
     } catch (error) {
       requestsFailed = true;
       decisions.push({ subject: 'requests file', decision: 'failed', reason: cap((error as Error).message, 300) });
@@ -852,6 +877,6 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
   const releaseFails = plan !== null && plan.selection.all && plan.notInMode.length > 0;
   if (releaseFails && plan) decisions.push(releaseCheck(plan.notInMode.length));
   const selectedGaps = plan?.gaps.length ?? 0;
-  const failed = failureCount > 0 || selectedGaps > 0 || requestsFailed || coverageFails || releaseFails;
+  const failed = quota || failureCount > 0 || selectedGaps > 0 || requestsFailed || coverageFails || releaseFails;
   return { output: { decisions, coverage, summary: decisionTable('Gate report', decisions) }, failed };
 }

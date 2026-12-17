@@ -294,10 +294,7 @@ test('report --requests-out writes the requests file and nothing to GitHub, in b
   assertNoWrite(legGh);
   const legDoc = JSON.parse(leg.written[0]?.[1] ?? '');
   equal(legDoc.version, 2);
-  deepEqual(
-    legDoc.requests.map((q: { title: string }) => q.title),
-    ['Job failed: run (ubuntu-24.04)'],
-  );
+  deepEqual(legDoc.requests, []);
 
   const none = await gate(['report', '--plan', 'plan.json', '--results', 'r'], { files: { 'plan.json': plan } });
   deepEqual(none.written, []);

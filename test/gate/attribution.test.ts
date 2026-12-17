@@ -189,7 +189,9 @@ test("a leg's report takes the Assignee from this run's plan artifact, and goes 
     return decide({ gh, plan: doc, result: failedResult('sa'), leg: { runner: 'u1' } });
   };
   const ok = await run([planArtifact(doc)]);
-  equal(ok.requests[0]?.assignee, 'alice');
+  // A leg files nothing, so its Assignee shows only in its decisions (Proposal R8.40).
+  deepEqual(ok.requests, []);
+  match(rows(ok.output.decisions, 'Scenario failed: sa').find((d) => d.decision === 'assignee')?.reason ?? '', /^alice,/);
 
   const cases: [FakeArtifact[], RegExp][] = [
     [[], /no plan artifact/],
@@ -199,8 +201,8 @@ test("a leg's report takes the Assignee from this run's plan artifact, and goes 
   ];
   for (const [artifacts, cause] of cases) {
     const { requests, output } = await run(artifacts);
-    equal(requests.length, 1);
-    equal(requests[0]?.assignee, 'taco3064');
+    deepEqual(requests, []);
+    equal(rows(output.decisions, 'Scenario failed: sa').some((d) => d.decision.startsWith('no assignee')), true);
     match(rows(output.decisions, 'plan').find((d) => d.decision === 'no attribution')?.reason ?? '', cause);
   }
 });
