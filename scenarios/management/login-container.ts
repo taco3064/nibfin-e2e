@@ -231,7 +231,8 @@ async function sampleLogin(
   for (;;) {
     const list: LoginContainer[] = [];
     for (const id of await runningVolumeContainers(ctx, volume)) {
-      if (known.has(id)) continue;
+      // `known` holds short IDs (podman ps without --no-trunc); `id` is the full ID.
+      if ([...known].some((k) => id.startsWith(k) || k.startsWith(id))) continue;
       const r = await ctx.exec(['podman', 'container', 'inspect', id]);
       if (r.code !== 0) continue;
       let c: LoginContainer | undefined;
