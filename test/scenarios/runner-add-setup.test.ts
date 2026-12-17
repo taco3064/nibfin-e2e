@@ -210,7 +210,7 @@ const addRecord = (o: { facts: Record<string, unknown> }) => (o.facts.commands a
 test('runner-add-setup passes on an installed, connected nibfin-host without any open port', async () => {
   const out = await run();
   equal(out.status, 'passed', out.reason);
-  match(out.reason, /^station add in \/home\/me installed nibfin-host desk-1a2b3c4d, which is connected to the account's Worker https:\/\/nibfin-worker-staging\.june-shoal\.workers\.dev with 4 fixed concurrent jobs and no published or listening port; --jobs auto gave 5 concurrent jobs \(limit 12582912 KiB, 1 verification\); nibfin\.slice limits memory to 12582912 KiB; /);
+  match(out.reason, /^station add in \/home\/me installed nibfin-host desk-1a2b3c4d, which is connected to the account's Worker https:\/\/nibfin-worker-staging\.tabacotaco\.workers\.dev with 4 fixed concurrent jobs and no published or listening port; --jobs auto gave 5 concurrent jobs \(limit 12582912 KiB, 1 verification\); nibfin\.slice limits memory to 12582912 KiB; /);
   // A final slash makes no difference to the Worker's URL.
   equal((await run((_h, o) => (o.worker = `${STAGING_WORKER_URL}/`))).status, 'passed');
   // systemd may not report who wants the unit; its own text does.
@@ -220,7 +220,7 @@ test('runner-add-setup passes on an installed, connected nibfin-host without any
 test('each difference fails its own rule and names what was read', async () => {
   type Change = Parameters<typeof run>[0];
   const cases: [string, Change, RegExp][] = [
-    ['another Worker', (_h, o) => (o.worker = 'https://nibfin-1.else.workers.dev'), /^R5\.29: nibfin-host uses the Worker https:\/\/nibfin-1\.else\.workers\.dev, but the owner profile's Worker is https:\/\/nibfin-worker-staging\.june-shoal\.workers\.dev$/],
+    ['another Worker', (_h, o) => (o.worker = 'https://nibfin-1.else.workers.dev'), /^R5\.29: nibfin-host uses the Worker https:\/\/nibfin-1\.else\.workers\.dev, but the owner profile's Worker is https:\/\/nibfin-worker-staging\.tabacotaco\.workers\.dev$/],
     ['unit before station add', (_h, o) => ((o.facts.hostBefore as { units: unknown }).units = [{ name: UNIT, state: 'generated' }]), /^R5\.29: the host already had nibfin-host-1-e2e\.service \(generated\) before station add/],
     ['no directory', (_h, o) => delete o.facts.runnerAddDir, /^R5\.29: station add exited 0 in a directory that was not recorded/],
     ['jobs line', (_h, o) => (addRecord(o).stdout = 'jobs: 2\njobsAuto: false\n'), /^R5\.26: station add claude --jobs 4 printed jobs: 2, jobsAuto: false, expected jobs: 4 and jobsAuto: false$/],
