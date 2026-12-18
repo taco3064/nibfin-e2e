@@ -214,6 +214,36 @@ export const CASES: ConfigCase[] = [
     files: [{ path: SETTINGS_FILE, content: json({ checks: ['true', 'echo ok'] }) }],
     unnamed: ['.nibfin/settings.json', 'checks'],
   },
+  // A `verify` stage's `timeoutMinutes` must be a positive integer (R7.15). Each file is valid apart
+  // from the value under test and sets `waitForCi: true`, so `verify` has no effect (R7.16) and no
+  // verification line starts, even if a wrong value is accepted. The wait limit taking effect is not
+  // judged here (R3.79, R8.15).
+  {
+    name: 'verify timeoutMinutes of 0',
+    rule: 'R7.15',
+    files: [
+      {
+        path: SETTINGS_FILE,
+        content: json({ waitForCi: true, verify: { test: { workflow: 'ci.yml', timeoutMinutes: 0 } } }),
+      },
+    ],
+    names: ['.nibfin/settings.json', 'timeoutMinutes'],
+  },
+  {
+    expect: 'accepted',
+    name: 'verify timeoutMinutes as positive integers',
+    rules: ['R7.15'],
+    files: [
+      {
+        path: SETTINGS_FILE,
+        content: json({
+          waitForCi: true,
+          verify: { test: { workflow: 'ci.yml', timeoutMinutes: 1 }, e2e: { run: 'npm test', timeoutMinutes: 30 } },
+        }),
+      },
+    ],
+    unnamed: ['.nibfin/settings.json', 'timeoutMinutes'],
+  },
 ];
 
 /** Whether the text names the item as a whole word (`shap` inside `shape` does not count). */
@@ -1184,9 +1214,10 @@ export const containerlessUnsettled = (last: string | undefined, commit: string)
   last === commit ? undefined : `the job ran no container and main's last case commit is now ${last ?? 'unknown'}, not this case's`;
 
 /**
- * Proposal R7.1, R7.2, R7.4, R7.5, R7.7, R7.10, R7.13, R7.18, R7.23: an invalid `.nibfin/settings.json` or `.nibfin/Containerfile`
+ * Proposal R7.1, R7.2, R7.4, R7.5, R7.7, R7.10, R7.13, R7.15, R7.18, R7.23: an invalid `.nibfin/settings.json` or `.nibfin/Containerfile`
  * rejects the Job with a readable diagnostic. R7.1, R7.15, R7.18, R7.23: the case list also holds accepted cases, a `verify`
  * declaration, a `.nibfin/Containerfile` and a `checks` declaration the user writes, which must not reject their Jobs; the `verify` Job's Issue is paused at start.
+ * R7.15: another accepted case adds a positive integer `timeoutMinutes` to the `verify` stages; a value of `0` is rejected.
  * R7.2: the old root `.nibfin.json` alone is invalid too; its comment must name both paths, the old file and `.nibfin/settings.json`.
  * An attempt goes on at the first of two: a rejection that can be attributed, or the Issue's first
  * agent Job.
