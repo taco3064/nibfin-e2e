@@ -53,6 +53,10 @@ event, the commit read and its result, and the pending comment that paired it.
 Unit-test fixtures made from these samples, and how to refresh them, are in
 `test/fixtures/real/README.md`.
 
+A failed scenario's result may list `failedRules`: the rules of its failing checks, written only
+when every failing check is a verdict on the product for exactly one rule. A `waiting` scenario
+that has `failedRules` ran and failed only on waiting rules (see [the plan](#release-gate)).
+
 Exit codes: `2` usage or validation error, `1` a scenario or a teardown failed
 or the `--all` gate did not pass, `0` otherwise.
 
@@ -154,10 +158,15 @@ every full run reports the release check as failed for that reason. The change:
 
 `--plan <path>` runs the selection of a gate plan (below) instead of
 `--all`/`--rule`/`--section`. When the plan's selection also lists scenarios per leg
-platform (`selection.scenarios: { windows, linux }`, written only after interrupted retests),
+platform (`selection.scenarios: { windows, linux }`, written only for a retest of interrupted runs),
 the run executes only the listed scenarios on its platform; coverage and the rules without a
 scenario on the platform still come from the whole rule selection. A scenario whose selected
-rules are all waiting is reported `waiting` and not run. A step or scenario held back by a required step
+rules are all waiting is reported `waiting` and not run. A scenario that did run and failed is
+also reported `waiting`, and files nothing, when it has `failedRules`, every rule there is in the
+plan's waiting list (selected or not) and it has no `causedBy`; its reason names each rule's
+`scope` Issues and keeps what was observed (Proposal R8.20). Any other failure stays `failed`
+with its full reason, and an `--all` run does not pass with either kind of `waiting` scenario. A
+step or scenario held back by a required step
 names it in `blockedBy`, and `meta.runner` records `RUNNER_NAME`. A scenario that
 stops with a precondition not reached because another scenario's product in the
 same run is missing names that scenario in `causedBy`; the gate accepts it only as a
@@ -228,7 +237,7 @@ collaborator's station: it is registered with the staging Worker, as the Owner's
 
 An `interrupted` result has `interrupted: { reason, notRun: { provisioning, scenarios,
 teardown } }`. Its `provisioning`, `scenarios` and `teardown` hold only what finished;
-waiting scenarios count, since they are known up front. Everything else selected on the
+scenarios waiting without having run count, since they are known up front. Everything else selected on the
 platform is listed in `notRun`, including a scenario cut off mid-run, and is never marked
 `failed`. An interrupted `--all` result fails its gate with `run interrupted: …; N scenarios
 not run`. A complete result has no `interrupted` field.
@@ -283,7 +292,9 @@ after the Owner approves it (see Release below).
   with a single approved Shape is read from the Shape's line instead. A missing,
   malformed, repeated or `none` line marks nothing waiting, and so does an Issue
   with more than one Shape; no other part of the body is read. The decision names
-  each Issue and whether its line came from the Issue or its Shape. Selected rules
+  each Issue and whether its line came from the Issue or its Shape. The plan's
+  `waiting` list also holds every other rule those lines list, selected or not; it
+  changes no scenario the run selects or skips. Selected rules
   without a scenario are `gaps`; other uncovered rules (every one in `--all`) are
   `unselectedGaps` and only listed.
 - `report --plan <path> --results <dir>`: reads every `*.json` result under
@@ -296,7 +307,10 @@ after the Owner approves it (see Release below).
   failed scenario whose `causedBy` names a scenario that also failed in the same
   leg's result is listed, with its rules and actual result, in that scenario's
   `Scenario failed` request instead of its own (Proposal R8.20); otherwise it has
-  its own. With `--requests-out <file>` it writes every request it decided on to
+  its own, also when its cause is only marked `waiting`. A `waiting` scenario files
+  nothing and is listed as `waiting, listed only`, or as `waiting after it ran, listed
+  only` when it has `failedRules`. An invalid `failedRules` makes the result file
+  unusable. With `--requests-out <file>` it writes every request it decided on to
   `<file>`; see [Requests file](../README.md#requests-file---requests-out). It files
   nothing itself (see below).
 - An `interrupted` result is a usable result in both `report` and `report --leg`
@@ -338,13 +352,13 @@ after the Owner approves it (see Release below).
   reruns more, never less. Reads stop at the baseline. When retest runs after the baseline
   were interrupted by a new delivery (cancelled, or not yet completed) or passed over, it
   reads each one's `plan` and `result-<os>` artifacts, oldest first (Proposal R8.28):
-  - the new round runs what they left unfinished (`interrupted.notRun`, `waiting`
-    scenarios, and a leg's whole selection when that leg left no result and every leg job
+  - the new round runs what they left unfinished (`interrupted.notRun`, scenarios
+    `waiting` without `failedRules`, and a leg's whole selection when that leg left no result and every leg job
     has completed), with only the rules that run had selected, plus the impact of the
     Issues delivered since the newest interrupted run that made a plan was queued;
-  - a scenario they finished, passed or failed, is not run again unless a later delivery
-    affects it; `resumed.leftOut` and a `not rerun` row name the run that finished it,
-    and that run reported its failures;
+  - a scenario they finished (passed, failed, or `waiting` after it ran) is not run again
+    unless a later delivery affects it; `resumed.leftOut` and a `not rerun` row name the
+    run that finished it, and that run reported its failures;
   - the plan's `selection.scenarios` lists, per leg platform, exactly what runs;
   - a run with no artifacts ran nothing and is skipped. An artifact that cannot be read,
     is invalid or expired, or a leg still running, gives the plan without interrupted
@@ -1398,6 +1412,15 @@ reused). A selected rule with no entry is a coverage gap that gets a `request`
    run of consecutive concurrent scenarios starts together and is awaited
    together, and every other scenario runs alone.
 3. List its id under each of its rules in `coverage-map.json`.
+
+A failed outcome's `failedRules` lets a waiting rule hold back its request (Proposal R8.20), so
+record as a verdict only what shows the product broke that one rule. When the check could not be
+made (a caught error, a failed read, a situation that did not happen, a precondition, time),
+record it as not judged: `check.unjudged(rule, problem)` or a fourth `true` to `check.that`
+(`Check`, `check.ts`), a fifth `true` to `hold` (`Checks`, `checks.ts`), or `notExercised` and
+`runState` (`Checks`, `analysis.ts`). When in doubt, use not judged: the failure is then filed. A
+failure tied to no single rule, a thrown error and an outcome built without `failedRules` are
+filed too.
 
 Scenarios that run fixture Issues use the shared library in `scenarios/lib/`:
 
