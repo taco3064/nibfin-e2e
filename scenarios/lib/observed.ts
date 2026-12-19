@@ -167,11 +167,14 @@ export function missingApprovalLine(list: Comment[], secrets: string[] = []): st
   return line === undefined ? undefined : excerpt(line.trim(), 300, secrets);
 }
 
-/** The image of each started Job container, in start order; one gone before inspection shows as `(not inspected)`. */
+/** Stands in `jobImages` for a container that was gone before it could be inspected: its image is not known. */
+export const NOT_INSPECTED = '(not inspected)';
+
+/** The image of each started Job container, in start order; one gone before inspection shows as `NOT_INSPECTED`. */
 export function jobImagesOf(watch: Pick<Watch, 'events' | 'projections'>): string[] {
   return watch.events
     .filter((e) => e.kind === 'start')
-    .map((e) => watch.projections.get(e.id)?.imageName ?? '(not inspected)');
+    .map((e) => watch.projections.get(e.id)?.imageName ?? NOT_INSPECTED);
 }
 
 /**

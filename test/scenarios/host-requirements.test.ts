@@ -523,3 +523,19 @@ test('host-requirements fails naming a missing provider and still runs the host-
   ok(!h.calls.some((c) => c.argv[0] === 'podman' && c.argv[1] === 'volume'));
   ok(!/holds the Claude CLI login/.test(out.reason), out.reason);
 });
+
+test('host-requirements: a container that was not inspected is not judged, another image still is', async () => {
+  const OTHER = `ghcr.io/taco3064/nibfin@sha256:${'e'.repeat(64)}`;
+  const jobs = ['Shape', 'Deliver', 'Review'].map((stage) => ({ stage, id: stage }));
+  const unread = await scenario(host(), {
+    observed: { jobImages: ['(not inspected)', REF, REF], jobs, projection: undefined },
+  }).run();
+  equal(unread.status, 'failed');
+  match(unread.reason, /every agent Job container .*Shape runs \(not inspected\)/);
+  match(unread.reason, /the Shape Job mounts the Podman volume/);
+  equal(unread.failedRules, undefined);
+
+  const other = await scenario(host(), { observed: { jobImages: ['(not inspected)', OTHER, REF], jobs } }).run();
+  equal(other.status, 'failed');
+  deepEqual(other.failedRules, ['R5.7', 'R5.9']);
+});
