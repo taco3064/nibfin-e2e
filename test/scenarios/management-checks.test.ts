@@ -41,7 +41,7 @@ import {
 import { changedKeys } from '../../scenarios/management/upgrade.ts';
 import { parseHostStatus } from '../../scenarios/lib/host-status.ts';
 import { judgeConfirmPreview, stripTerminal } from '../../scenarios/management/labels.ts';
-import { commandTreeProblems, forbiddenLines, statusTitles } from '../../scenarios/management/wording.ts';
+import { commandTreeProblems, forbiddenLines, statusTitles, wording } from '../../scenarios/management/wording.ts';
 import { holdTitle } from '../../scenarios/lib/hold.ts';
 import { WAITING_TITLE } from '../../scenarios/management/status-jobs.ts';
 import { context } from './fake.ts';
@@ -481,11 +481,11 @@ test("hostUnitProblem: nibfin-host's own unit must be listed, and be new where a
 });
 
 /** runner-no-periodic on a host whose user manager now lists `units` and `timers`; on Windows the VM does. */
-async function noPeriodic(platform: 'linux' | 'windows', units: string[], timers: string[] = []) {
+async function noPeriodic(platform: 'linux' | 'windows', units: string[], timers: string[] = [], crontab = 'present') {
   const answer = (command: string) => {
     if (command.includes('list-unit-files')) return { stdout: units.map((x) => `${x} generated -\n`).join('') };
     if (command.includes('list-timers')) return { stdout: timers.map((x) => `- - - - ${x} x.service\n`).join('') };
-    if (command.includes('crontab=present')) return { stdout: 'nibfin-e2e:crontab=present\n' };
+    if (command.includes('crontab=present')) return { stdout: `nibfin-e2e:crontab=${crontab}\n` };
     return command.endsWith('crontab -l') ? { code: 1, stderr: 'no crontab for u' } : undefined;
   };
   const h = setup({ respond: (argv) => (argv[0] === 'powershell' ? { stdout: '[]' } : answer(argv.join(' '))) });
@@ -513,6 +513,16 @@ for (const platform of ['linux', 'windows'] as const)
     const timer = await noPeriodic(platform, ['a.service', HOST_UNIT], ['0123abcd.timer']);
     equal(timer.status, 'failed');
     match(timer.reason, /lists the timer 0123abcd\.timer, which was not there before runner add/);
+  });
+
+for (const platform of ['linux', 'windows'] as const)
+  test(`runner-no-periodic on ${platform}: cron reads that disagree are not judged, a timer beside them is`, async () => {
+    const disagree = await noPeriodic(platform, ['a.service', HOST_UNIT], [], 'absent');
+    equal(disagree.status, 'failed');
+    match(disagree.reason, /R5\.17: .*the reads disagree/);
+    equal(disagree.failedRules, undefined);
+    const timer = await noPeriodic(platform, ['a.service', HOST_UNIT], ['0123abcd.timer']);
+    deepEqual(timer.failedRules, ['R5.17']);
   });
 
 test('periodicTriggers: logon and event triggers without repetition pass; time, daily, idle, unknown and repeating ones are flagged', () => {
@@ -818,4 +828,24 @@ test('snapshotProblems compares the restored rulesets with the snapshot field by
   deepEqual(snapshotProblems([d], [{ ...d, id: 9, bypass_actors: [{ actor_id: 5 }] }]), [
     'ruleset "N" (id 9) reads back bypass_actors [{"actor_id":5}], expected [] as init set it',
   ]);
+});
+
+test('wording R5.19: a status hit is not judged when the Issue titles could not be removed', async () => {
+  const run = (jsonCode: number) =>
+    wording.run(
+      context(setup().kit.github, {
+        ghNibfin: async (args) => {
+          const ok = (stdout: string) => ({ code: 0, stdout, stderr: '' });
+          if (args.at(-1) === '--help') return ok(tree().get(args.slice(0, -1).join(' ')) ?? '');
+          if (args.includes('--json')) return { code: jsonCode, stdout: '{}', stderr: '' };
+          return ok('#1 the runner pool\n');
+        },
+        facts: () => ({ commands: [], imageDigest: 'sha256:x', runnerCount: 2, hostBefore: {} }),
+      }),
+    );
+  const unread = await run(1);
+  equal(unread.status, 'failed');
+  match(unread.reason, /R5\.19: the output of gh nibfin status says .*Issue titles were not removed/);
+  equal(unread.failedRules, undefined);
+  deepEqual((await run(0)).failedRules, ['R5.19']);
 });

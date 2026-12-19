@@ -156,7 +156,8 @@ export const wording: Scenario = {
       );
     }
     const status = await ctx.ghNibfin(['status']);
-    c.that(status.code === 0, 'R5.19', `gh nibfin status exited ${status.code}`);
+    // A status that did not run says nothing about its wording.
+    c.that(status.code === 0, 'R5.19', `gh nibfin status exited ${status.code}`, true);
     // Issue titles are user text that status prints back: read them from the JSON and do not judge them.
     const json = await ctx.ghNibfin(['status', '--json']);
     const titles = json.code === 0 ? statusTitles(json.stdout) : [];
@@ -171,6 +172,8 @@ export const wording: Scenario = {
       !shown.length,
       'R5.19',
       `the output of gh nibfin status says Pool, Runner or slot: ${shown.slice(0, 3).join(' | ')}${untitled}`,
+      // With the titles still in the text, a hit can be a user's own words.
+      untitled !== '',
     );
     for (const p of commandTreeProblems(help)) c.that(false, 'R5.103', p, !help.has(''));
     return c.outcome(

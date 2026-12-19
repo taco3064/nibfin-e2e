@@ -13,6 +13,7 @@ import type { IssueJob } from '../lib/issue-jobs.ts';
 import { containerProblem, readHostContainer, readHostUnit, showText } from '../lib/host-unit.ts';
 import type { Kit, KitFor } from '../lib/kit.ts';
 import { IMAGE } from '../lib/observed-facts.ts';
+import { NOT_INSPECTED } from '../lib/observed.ts';
 import type { ObservedFacts } from '../lib/observed.ts';
 import type { SandboxProvider } from '../lib/runner-env.ts';
 import { homeVolume } from '../lib/volume.ts';
@@ -274,6 +275,8 @@ export function hostRequirements(kitFor: KitFor, fs: HostFs = hostFs, home: stri
           `the Shape Job mounts the Podman volume ${volume}`,
           mountsVolume(mounts, volume),
           `expected ${volume} for provider ${provider}; mounts: ${list(mounts.map((x) => `${x.source}:${x.destination}`))}`,
+          // Without the Shape container's projection, its mounts were never read.
+          f.projection === undefined,
         );
         c.hold(
           'R5.9',
@@ -344,12 +347,14 @@ export function hostRequirements(kitFor: KitFor, fs: HostFs = hostFs, home: stri
         .map((image, i) => ({ image, name: f.jobs?.[i]?.stage ?? `container ${i + 1}` }))
         .filter((j) => j.image !== ref)
         .map((j) => `${j.name} runs ${j.image}`);
+      // A container that was not inspected fails the image checks without showing another image.
+      const otherJobImage = images.some((image) => image !== ref && image !== NOT_INSPECTED);
       c.hold(
         'R5.7',
         'every agent Job container runs the installed image',
         ref !== undefined && images.length > 0 && others.length === 0,
         `${expected}; other images: ${list(others)}`,
-        ref === undefined || images.length === 0,
+        ref === undefined || !otherJobImage,
       );
       c.hold(
         'R5.7',
@@ -402,7 +407,7 @@ export function hostRequirements(kitFor: KitFor, fs: HostFs = hostFs, home: stri
         'each Job uses the Core in the image',
         ref !== undefined && images.length > 0 && foreign.length === 0,
         `${expected}; other images: ${list(foreign)}`,
-        ref === undefined || images.length === 0,
+        ref === undefined || (!otherJobImage && !seen.other.length),
       );
 
       return c.outcome(

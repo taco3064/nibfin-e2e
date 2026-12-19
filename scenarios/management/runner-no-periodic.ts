@@ -30,8 +30,11 @@ export function newTimers(before: { timers: string[]; units: { name: string }[] 
   return now.filter((t) => !had.has(t));
 }
 
-/** Cron lines added since before runner add, or why the two reads cannot be compared; `evidence` when cron is absent both times. */
-export function newCronEntries(before: CronState, now: CronState): { problems: string[]; evidence?: string } {
+/**
+ * Cron lines added since before runner add, or why the two reads cannot be compared; `evidence` when
+ * cron is absent both times. `unjudged` marks problems that only say the reads cannot be compared.
+ */
+export function newCronEntries(before: CronState, now: CronState): { problems: string[]; evidence?: string; unjudged?: true } {
   if (before.available && now.available) {
     const had = new Set(before.entries);
     return { problems: now.entries.filter((e) => !had.has(e)).map((e) => `the crontab gained the entry "${e}"`) };
@@ -50,6 +53,7 @@ export function newCronEntries(before: CronState, now: CronState): { problems: s
     problems: [
       `the crontab was readable before runner add but cron now reads as not installed (${evidence}); the reads disagree`,
     ],
+    unjudged: true,
   };
 }
 
@@ -107,7 +111,7 @@ function comparePeriodic(
   for (const t of newTimers(before, now.timers))
     c.fail('R5.17', `${prefix}list-timers --all lists the timer ${t}, which was not there before runner add`);
   const cron = newCronEntries(before.cron, now.cron);
-  for (const p of cron.problems) c.fail('R5.17', `${prefix}${p}`);
+  for (const p of cron.problems) c.that(false, 'R5.17', `${prefix}${p}`, cron.unjudged);
   return cron.evidence;
 }
 
