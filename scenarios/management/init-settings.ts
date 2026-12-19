@@ -172,7 +172,7 @@ export async function checkRegistrations(c: Check, kit: Kit, login: string): Pro
       const why = status.error ? `; ${errorLine(status.error)}` : '';
       c.fail('R5.22', `status lists no Nibfin Worker of the gh login ${login} (Workers listed: ${seen})${why}`);
     } else if (worker.reposError) {
-      c.fail('R5.22', `the repositories registered with ${worker.url} could not be read: ${errorLine(worker.reposError)}`);
+      c.unjudged('R5.22', `the repositories registered with ${worker.url} could not be read: ${errorLine(worker.reposError)}`);
     } else {
       for (const repo of repos)
         c.that(
@@ -187,7 +187,7 @@ export async function checkRegistrations(c: Check, kit: Kit, login: string): Pro
       const { registered, worker, error } = await readRegistration(kit.ghNibfin, repo);
       const read = `status -R ${repo}`;
       if (error || registered === undefined) {
-        c.fail('R5.35', `${read} could not tell whether it is registered: ${error ? errorLine(error) : 'it reports neither registered nor an error'}`);
+        c.unjudged('R5.35', `${read} could not tell whether it is registered: ${error ? errorLine(error) : 'it reports neither registered nor an error'}`);
         return;
       }
       if (!c.that(registered, 'R5.35', `${read} reports it as not registered after init`)) return;
@@ -195,6 +195,7 @@ export async function checkRegistrations(c: Check, kit: Kit, login: string): Pro
         worker !== undefined && sameUrl(worker, host),
         'R5.56',
         `${repo} is registered with the Worker ${worker ?? '(none named)'}, but this host's nibfin-host uses ${host ?? '(none read)'}; every Repository of the account shares one Worker`,
+        host === undefined,
       );
     });
 }
@@ -933,6 +934,7 @@ async function run(ctx: RunContext, kit: Kit) {
       !!cmd && (cmd.stdout + cmd.stderr).includes(link),
       'R4.15',
       `init for ${repo} does not print the settings link ${link}`,
+      !cmd,
     );
   }
 
@@ -961,6 +963,7 @@ async function run(ctx: RunContext, kit: Kit) {
     !missing.length,
     'R5.76',
     `the provisioning init's output for ${execution} does not name the ruleset items ${missing.join(', ')}${inits[0] ? `: ${tail(inits[0])}` : ' (no init command was recorded)'}`,
+    !inits[0],
   );
   await c.part('R3.25', async () => {
     const read = await covering(gh, execution);
@@ -1013,6 +1016,7 @@ async function run(ctx: RunContext, kit: Kit) {
     namesNoRulesetsPlan(peerOut),
     'R5.78',
     `the provisioning init's output for ${peer} does not say that its plan has no rulesets${inits[1] ? `: ${tail(inits[1])}` : ' (no init command was recorded)'}`,
+    !inits[1],
   );
 
   // init's own rulesets on execution main, which every restore below puts back. A read failure

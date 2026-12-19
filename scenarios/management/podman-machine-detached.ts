@@ -244,6 +244,7 @@ async function windowsLeg(
         exited,
         RULE,
         `the provisioning station add has no recorded exit (first command: ${add?.args.join(' ') ?? 'none'})`,
+        true,
       ) ||
       !add
     )
@@ -276,7 +277,7 @@ async function windowsLeg(
   try {
     await waitForIdleRunners(host);
   } catch (error) {
-    c.fail(RULE, `the Runner slots did not get idle, so the machine was not stopped: ${message(error)}`);
+    c.unjudged(RULE, `the Runner slots did not get idle, so the machine was not stopped: ${message(error)}`);
     return {};
   }
 
@@ -298,6 +299,7 @@ async function windowsLeg(
         started.code === 0,
         RULE,
         `Start-ScheduledTask for task ${name} exited ${started.code}: ${tail(started, 300)}`,
+        true,
       )
     )
       return {};
@@ -318,7 +320,7 @@ async function windowsLeg(
       );
     } catch (error) {
       if (ctx.signal.aborted) throw error;
-      c.fail(
+      c.unjudged(
         RULE,
         `task ${name} still ${last.state} after 300 s (last run ${last.lastRunTime || 'never'}, last result ${hex(last.lastResult)}; ${message(error)})`,
       );
@@ -352,7 +354,7 @@ async function windowsLeg(
     });
     return { summary: `task ${name} restarted the machine and ended (last result ${hex(last.lastResult)})` };
   } catch (error) {
-    c.fail(RULE, `task ${name}: ${message(error)}`);
+    c.unjudged(RULE, `task ${name}: ${message(error)}`);
     return {};
   } finally {
     await c.part(RULE, async () => {
@@ -428,7 +430,7 @@ export function createPodmanMachineDetached(deps: DetachedDeps = {}): Scenario {
       if (now.platform === 'windows' && before.platform === 'windows') {
         const { summary, pre } = await windowsLeg(ctx, host, c, run, before, now, facts);
         if (pre && !c.problems.length) return precondition(pre);
-        if (pre) c.fail(RULE, `precondition not reached: ${pre}`);
+        if (pre) c.unjudged(RULE, `precondition not reached: ${pre}`);
         return c.outcome(`podman machine ran after station add exited; ${summary ?? 'task restart not checked'}`);
       }
       return precondition(`platform ${ctx.target.platform} is not covered`);

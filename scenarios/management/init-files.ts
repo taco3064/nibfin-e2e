@@ -103,7 +103,8 @@ async function run(ctx: RunContext, kit: Kit) {
     const command = `gh nibfin ${args.join(' ')}`;
     await step(which, 'R5.4', command, async () => {
       const old = await oldWorkflowsOnMain(gh, repo);
-      c.that(!old.length, 'R5.4', `${repo}: main has the Nibfin files ${old.join(', ')}`);
+      // Old files already on main leave the check of what init adds without its precondition.
+      c.that(!old.length, 'R5.4', `${repo}: main has the Nibfin files ${old.join(', ')}`, true);
       const { result, changes } = await initWrites(gh, repo, snapshots[which], () => kit.ghNibfin(args));
       c.that(result.code === 0, 'R5.4', `${command} on ${repo} exited ${result.code}: ${tail(result)}`);
       for (const change of changes)

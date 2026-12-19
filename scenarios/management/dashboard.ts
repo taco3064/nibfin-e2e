@@ -352,7 +352,7 @@ export const dashboard: Scenario = {
       if (verdict.problem !== undefined) c.fail('R5.20', verdict.problem);
     } catch (error) {
       const detail = `${message(error)}${server ? ` (server output: ${tail({ stdout: server.output(), stderr: '' }, 300)})` : ''}`;
-      c.fail('R5.20', redact(detail, proof ? [proof] : []));
+      c.unjudged('R5.20', redact(detail, proof ? [proof] : []));
     } finally {
       await server?.stop();
     }

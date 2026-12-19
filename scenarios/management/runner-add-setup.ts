@@ -321,6 +321,7 @@ async function checkSlice(c: Check, ctx: RunContext, host: RunnerHost): Promise<
     bytes !== undefined && sameLimit(Math.floor(Number(bytes) / 1024), budget.limitKB),
     'R5.28',
     `systemctl --user show nibfin.slice has MemoryMax=${bytes ?? (show.trim() || '(empty)')}, expected the limit status reports, ${budget.limitKB} KiB`,
+    bytes === undefined,
   );
   return { limit: `${budget.limitKB} KiB` };
 }
@@ -423,7 +424,7 @@ async function checkAutomatic(
       const printed = printedValue(r.stdout, 'verificationSlots');
       const v = now.budget.verification ?? (printed !== undefined && /^\d+$/.test(printed) ? Number(printed) : undefined);
       if (v === undefined)
-        c.fail(
+        c.unjudged(
           'R5.79',
           'neither status (host.nibfinHost.verification.total) nor station add (verificationSlots:) names the verification positions, so the automatic count cannot be computed',
         );
@@ -516,12 +517,13 @@ export const runnerAddSetup: Scenario = {
     c.that(h?.installed === true && h.service === 'active', 'R5.29', `nibfin-host must be installed with an active service after station add; ${hostText(status)}`);
     if (facts.hostBefore.platform === 'linux') {
       const had = facts.hostBefore.units.find((u) => u.name === unit);
-      c.that(!had, 'R5.29', `the host already had ${unit} (${had?.state}) before station add, so station add did not install it`);
+      c.that(!had, 'R5.29', `the host already had ${unit} (${had?.state}) before station add, so station add did not install it`, true);
     }
     c.that(
       add?.code === 0 && facts.runnerAddDir !== undefined,
       'R5.29',
       `station add exited ${add?.code ?? 'without a recorded code'} in ${facts.runnerAddDir ?? 'a directory that was not recorded'}; it must register the host from a directory outside any Repository`,
+      add?.code === undefined || facts.runnerAddDir === undefined,
     );
     c.that(
       sameUrl(STAGING_WORKER_URL, h?.worker),
@@ -607,6 +609,7 @@ export const runnerAddSetup: Scenario = {
           state === 'running',
           'R5.27',
           `podman machine is ${state ?? `not readable (${tail(r, 200)})`} after station add, expected running`,
+          state === undefined,
         );
       });
       const w = wslconfigChanges(before.wslconfig, now.wslconfig);

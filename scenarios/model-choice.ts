@@ -178,7 +178,7 @@ export function modelChoice(kitFor: KitFor): Scenario {
       const opened: [string, number][] = [];
       const c = new Checks(kit.secrets());
       const count = runnerCount(kit.facts);
-      const reads: { ok: boolean; text: string }[] = [];
+      const reads: { ok: boolean; named: boolean; text: string }[] = [];
 
       /**
        * Prepares and runs one situation, judges its model and then whatever `judge` adds, and ends
@@ -204,8 +204,14 @@ export function modelChoice(kitFor: KitFor): Scenario {
           const read = modelOf(job, kit.secrets());
           const model = read.model?.toLowerCase();
           const text = `${read.detail}, sources: ${sourcesOf(s)}`;
-          for (const [rule, what] of s.holds) c.hold(rule, `${s.name}: ${what}`, model?.includes(s.expected) ?? false, text);
-          reads.push({ ok: model !== undefined && !model.includes(VARIABLE), text: `${s.name}: ${text}` });
+          // Without a model read from the Job log, which model the Job ran on was not judged.
+          for (const [rule, what] of s.holds)
+            c.hold(rule, `${s.name}: ${what}`, model?.includes(s.expected) ?? false, text, model === undefined);
+          reads.push({
+            ok: model !== undefined && !model.includes(VARIABLE),
+            named: model !== undefined,
+            text: `${s.name}: ${text}`,
+          });
           await judge?.(job, read);
           await quiesceSandbox(kit, repo);
         } catch (error) {
@@ -222,7 +228,7 @@ export function modelChoice(kitFor: KitFor): Scenario {
           atShaped = await comments(kit, execution, job.issue);
         }
         const r76 = shapeProbeLine(atShaped, kit.secrets());
-        c.hold('R7.6', 'override replaces the built-in Shape text entirely', r76.ok, readNow + r76.detail);
+        c.hold('R7.6', 'override replaces the built-in Shape text entirely', r76.ok, readNow + r76.detail, readNow !== '');
       };
 
       /** R7.2 uses the shaped the wait saw; Deliver may lawfully remove it later (Proposal R4.10, R3.39). */
@@ -238,6 +244,7 @@ export function modelChoice(kitFor: KitFor): Scenario {
           'without .nibfin/settings.json the Job ran its agent with the defaults',
           read.session && seen.includes('shaped'),
           `${read.session ? 'the Job log has a session line' : read.detail}; labels when shaped was observed: ${seenText}${now === seenText ? '' : `; labels now: ${now}`}`,
+          job.log === undefined || job.shaped === undefined,
         );
       };
 
@@ -266,6 +273,8 @@ export function modelChoice(kitFor: KitFor): Scenario {
           `the Repository variable NIBFIN_MODEL=${VARIABLE} chose no model`,
           wrong.length === 0,
           (wrong.length ? wrong : reads).map((r) => r.text).join(' | '),
+          // Failing reads that only lack a model show no model the variable chose.
+          wrong.every((r) => !r.named),
         );
         return c.outcome();
       };

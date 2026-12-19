@@ -164,7 +164,7 @@ async function checks(
   const { hold } = first;
   const unseen = await settingsDuringJob(kit, first, ref);
   if (unseen?.runState) c.fail('run state', unseen.why);
-  else if (unseen) c.fail('R5.40', `not exercised: upgrade was not seen waiting for a running job: ${unseen.why}`);
+  else if (unseen) c.unjudged('R5.40', `not exercised: upgrade was not seen waiting for a running job: ${unseen.why}`);
   const conclusion = await finishHold(kit, hold);
   c.that(conclusion === 'success', 'R5.40', `${describeHold(hold)} ended ${conclusion}; upgrade must not disturb a running job`);
   const ended = (await readHoldJob(kit, hold)).completedAt;
@@ -186,6 +186,7 @@ async function checks(
       Date.parse(startedAt ?? '') >= Date.parse(ended ?? ''),
       'R5.40',
       `nibfin-host must restart only when idle, but its container started at ${startedAt ?? 'an unknown time'} and ${describeHold(hold)} ended at ${ended ?? 'an unknown time'}`,
+      startedAt === undefined || !ended,
     );
   judgeNoDeploy(c, UPGRADE, r);
   judgeFiles(c, 'R5.40', UPGRADE, before.host, after);

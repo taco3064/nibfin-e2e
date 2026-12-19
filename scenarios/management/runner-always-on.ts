@@ -192,6 +192,7 @@ export function createRunnerAlwaysOn(deps: AlwaysOnDeps = {}): Scenario {
         !running.length,
         'R5.11',
         `provisioning commands without an exit code: ${running.map((x) => x.args.join(' ')).join(', ')}`,
+        true,
       );
 
       // (b) The wait, with no gh nibfin, podman or other host command running.
@@ -262,12 +263,12 @@ async function linux(
       'ListInhibitors',
     ]);
     if (r.code !== 0)
-      return c.fail('R5.11', `logind inhibitors cannot be read: busctl ListInhibitors exited ${r.code}: ${show(r)}`);
+      return c.unjudged('R5.11', `logind inhibitors cannot be read: busctl ListInhibitors exited ${r.code}: ${show(r)}`);
     let locks: Inhibitor[];
     try {
       locks = parseInhibitors(r.stdout);
     } catch (error) {
-      return c.fail(
+      return c.unjudged(
         'R5.11',
         `logind inhibitors cannot be read: ${error instanceof Error ? error.message : String(error)}`,
       );
@@ -297,7 +298,7 @@ async function linux(
       .map((l) => l.trim())
       .filter(Boolean);
     if (r.code !== 0 || states.length !== targets.length)
-      return c.fail(
+      return c.unjudged(
         'R5.11',
         `systemctl show -p LoadState sleep.target suspend.target cannot be read (exit ${r.code}): ${show(r)}`,
       );
@@ -318,6 +319,7 @@ async function machineRuns(ctx: RunContext, c: Check): Promise<void> {
       state === 'running',
       'R5.11',
       `podman machine is ${state ?? `not readable (${show(r)})`} after ${ALWAYS_ON_WAIT_MS / 1000} s idle, expected running`,
+      state === undefined,
     );
   });
 }
@@ -332,7 +334,7 @@ async function windows(
     const script =
       'ConvertTo-Json -Compress @(Get-Process -Name gh-nibfin -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })';
     const r = await ctx.exec(['powershell', '-NoProfile', '-NonInteractive', '-Command', script]);
-    if (r.code !== 0) return c.fail('R5.11', `the gh-nibfin processes cannot be listed: ${show(r)}`);
+    if (r.code !== 0) return c.unjudged('R5.11', `the gh-nibfin processes cannot be listed: ${show(r)}`);
     const v: unknown = JSON.parse(r.stdout.trim() || '[]');
     const pids = (Array.isArray(v) ? v : [v]).filter((x) => typeof x === 'number');
     c.that(
@@ -345,12 +347,12 @@ async function windows(
   // No power request from Podman, WSL or Nibfin keeps the host awake.
   await c.part('R5.11', async () => {
     const r = await ctx.exec(['powercfg', '/requests']);
-    if (r.code !== 0) return c.fail('R5.11', `powercfg /requests cannot be read (exit ${r.code}): ${show(r)}`);
+    if (r.code !== 0) return c.unjudged('R5.11', `powercfg /requests cannot be read (exit ${r.code}): ${show(r)}`);
     let requests: PowerRequest[];
     try {
       requests = parsePowerRequests(r.stdout);
     } catch (error) {
-      return c.fail('R5.11', error instanceof Error ? error.message : String(error));
+      return c.unjudged('R5.11', error instanceof Error ? error.message : String(error));
     }
     for (const q of requests.filter(
       (x) => ['SYSTEM', 'AWAYMODE', 'EXECUTION'].includes(x.section) && nibfinPowerCaller(`${x.entry} ${x.detail}`),
@@ -363,12 +365,12 @@ async function windows(
       throw new Error(`the host state before runner add is for ${hostBefore.platform}, expected windows`);
     const was = hostBefore.requestsOverride;
     if (!was.ok)
-      return c.fail(
+      return c.unjudged(
         'R5.11',
         `the power request overrides before runner add could not be read: ${was.output.slice(-300)}`,
       );
     const now = await readRequestsOverride(hostRun(ctx));
-    if (!now.ok) return c.fail('R5.11', `the power request overrides cannot be read now: ${now.output.slice(-300)}`);
+    if (!now.ok) return c.unjudged('R5.11', `the power request overrides cannot be read now: ${now.output.slice(-300)}`);
     const had = new Set(overrideLines(was.output));
     for (const l of overrideLines(now.output).filter((x) => !had.has(x)))
       c.fail('R5.11', `power request override gained since before runner add: ${l}`);

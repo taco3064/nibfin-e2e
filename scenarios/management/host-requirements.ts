@@ -166,6 +166,7 @@ export function hostRequirements(kitFor: KitFor, fs: HostFs = hostFs, home: stri
           before
             ? `readAt=${String(before.readAt)}, pathDirs ${Array.isArray(before.pathDirs) ? before.pathDirs.length : 'absent'}`
             : 'no hostBefore',
+          true,
         ) ||
         !before
       ) {
@@ -179,7 +180,7 @@ export function hostRequirements(kitFor: KitFor, fs: HostFs = hostFs, home: stri
         try {
           return await read();
         } catch (error) {
-          c.hold(rule, what, false, message(error));
+          c.hold(rule, what, false, message(error), true);
           return undefined;
         }
       };
@@ -199,6 +200,7 @@ export function hostRequirements(kitFor: KitFor, fs: HostFs = hostFs, home: stri
           'gh nibfin status reports the installed image',
           ref !== undefined && h?.image === ref,
           `${h?.image ?? 'no image'}, ${expected}`,
+          ref === undefined,
         );
       }
       const unit = await reads('R5.9', "nibfin-host's user service can be read", () => readHostUnit(kit));
@@ -221,7 +223,7 @@ export function hostRequirements(kitFor: KitFor, fs: HostFs = hostFs, home: stri
         if (unit) {
           const problem = await reads('R5.9', what, async () => (await containerProblem(kit, unit, container)) ?? '');
           if (problem !== undefined) c.hold('R5.9', what, problem === '', problem || `container ${container.id}`);
-        } else c.hold('R5.9', what, false, 'not reachable: the user service could not be read');
+        } else c.hold('R5.9', what, false, 'not reachable: the user service could not be read', true);
       }
 
       // 2. Podman.
@@ -261,6 +263,7 @@ export function hostRequirements(kitFor: KitFor, fs: HostFs = hostFs, home: stri
           'the observed-job facts name the provider the Jobs ran on',
           false,
           `no provider in the observed-job facts (${f.provider === undefined ? 'absent' : JSON.stringify(f.provider)})`,
+          true,
         );
       } else {
         const volume = homeVolume(provider);
@@ -286,6 +289,7 @@ export function hostRequirements(kitFor: KitFor, fs: HostFs = hostFs, home: stri
             f.loginAfter
               ? `settings.json ${f.loginAfter.exists ? 'exists' : 'missing'}, token ${f.loginAfter.hasToken ? 'set' : 'unset'}`
               : 'no login facts',
+            f.loginAfter === undefined,
           );
         } else {
           notExercised = `R5.9: the login volume holds the Claude CLI login: not exercised: the observed Jobs ran on ${provider}, not Claude (Proposal R8.27); `;
@@ -345,12 +349,14 @@ export function hostRequirements(kitFor: KitFor, fs: HostFs = hostFs, home: stri
         'every agent Job container runs the installed image',
         ref !== undefined && images.length > 0 && others.length === 0,
         `${expected}; other images: ${list(others)}`,
+        ref === undefined || images.length === 0,
       );
       c.hold(
         'R5.7',
         'the Job log names the installed image',
         ref !== undefined && f.shapeLog?.imageRef === ref,
         `${f.shapeLog?.imageRef ?? 'no "Nibfin image:" line'}, ${expected}`,
+        ref === undefined || f.shapeLog === undefined,
       );
       const everyStage = 'every container of the observed fixture, route and finish included, runs the installed image';
       const observed = await reads('R5.7', everyStage, async () => {
@@ -380,6 +386,8 @@ export function hostRequirements(kitFor: KitFor, fs: HostFs = hostFs, home: stri
             : everyStage,
           ref !== undefined && !seen.other.length && !seen.unread.length,
           [expected, seen.other.join(', '), unread].filter(Boolean).join('; '),
+          // Without another image seen, the failure is only that something could not be read.
+          ref === undefined || !seen.other.length,
         );
       }
       if (seen.finishNotExercised) {
@@ -394,6 +402,7 @@ export function hostRequirements(kitFor: KitFor, fs: HostFs = hostFs, home: stri
         'each Job uses the Core in the image',
         ref !== undefined && images.length > 0 && foreign.length === 0,
         `${expected}; other images: ${list(foreign)}`,
+        ref === undefined || images.length === 0,
       );
 
       return c.outcome(

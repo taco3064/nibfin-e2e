@@ -488,10 +488,12 @@ interface Judged {
   ran: string | undefined;
   /** When the read was made. */
   when: string;
+  /** Whether the time limit cut the wait short, so what is missing may only not have come yet. */
+  cut?: boolean;
 }
 
 /** The checks of a case whose settings files must be rejected. */
-function rejectedHolds(o: RejectionCase, { labels: l, comments: cs, pending: rej, ran, when }: Judged): Hold[] {
+function rejectedHolds(o: RejectionCase, { labels: l, comments: cs, pending: rej, ran, when, cut }: Judged): Hold[] {
   const pending = l.includes('pending');
   const missing = o.names.filter((s) => !names(rej?.body ?? '', s));
   const judged = rej
@@ -503,12 +505,14 @@ function rejectedHolds(o: RejectionCase, { labels: l, comments: cs, pending: rej
       `${o.name}: the Issue gets pending`,
       pending,
       pending ? l.join(', ') : `labels: ${l.join(', ') || 'none'}; ${when}`,
+      cut,
     ],
     [
       o.rule,
       `${o.name}: the comment names ${o.names.join(', ')}`,
       missing.length === 0,
       missing.length ? `missing ${missing.join(', ')}; ${judged}; ${when}` : 'all named',
+      cut && !rej,
     ],
     [o.rule, `${o.name}: no agent ran`, ran === undefined, ran ?? 'no shaped label, no Shape comment'],
   ];
@@ -519,7 +523,7 @@ function rejectedHolds(o: RejectionCase, { labels: l, comments: cs, pending: rej
  * case. An agent having run is the positive sign: an invalid settings file or Containerfile stops a Job before any
  * agent. A failing check names the Issue, the job and the commit that job read.
  */
-function acceptedHolds(o: AcceptedCase, { at, labels: l, comments: cs, pending: rej, ran, when }: Judged): Hold[] {
+function acceptedHolds(o: AcceptedCase, { at, labels: l, comments: cs, pending: rej, ran, when, cut }: Judged): Hold[] {
   const pending = l.includes('pending');
   // The `Run:` line is left out, so it is never counted as naming `run`.
   const text = diagnostic(rej?.body ?? '');
@@ -528,7 +532,7 @@ function acceptedHolds(o: AcceptedCase, { at, labels: l, comments: cs, pending: 
   // Quoted without their `Code:` and `Run:` lines too, so the bounded quote reaches the diagnostic.
   const quoted = describeComments(cs.map((c) => ({ ...c, body: diagnostic(c.body ?? '') })));
   const seen = `${at}: ${labelled}; ${quoted}; ${when}`;
-  const checks: [what: string, ok: boolean, detail: string][] = [
+  const checks: [what: string, ok: boolean, detail: string, unjudged?: boolean][] = [
     [`${o.name}: the Issue does not get pending`, !pending, pending ? seen : labelled],
     [
       `${o.name}: no rejection comment names ${o.unnamed.slice(0, -1).join(', ')} or ${o.unnamed.at(-1)}`,
@@ -537,7 +541,7 @@ function acceptedHolds(o: AcceptedCase, { at, labels: l, comments: cs, pending: 
         ? `${at}: the pending comment of job ${rej?.job ?? 'unknown'} (code ${rej?.code ?? 'unknown'}) names ${named.join(', ')}: ${describeComments([{ body: text }])}; ${when}`
         : 'none named',
     ],
-    [`${o.name}: the Job went past the configuration check (an agent ran)`, ran !== undefined, ran ?? seen],
+    [`${o.name}: the Job went past the configuration check (an agent ran)`, ran !== undefined, ran ?? seen, cut],
   ];
   return o.rules.flatMap((rule) => checks.map((c): Hold => [rule, ...c]));
 }
@@ -709,7 +713,7 @@ async function runAttempt(
         caseIndex: c,
         at,
       };
-    const judged: Judged = { at, labels: l, comments: cs, ran, when };
+    const judged: Judged = { at, labels: l, comments: cs, ran, when, cut: read.cut };
     if (read.pending) judged.pending = read.pending;
     const holds = o.expect === 'accepted' ? acceptedHolds(o, judged) : rejectedHolds(o, judged);
     return { kind: 'judged', caseIndex: c, holds, at };
@@ -1038,7 +1042,7 @@ async function runCases(
   /** Fails case `i` as not judged, under every rule of the case. */
   const notRun = (i: number, detail: string) => {
     const k = CASES[i] as ConfigCase;
-    for (const rule of rulesOf(k)) holds[i]?.push([rule, `${k.name}: the case ran`, false, detail]);
+    for (const rule of rulesOf(k)) holds[i]?.push([rule, `${k.name}: the case ran`, false, detail, true]);
   };
   const failed = (i: number, error: unknown) => {
     if (done.has(i)) return;

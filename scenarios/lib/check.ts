@@ -1,5 +1,6 @@
 import type { ExecResult } from '../../src/host/exec.ts';
-import type { Outcome, ScenarioOutcome } from '../../src/types.ts';
+import type { ScenarioOutcome } from '../../src/types.ts';
+import { failedRules } from './failed-rules.ts';
 
 /** Hides values that must never reach a reason or a log. */
 export function redact(text: string): string {
@@ -20,29 +21,56 @@ export const message = (e: unknown): string => redact(e instanceof Error ? e.mes
 /** Collects every mismatch so one run reports all of them. */
 export class Check {
   readonly problems: string[] = [];
+  /**
+   * Per problem text, the rule it is a verdict on, or null when it is none. A text is looked up
+   * here because callers may reorder or add to `problems` themselves.
+   */
+  private readonly verdicts = new Map<string, string | null>();
 
-  /** Records `problem` (prefixed with the rule) when `ok` is false; returns `ok`. */
-  that(ok: boolean, rule: string, problem: string): boolean {
-    if (!ok) this.problems.push(`${rule}: ${redact(problem)}`);
+  /**
+   * Records `problem` (prefixed with the rule) when `ok` is false; returns `ok`. Pass `unjudged`
+   * when the failure says the check could not be made, not that the product broke the rule.
+   */
+  that(ok: boolean, rule: string, problem: string, unjudged = false): boolean {
+    if (!ok) this.record(rule, problem, !unjudged);
     return ok;
   }
 
+  /** Records that the product broke the rule. */
   fail(rule: string, problem: string): void {
-    this.problems.push(`${rule}: ${redact(problem)}`);
+    this.record(rule, problem, true);
   }
 
-  /** Runs a part; a throw becomes a problem of that rule and the remaining parts still run. */
+  /**
+   * Records, under the rule, that the check could not be made (a caught error, a failed read, a
+   * situation that did not happen, a precondition, time). It reads like `fail`, but is no verdict
+   * on the rule, so the failure is filed even while the rule is waiting (Proposal R8.20).
+   */
+  unjudged(rule: string, problem: string): void {
+    this.record(rule, problem, false);
+  }
+
+  private record(rule: string, problem: string, judged: boolean): void {
+    const text = `${rule}: ${redact(problem)}`;
+    this.problems.push(text);
+    // A text recorded both ways counts as not judged.
+    if (!judged) this.verdicts.set(text, null);
+    else if (!this.verdicts.has(text)) this.verdicts.set(text, rule);
+  }
+
+  /** Runs a part; a throw is recorded under that rule, unjudged, and the remaining parts still run. */
   async part(rule: string, fn: () => Promise<void>): Promise<void> {
     try {
       await fn();
     } catch (error) {
-      this.fail(rule, message(error));
+      this.unjudged(rule, message(error));
     }
   }
 
-  outcome(summary: string): Outcome {
-    if (this.problems.length) return { status: 'failed', reason: this.problems.join('; ') };
-    return { status: 'passed', reason: summary };
+  outcome(summary: string): ScenarioOutcome {
+    if (!this.problems.length) return { status: 'passed', reason: summary };
+    const rules = this.problems.map((p) => this.verdicts.get(p) ?? undefined);
+    return { status: 'failed', reason: this.problems.join('; '), ...failedRules(rules) };
   }
 }
 
@@ -63,7 +91,7 @@ export function precondition(reason: string, causedBy?: string): ScenarioOutcome
  * precondition not reached, and both as `failed` with the problems first and the entries after,
  * without a rule id.
  */
-export function outcomeOf(c: Check, notReached: string[], summary: string): Outcome {
+export function outcomeOf(c: Check, notReached: string[], summary: string): ScenarioOutcome {
   if (!notReached.length) return c.outcome(summary);
   if (!c.problems.length) return precondition(notReached.join('; '));
   return {
@@ -73,6 +101,6 @@ export function outcomeOf(c: Check, notReached: string[], summary: string): Outc
 }
 
 /** `outcome` with the part this run did not exercise named at the end of its reason, without a rule verdict and without changing the status. */
-export function withNote(outcome: Outcome, note: string | undefined): Outcome {
+export function withNote(outcome: ScenarioOutcome, note: string | undefined): ScenarioOutcome {
   return note === undefined ? outcome : { ...outcome, reason: `${outcome.reason}; note: ${note}` };
 }
