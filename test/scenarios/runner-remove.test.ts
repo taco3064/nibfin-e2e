@@ -233,7 +233,11 @@ test('outcomeOf: with both removes passing the outcome is as Check gives it', as
   deepEqual(outcomeOf(new Check(), [], 'all good'), { status: 'passed', reason: 'all good' });
   const c = new Check();
   c.fail('R6.23', 'the login volume still exists');
-  deepEqual(outcomeOf(c, [], 'all good'), { status: 'failed', reason: 'R6.23: the login volume still exists' });
+  deepEqual(outcomeOf(c, [], 'all good'), {
+    status: 'failed',
+    reason: 'R6.23: the login volume still exists',
+    failedRules: ['R6.23'],
+  });
 });
 
 test('removeStep: limitWaited goes to the first try only; a rerun after a rate-limited try waits and runs normally', async () => {

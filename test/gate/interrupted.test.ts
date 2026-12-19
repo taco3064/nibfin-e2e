@@ -496,3 +496,25 @@ test('with no completed run that tested its selection, only the delivered Issue 
   match(row(p, 'since')[0]?.reason ?? '', /no completed, non-cancelled retest run that tested its selection was found/);
   deepEqual(notBaseline(p).map((d) => d.subject), [`retest run ${url(41)}`]);
 });
+
+test('a scenario waiting after it ran is finished; one waiting without having run is still owed', async () => {
+  const gh = new FakeGate();
+  delivered(gh, '2026-11-28T01:30:00Z', 'R1.1');
+  delivered(gh, '2026-11-28T01:40:00Z', 'R1.2');
+  const c = delivered(gh, '2026-11-28T02:31:00Z', 'R1.3');
+  history(gh, [run(41, '2026-11-28T02:00:00Z')]);
+  const result = {
+    meta: { platform: 'linux', runner: 'u1' },
+    provisioning: [],
+    scenarios: [
+      { id: 'sa', rules: rulesOf('sa'), status: 'waiting', reason: 'ran', failedRules: ['R1.1'] },
+      { id: 'sb', rules: rulesOf('sb'), status: 'waiting', reason: 'not run' },
+    ],
+    teardown: [],
+  };
+  gh.artifacts.set('41', [planArtifact(['R1.1', 'R1.2']), artifact('result-ubuntu-24.04', 'result.json', JSON.stringify(result))]);
+
+  const p = await select(gh, `${CORE}#${c.number}`);
+  deepEqual(p.selection.scenarios, { windows: [], linux: ['sb', 'sc'] });
+  deepEqual(p.resumed?.leftOut, [{ scenario: 'sa', platform: 'linux', finishedBy: url(41) }]);
+});

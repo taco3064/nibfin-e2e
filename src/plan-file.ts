@@ -23,11 +23,13 @@ export type PlanHistory =
 /** What the harness takes from the gate's plan. */
 export interface PlanFile {
   selection: Selection;
+  /** Every rule an open scope Issue lists, selected or not. */
   waiting: WaitingRule[];
   realAi: boolean;
   /**
    * When present, each leg runs only the listed scenarios of the selection on its platform; the
-   * selected rules still decide coverage and waiting. Absent: every selected scenario runs.
+   * selected rules still decide coverage and which scenarios are skipped as waiting. Absent: every
+   * selected scenario runs.
    */
   scenarios?: ScenarioRestriction;
   /** Absent in older plans and when the gate gave none: the legs run in registry order. */
