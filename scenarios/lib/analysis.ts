@@ -1,6 +1,7 @@
 // Pure readings of Nibfin's state the Issue-fixture waits share: stages, GitHub's shapes, comment
 // markers and per-rule checks. No I/O here.
-import type { Outcome, RuleId } from '../../src/types.ts';
+import type { RuleId, ScenarioOutcome } from '../../src/types.ts';
+import { failedRules } from './failed-rules.ts';
 import { SHAPE_MARKER } from './marks.ts';
 
 export const STAGES = ['route', 'scope', 'shape', 'deliver', 'review', 'finish', 'repair'] as const;
@@ -102,26 +103,30 @@ export function describeComments(
 /** Collects per-rule problems; a scenario passes only when none was found. */
 export class Checks {
   private readonly problems: string[] = [];
+  /** Per problem, the rule it is a verdict on; undefined when it is none, so the gate files it (Proposal R8.20). */
+  private readonly verdicts: (RuleId | undefined)[] = [];
   private readonly notes: string[] = [];
 
   check(rule: RuleId, ok: boolean, problem: string): boolean {
-    if (!ok) this.problems.push(`${rule}: ${problem}`);
+    if (!ok) this.fail(rule, problem);
     return ok;
   }
 
   /** Records problems from a list; passes when it is empty. */
   none(rule: RuleId, problems: string[]): boolean {
-    for (const p of problems) this.problems.push(`${rule}: ${p}`);
+    for (const p of problems) this.fail(rule, p);
     return problems.length === 0;
   }
 
   fail(rule: RuleId, problem: string): void {
     this.problems.push(`${rule}: ${problem}`);
+    this.verdicts.push(rule);
   }
 
   /** A rule whose triggering situation did not happen: reported failed, never passed. */
   notExercised(rule: RuleId, why: string): void {
     this.problems.push(`${rule}: not exercised: ${why}`);
+    this.verdicts.push(undefined);
   }
 
   /**
@@ -131,6 +136,7 @@ export class Checks {
    */
   runState(problem: string): void {
     this.problems.push(problem.startsWith('run state: ') ? problem : `run state: ${problem}`);
+    this.verdicts.push(undefined);
   }
 
   note(text: string): void {
@@ -141,9 +147,10 @@ export class Checks {
     return this.problems.length > 0;
   }
 
-  outcome(passed: string): Outcome {
+  outcome(passed: string): ScenarioOutcome {
     const notes = this.notes.length ? ` (${this.notes.join('; ')})` : '';
-    if (this.problems.length) return { status: 'failed', reason: this.problems.join('; ') + notes };
+    if (this.problems.length)
+      return { status: 'failed', reason: this.problems.join('; ') + notes, ...failedRules(this.verdicts) };
     return { status: 'passed', reason: passed + notes };
   }
 }

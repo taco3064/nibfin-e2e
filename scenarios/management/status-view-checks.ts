@@ -241,6 +241,7 @@ export interface HostReads {
 /** R5.43 in one JSON view: the host, nibfin-host, its station (concurrent jobs and busy jobs), the logins and the Worker's connection and queue. */
 export function judgeHost(c: Check, v: View, host: HostReads): void {
   const fail = (problem: string) => c.fail('R5.43', `${v.command}: ${problem}`);
+  const unread = (problem: string) => c.unjudged('R5.43', `${v.command}: ${problem}`);
   const that = (ok: boolean, problem: string) => c.that(ok, 'R5.43', `${v.command}: ${problem}`);
   const { status } = v;
   const h = status.nibfinHost;
@@ -262,8 +263,8 @@ export function judgeHost(c: Check, v: View, host: HostReads): void {
 
   const total = h.slots.reduce((n, s) => n + s.total, 0);
   that(total === host.count, `host.nibfinHost.slots gives the station ${total} concurrent jobs, expected the ${host.count} that station add was given`);
-  if ('error' in host.settings) fail(`host.nibfinHost was not compared with settings.json: ${host.settings.error}`);
-  else if (!host.settings.value) fail('host.nibfinHost was not compared with settings.json: the file does not exist');
+  if ('error' in host.settings) unread(`host.nibfinHost was not compared with settings.json: ${host.settings.error}`);
+  else if (!host.settings.value) unread('host.nibfinHost was not compared with settings.json: the file does not exist');
   else {
     const set = host.settings.value;
     for (const field of ['name', 'worker', 'image'] as const) {
@@ -282,7 +283,7 @@ export function judgeHost(c: Check, v: View, host: HostReads): void {
     }
   }
 
-  if ('error' in host.service) fail(`host.nibfinHost.service was not compared with the host: ${host.service.error}`);
+  if ('error' in host.service) unread(`host.nibfinHost.service was not compared with the host: ${host.service.error}`);
   else
     that(
       h.service === host.service.value,
@@ -291,7 +292,7 @@ export function judgeHost(c: Check, v: View, host: HostReads): void {
 
   const feeds: HostFeed[] = [];
   for (const f of host.feeds) {
-    if ('error' in f) fail(`host.nibfinHost.link and busy jobs were not compared with the host: ${f.error}`);
+    if ('error' in f) unread(`host.nibfinHost.link and busy jobs were not compared with the host: ${f.error}`);
     else feeds.push(f.value);
   }
   if (feeds.length === host.feeds.length) {
@@ -388,7 +389,7 @@ export function judgeIssue(c: Check, v: View, issues: ViewIssue[] | null | undef
     if (!w) throw new Error("nibfin.workers does not list nibfin-host's Worker");
     record = workerRecords(v.status, w).find((r) => same(r.repo, want.repo) && r.issue === want.number && isJob(r));
   } catch (error) {
-    that(false, `has no record to compare its jobs with: ${error instanceof Error ? error.message : String(error)}`);
+    c.unjudged('R5.44', `${at} has no record to compare its jobs with: ${error instanceof Error ? error.message : String(error)}`);
     return;
   }
   const text = (x: { stage: string; host?: string; startedAt: string; endedAt?: string; result?: string } | undefined) =>
@@ -500,7 +501,7 @@ export function judgeRepos(c: Check, v: View, sandboxes: string[], names: RepoNa
 
   const registered = registeredRepos(v);
   if ('error' in registered) {
-    c.fail('R5.46', `nibfinRepos was not compared with the registrations: ${registered.error}`);
+    c.unjudged('R5.46', `nibfinRepos was not compared with the registrations: ${registered.error}`);
     return;
   }
   const extra = listed.map((r) => r.repo).filter((r) => !registered.value.some((x) => same(x, r)));
@@ -509,7 +510,7 @@ export function judgeRepos(c: Check, v: View, sandboxes: string[], names: RepoNa
     const call = `GitHub GET /repos/${repo}`;
     const got = access.get(repo.toLowerCase()) ?? { error: `${call} was not read` };
     if ('error' in got) {
-      that(false, `nibfinRepos was not compared with GitHub for ${repo}: ${got.error}`);
+      c.unjudged('R5.46', `${v.command}: nibfinRepos was not compared with GitHub for ${repo}: ${got.error}`);
       continue;
     }
     if (got.value === 'gone') {
@@ -554,7 +555,7 @@ export function judgeRepoView(c: Check, v: View<RepoView>, repo: string, open: n
     if (!w) throw new Error("nibfin.workers does not list nibfin-host's Worker");
     records = workerRecords(v.status, w).filter((r) => same(r.repo, repo));
   } catch (error) {
-    that(false, `lastJob was not compared with the Worker's records: ${error instanceof Error ? error.message : String(error)}`);
+    c.unjudged('R5.49', `${v.command}: lastJob was not compared with the Worker's records: ${error instanceof Error ? error.message : String(error)}`);
     return;
   }
   const newest = Math.max(...records.map((r) => Date.parse(r.endedAt)));

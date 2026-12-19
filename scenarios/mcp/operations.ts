@@ -114,7 +114,7 @@ export function mcpOperations(host: HostServices): Scenario {
           return a;
         } catch (error) {
           throwIfAborted(ctx.signal);
-          fail(tool, args, [`${fixtures.map(nameOf).join(' and ')}: ${message(error)}`]);
+          c.unjudged('R14.3', `${callOf(tool, args)}: ${fixtures.map(nameOf).join(' and ')}: ${message(error)}`);
           return undefined;
         }
       };
@@ -240,7 +240,7 @@ export function mcpOperations(host: HostServices): Scenario {
           await k.addLabels(repo, n, ['pause']);
           await close(base, repo, n);
         } catch (error) {
-          c.fail('R14.3', `${repo}#${n}, taken by request instead of ${nameOf(requested)}, was not paused and closed: ${message(error)}`);
+          c.unjudged('R14.3', `${repo}#${n}, taken by request instead of ${nameOf(requested)}, was not paused and closed: ${message(error)}`);
         }
       };
 

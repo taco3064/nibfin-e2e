@@ -1,8 +1,9 @@
-import type { Outcome, RuleId } from '../../src/types.ts';
+import type { RuleId, ScenarioOutcome } from '../../src/types.ts';
+import { failedRules } from './failed-rules.ts';
 
 /** Collects checks per rule; the outcome lists every check that did not hold, or what was observed. */
 export class Checks {
-  private readonly items: { rule: RuleId; what: string; ok: boolean; detail: string }[] = [];
+  private readonly items: { rule: RuleId; what: string; ok: boolean; detail: string; unjudged: boolean }[] = [];
 
   /** `secrets` are removed from every printed detail and prefix (see `redact`). */
   private readonly secrets: string[];
@@ -11,9 +12,13 @@ export class Checks {
     this.secrets = secrets;
   }
 
-  /** Records a check; `detail` says what was observed. Returns `ok`. */
-  hold(rule: RuleId, what: string, ok: boolean, detail = ''): boolean {
-    this.items.push({ rule, what, ok, detail });
+  /**
+   * Records a check; `detail` says what was observed. Returns `ok`. Pass `unjudged` when a failure
+   * says the check could not be made (a failed read, a situation that did not happen, time), not
+   * that the product broke the rule: it is then filed even while the rule is waiting (Proposal R8.20).
+   */
+  hold(rule: RuleId, what: string, ok: boolean, detail = '', unjudged = false): boolean {
+    this.items.push({ rule, what, ok, detail, unjudged });
     return ok;
   }
 
@@ -23,10 +28,13 @@ export class Checks {
       .map((i) => redact(`${i.rule}: ${i.what}${i.detail ? ` (observed: ${i.detail})` : ''}`, this.secrets));
   }
 
-  outcome(prefix = ''): Outcome {
+  outcome(prefix = ''): ScenarioOutcome {
     const failed = this.failed;
     const p = redact(prefix, this.secrets);
-    if (failed.length) return { status: 'failed', reason: `${p}${failed.join('; ')}` };
+    if (failed.length) {
+      const rules = this.items.filter((i) => !i.ok).map((i) => (i.unjudged ? undefined : i.rule));
+      return { status: 'failed', reason: `${p}${failed.join('; ')}`, ...failedRules(rules) };
+    }
     const seen = this.items.map((i) => redact(`${i.rule}: ${i.what}${i.detail ? ` (${i.detail})` : ''}`, this.secrets));
     return { status: 'passed', reason: `${p}${seen.join('; ')}` };
   }

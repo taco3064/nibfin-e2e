@@ -260,14 +260,17 @@ export function mcpHosts(host: HostServices): Scenario {
         const args = { org: owner, ...filters };
         const call = `view_hosts ${JSON.stringify(args)}`;
         let data: Json | string;
+        let thrown = false;
         try {
           data = dataOf(await client.callTool('view_hosts', args));
         } catch (error) {
           throwIfAborted(ctx.signal);
+          thrown = true;
           data = message(error);
         }
         if (typeof data === 'string') {
-          c.fail('R14.22', `${call}: ${data}`);
+          // A call that threw judged nothing; an answer without data is the product's.
+          c.that(false, 'R14.22', `${call}: ${data}`, thrown);
           return undefined;
         }
         const shown = hideOutput({ stdout: JSON.stringify(data), stderr: '' }, repos).stdout;

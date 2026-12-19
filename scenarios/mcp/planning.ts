@@ -132,7 +132,7 @@ export function mcpPlanning(host: HostServices): Scenario {
           return a;
         } catch (error) {
           throwIfAborted(ctx.signal);
-          fail(what, [message(error)]);
+          c.unjudged('R14.18', `${what}: ${message(error)}`);
           return undefined;
         }
       };

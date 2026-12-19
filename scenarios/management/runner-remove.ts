@@ -116,7 +116,7 @@ export function noStartTaskReason(o: {
 export function checkRemaining(c: Check, stdout: string, expected: number, what: string): void {
   const r = parseRemaining(stdout);
   if ('error' in r) {
-    c.fail('R5.32', `${what}: the remaining-count read-back is ${r.error}`);
+    c.unjudged('R5.32', `${what}: the remaining-count read-back is ${r.error}`);
     return;
   }
   const left = Object.entries(r.counts);
@@ -702,6 +702,7 @@ export const runnerRemove: Scenario = {
           h !== undefined && h.installed !== null && slotTotal(status) === 0,
           'R5.31',
           `after gh nibfin ${cmd}, status must report nibfin-host with 0 concurrent jobs; it reports ${slotTotal(status)}; ${hostText(status)}`,
+          h === undefined || h.installed === null,
         );
         c.that(h?.service !== 'active', 'R5.32', `after the last provider was removed, ${hostUnit(id)} is ${h?.service}, expected it stopped; ${hostText(status)}`);
       });
@@ -710,7 +711,7 @@ export const runnerRemove: Scenario = {
         const r = await tryExec(host.exec, argv);
         // Podman exits 1 for no such container, and with another code when it cannot tell.
         if (r.code !== 1)
-          c.fail('R5.32', r.code === 0 ? `after the last provider was removed, the container ${hostContainer(id)} still exists` : `${argv.join(' ')} exited ${r.code}: ${tail(r, 300)}`);
+          c.that(false, 'R5.32', r.code === 0 ? `after the last provider was removed, the container ${hostContainer(id)} still exists` : `${argv.join(' ')} exited ${r.code}: ${tail(r, 300)}`, r.code !== 0);
       });
       // A rate-limited first try may have revoked the key already, and the rerun then has nothing to confirm.
       const output = [all.retried?.result, all.ok].map((r) => (r ? `${r.stdout}\n${r.stderr}` : '')).join('\n');
@@ -732,17 +733,18 @@ export const runnerRemove: Scenario = {
             .includes('nibfin-home-claude'),
         'R6.23',
         `the login volume nibfin-home-claude ${vols.code === 0 ? 'still exists' : `cannot be listed (${tail(vols, 200)})`} after --delete-login`,
+        vols.code !== 0,
       );
 
       if (windows) {
         const now = await readHostState(run, ctx.target.platform);
         if (setup?.platform !== 'windows' || now.platform !== 'windows')
-          c.fail('R5.16', 'the Windows host state could not be read to check the last removal');
+          c.unjudged('R5.16', 'the Windows host state could not be read to check the last removal');
         else {
           if ('tasks' in found) {
             const still = found.tasks.filter((t) => now.tasks.includes(t));
             c.that(!still.length, 'R5.16', `the last provider's removal left the scheduled task ${still.join(', ')}`);
-          } else c.fail('R5.16', noStartTaskReason({ record: facts.startTask, missing: found.missing, fresh, older }));
+          } else c.unjudged('R5.16', noStartTaskReason({ record: facts.startTask, missing: found.missing, fresh, older }));
           const w = wslconfigChanges(setup.wslconfig, now.wslconfig);
           c.that(
             !w.changed.length,

@@ -134,10 +134,10 @@ async function checks(
   if (oldImage !== oldRef) throw new NotReached(`${describeHold(hold)} runs ${oldImage}, expected ${oldRef}`);
   const unseen = await settingsDuringJob(kit, during, newRef);
   if (unseen?.runState) c.fail('run state', unseen.why);
-  else if (unseen) c.fail(RULE, `not exercised: no job was seen running while upgrade changed the image: ${unseen.why}`);
+  else if (unseen) c.unjudged(RULE, `not exercised: no job was seen running while upgrade changed the image: ${unseen.why}`);
   const reads = await watchRunningJob(kit, c, hold, oldRef);
   if (unseen === undefined && reads === 0)
-    c.fail(RULE, `not exercised: ${describeHold(hold)} ended before its container was read after upgrade had changed the image`);
+    c.unjudged(RULE, `not exercised: ${describeHold(hold)} ended before its container was read after upgrade had changed the image`);
   const conclusion = await finishHold(kit, hold);
   c.that(conclusion === 'success', RULE, `${describeHold(hold)}, running while upgrade changed the image, ended ${conclusion}`);
 
@@ -159,11 +159,13 @@ async function checks(
     throw new NotReached(`the next job after the upgrade was not held: ${message(error)}`, { cause: error });
   }
   started.holds.push(next);
-  const nextImage = (await inspect(kit.exec, next.container))?.imageName ?? 'an image that could not be read';
+  const nextRead = (await inspect(kit.exec, next.container))?.imageName;
+  const nextImage = nextRead ?? 'an image that could not be read';
   c.that(
     nextImage === newRef,
     RULE,
     `the next job after the upgrade, ${next.jobId} of ${repo}#${next.issue}, runs ${nextImage}, expected ${newRef}`,
+    nextRead === undefined,
   );
   judgeImages(c, imagesBefore, await imagesNamed(kit), newRef);
   if (!hostBefore) throw new Error('the host was not read before the upgrade');
@@ -212,7 +214,8 @@ async function switchImage(ctx: RunContext, kit: Kit, hide: (text: string) => st
   if (out.status === 'passed' || ctx.signal.aborted) return out;
   // With a newer image than the one the checks expect, what they found can be correct behaviour.
   const newer = await requireCurrentImage(dNew, kit.fetch).catch(() => undefined);
-  return newer ? { ...out, reason: `${newer.reason}; ${out.reason}` } : out;
+  // The added cause is no verdict on a rule, so the outcome no longer names failing rules.
+  return newer ? { status: out.status, reason: `${newer.reason}; ${out.reason}` } : out;
 }
 
 /**

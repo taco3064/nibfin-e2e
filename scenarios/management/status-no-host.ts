@@ -115,6 +115,7 @@ export function judgeNoHost(
 ): { unlisted: number[] } | undefined {
   const { json, text } = o;
   const that = (ok: boolean, problem: string, rule = 'R5.90') => c.that(ok, rule, `${json.command}: ${problem}`);
+  const unread = (problem: string) => c.unjudged('R5.90', `${json.command}: ${problem}`);
   if (!that(json.shown.code === 0, `exited ${json.shown.code}: ${commandOutput(json.shown)}`)) return undefined;
   let status: HostStatus;
   let data: PersonView;
@@ -122,7 +123,7 @@ export function judgeNoHost(
     status = parseHostStatus(json.shown.stdout);
     data = JSON.parse(json.shown.stdout) as PersonView;
   } catch (error) {
-    that(false, message(error));
+    unread(message(error));
     return undefined;
   }
   const because = (...errors: (HostStatus['error'] | undefined)[]) => {
@@ -130,7 +131,7 @@ export function judgeNoHost(
     return said.length ? ` (${said.join(', ')})` : '';
   };
   if (status.host !== 'absent') {
-    that(false, `not exercised: nibfin.host is ${status.host}, expected absent with an empty XDG_DATA_HOME${because(status.hostError, status.nibfinHost?.error)}`);
+    unread(`not exercised: nibfin.host is ${status.host}, expected absent with an empty XDG_DATA_HOME${because(status.hostError, status.nibfinHost?.error)}`);
     return undefined;
   }
 

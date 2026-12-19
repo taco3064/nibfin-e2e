@@ -107,7 +107,7 @@ export function mcpDocsUsage(host: HostServices): Scenario {
           return await client.callTool(tool, args);
         } catch (error) {
           throwIfAborted(ctx.signal);
-          c.fail(rule, `${tool} ${quote(args)}: ${message(error)}`);
+          c.unjudged(rule, `${tool} ${quote(args)}: ${message(error)}`);
           return undefined;
         }
       };

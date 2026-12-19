@@ -24,7 +24,15 @@ export interface Outcome {
  * scenario's precondition unmet; the gate lists such a scenario in that scenario's request
  * instead of filing it on its own (Proposal R8.20). The harness keeps it only for scenarios.
  */
-export type ScenarioOutcome = Outcome & { causedBy?: string };
+export type ScenarioOutcome = Outcome & {
+  causedBy?: string;
+  /**
+   * The rules of the failing checks of a `failed` scenario, present only when every failing check
+   * is a verdict on one of them; absent when any failure is not tied to exactly one rule. The
+   * harness marks the scenario as waiting only when all of them are waiting (Proposal R8.20).
+   */
+  failedRules?: RuleId[];
+};
 
 /** A provisioning step's outcome, with facts later steps, scenarios and the result read. */
 export type StepOutcome = Outcome & { facts?: Record<string, unknown> };

@@ -322,7 +322,7 @@ async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames, f
     measured = await measure();
     const { settingsBefore, settingsAfter, diff } = measured;
     const unread = [settingsBefore, settingsAfter].find((s) => 'error' in s);
-    if (unread && 'error' in unread) c.fail('R5.42', `nibfin-host's settings before and after the status calls were not compared: ${unread.error}`);
+    if (unread && 'error' in unread) c.unjudged('R5.42', `nibfin-host's settings before and after the status calls were not compared: ${unread.error}`);
     else if ('value' in settingsBefore && 'value' in settingsAfter) {
       const changed = changedFields(settingsBefore.value, settingsAfter.value);
       if (changed.length) diff.push(`nibfin-host's settings.json: changed ${changed.join(', ')}`);
@@ -343,14 +343,15 @@ async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames, f
         return [...jobs, ...new Set(counted.flatMap((x) => [...x.unconfirmed.values()]))];
       });
       if ('error' in read) {
-        c.fail('R5.42', `the sandboxes on GitHub or nibfin-host's settings changed across the status calls, and whether a Nibfin job overlapped is not known (${read.error}): ${diff.join('; ')}`);
+        c.unjudged('R5.42', `the sandboxes on GitHub or nibfin-host's settings changed across the status calls, and whether a Nibfin job overlapped is not known (${read.error}): ${diff.join('; ')}`);
         break;
       }
       overlaps = read.value;
     }
     const decision = r542Decision({ diff, overlaps, attempt: n, maxAttempts: MAX_ATTEMPTS });
     if (decision.kind === 'retry') continue;
-    if (decision.kind === 'fail') c.fail('R5.42', decision.reason);
+    // While Nibfin jobs overlapped, the changes are not shown to be the status calls'.
+    if (decision.kind === 'fail') c.that(false, 'R5.42', decision.reason, overlaps.length > 0);
     break;
   }
 
@@ -368,7 +369,7 @@ async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames, f
   const personRead = await parsed(person);
   const repoRead = await parsed(repoView);
   for (const [v, read] of [[person, personRead], [repoView, repoRead]] as const)
-    if ('error' in read) c.fail('R5.43', `${v.command}: ${read.error}; its host, jobs and registrations were not judged`);
+    if ('error' in read) c.unjudged('R5.43', `${v.command}: ${read.error}; its host, jobs and registrations were not judged`);
   const views: View[] = [personRead, repoRead].flatMap((r) => ('value' in r ? [r.value] : []));
 
   // R5.43
@@ -411,7 +412,7 @@ async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames, f
   const execRepo = (person.data.repos ?? []).find((r) => r.repo === execution);
   if ('value' in personRead) judgeIssue(c, personRead.value, execRepo?.issues, want);
   if ('value' in repoRead) judgeIssue(c, repoRead.value, repoView.data.issues, want);
-  const unjudged = (error: string) => c.fail('R5.43', `the text output was not judged: ${error}`);
+  const unjudged = (error: string) => c.unjudged('R5.43', `the text output was not judged: ${error}`);
   const [personText, repoText] = measured.texts;
   for (const [text, json] of [[personText, personRead], [repoText, repoRead]] as const) {
     if ('error' in text) unjudged(text.error);
@@ -498,7 +499,7 @@ async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames, f
     );
   }
   for (const v of views) judgeRepos(c, v, sandboxes, names, access);
-  if (publicError !== undefined) c.fail('R5.46', `nibfinRepos was compared with GitHub only for the sandboxes: ${publicError}`);
+  if (publicError !== undefined) c.unjudged('R5.46', `nibfinRepos was compared with GitHub only for the sandboxes: ${publicError}`);
 
   // R5.49
   if ('value' in repoRead)
@@ -507,21 +508,21 @@ async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames, f
   // R5.50: registered means adopted, whatever files the Repository has.
   for (const repo of sandboxes) {
     const old = await attempt(() => oldWorkflowsOnMain(gh, repo));
-    if ('error' in old) c.fail('R5.50', `whether ${repo} has a Nibfin workflow file could not be read: ${old.error}`);
+    if ('error' in old) c.unjudged('R5.50', `whether ${repo} has a Nibfin workflow file could not be read: ${old.error}`);
     else if (old.value.length)
-      c.fail('R5.50', `not exercised: ${repo} has ${old.value.join(', ')} on main, so it does not show that registration alone means adopted`);
+      c.unjudged('R5.50', `not exercised: ${repo} has ${old.value.join(', ')} on main, so it does not show that registration alone means adopted`);
     else for (const v of views) judgeAdopted(c, v, repo, names);
   }
   const unlisted = registrations.find((r) => 'error' in r);
-  if (publicError !== undefined) c.fail('R5.50', `not exercised for a Repository that is not registered: ${publicError}`);
+  if (publicError !== undefined) c.unjudged('R5.50', `not exercised for a Repository that is not registered: ${publicError}`);
   else if (!views.length || (unlisted && 'error' in unlisted))
-    c.fail('R5.50', `not exercised for a Repository that is not registered: the registrations are not known${unlisted && 'error' in unlisted ? `: ${unlisted.error}` : ''}`);
+    c.unjudged('R5.50', `not exercised for a Repository that is not registered: the registrations are not known${unlisted && 'error' in unlisted ? `: ${unlisted.error}` : ''}`);
   else if ('value' in publicRepos) {
     let other = unregisteredRepo(publicRepos.value, registered, sandboxes);
     if (other === undefined) {
       const foreign = await attempt(() => foreignUnregistered(gh, registered, sandboxes));
       if ('error' in foreign)
-        c.fail('R5.50', `not exercised for a Repository that is not registered: nibfin.workers[].repos has every public repository GitHub lists for the sandboxes' owner, and ${foreign.error}`);
+        c.unjudged('R5.50', `not exercised for a Repository that is not registered: nibfin.workers[].repos has every public repository GitHub lists for the sandboxes' owner, and ${foreign.error}`);
       else {
         other = foreign.value;
         // Public, as GitHub has just reported, so reasons may name it.
@@ -531,7 +532,7 @@ async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames, f
     if (other !== undefined) {
       const chosen = other;
       const own = await attempt(() => statusJson<RepoView>(['-R', chosen]));
-      if ('error' in own) c.fail('R5.50', own.error);
+      if ('error' in own) c.unjudged('R5.50', own.error);
       else {
         const errors = validate(own.value.data);
         c.that(!errors.length, 'R5.47', `${own.value.command} does not match status.schema.json: ${errors.join('; ')}`);
@@ -547,7 +548,7 @@ async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames, f
     const first = await statusJson<RepoView>(args);
     const url = workerOfOwner(parseHostStatus(first.stdout), me.login)?.url;
     if (url === undefined) {
-      c.fail('R5.93', `${first.command} lists no Nibfin Worker of ${me.login}, so its build was not compared`);
+      c.unjudged('R5.93', `${first.command} lists no Nibfin Worker of ${me.login}, so its build was not compared`);
       return;
     }
     // A deploy can happen while this runs, so `/live` is read on both sides of the two statuses.
@@ -565,7 +566,7 @@ async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames, f
     const after = await live();
     if ('error' in before || 'error' in after) {
       const why = 'error' in before ? before.error : (after as { error: string }).error;
-      c.fail('R5.93', `the build of ${url} was not compared with status, because /live could not be read: ${why}`);
+      c.unjudged('R5.93', `the build of ${url} was not compared with status, because /live could not be read: ${why}`);
       return;
     }
     judgeWorkerBuild(c, { json, text, live: [before.build, after.build] });
@@ -583,7 +584,7 @@ async function checkViews(ctx: RunContext, base: StatusHost, names: RepoNames, f
     const json = await untilListed(await readJson(), readJson, (o) => noHostIssueNumbers(o, execution));
     return { json, text: await read(['status']) };
   });
-  if ('error' in noHost) c.fail('R5.90', `not exercised without nibfin-host: ${noHost.error}`);
+  if ('error' in noHost) c.unjudged('R5.90', `not exercised without nibfin-host: ${noHost.error}`);
   else
     judgeNoHost(c, {
       ...noHost.value,

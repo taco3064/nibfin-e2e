@@ -172,7 +172,7 @@ export const wording: Scenario = {
       'R5.19',
       `the output of gh nibfin status says Pool, Runner or slot: ${shown.slice(0, 3).join(' | ')}${untitled}`,
     );
-    for (const p of commandTreeProblems(help)) c.fail('R5.103', p);
+    for (const p of commandTreeProblems(help)) c.that(false, 'R5.103', p, !help.has(''));
     return c.outcome(
       `no Pool, Runner, slot or 工作槽 in the help of ${help.size} commands, in the output of station add and init or in status (Issue titles are user text and are not judged); the command tree has station (add, remove, code, list, revoke) and no runner or host`,
     );

@@ -112,7 +112,9 @@ export const confirmPreview: Scenario = {
       terminal: { answer: 'n\r', after: /Apply this plan\?/, timeoutMs: 90_000 },
     });
     const after = await readHostStatus(ctx.ghNibfin);
-    for (const p of judgeConfirmPreview(r, before, after)) c.fail('R5.21', p);
+    // A run stopped at the time bound, or a preview gh never showed, judges nothing.
+    for (const p of judgeConfirmPreview(r, before, after))
+      c.that(false, 'R5.21', p, r.code === 124 || p.startsWith('not exercised:'));
     return c.outcome('station add without --yes showed its plan, was refused and changed nothing');
   },
 };

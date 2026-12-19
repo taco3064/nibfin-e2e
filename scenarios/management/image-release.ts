@@ -156,7 +156,7 @@ export const extensionReleases: Scenario = {
     }
     const wf = ctx.workPath('gh-nibfin', '.github', 'workflows');
     const files = existsSync(wf) ? readdirSync(wf).filter((f) => /\.ya?ml$/.test(f)) : [];
-    c.that(files.length > 0, 'R8.9', `the gh-nibfin clone has no CI workflows under .github/workflows`);
+    c.that(files.length > 0, 'R8.9', `the gh-nibfin clone has no CI workflows under .github/workflows`, true);
     for (const f of files) {
       const hits = releaseSteps(readFileSync(join(wf, f), 'utf8'));
       c.that(!hits.length, 'R8.9', `gh-nibfin CI ${f} publishes Releases: ${hits.slice(0, 3).join(' | ')}`);

@@ -102,7 +102,7 @@ export function imageProvenance(kitFor: KitFor): Scenario {
           r.code === 0,
           r.code === 0 ? 'verified' : (r.stderr.trim() || r.stdout.trim()).slice(-1000),
         );
-      } else c.hold('R8.1', 'gh attestation verify accepts the index', false, 'no predicate type to verify against');
+      } else c.hold('R8.1', 'gh attestation verify accepts the index', false, 'no predicate type to verify against', true);
       return c.outcome();
     },
   };

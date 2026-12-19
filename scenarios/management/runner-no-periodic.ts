@@ -131,7 +131,7 @@ export const runnerNoPeriodic: Scenario = {
         const now = await readPeriodic(hostPeriodicRun(run, userRuntimeDir()), { noManagerOk: false });
         const unit = hostUnit((await whoami(ctx.github)).id);
         const problem = hostUnitProblem(unit, now.units);
-        if (problem !== undefined) return c.fail('R5.17', problem);
+        if (problem !== undefined) return c.unjudged('R5.17', problem);
         const units = base.manager ? base.units : before.units;
         const cron = comparePeriodic(c, '', { units, timers: base.timers, cron: base.cron }, now);
         notes.push(
@@ -151,14 +151,16 @@ export const runnerNoPeriodic: Scenario = {
           try {
             detail = await readTask(run, t);
           } catch (error) {
-            c.fail(
+            c.unjudged(
               'R5.17',
               `scheduled task ${t} could not be read: ${error instanceof Error ? error.message : String(error)}`,
             );
             continue;
           }
           const actions = detail.actions.map((a) => `${a.execute} ${a.arguments}`.trim()).join('; ') || 'none';
-          for (const f of periodicTriggers(detail)) c.fail('R5.17', `scheduled task ${t} (actions: ${actions}): ${f}`);
+          // Repetitions that do not match the triggers were not read.
+          const unread = detail.repetitions.length !== detail.triggers.length;
+          for (const f of periodicTriggers(detail)) c.that(false, 'R5.17', `scheduled task ${t} (actions: ${actions}): ${f}`, unread);
         }
         notes.push(`${tasks.length} new scheduled tasks checked for time, idle and repeating triggers`);
       });
@@ -170,7 +172,7 @@ export const runnerNoPeriodic: Scenario = {
         const now = await readVmPeriodic(run);
         const unit = hostUnit((await whoami(ctx.github)).id);
         const problem = hostUnitProblem(unit, now.units, base.units);
-        if (problem !== undefined) return c.fail('R5.17', `podman machine VM: ${problem}`);
+        if (problem !== undefined) return c.unjudged('R5.17', `podman machine VM: ${problem}`);
         const cron = comparePeriodic(c, 'podman machine VM: ', base, now);
         notes.push(
           `VM unit added: ${unit}; ${now.timers.length} VM timers and ${now.cron.available ? `${now.cron.entries.length} VM crontab lines` : 'no VM cron'} compared${cron ? ` (${cron})` : ''}`,

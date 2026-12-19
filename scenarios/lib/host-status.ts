@@ -561,7 +561,7 @@ export function judgeHostSource(c: Check, command: string, status: HostStatus, s
     fail(`nibfin.source is ${status.source ?? 'missing'}, expected host${errors.length ? ` (${errors.join(', ')})` : ''}`);
   const want = settingsWorker(settings);
   if ('error' in want) {
-    fail(`nibfin.workers was not compared with nibfin-host's settings.json: ${want.error}`);
+    c.unjudged('R5.90', `${command}: nibfin.workers was not compared with nibfin-host's settings.json: ${want.error}`);
     return;
   }
   const listed = status.workers.map((w) => w.url).join(', ') || 'none';
@@ -577,7 +577,7 @@ export function judgeRecordsRead(c: Check, command: string, status: HostStatus):
     try {
       workerRecords(status, w);
     } catch (error) {
-      c.fail('R5.90', `${command}: ${message(error)}`);
+      c.unjudged('R5.90', `${command}: ${message(error)}`);
     }
   }
 }

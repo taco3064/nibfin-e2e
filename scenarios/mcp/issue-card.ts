@@ -252,7 +252,7 @@ export function mcpIssueCard(host: HostServices): Scenario {
           await fn();
         } catch (error) {
           throwIfAborted(ctx.signal);
-          c.fail('R14.20', `${nameOf(f)}: ${message(error)}`);
+          c.unjudged('R14.20', `${nameOf(f)}: ${message(error)}`);
         }
       };
 

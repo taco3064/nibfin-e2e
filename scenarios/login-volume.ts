@@ -51,6 +51,8 @@ export const loginVolume: Scenario = {
       volume
         ? `name ${volume.name}, driver ${volume.driver}, mountpoint ${volume.mountpoint}`
         : why(f.loginVolume, 'podman volume inspect'),
+      // A check whose facts the observed-job step could not read judges nothing.
+      volume === undefined,
     );
 
     const home = cliHome(f.probe);
@@ -60,6 +62,7 @@ export const loginVolume: Scenario = {
       home !== undefined,
       home ??
         `no probe line (home=${f.probe?.home?.[0] ?? 'missing'}, claude_config_dir=${f.probe?.claude_config_dir?.[0] ?? 'missing'})`,
+      home === undefined,
     );
 
     const jobs = f.jobs ?? [];
@@ -68,6 +71,7 @@ export const loginVolume: Scenario = {
       'the Shape, Deliver and Review Job containers were recorded',
       jobs.length >= 3,
       jobs.map(label).join(', ') || 'no Job container recorded',
+      true,
     );
     const missing = jobs.filter((j) => j.projection === undefined);
     c.hold(
@@ -75,6 +79,7 @@ export const loginVolume: Scenario = {
       'every Job container was inspected',
       jobs.length > 0 && missing.length === 0,
       missing.map((j) => `${label(j)}: container ended before it was inspected`).join('; ') || 'all inspected',
+      true,
     );
     const seen = jobs.filter((j): j is ObservedJob & { projection: Projection } => j.projection !== undefined);
     const shape = seen.find((j) => j.stage === 'Shape');
@@ -86,6 +91,7 @@ export const loginVolume: Scenario = {
       otherImage.map((j) => `${label(j)}: ${j.projection.imageName}`).join('; ') ||
         shape?.projection.imageName ||
         'no Shape projection',
+      shape === undefined,
     );
 
     const mounted = seen.map((j) => ({ job: j, mounts: loginMounts(j.projection, volume) }));
@@ -101,6 +107,7 @@ export const loginVolume: Scenario = {
           .map(({ job, mounts }) => `${label(job)}: ${mounts[0]?.name ?? CLAUDE_VOLUME} → ${mounts[0]?.destination}`)
           .join('; ') ||
         'no projection',
+      seen.length === 0 || home === undefined,
     );
 
     const first = mounted.map(({ mounts }) => mounts[0]).filter((m) => m !== undefined);
@@ -117,6 +124,7 @@ export const loginVolume: Scenario = {
         (names[0] ?? CLAUDE_VOLUME) === CLAUDE_VOLUME &&
         sameSource,
       `names ${names.join(', ') || 'none shown'}; sources ${sources.join(', ') || 'none'}; mountpoint ${volume?.mountpoint ?? 'unknown'}`,
+      seen.length === 0,
     );
 
     const withEnv = seen.filter((j) => j.projection.credentialEnv.length > 0);
@@ -125,6 +133,7 @@ export const loginVolume: Scenario = {
       'no Job container gets a Claude credential through its environment',
       seen.length > 0 && withEnv.length === 0,
       withEnv.map((j) => `${label(j)}: ${j.projection.credentialEnv.join(', ')}`).join('; ') || 'none',
+      seen.length === 0,
     );
     const afterJobs = ok(f.loginAfterJobs);
     c.hold(
@@ -132,6 +141,7 @@ export const loginVolume: Scenario = {
       'the login token stays in the volume after Shape and after all Jobs',
       f.loginAfter?.hasToken === true && afterJobs?.hasToken === true,
       `after Shape ${String(f.loginAfter?.hasToken)}, after all Jobs ${afterJobs ? String(afterJobs.hasToken) : why(f.loginAfterJobs, 'settings.json')}`,
+      f.loginAfter === undefined || afterJobs === undefined,
     );
 
     const files = f.volumeFiles;
@@ -148,6 +158,7 @@ export const loginVolume: Scenario = {
         : [why(files?.beforeJobs, 'the listing before the Jobs'), why(files?.afterShape, 'the listing after Shape')]
             .filter(Boolean)
             .join('; '),
+      written === undefined,
     );
     const kept = written && end ? written.filter((p) => end.some((x) => x.path === p)) : undefined;
     c.hold(
@@ -157,6 +168,7 @@ export const loginVolume: Scenario = {
       kept
         ? kept.slice(0, 20).join(', ') || `none of ${written?.join(', ') || 'no written file'}`
         : why(files?.afterJobs, 'the listing after the Jobs') || 'no file written during Shape',
+      !written?.length || end === undefined,
     );
     return c.outcome();
   },

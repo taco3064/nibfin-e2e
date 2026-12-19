@@ -498,7 +498,7 @@ const expectedText = (want: WantedJob, e: Expected) =>
 /** A read that failed, with the original error. */
 export function judgeReadErrors(c: Check, when: string, seen: Seen): void {
   for (const [command, read] of [[JSON_COMMAND, seen.json], [TEXT_COMMAND, seen.text]] as const)
-    if ('error' in read) c.fail('R5.43', `${when}: ${command}: ${read.error}`);
+    if ('error' in read) c.unjudged('R5.43', `${when}: ${command}: ${read.error}`);
 }
 
 /** Why the expected job is not in the Worker's job list. */
