@@ -3,6 +3,7 @@ import { redact as redactSecrets } from '../scenarios/lib/checks.ts';
 import { computeCoverage } from './coverage.ts';
 import { orderScenarios } from './order.ts';
 import { quotaStopOf } from './quota.ts';
+import { ruleList, waitingOn, waitingOutcome } from './waiting-outcome.ts';
 import type { QuotaStop } from './quota.ts';
 import type { ScenarioOrdering } from './order.ts';
 import type { PlanHistory } from './plan-file.ts';
@@ -62,8 +63,9 @@ export interface ScenarioResult extends ScenarioOutcome {
 export const SAMPLE_CAP = 64 * 1024;
 
 /**
- * A selected rule listed in the `Proposal rules:` line of an open `scope` Issue, or of its approved
- * Shape: the Proposal is ahead of the implementation (Proposal R8.20).
+ * A rule listed in the `Proposal rules:` line of an open `scope` Issue, or of its approved Shape:
+ * the Proposal is ahead of the implementation (Proposal R8.20). The plan lists such a rule whether
+ * or not the run selected it, since a scenario can check a rule another one selected it for.
  */
 export interface WaitingRule {
   id: RuleId;
@@ -124,7 +126,10 @@ export interface RunInput {
   now?: () => Date;
   /** Bound for each deferred cleanup (default 60 s). */
   cleanupTimeoutMs?: number;
-  /** Selected rules that are waiting; a scenario whose selected rules are all waiting is not run. */
+  /**
+   * The waiting rules, selected or not. A scenario whose selected rules are all waiting is not run;
+   * one that ran and failed only on waiting rules is `waiting` instead of `failed`.
+   */
   waiting?: WaitingRule[];
   /**
    * The plan's scenario restriction for this platform: when present, only the selected scenarios
@@ -183,7 +188,10 @@ async function attempt(fn: () => Promise<Attempted>): Promise<Attempted> {
       const facts = typeof o.facts === 'object' && o.facts !== null ? { facts: o.facts } : {};
       // Only a string names a scenario; anything else is dropped, and the gate checks the id.
       const causedBy = typeof o.causedBy === 'string' ? { causedBy: o.causedBy } : {};
-      return { status: o.status as Outcome['status'], reason: o.reason, ...facts, ...causedBy };
+      // Only a failed outcome names failing rules; a list with anything but rule ids is dropped whole.
+      const rules = o.status === 'failed' ? ruleList(o.failedRules) : undefined;
+      const failedRules = rules ? { failedRules: rules } : {};
+      return { status: o.status as Outcome['status'], reason: o.reason, ...facts, ...causedBy, ...failedRules };
     }
     return { status: 'failed', reason: `invalid outcome: ${JSON.stringify(out)}` };
   } catch (error) {
@@ -305,9 +313,13 @@ export function verdictLine(kind: string, id: string, outcome: Outcome, startedM
 }
 
 const plain = ({ status, reason }: Outcome): Outcome => ({ status, reason });
-/** A scenario's outcome as the result keeps it: status, reason and `causedBy` when given. */
-const scenarioPlain = ({ status, reason, causedBy }: ScenarioOutcome): ScenarioOutcome =>
-  causedBy === undefined ? { status, reason } : { status, reason, causedBy };
+/** A scenario's outcome as the result keeps it: status, reason, and `causedBy` and `failedRules` when given. */
+const scenarioPlain = ({ status, reason, causedBy, failedRules }: ScenarioOutcome): ScenarioOutcome => ({
+  status,
+  reason,
+  ...(causedBy === undefined ? {} : { causedBy }),
+  ...(failedRules === undefined ? {} : { failedRules }),
+});
 /** A step's outcome as the result keeps it: a step never names a causing scenario. */
 const stepPlain = ({ status, reason, facts }: Attempted): StepOutcome =>
   facts === undefined ? { status, reason } : { status, reason, facts };
@@ -378,8 +390,7 @@ export function orderLine(ordering: ScenarioOrdering, history: PlanHistory | und
 function waitingFor(s: Scenario, selectedRules: Set<string>, waiting: Map<string, string[]>): Outcome | undefined {
   const mine = s.rules.filter((r) => selectedRules.has(r));
   if (mine.length === 0 || !mine.every((r) => waiting.has(r))) return undefined;
-  const parts = mine.map((r) => `rule ${r} is waiting on ${(waiting.get(r) ?? []).join(', ')}`);
-  return { status: 'waiting', reason: `not run: ${parts.join('; ')}` };
+  return { status: 'waiting', reason: `not run: ${waitingOn(mine, waiting)}` };
 }
 
 /** A leg's scenarios before ordering, as `run` builds them. */
@@ -422,6 +433,7 @@ export async function run(input: RunInput): Promise<RunResult> {
   const now = input.now ?? (() => new Date());
   const startedAt = now().toISOString();
   const { target, selected } = input;
+  const waitingRules = new Map((input.waiting ?? []).map((w) => [w.id, w.issues]));
   const results = new Map<string, StepResult>();
   const cleanupTimeoutMs = input.cleanupTimeoutMs ?? 60_000;
 
@@ -786,6 +798,8 @@ export async function run(input: RunInput): Promise<RunResult> {
         inFlight.delete(`scenario ${s.id}`);
         frozen = true;
         if (kept.size) samples = [...kept.values()];
+        // Decided here so the verdict line, the checkpoint, the gate reasons and the exit code all follow it.
+        outcome = waitingOutcome(outcome, waitingRules);
       }
       const r: ScenarioResult = { id: s.id, rules: s.rules, ...outcome, ...(samples ? { samples } : {}) };
       // Recorded as it finishes, also inside a concurrent group, so a checkpoint keeps it.

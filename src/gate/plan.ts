@@ -225,6 +225,10 @@ export async function makePlan(
     }
     runnable.push(entry);
   }
+  // Waiting rules outside the selection count too: a scenario can check a rule it was not selected
+  // for (Proposal R8.20). They change nothing that runs, since only selected rules skip a scenario.
+  const named = new Set(waiting.map((w) => w.id));
+  for (const [id, where] of listed) if (!named.has(id)) waiting.push({ id, issues: where.map((s) => s.url) });
 
   const all = request.mode === 'all';
   const realAi = request.mode === 'all' && request.realAi === true;
@@ -351,7 +355,7 @@ export async function makePlan(
  * After interrupted retests (Proposal R8.28), what each leg runs: the scenarios of the rules the
  * new deliveries affect, plus the scenarios the interrupted runs left unfinished whose owed rules
  * still run. Every other scenario of the selected rules is left out with a decision row. Every
- * scenario an interrupted run finished (passed or failed) that does not run again is listed with
+ * scenario an interrupted run finished (it ran to its end) that does not run again is listed with
  * that run, whether or not its rules are selected: it already ran there, and its failure was filed
  * from that run (Proposal R8.20). `carried` is the attribution of the scenarios that run because
  * they were left unfinished.

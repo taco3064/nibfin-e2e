@@ -30,7 +30,7 @@ export interface Resume {
   runs: string[];
   /** Scenario id to what is still owed for it. */
   owed: Record<LegPlatform, Map<string, Owed>>;
-  /** Scenario id to the latest interrupted run that finished it (passed or failed). */
+  /** Scenario id to the latest interrupted run that finished it (it ran to its end). */
   finishedBy: Record<LegPlatform, Map<string, string>>;
 }
 
@@ -184,6 +184,13 @@ export async function testedSelection(gh: GitHub, run: InterruptedRun, registry:
 }
 
 /**
+ * Whether the run left a scenario it reported still to be run: it is `waiting` without having run.
+ * One that ran to its end and failed only on waiting rules carries `failedRules` and is finished
+ * (Proposal R8.20, R8.28).
+ */
+const stillOwed = (s: UsableResult['scenarios'][number]) => s.status === 'waiting' && !s.failedRules;
+
+/**
  * Folds the interrupted retest runs (oldest first) into what the next round still owes and what
  * they finished, from each run's own `plan` and `result-<os>` artifacts (Proposal R8.28). A
  * completed run that did not test its selection is folded the same way, since what it did not
@@ -252,12 +259,12 @@ export async function walkInterrupted(
         if (result) {
           const owing = [
             ...(result.interrupted?.notRun.scenarios ?? []),
-            ...result.scenarios.filter((s) => s.status === 'waiting').map((s) => s.id),
+            ...result.scenarios.filter(stillOwed).map((s) => s.id),
           ];
           for (const id of owing) owe(platform, id);
           unfinished += owing.length;
           for (const s of result.scenarios) {
-            if (s.status !== 'passed' && s.status !== 'failed') continue;
+            if (stillOwed(s)) continue;
             owed[platform].delete(s.id);
             finishedBy[platform].set(s.id, run.url);
             finished++;

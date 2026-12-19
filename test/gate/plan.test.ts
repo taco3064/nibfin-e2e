@@ -255,3 +255,15 @@ test('an --all plan without real AI fails the release check; with real AI it lea
     false,
   );
 });
+
+test('the plan lists a waiting rule outside the selection once, and selects the same rules', async () => {
+  const gh = new FakeGate();
+  delivered(gh, '## Authority', [shape('Proposal rules: R3.1, R3.2')]);
+  gh.addIssue(GH, { title: 'scope', labels: ['scope'], body: 'Proposal rules: R3.2, R5.13' });
+  const p = await plan(gh, ref);
+  deepEqual(p.selection, { all: false, rules: ['R3.1'] });
+  deepEqual(
+    p.waiting.map((w) => w.id),
+    ['R3.2', 'R5.13'],
+  );
+});

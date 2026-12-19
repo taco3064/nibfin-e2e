@@ -1497,5 +1497,9 @@ test('withNote appends a note to a passed or failed reason and keeps the status'
   equal(withNote(passed, undefined), passed);
   deepEqual(withNote(passed, 'x was not exercised'), { status: 'passed', reason: 'all held; note: x was not exercised' });
   c.fail('R5.36', 'broke');
-  deepEqual(withNote(c.outcome('all held'), 'n'), { status: 'failed', reason: 'R5.36: broke; note: n' });
+  deepEqual(withNote(c.outcome('all held'), 'n'), {
+    status: 'failed',
+    reason: 'R5.36: broke; note: n',
+    failedRules: ['R5.36'],
+  });
 });

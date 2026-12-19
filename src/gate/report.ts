@@ -17,6 +17,7 @@ import type { LaterRetest } from './delivery-retest.ts';
 import { NOT_IN_MAP, releaseCheck } from './plan.ts';
 import type { Gap } from './plan.ts';
 import { quotaReason, readQuotaStop } from './quota-stop.ts';
+import { ruleList } from '../waiting-outcome.ts';
 import { requestsFile } from './requests.ts';
 import type { RequestsFile } from './requests.ts';
 
@@ -40,6 +41,8 @@ interface Entry {
   blockedBy?: string;
   /** Scenarios only: the scenario whose failure in the same run left this one's precondition unmet. */
   causedBy?: string;
+  /** Scenarios only: it ran, and every failing check is a verdict on one of these rules. */
+  failedRules?: RuleId[];
   rules?: RuleId[];
 }
 
@@ -109,6 +112,14 @@ export function validateResult(path: string, text: string, registry: Registry): 
         if (item.causedBy !== undefined && (typeof item.causedBy !== 'string' || !scenarioIds.has(item.causedBy)))
           return `${at}: causedBy is not a scenario`;
         if (item.causedBy !== undefined) e.causedBy = item.causedBy;
+        // The ids need not be in the coverage map: one missing entry must not discard a leg's result.
+        if (item.failedRules !== undefined) {
+          const failedRules = ruleList(item.failedRules);
+          if (!failedRules) return `${at}: failedRules must be a non-empty list of rule ids`;
+          if (item.status === 'passed' || item.blockedBy !== undefined)
+            return `${at}: failedRules is only for a failed or waiting scenario that no step blocked`;
+          e.failedRules = failedRules;
+        }
         const rules = item.rules;
         if (!Array.isArray(rules) || !rules.every((r) => typeof r === 'string' && ruleIds.has(r)))
           return `${at}: rules must be coverage map ids`;
@@ -625,7 +636,7 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
       if (s.status === 'waiting')
         decisions.push({
           subject: `scenario ${s.id} (${r.platform})`,
-          decision: 'waiting, listed only',
+          decision: s.failedRules ? 'waiting after it ran, listed only' : 'waiting, listed only',
           reason: s.reason,
         });
     }
