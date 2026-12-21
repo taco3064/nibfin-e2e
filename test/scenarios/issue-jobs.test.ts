@@ -105,7 +105,10 @@ test('a Worker without a record of the last 24 hours gives no finished job, and 
   h.nibfin.install({ scripted: 2 });
   const worker = (h.nibfin.status().nibfin as { workers: object[] }).workers[0] as object;
   deepEqual(['records' in worker, 'statusError' in worker], [false, false]);
-  deepEqual(await readIssueJobs(h.kit, [EXEC, PEER], 0), { jobs: [], queued: 0 });
+  const { worker: used, ...read } = await readIssueJobs(h.kit, [EXEC, PEER], 0);
+  deepEqual(read, { jobs: [], queued: 0 });
+  // The status read comes with the jobs, for the Worker's job list the parsed form does not hold.
+  deepEqual([used.owner, used.status.workers.length, JSON.parse(used.stdout).nibfin.workers.length], ['o', 1, 1]);
   h.nibfin.jobs = [
     { id: jobId(1), repo: EXEC, issue: 7, stage: 'shape', provider: 'scripted', state: 'running', startedAt: iso(0) },
     { id: jobId(2), repo: PEER, issue: 8, stage: 'shape', provider: 'scripted', state: 'held', code: 'RESULT_NOT_SENT', startedAt: iso(5) },

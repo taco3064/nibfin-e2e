@@ -12,6 +12,7 @@ import { readHostStatus } from '../lib/host-status.ts';
 import { kitFor } from '../lib/issue-kit.ts';
 import { describeJob, readFinishedJobs } from '../lib/issue-jobs.ts';
 import type { IssueJob } from '../lib/issue-jobs.ts';
+import { issueQueue, sandboxNames } from '../lib/issue-queue.ts';
 import { createKit } from '../lib/kit.ts';
 import type { Kit } from '../lib/kit.ts';
 import { createMcpClient } from '../lib/mcp.ts';
@@ -19,6 +20,7 @@ import type { McpToolAnswer } from '../lib/mcp.ts';
 import { readStatusSchema } from '../lib/schema.ts';
 import { withScript } from '../lib/script.ts';
 import { remoteReads } from '../lib/waits.ts';
+import { hideRepos } from '../management/status-view-checks.ts';
 import {
   compatibleValidator,
   failedResult,
@@ -74,20 +76,22 @@ type Filed = Fixture & { labels: string[] };
 
 /**
  * Waits until the failed fixture has stopped: open with `pending`, no job of it running or held,
- * nothing queued in the Worker (status does not say whose job is queued) and its newest record a
- * failed one, and still so `SETTLE_HOLD_MS` later. Returns the records then read, or why not.
+ * no queued or running job of it listed by the Worker on any host and its newest record a failed
+ * one, and still so `SETTLE_HOLD_MS` later. Work of other Issues does not count; a job list that
+ * cannot rule out work of the fixture does. Returns the records then read, or why not.
  */
-async function settle(
+export async function settle(
   ctx: RunContext,
   host: Kit,
   f: Filed,
   since: number,
 ): Promise<{ records: IssueJob[] } | { why: string }> {
   const kit = kitFor(ctx);
+  const names = sandboxNames(ctx.sandbox);
   const end = host.now() + SETTLE_MS;
   let stoppedAt: number | undefined;
   let last = 'nothing was read';
-  const why = (what: string) => ({ why: `${what}; last read: ${redact(last)}` });
+  const why = (what: string) => ({ why: hideRepos(`${what}; last read: ${redact(last)}`, names) });
   for (;;) {
     throwIfAborted(ctx.signal);
     try {
@@ -99,17 +103,19 @@ async function settle(
         (j) => j.repo === f.repo && j.issue === f.number,
       );
       const record = [...records].sort((a, b) => Date.parse(b.endedAt ?? '') - Date.parse(a.endedAt ?? ''))[0];
+      const queue = issueQueue(s, [{ repo: f.repo, n: f.number }], names);
       last =
         `${issue ? issue.state : 'not listed'}, labels [${labels.join(', ')}]; ` +
         `jobs: ${jobs.map(describeJob).join(', ') || 'none'}; records: ${records.map(describeJob).join(', ') || 'none'}; ` +
-        `queued: ${s.queued ?? `not read (${s.queueError ?? 'no reason'})`}`;
+        queue.text;
       if (issue?.state === 'closed') return why('it was closed');
       if (labels.includes('pause')) return why('it got pause, which the scenario did not add');
       const stopped =
         issue?.state === 'open' &&
         labels.includes('pending') &&
         !jobs.some((j) => j.state !== 'done') &&
-        s.queued === 0 &&
+        !queue.own.length &&
+        queue.unknown === undefined &&
         failedResult(record?.result);
       stoppedAt = stopped ? (stoppedAt ?? host.now()) : undefined;
       if (stoppedAt !== undefined && host.now() - stoppedAt >= SETTLE_HOLD_MS) return { records };

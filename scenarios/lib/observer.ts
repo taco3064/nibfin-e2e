@@ -22,9 +22,11 @@ export interface Snapshot {
   startedAt: number;
   /** The Nibfin jobs of every Issue that started since the observer started or that nibfin-host still lists, oldest first. */
   jobs: IssueJob[];
-  /** The jobs queued in the Worker, of every Issue together; absent with `queueError` when they could not be read. */
+  /** The count of jobs queued in the Worker, of every Issue together; absent with `queueError` when it could not be read. */
   queued?: number;
   queueError?: string;
+  /** The status read of the jobs, whose job list says whose jobs the Worker has queued or running. */
+  worker: JobsRead['worker'];
   issues: Map<string, Issue[]>;
   pulls: Map<string, Pull[]>;
 }

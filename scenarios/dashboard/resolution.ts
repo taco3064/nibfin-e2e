@@ -652,8 +652,8 @@ export type RepairCase = 'none' | 'running' | 'refused' | 'succeeded' | 'unknown
  * Which repair case the jobs show, from the newest `repair` job: `running` while nibfin-host runs or
  * holds it, `refused` when it ended other than success or its log quotes a refusal, `succeeded`
  * otherwise; `none` when there is no `repair` job. Without one it is `unknown` when the jobs could
- * not be read or the Worker's queue may hold it (status does not say whose jobs are queued), so the
- * case is not guessed.
+ * not be read or the Worker's queue may hold it (only the queue's count is judged here, not the job
+ * list that says whose jobs are queued), so the case is not guessed.
  */
 export function repairCase(r: JobsAfterPending): RepairCase {
   const latest = r.entries.filter((e) => e.job.stage === 'repair').at(-1);

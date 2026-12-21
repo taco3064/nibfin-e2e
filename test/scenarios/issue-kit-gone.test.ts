@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { withoutHtmlComments } from '../../scenarios/lib/html-comments.ts';
 import { DEADLINE, Kit, QUOTE_LIMIT, STALL } from '../../scenarios/lib/issue-kit.ts';
 import { Observer } from '../../scenarios/lib/observer.ts';
-import { clock, context, jobsHost, routes } from './fake.ts';
+import { clock, context, idleWorker, jobsHost, routes } from './fake.ts';
 import type { HostShows } from './fake.ts';
 import { jobId } from './nibfin-host.ts';
 import type { FakeContainer, FakeJob, FakeRecord } from './nibfin-host.ts';
@@ -28,7 +28,7 @@ const pendingEvents = {
 /** The part of a pending reason saying no repair record was written; `min` defaults to any count. */
 const noRecord = (min?: number) =>
   `; no repair record ${min ?? '\\d+'} min after pending was added at ${new Date(pendingAt).toISOString()}`;
-const NO_JOBS = async () => ({ jobs: [], queued: 0 });
+const NO_JOBS = async () => ({ jobs: [], queued: 0, worker: idleWorker() });
 /** A finished job of #6, as the Worker's record. */
 const record = (stage: string, startedAt: string, endedAt: string): FakeRecord => ({
   repo: 'o/exec', issue: 6, stage, host: 'desk-1', startedAt, endedAt, result: 'success',
@@ -532,10 +532,21 @@ test('a pending whose automatic repair record is old ends a wait only when no jo
     shows = s;
     return k.stageGone('o/exec', 6, 'shape')(await k.obs.fresh());
   };
-  match((await reason({})) ?? '', /^#6 has pending 1\d min after its \S+ repair record was last written at .*, no job of #6 is running and the Worker's queue is empty; repair record /);
+  match((await reason({})) ?? '', /^#6 has pending 1\d min after its \S+ repair record was last written at .*, no job of #6 is running and the Worker lists no queued or running job of it; repair record /);
   equal(await reason({ jobs: [listed(5, 'repair', '2026-11-26T09:50:00Z')] }), undefined);
-  match((await reason({ jobs: [listed(5, 'repair', '2026-11-26T09:50:00Z', 'held', 'LINK_DOWN')] })) ?? '', /no job of #6 is running \(repair job \S+ of o\/exec#6: held with LINK_DOWN on desk-1, /);
-  equal(await reason({ queued: 1 }), undefined);
+  match((await reason({ jobs: [listed(5, 'repair', '2026-11-26T09:50:00Z', 'held', 'LINK_DOWN')] })) ?? '', /no job of #6 is running \(repair job \S+ of o\/exec#6: held with LINK_DOWN on desk-1, .*no other queued or running job of it; /);
+  // The Worker counts a job it does not name, so whose it is cannot be told.
+  await rejects(reason({ queued: 1 }), /^Error: the Worker counts 1 queued and 0 running job\(s\), but status gives no job list$/);
+  const work = (issue: number, state: string, more: Record<string, unknown> = {}) => ({ repo: 'o/exec', issue, stage: 'repair', state, ...more });
+  equal(await reason({ queued: 1, worker: { jobs: [work(6, 'queued', { waiting: 'EARLIER_JOB' })] } }), undefined);
+  // Running on another host, which this machine's nibfin-host does not list.
+  equal(await reason({ queued: 1, worker: { jobs: [work(6, 'running', { host: 'other' })] } }), undefined);
+  // Work of another Issue does not keep the wait going.
+  match((await reason({ queued: 1, worker: { jobs: [work(7, 'queued')] } })) ?? '', /the Worker lists no queued or running job of it; /);
+  // The Worker still lists a job nibfin-host only holds as running.
+  const holds = { jobs: [listed(5, 'repair', '2026-11-26T09:50:00Z', 'held', 'LINK_DOWN')] };
+  const entry = work(6, 'running', { host: 'desk-1' });
+  match((await reason({ ...holds, queued: 1, worker: { jobs: [entry] } })) ?? '', /held with LINK_DOWN on desk-1, .*\) and the Worker lists no other queued or running job of it; /);
   // An unreadable queue is not an empty one: the check fails naming it and the next snapshot is judged.
   await rejects(
     reason({ worker: { queue: undefined, queueError: { code: 'worker_unreachable', message: 'timed out' } } }),

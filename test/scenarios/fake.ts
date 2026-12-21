@@ -1,3 +1,5 @@
+import { parseHostStatus } from '../../scenarios/lib/host-status.ts';
+import type { WorkerRead } from '../../scenarios/lib/issue-jobs.ts';
 import { createGitHub } from '../../src/host/github.ts';
 import type { RunContext } from '../../src/types.ts';
 import { fakeHostContext } from '../host/fakes.ts';
@@ -76,6 +78,16 @@ export function jobsHost(shows: () => HostShows): Pick<RunContext, 'ghNibfin' | 
       return { code: 0, stdout: lines.join('\n'), stderr: '' };
     },
   };
+}
+
+/** The status read of a jobs read whose Worker counts no queued or running job and prints no list. */
+export function idleWorker(): WorkerRead {
+  const queue = { queued: 0, running: 0, hostsOnline: 1, hostsTotal: 1 };
+  const stdout = JSON.stringify({
+    host: {},
+    nibfin: { path: 'worker', source: 'host', host: 'present', workers: [{ url: WORKER, owner: 'o', queue, repos: [] }] },
+  });
+  return { stdout, status: parseHostStatus(stdout), owner: 'o' };
 }
 
 /** A run context over the fake GitHub, with the given secrets and log sink. */

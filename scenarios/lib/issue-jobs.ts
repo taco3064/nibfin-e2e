@@ -5,7 +5,7 @@ import { tail } from './check.ts';
 import { containerHistory } from './containers.ts';
 import type { JobContainer } from './containers.ts';
 import { whoami } from './github.ts';
-import { errorLine, jobListProblem, readHostStatus, workerOfOwner, workerRecords } from './host-status.ts';
+import { errorLine, jobListProblem, readHostStatusOutput, workerOfOwner, workerRecords } from './host-status.ts';
 import type { HostStatus, WorkerRecord, WorkerStatus } from './host-status.ts';
 import { hostContainer } from './runners.ts';
 import type { RunnerHost } from './runners.ts';
@@ -142,9 +142,24 @@ export function issueJobs(status: HostStatus, history: JobContainer[], owner: st
   return out.sort(byStart);
 }
 
-/** One read of the jobs, with the count of queued jobs (of the whole Worker; status does not say whose they are). */
+/**
+ * The status read behind a jobs read: the output as printed, which also holds the Worker's list of
+ * queued and running jobs, its parsed form and the owner of the Worker used. The output can name
+ * private repositories, so it is never logged or quoted unmasked.
+ */
+export interface WorkerRead {
+  stdout: string;
+  status: HostStatus;
+  owner: string;
+}
+
+/**
+ * One read of the jobs, with the Worker's count of queued jobs. The count covers every Issue; only
+ * the Worker's job list in `worker` says whose jobs are queued.
+ */
 export interface JobsRead {
   jobs: IssueJob[];
+  worker: WorkerRead;
   queued?: number;
   /** Why `queued` is absent. */
   queueError?: string;
@@ -162,11 +177,11 @@ async function readSources(
   since: number,
   workerOwner?: string,
 ) {
-  const status = await readHostStatus(host.ghNibfin);
+  const { stdout, status } = await readHostStatusOutput(host.ghNibfin);
   const owner = workerOwner ?? (String(repos[0]).split('/')[0] as string);
   const history: JobContainer[] = [];
   for (const repo of repos) history.push(...(await containerHistory(host.exec, repo, since)));
-  return { status, owner, history };
+  return { stdout, status, owner, history };
 }
 
 /**
@@ -193,12 +208,14 @@ export async function readIssueJobs(
   since: number,
   workerOwner?: string,
 ): Promise<JobsRead> {
-  const { status, owner, history } = await readSources(host, repos, since, workerOwner);
+  const { stdout, status, owner, history } = await readSources(host, repos, since, workerOwner);
   const jobs = issueJobs(status, history, owner);
   const w = workerFor(status, owner);
-  if (w.queue) return { jobs, queued: w.queue.queued };
+  const worker = { stdout, status, owner };
+  if (w.queue) return { jobs, worker, queued: w.queue.queued };
   return {
     jobs,
+    worker,
     queueError: `the queue of the Nibfin Worker ${w.url} could not be read: ${w.queueError ? errorLine(w.queueError) : 'status reports none and no error'}`,
   };
 }

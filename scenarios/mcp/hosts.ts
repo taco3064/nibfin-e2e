@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { throwIfAborted } from '../../src/abort.ts';
 import { STAGING_WORKER_URL, requireEnv } from '../../src/host/config.ts';
 import type { HostServices } from '../../src/host/services.ts';
-import type { Scenario } from '../../src/types.ts';
+import type { RunContext, Scenario } from '../../src/types.ts';
 import { closeWhileRunning, stoppedRecord } from '../dashboard/issue-closed.ts';
 import type { StoppedRunHost } from '../dashboard/issue-closed.ts';
 import { Check, message, outcomeOf, precondition, redact, withNote } from '../lib/check.ts';
@@ -13,8 +13,10 @@ import { addLabel, close } from '../lib/fixture.ts';
 import { finishHold, slotProblem, startHold } from '../lib/hold.ts';
 import { readHostStatus } from '../lib/host-status.ts';
 import { kitFor } from '../lib/issue-kit.ts';
+import type { Kit as IssueKit } from '../lib/issue-kit.ts';
 import { describeJob, readFinishedJobs } from '../lib/issue-jobs.ts';
 import type { IssueJob } from '../lib/issue-jobs.ts';
+import { issueQueue } from '../lib/issue-queue.ts';
 import { createMcpClient } from '../lib/mcp.ts';
 import type { McpToolAnswer } from '../lib/mcp.ts';
 import { runnerHostOf } from '../lib/runners.ts';
@@ -79,6 +81,47 @@ function dataOf(a: McpToolAnswer): Json | string {
   if (a.error) return `returned the JSON-RPC error ${a.error.code}: ${redact(a.error.message).slice(0, 200)}`;
   if (a.isError) return `returned a refusal: ${redact(a.text).slice(0, 200)}`;
   return a.structuredContent ?? `returned no structuredContent: ${a.start}`;
+}
+
+/**
+ * Waits until no job of the `filed` fixtures runs, is held or is listed by the Worker as queued or
+ * running, and no new record of them appears, and all of that still so `QUIET_HOLD_MS` later. Work
+ * of other Issues does not count; a job list that cannot rule out work of a fixture does. Returns
+ * undefined then, or after `deadline` what was last seen, with the names `repos` hides masked.
+ */
+export async function quiet(
+  ctx: RunContext,
+  runner: Pick<StoppedRunHost, 'exec' | 'ghNibfin' | 'now' | 'sleep'>,
+  kit: IssueKit,
+  repos: RepoNames,
+  filed: number[],
+  since: number,
+  deadline: number,
+): Promise<string | undefined> {
+  const repo = ctx.sandbox.execution;
+  const end = runner.now() + deadline;
+  let held: { at: number; records: number } | undefined;
+  let last: string;
+  for (;;) {
+    throwIfAborted(ctx.signal);
+    try {
+      const s = await kit.obs.fresh();
+      const jobs = s.jobs.filter((j) => j.repo === repo && filed.includes(j.issue));
+      const records = (await readFinishedJobs(runner, [repo], since)).filter((j) => j.repo === repo && filed.includes(j.issue)).length;
+      const busy = jobs.filter((j) => j.state !== 'done');
+      const queue = issueQueue(s, filed.map((n) => ({ repo, n })), repos);
+      last = `jobs: ${busy.map(describeJob).join(', ') || 'none running or held'}; ${queue.text}`;
+      if (busy.length || queue.own.length || queue.unknown !== undefined) held = undefined;
+      else if (held?.records !== records) held = { at: runner.now(), records };
+      if (held && runner.now() - held.at >= QUIET_HOLD_MS) return undefined;
+    } catch (error) {
+      throwIfAborted(ctx.signal);
+      held = undefined;
+      last = message(error);
+    }
+    if (runner.now() >= end) return hideRepos(last, repos);
+    await runner.sleep(READ_MS);
+  }
 }
 
 export function mcpHosts(host: HostServices): Scenario {
@@ -201,44 +244,25 @@ export function mcpHosts(host: HostServices): Scenario {
         });
       }
 
-      /** Waits until no fixture job runs or is held, nothing is queued and no new fixture record appears. */
-      const quiet = async (deadline: number): Promise<string | undefined> => {
-        const end = runner.now() + deadline;
-        let held: { at: number; records: number } | undefined;
-        let last: string;
-        for (;;) {
-          throwIfAborted(ctx.signal);
-          try {
-            const s = await kit.obs.fresh();
-            const jobs = s.jobs.filter((j) => j.repo === repo && filed.includes(j.issue));
-            const records = (await readFinishedJobs(runner, [repo], since)).filter((j) => j.repo === repo && filed.includes(j.issue)).length;
-            const busy = jobs.filter((j) => j.state !== 'done');
-            last = `jobs: ${busy.map(describeJob).join(', ') || 'none running or held'}; queued: ${s.queued ?? `not read (${s.queueError ?? 'no reason'})`}`;
-            if (busy.length || s.queued !== 0) held = undefined;
-            else if (held?.records !== records) held = { at: runner.now(), records };
-            if (held && runner.now() - held.at >= QUIET_HOLD_MS) return undefined;
-          } catch (error) {
-            throwIfAborted(ctx.signal);
-            held = undefined;
-            last = message(error);
-          }
-          if (runner.now() >= end) return last;
-          await runner.sleep(READ_MS);
-        }
-      };
+      const untilQuiet = (deadline: number) => quiet(ctx, runner, kit, repos, filed, since, deadline);
       let fallback: string | undefined;
       let closedByFallback = false;
       if (filed.length) {
-        const busy = await quiet(QUIET_MS);
-        if (busy !== undefined && failedIssue !== undefined) {
-          try {
-            await close(runner, repo, failedIssue);
-            closedByFallback = true;
-            fallback = `the fallback closed the failed fixture ${repo}#${failedIssue} after ${QUIET_MS / MIN} min; still seen then: ${redact(busy)}`;
-            await quiet(FALLBACK_MS);
-          } catch (error) {
-            throwIfAborted(ctx.signal);
-            fallback = `the fallback could not close the failed fixture ${repo}#${failedIssue}: ${message(error)}`;
+        const busy = await untilQuiet(QUIET_MS);
+        if (busy !== undefined) {
+          const seen = `still seen then: ${redact(busy)}`;
+          if (failedIssue === undefined) fallback = `the fixtures were not quiet after ${QUIET_MS / MIN} min; ${seen}`;
+          else {
+            try {
+              await close(runner, repo, failedIssue);
+              closedByFallback = true;
+              fallback = `the fallback closed the failed fixture ${repo}#${failedIssue} after ${QUIET_MS / MIN} min; ${seen}`;
+              const after = await untilQuiet(FALLBACK_MS);
+              if (after !== undefined) fallback += `; still not quiet ${FALLBACK_MS / MIN} min after that: ${redact(after)}`;
+            } catch (error) {
+              throwIfAborted(ctx.signal);
+              fallback = `the fallback could not close the failed fixture ${repo}#${failedIssue}: ${message(error)}; ${seen}`;
+            }
           }
         }
       }

@@ -9,11 +9,11 @@ import { Observer } from '../../scenarios/lib/observer.ts';
 import type { Snapshot } from '../../scenarios/lib/observer.ts';
 import type { IssueJob, JobsRead } from '../../scenarios/lib/issue-jobs.ts';
 import { createGitHub } from '../../src/host/github.ts';
-import { clock, routes } from './fake.ts';
+import { clock, routes, idleWorker } from './fake.ts';
 
 /** The options of a test wait that exercises the observer itself, not an Issue. */
 const NO_ISSUE = { noIssue: 'the test exercises the observer itself' };
-const NO_JOBS = async (): Promise<JobsRead> => ({ jobs: [], queued: 0 });
+const NO_JOBS = async (): Promise<JobsRead> => ({ jobs: [], queued: 0, worker: idleWorker() });
 const T0 = Date.parse('2026-11-26T10:00:00Z');
 const iso = (ms: number) => new Date(T0 + ms).toISOString();
 
@@ -49,7 +49,7 @@ test('a snapshot holds the jobs of one read: finished ones only since the start,
   const c = clock(T0);
   let reads = 0;
   const jobs = [ranJob(-1), ranJob(-1, { state: 'running', id: 'r' }), ranJob(0, { result: 'success' })];
-  const obs = new Observer(routes(empty).github, ['o/exec', 'o/peer'], { since: T0, now: c.now, sleep: c.sleep, jobs: async () => (reads++, { jobs, queued: 2 }) });
+  const obs = new Observer(routes(empty).github, ['o/exec', 'o/peer'], { since: T0, now: c.now, sleep: c.sleep, jobs: async () => (reads++, { jobs, queued: 2, worker: idleWorker() }) });
   const s = await obs.next();
   equal(reads, 1);
   deepEqual(s.jobs, jobs.slice(1));
@@ -59,7 +59,7 @@ test('a snapshot holds the jobs of one read: finished ones only since the start,
 test('a running job is activity, a held one is not: the stall check ends a wait on it', async () => {
   let jobs: IssueJob[] = [ranJob(0, { state: 'running' })];
   const c = clock(T0);
-  const obs = new Observer(routes(empty).github, ['o/exec'], { since: T0, now: c.now, sleep: c.sleep, jobs: async () => ({ jobs, queued: 0 }), stallMs: 20 * 60_000 });
+  const obs = new Observer(routes(empty).github, ['o/exec'], { since: T0, now: c.now, sleep: c.sleep, jobs: async () => ({ jobs, queued: 0, worker: idleWorker() }), stallMs: 20 * 60_000 });
   const wait = () => obs.until('the shape job to end', () => undefined, 45 * 60_000, undefined, NO_ISSUE);
   await rejects(wait(), /^Error: timed out after 45 min waiting for the shape job to end$/);
   jobs = [ranJob(0, { state: 'held', code: 'LINK_DOWN' })];

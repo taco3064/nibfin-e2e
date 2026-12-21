@@ -5,7 +5,7 @@ import { equal, rejects } from 'node:assert/strict';
 import { test } from 'node:test';
 import { DEADLINE, Kit, STALL } from '../../scenarios/lib/issue-kit.ts';
 import { Observer } from '../../scenarios/lib/observer.ts';
-import { clock, context, routes } from './fake.ts';
+import { clock, context, routes, idleWorker } from './fake.ts';
 
 const MIN = 60_000;
 const START = Date.parse('2026-11-26T10:00:00Z');
@@ -186,7 +186,7 @@ test('a wait with noIssue gets no hold check', async () => {
 
 test('a wait naming Issues on an observer without a hold check throws at once', async () => {
   const c = clock(START);
-  const obs = new Observer(routes({}).github, ['o/exec'], { since: c.now(), jobs: async () => ({ jobs: [], queued: 0 }), now: c.now, sleep: c.sleep });
+  const obs = new Observer(routes({}).github, ['o/exec'], { since: c.now(), jobs: async () => ({ jobs: [], queued: 0, worker: idleWorker() }), now: c.now, sleep: c.sleep });
   await rejects(
     obs.until('A to close', () => true, DEADLINE.stage, undefined, { issues: [{ repo: 'o/exec', n: 6 }] }),
     /^Error: waiting for A to close: no hold check installed for the Issues it names$/,
