@@ -429,11 +429,12 @@ from, and its image digest under one `vX.Y.Z` (Proposal R8.33–R8.37). The Owne
 - `release --run <run id> --version vX.Y.Z --assets <dir>` repeats those checks itself (it trusts
   nothing from an earlier job; its checks see draft Releases through the App token), validates
   `--assets` (only regular, non-empty files named `gh-nibfin_<version>_<platform>`, which is the output of
-  gh-nibfin's `scripts/build-release.sh <version> <digest> <dir>`), and then writes in this order, stopping at
+  gh-nibfin's `scripts/build-release.sh <version> <digest> <dir>`, plus the workflow's
+  `gh-nibfin_<version>_provenance.intoto.jsonl` attestation bundle), and then writes in this order, stopping at
   the first failure:
   1. gh-nibfin tag `<version>` on the evidence commit (`POST git/refs`);
   2. gh-nibfin **draft** Release;
-  3. each executable as an asset of the draft;
+  3. each file of `--assets` (the executables and the attestation bundle) as an asset of the draft;
   4. nibfin-core tag `<version>` on the image's revision commit;
   5. nibfin-core Release (notes: the image digest and the gh-nibfin Release);
   6. GHCR: the index's exact bytes put under `<version>`, so the digest does not change;
@@ -449,10 +450,13 @@ from, and its image digest under one `vX.Y.Z` (Proposal R8.33–R8.37). The Owne
 
 ### Owner maintenance change: release workflow
 
-`.github/workflows/release.yml` is a protected path, so the Owner applies it. Nothing is written before
+`.github/workflows/release.yml` is a protected path, so the Owner applies it. Nothing is published before
 the Owner approves on GitHub (R8.35): only the `publish` job holds write credentials, and it runs in the
 GitHub Environment `release`, whose required reviewer is the Owner. The build runs in a job
-without credentials, because gh-nibfin's build executes its `npm ci` and `go build`.
+without credentials, because gh-nibfin's build executes its `npm ci` and `go build`. The `attest` job then
+signs the built executables with a GitHub artifact attestation (it holds only the OIDC token and
+attestation write, and runs no gh-nibfin code) and adds the bundle to the assets, so every Release
+carries a signature file that OpenSSF Scorecard's Signed-Releases check counts.
 
 ```yaml
 name: release
@@ -519,8 +523,54 @@ jobs:
           name: release-assets
           path: release-assets
           if-no-files-found: error
-  publish:
+  # Signs the executables with a GitHub artifact attestation: SLSA build
+  # provenance in a Sigstore bundle, also stored on this repository's attestations
+  # (`gh attestation verify <file> --repo taco3064/nibfin-e2e`). It runs apart from
+  # `build`, whose gh-nibfin npm ci and go build must not hold the OIDC token. The
+  # bundle is uploaded with the executables as gh-nibfin_<version>_provenance.intoto.jsonl,
+  # the name OpenSSF Scorecard's Signed-Releases check reads.
+  attest:
     needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: release-assets
+      # The public Sigstore transparency log can answer 500/502 for a moment (nibfin-core
+      # Image runs 48747491950, 48798410709): attest once more after 5 s; only the second
+      # attempt fails the job.
+      - id: attest1
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        continue-on-error: true
+        with:
+          subject-path: release-assets/gh-nibfin_*
+      - if: steps.attest1.outcome == 'failure'
+        run: |
+          echo "nibfin: attest failed; retry 1 of 1" >&2
+          sleep 5
+      - id: attest2
+        if: steps.attest1.outcome == 'failure'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release-assets/gh-nibfin_*
+      - env:
+          VERSION: ${{ inputs.version }}
+          BUNDLE: ${{ steps.attest2.outputs.bundle-path || steps.attest1.outputs.bundle-path }}
+        run: jq -c . "$BUNDLE" > "release-assets/gh-nibfin_${VERSION}_provenance.intoto.jsonl"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: release-assets
+          if-no-files-found: error
+          overwrite: true
+  publish:
+    needs: attest
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: release

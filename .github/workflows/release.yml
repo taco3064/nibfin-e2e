@@ -62,8 +62,54 @@ jobs:
           name: release-assets
           path: release-assets
           if-no-files-found: error
-  publish:
+  # Signs the executables with a GitHub artifact attestation: SLSA build
+  # provenance in a Sigstore bundle, also stored on this repository's attestations
+  # (`gh attestation verify <file> --repo taco3064/nibfin-e2e`). It runs apart from
+  # `build`, whose gh-nibfin npm ci and go build must not hold the OIDC token. The
+  # bundle is uploaded with the executables as gh-nibfin_<version>_provenance.intoto.jsonl,
+  # the name OpenSSF Scorecard's Signed-Releases check reads.
+  attest:
     needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: release-assets
+      # The public Sigstore transparency log can answer 500/502 for a moment (nibfin-core
+      # Image runs 48747491950, 48798410709): attest once more after 5 s; only the second
+      # attempt fails the job.
+      - id: attest1
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        continue-on-error: true
+        with:
+          subject-path: release-assets/gh-nibfin_*
+      - if: steps.attest1.outcome == 'failure'
+        run: |
+          echo "nibfin: attest failed; retry 1 of 1" >&2
+          sleep 5
+      - id: attest2
+        if: steps.attest1.outcome == 'failure'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release-assets/gh-nibfin_*
+      - env:
+          VERSION: ${{ inputs.version }}
+          BUNDLE: ${{ steps.attest2.outputs.bundle-path || steps.attest1.outputs.bundle-path }}
+        run: jq -c . "$BUNDLE" > "release-assets/gh-nibfin_${VERSION}_provenance.intoto.jsonl"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: release-assets
+          if-no-files-found: error
+          overwrite: true
+  publish:
+    needs: attest
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: release
