@@ -9,6 +9,7 @@ import type { Issue, Stage } from './analysis.ts';
 import { withoutHtmlComments } from './html-comments.ts';
 import { describeJob, readIssueJobs } from './issue-jobs.ts';
 import type { IssueJob } from './issue-jobs.ts';
+import { issueQueue, sandboxNames } from './issue-queue.ts';
 import { AUTO_CLEARED_CLASSES, briefRecord, pendingAddedAt, resolutionRecord } from './resolution.ts';
 import { Observer } from './observer.ts';
 import type { Expects, IssueRef, Snapshot } from './observer.ts';
@@ -252,11 +253,12 @@ export class Kit {
    * Why a `pending` on the Issue ends a stage wait, or undefined while the repair stage may
    * still clear it (Proposal R4.42): its latest record after `pending` was last added names a
    * class it clears automatically and gives no options or next steps, until `REPAIR_GRACE`
-   * after the record was last written, or while a job of the Issue runs or the Worker's queue is
-   * not empty (status does not say whose job is queued, so the wait's deadline bounds this);
+   * after the record was last written, or while a job of the Issue runs on this machine or the
+   * Worker lists a queued or running job of it on any host (the wait's deadline bounds this);
    * or no record exists yet, for a fixed `REPAIR_GRACE` after `pending` was added. Any other
-   * `pending` ends the wait with the record's class and why (R4.45–R4.47). A failed read
-   * throws, so the observer logs it and judges the next snapshot.
+   * `pending` ends the wait with the record's class and why (R4.45–R4.47). Work of other Issues
+   * does not count. A failed read, or a job list that cannot rule out work of the Issue, throws,
+   * so the observer logs it and judges the next snapshot.
    */
   private async pendingReason(s: Snapshot, repo: string, n: number, name: string): Promise<string | undefined> {
     const pendingAt = await pendingAddedAt(this.gh, repo, n);
@@ -273,10 +275,11 @@ export class Kit {
       return `${name} has pending; repair record class ${rec.class} gives options or next steps, so pending stays${quote}`;
     const mine = this.jobsOf(repo, n);
     if (s.at - rec.at < REPAIR_GRACE || s.jobs.some((j) => mine(j) && j.state === 'running')) return undefined;
-    if (s.queued === undefined) throw new Error(s.queueError ?? "the Worker's queue was not read");
-    if (s.queued > 0) return undefined;
+    const queue = issueQueue(s, [{ repo, n }], sandboxNames(this.ctx.sandbox));
+    if (queue.own.length) return undefined;
+    if (queue.unknown !== undefined) throw new Error(queue.unknown);
     const held = s.jobs.find((j) => mine(j) && j.state === 'held');
-    return `${name} has pending ${min(s.at - rec.at)} min after its ${rec.class} repair record was last written at ${new Date(rec.at).toISOString()}, no job of ${name} is running${held ? ` (${describeJob(held)})` : ''} and the Worker's queue is empty${quote}`;
+    return `${name} has pending ${min(s.at - rec.at)} min after its ${rec.class} repair record was last written at ${new Date(rec.at).toISOString()}, no job of ${name} is running${held ? ` (${describeJob(held)})` : ''} and the Worker lists no ${held ? 'other ' : ''}queued or running job of it${quote}`;
   }
 
   /**

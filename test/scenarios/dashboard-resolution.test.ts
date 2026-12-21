@@ -70,6 +70,7 @@ import type { IssueJob } from '../../scenarios/lib/issue-jobs.ts';
 import { jobId } from './nibfin-host.ts';
 import { OLD_SETTINGS_FILE, SETTINGS_FILE } from '../../scenarios/lib/files.ts';
 import { writeMainFiles } from '../../scenarios/lib/fixture.ts';
+import { idleWorker } from './fake.ts';
 import { mainFiles, setup } from './kit.ts';
 import type { Kit as IssueKit } from '../../scenarios/lib/issue-kit.ts';
 import { parseRecord, resolutionRecord } from '../../scenarios/lib/resolution.ts';
@@ -558,7 +559,7 @@ const reader = (jobs: IssueJob[], logs: Record<number, string | Error> = {}, que
     read,
     r: {
       repo: EXEC,
-      jobs: async () => ({ jobs, ...(queued === null ? {} : { queued }) }),
+      jobs: async () => ({ jobs, worker: idleWorker(), ...(queued === null ? {} : { queued }) }),
       log: async (id: string) => {
         read.push(id);
         const l = logs[Number(id.slice(-12))];

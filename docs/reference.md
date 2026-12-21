@@ -1187,8 +1187,12 @@ appear, as GitHub's search may lag.
 
 The `failed` fixture's `nibfin-script` fails every `shape-author` and `repair` run on the `scripted`
 provider (R8.26), and is filed only when every Runner slot is on `scripted`. The scenario waits up to
-30 min until it has stopped: open with `pending`, no job of it running or held, nothing queued in the
-Worker, its newest record (`gh nibfin status --json`) failed, and all of that still so 2 min later.
+30 min until it has stopped: open with `pending`, no job of it running or held, no queued or running job
+of it in the Worker's job list on any host, its newest record (`gh nibfin status --json`) failed, and all
+of that still so 2 min later. Queued work of other Issues, commits and Repositories does not count. A
+queue that cannot be read, or a job list that is missing or names fewer jobs than the Worker counts, is
+not taken as no job of the fixture. A timeout's reason lists the fixture's remaining jobs apart from the
+Worker's other work, naming no Repository but the sandboxes.
 
 - **R14.17:** each answer is compatible with gh-nibfin's `schema/status.schema.json` (R5.47): every
   field the schema has keeps its definition; added fields are allowed; of the view's required fields only
@@ -1228,9 +1232,11 @@ Issues as not planned:
 | success | a hold of 90 s (`startHold`, `finishHold`), which leaves it paused | `success` | open |
 | stopped | a hold whose Issue is closed while it runs (`closeWhileRunning`, `stoppedRecord`) | `ISSUE_CLOSED` | closed, not planned |
 
-It then waits until no fixture job runs or is held, nothing is queued in the Worker and no new fixture
-record appears for 1 min. After 10 min without that it closes the failed fixture, waits up to 5 min
-more, and ends its reason with a note; that fixture is then expected closed.
+It then waits until no fixture job runs or is held, the Worker's job list names no queued or running job
+of a fixture on any host and no new fixture record appears for 1 min; other work does not count, and an
+unreadable queue or an incomplete list is judged as for `mcp-status`. After 10 min without that it closes
+the failed fixture, waits up to 5 min more, and ends its reason with a note naming what remained; that
+fixture is then expected closed. A timeout without a failed fixture to close is noted too.
 
 The views are called unfiltered, with each filter (`repo`, `jobStage`, each result class, the failed
 fixture's code, and repository, stage and result for each fixture) and unfiltered again. When the
@@ -1602,6 +1608,8 @@ Scenarios that run fixture Issues use the shared library in `scenarios/lib/`:
   job its id and exit code. Records that cannot be read throw with the
   reason, and so does nibfin-host's job list when status reports an error for it or its service is
   not active; they are never taken for none. Status prints no list when the Worker was read and has none, which counts as empty.
+  It also gives the Worker's count of queued jobs and the status read itself, whose Worker job list
+  `issue-queue.ts` uses to tell the jobs of the fixture Issues from the Worker's other work.
 - `readHostLog` (`issue-jobs.ts`) reads a job's log by its id with `nibfin host log` in the
   nibfin-host container of the account of the Runner host it is given, the test owner's unless that is
   the collaborator's (kept 7 days).
