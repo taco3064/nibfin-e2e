@@ -489,7 +489,7 @@
   { "id": "R13.11", "notE2e": "外掛，不屬於產品（R13.1）" },
   { "id": "R13.12", "notE2e": "外掛，不屬於產品（R13.1）" },
   { "id": "R13.13", "notE2e": "外掛，不屬於產品（R13.1）" },
-  { "id": "R14.1", "notE2e": "MCP 授權流程經 Claude 客戶端與 GitHub 授權頁，R8.15 不在 e2e 驗；工具的權限範圍由 R14.27 的情境驗" },
+  { "id": "R14.1", "notE2e": "MCP 授權流程經 Claude 客戶端與 GitHub 授權頁，R8.15 不在 e2e 驗；工具的權限範圍由 R14.27 的情境驗，不登入可用的部分由 R14.32 的情境驗" },
   { "id": "R14.2", "notE2e": "Claude 客戶端與 plugin 的組成，R8.15 不在 e2e 驗" },
   { "id": "R14.3", "platforms": ["linux"], "scenarios": ["mcp-operations"] },
   { "id": "R14.4", "notE2e": "Proposal 存放位置的選擇，外部來源不經 Worker" },
@@ -519,5 +519,6 @@
   { "id": "R14.28", "notE2e": "交付趨勢工具，Owner 日常使用的 MCP 工具，R8.15 不在 e2e 驗，由 Worker 的單元測試與日常使用涵蓋" },
   { "id": "R14.29", "notE2e": "交付趨勢卡，同 R14.28 屬 R8.15 不在 e2e 驗的 Owner 日常使用工具；R8.15 也只驗工具回傳的資料，不驗對話內卡片" },
   { "id": "R14.30", "notE2e": "品質檢視方法工具，Owner 日常使用的 MCP 工具，R8.15 不在 e2e 驗，由 Worker 的單元測試與日常使用涵蓋" },
-  { "id": "R14.31", "notE2e": "品質檢視的區間指標工具，同 R14.30 屬 R8.15 不在 e2e 驗的 Owner 日常使用工具，由 Worker 的單元測試與日常使用涵蓋" }
+  { "id": "R14.31", "notE2e": "品質檢視的區間指標工具，同 R14.30 屬 R8.15 不在 e2e 驗的 Owner 日常使用工具，由 Worker 的單元測試與日常使用涵蓋" },
+  { "id": "R14.32", "platforms": ["linux"], "scenarios": ["mcp-anonymous"] }
 ]

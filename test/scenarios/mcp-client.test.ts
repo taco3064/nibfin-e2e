@@ -1,7 +1,7 @@
 // The scenarios' MCP client for the staging Worker's /mcp (Proposal R14.27), on a fake fetch.
 import { deepEqual, equal, match, ok, rejects } from 'node:assert/strict';
 import { test } from 'node:test';
-import { createMcpClient } from '../../scenarios/lib/mcp.ts';
+import { createMcpClient, McpAnswerError } from '../../scenarios/lib/mcp.ts';
 
 const workerUrl = 'https://nibfin-42.sub.workers.dev';
 const token = 'ghu_secretsecretsecretsecretsecretsecret';
@@ -181,4 +181,36 @@ test('a call ends at its time limit, and at the caller\'s signal with its reason
   await rejects(client(hanging, { timeoutMs: 20 }).listTools(), /^Error: POST \/mcp tools\/list got no response: .*timeout/);
   const reason = new Error('run is over');
   await rejects(client(hanging, { signal: AbortSignal.abort(reason) }).listTools(), reason);
+});
+
+test('a client without a token sends no Authorization header in a whole session', async () => {
+  const { fetchFn, calls } = server(worker);
+  const mcp = createMcpClient({ fetch: fetchFn, workerUrl, token: null });
+  await mcp.initialize();
+  await mcp.listTools();
+  await mcp.callTool('docs_search');
+  await mcp.post({ method: 'ping' });
+  deepEqual(calls.map((c) => c.headers.has('authorization')), [false, false, false, false, false]);
+  await mcp.post({ method: 'ping' }, { bearer: 'given' });
+  equal(calls.at(-1)?.headers.get('authorization'), 'Bearer given');
+});
+
+test('the WWW-Authenticate header is returned without the token, and a refused call carries its answer', async () => {
+  const { fetchFn } = server(() => new Response('no', { status: 401, headers: { 'WWW-Authenticate': `Bearer seen="${token}"` } }));
+  equal((await client(fetchFn).post({ method: 'ping' })).wwwAuthenticate, 'Bearer seen="<token>"');
+  await rejects(client(fetchFn).listTools(), (error: unknown) => {
+    ok(error instanceof McpAnswerError);
+    equal(error.message, 'POST /mcp tools/list returned 401: no');
+    deepEqual([error.answer.status, error.answer.wwwAuthenticate], [401, 'Bearer seen="<token>"']);
+    return true;
+  });
+  equal('wwwAuthenticate' in (await client(server(worker).fetchFn).post({ method: 'ping' })), false);
+});
+
+test('a JSON-RPC error and a refused notification carry their answer too', async () => {
+  const rpc = server((sent) => json(sent, { error: { code: -32601, message: 'no such method' } }));
+  await rejects(client(rpc.fetchFn).listTools(), (error: unknown) => error instanceof McpAnswerError && error.answer.reply?.error?.code === -32601);
+  const refused = server((sent) => (sent.method === 'initialize' ? worker(sent) : new Response('no', { status: 401 })));
+  await rejects(client(refused.fetchFn).initialize(), (error: unknown) =>
+    error instanceof McpAnswerError && error.answer.call === 'POST /mcp notifications/initialized');
 });

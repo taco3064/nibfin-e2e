@@ -69,7 +69,7 @@ export function judgeNotInstalled(a: McpToolAnswer, account: string): string[] {
 }
 
 /** A well-formed App user token that GitHub never gave out, new for each run. */
-function invalidUserToken(): string {
+export function invalidUserToken(): string {
   const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
   return 'ghu_' + Array.from({ length: 36 }, () => alphabet[randomInt(alphabet.length)]).join('');
 }

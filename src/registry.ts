@@ -35,6 +35,7 @@ import { upgrade } from '../scenarios/management/upgrade.ts';
 import { imageSwitch } from '../scenarios/management/image-switch.ts';
 import { wording } from '../scenarios/management/wording.ts';
 import { livePage } from '../scenarios/site/live-page.ts';
+import { mcpAnonymous } from '../scenarios/mcp/anonymous.ts';
 import { mcpAuth } from '../scenarios/mcp/auth.ts';
 import { mcpDocsUsage } from '../scenarios/mcp/docs-usage.ts';
 import { mcpHosts } from '../scenarios/mcp/hosts.ts';
@@ -68,7 +69,8 @@ const late = (s: Scenario, after: string[] = []) => ordered(s, { after: [...MANA
 // without `scope`. Then the scenarios of scenarios/index.ts, the site and the Dashboard scenarios,
 // which need earlier work in the sandboxes to have settled. live-page, which only reads
 // gh-nibfin and the public Live page, follows them; the scenarios on either side of it are not
-// concurrent. mcp-auth, which only reads the staging Worker's /mcp, comes right after live-page.
+// concurrent. mcp-auth and mcp-anonymous, which only read the staging Worker's /mcp, come right after
+// live-page.
 // mcp-status files fixture Issues and runs scripted Jobs, so it comes after the scenarios whose counts
 // or quiet checks those would disturb; it ends its Jobs and closes its fixtures before
 // dashboard-login-relay and login-command, which need no fixture waiting for a Runner.
@@ -131,6 +133,7 @@ export const scenarios: Scenario[] = [
   ...createScenarios(services),
   late(livePage),
   late(mcpAuth(services)),
+  late(mcpAnonymous(services)),
   late(dashboardServing),
   late(dashboardViews),
   late(dashboardOperations),
