@@ -14,6 +14,10 @@
   <a href="https://taco3064.github.io/gh-nibfin/live/">Live</a>
 </p>
 
+<p align="center">
+  <a href="https://mcptry.com/servers/io.github.taco3064/nibfin"><img src="https://mcptry.com/badge/io.github.taco3064/nibfin" alt="mcptry"></a>
+</p>
+
 ## Nibfin
 
 Nibfin delivers software from a Proposal without anyone watching: it opens Issues for
