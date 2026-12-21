@@ -1,16 +1,16 @@
-// The work the owner's Worker still has, as it is named when that work keeps runner-add-setup from
-// running `station add --jobs auto`, or keeps the sandboxes from being quiet for dashboard-updates
-// (Proposal R5.43, R1.14).
+// The work the owner's Worker still has: which of it runner-add-setup leaves out before it runs
+// `station add --jobs auto`, and how it is named when it keeps that command from running, or keeps
+// the sandboxes from being quiet for dashboard-updates (Proposal R5.43, R1.14).
 import { redact } from '../lib/check.ts';
 import { errorLine, workerOfOwner } from '../lib/host-status.ts';
-import type { HostStatus } from '../lib/host-status.ts';
+import type { HostJob, HostStatus } from '../lib/host-status.ts';
 import { jobListOf } from './status-job-checks.ts';
 import type { ListedJob } from './status-job-checks.ts';
 
 const given = (v: unknown): string | undefined => (typeof v === 'string' && v !== '' ? v : undefined);
 
 /** One listed job; a `verify` job can have neither an Issue nor a commit, and only a running one has a host. */
-function jobLine(j: ListedJob): string {
+export function jobLine(j: ListedJob): string {
   const sha = given(j.raw.sha);
   const subject = j.issue !== undefined ? `${j.repo}#${j.issue}` : sha === undefined ? j.repo : `${j.repo} at commit ${sha}`;
   return [
@@ -83,18 +83,11 @@ const sameSubject = (a: ListedJob, b: ListedJob): boolean =>
   a.repo.toLowerCase() === b.repo.toLowerCase() && a.issue === b.issue && (a.issue !== undefined || given(a.raw.sha) === given(b.raw.sha));
 
 /**
- * The jobs of the Worker of `owner` when none of the work it counts can be expected to end during a
- * wait: each job is running for a host other than this machine's nibfin-host that is offline, or is
- * queued behind such a job of the same subject. The Worker keeps that work until its offline limit
- * (Proposal R4.23). Undefined for any other work, and whenever the list is not known to name every
- * counted job, so that a missing list is never taken as no jobs. Listed jobs that `uncounted` matches
- * are left out of the judgement and of the result, after the list was checked against the counts.
+ * The name of this machine's host and every job the Worker of `owner` counts, or undefined whenever
+ * the list is not known to name each counted job, so that a missing list is never taken as no jobs.
+ * Undefined too when the Worker counts none.
  */
-export function heldForOfflineHosts(
-  read: { stdout: string; status: HostStatus },
-  owner: string,
-  uncounted: (job: ListedJob) => boolean = () => false,
-): ListedJob[] | undefined {
+function countedList(read: { stdout: string; status: HostStatus }, owner: string): { local: string; jobs: ListedJob[] } | undefined {
   const local = read.status.nibfinHost?.name;
   const entry = ownerEntry(read, owner);
   if (local === undefined || !entry?.worker.queue) return undefined;
@@ -102,12 +95,75 @@ export function heldForOfflineHosts(
   const total = entry.worker.queue.queued + entry.worker.queue.running;
   // A `jobs` value that is not a list reads as `absent`.
   if (list === 'absent' || jobsError !== undefined || unnamed > 0 || total === 0 || jobs.length !== total) return undefined;
-  const counted = jobs.filter((j) => !uncounted(j));
-  const held = counted.filter(
-    (j) => j.raw.state === 'running' && j.host !== undefined && j.host !== local && j.raw.online === false && isCode(j.raw.waiting, 'HOST_OFFLINE'),
-  );
-  const behind = (j: ListedJob) => j.raw.state === 'queued' && isCode(j.raw.waiting, 'EARLIER_JOB') && held.some((h) => sameSubject(h, j));
-  return held.length && counted.every((j) => held.includes(j) || behind(j)) ? counted : undefined;
+  return { local, jobs };
+}
+
+/** Whether a job is running for a host other than this machine's (`local`) that is offline. */
+const heldElsewhere = (j: ListedJob, local: string): boolean =>
+  j.raw.state === 'running' && j.host !== undefined && j.host !== local && j.raw.online === false && isCode(j.raw.waiting, 'HOST_OFFLINE');
+
+/** Whether a job is queued behind one of `ahead` that has the same subject. */
+const queuedBehind = (j: ListedJob, ahead: ListedJob[]): boolean =>
+  j.raw.state === 'queued' && isCode(j.raw.waiting, 'EARLIER_JOB') && ahead.some((h) => sameSubject(h, j));
+
+/**
+ * Whether a listed job is the Worker's entry for a job this machine's host (`local`) holds for a
+ * deleted Issue (`deleted`). The Worker keeps it as running until the host reports it done.
+ */
+export const deletedJobEntry = (j: ListedJob, local: string | undefined, deleted: HostJob[]): boolean =>
+  j.raw.state === 'running' &&
+  local !== undefined &&
+  j.host === local &&
+  deleted.some((d) => d.repo.toLowerCase() === j.repo.toLowerCase() && d.issue === j.issue && d.stage === j.stage);
+
+/**
+ * The jobs of the Worker of `owner` when none of the work it counts can be expected to end during a
+ * wait: each job is running for a host other than this machine's nibfin-host that is offline, or is
+ * queued behind such a job of the same subject. The Worker keeps that work until its offline limit
+ * (Proposal R4.23). Undefined for any other work, and whenever the list is not known to name every
+ * counted job. Listed jobs that `uncounted` matches are left out of the judgement and of the result,
+ * after the list was checked against the counts.
+ */
+export function heldForOfflineHosts(
+  read: { stdout: string; status: HostStatus },
+  owner: string,
+  uncounted: (job: ListedJob) => boolean = () => false,
+): ListedJob[] | undefined {
+  const all = countedList(read, owner);
+  if (!all) return undefined;
+  const counted = all.jobs.filter((j) => !uncounted(j));
+  const held = counted.filter((j) => heldElsewhere(j, all.local));
+  return held.length && counted.every((j) => held.includes(j) || queuedBehind(j, held)) ? counted : undefined;
+}
+
+/** A job that cannot run on this station: its host is offline, or its Issue is deleted. */
+export interface LeftoverJob {
+  job: ListedJob;
+  why: 'offline' | 'deleted';
+}
+
+/**
+ * Every job of the Worker of `owner`, with why it is left out, when none of the work it counts can
+ * run on this station: each job is running for another, offline host, or is the entry of a job this
+ * station holds for a deleted Issue (`deleted`), or is queued behind one of those. Undefined when
+ * any counted job is something else, and whenever the list is not known to name every counted job.
+ */
+export function leftoverWork(
+  read: { stdout: string; status: HostStatus },
+  owner: string,
+  deleted: HostJob[],
+): LeftoverJob[] | undefined {
+  const all = countedList(read, owner);
+  if (!all) return undefined;
+  const offline = all.jobs.filter((j) => heldElsewhere(j, all.local));
+  const gone = all.jobs.filter((j) => deletedJobEntry(j, all.local, deleted));
+  const left: LeftoverJob[] = [];
+  for (const job of all.jobs) {
+    if (offline.includes(job) || queuedBehind(job, offline)) left.push({ job, why: 'offline' });
+    else if (gone.includes(job) || queuedBehind(job, gone)) left.push({ job, why: 'deleted' });
+    else return undefined;
+  }
+  return left;
 }
 
 /** Why the wait ends on the jobs `heldForOfflineHosts` returned: each job, how long the Worker keeps it, and what to do. */

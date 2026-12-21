@@ -4,7 +4,7 @@ import { parseIni, readHostState, readTask, userRuntimeDir } from '../../src/hos
 import type { HostRun, LinuxHostState, WindowsHostState } from '../../src/host/hoststate.ts';
 import { STAGING_WORKER_URL } from '../../src/host/config.ts';
 import type { RunContext, Scenario } from '../../src/types.ts';
-import { Check, message, outcomeOf, tail } from '../lib/check.ts';
+import { Check, message, outcomeOf, redact, tail } from '../lib/check.ts';
 import { parseHelp } from '../lib/gh.ts';
 import { nibfinFacts, whoami } from '../lib/github.ts';
 import {
@@ -12,11 +12,13 @@ import {
   downProblem,
   errorLine,
   hostText,
+  logDeletedIssueJobs,
   parseHostStatus,
   readHostStatus,
   sameUrl,
   slotTotal,
   stationProviders,
+  withoutDeletedIssueJobs,
   workerAt,
   workerOfOwner,
 } from '../lib/host-status.ts';
@@ -27,8 +29,9 @@ import { hostUnit, latestProviderRestart, restartHost, runnerHostOf } from '../l
 import type { RunnerHost } from '../lib/runners.ts';
 import { startTask } from '../lib/start-task.ts';
 import { DEADLINE, remoteReads, remoteWait } from '../lib/waits.ts';
-import { heldForOfflineHosts, heldWork, workerWork } from './automatic-idle.ts';
-import { hideOutput } from './status-view-checks.ts';
+import { jobLine, leftoverWork, workerWork } from './automatic-idle.ts';
+import type { LeftoverJob } from './automatic-idle.ts';
+import { hideOutput, hideRepos } from './status-view-checks.ts';
 import type { RepoNames } from './status-view-checks.ts';
 
 export const hostRun =
@@ -326,11 +329,18 @@ async function checkSlice(c: Check, ctx: RunContext, host: RunnerHost): Promise<
   return { limit: `${budget.limitKB} KiB` };
 }
 
+const LEFT_OUT: Record<LeftoverJob['why'], string> = {
+  offline: 'its host is offline, so it cannot run on this station',
+  deleted: 'GitHub answers 410 (deleted) for its Issue',
+};
+
 /**
  * Re-reads status every 10 s, for a bounded time, until the automatic run can be made: work left by
  * what ran before, on the station or in the owner's Worker, ends by itself. Returns undefined then,
- * and otherwise why the run is not made, with every job that remains when the time ran out. It does
- * not wait when the Worker's only work is held for another, offline host, and names that work.
+ * and otherwise why the run is not made, with every job that remains when the time ran out. Work
+ * that cannot run on this station is not waited for: a job held for a deleted sandbox Issue, and in
+ * the Worker also a job of another, offline host, and a job queued behind either. It is only left
+ * out of the judgement; nothing is removed or changed.
  */
 async function waitForAutomatic(host: RunnerHost, owner: string): Promise<string | undefined> {
   const { execution, peer } = host.sandbox;
@@ -340,7 +350,16 @@ async function waitForAutomatic(host: RunnerHost, owner: string): Promise<string
     nameable: new Set([execution, peer].map((r) => r.toLowerCase())),
     seen: new Set(),
   };
-  const hidden: RunnerHost = { ...host, ghNibfin: async (args) => hideOutput(await host.ghNibfin(args), names) };
+  const masked = (text: string) => redact(hideRepos(text, names));
+  let printed = '';
+  const hidden: RunnerHost = {
+    ...host,
+    ghNibfin: async (args) => {
+      const r = await host.ghNibfin(args);
+      printed = r.stdout;
+      return hideOutput(r, names);
+    },
+  };
   const start = host.now();
   let logged = false;
   const reads = await remoteReads(
@@ -348,15 +367,25 @@ async function waitForAutomatic(host: RunnerHost, owner: string): Promise<string
     DEADLINE.quiesce,
     10_000,
     async (): Promise<{ final: boolean; why?: string }> => {
+      // Parsed from the masked output first, so a command or parse error names no other repository.
       const now = await readLocal(hidden);
-      const why = automaticNotReached(now.status, now.budget, owner);
-      if (why === undefined) return { final: true };
+      // Judged on the output as printed, because masked names of different repositories can be equal.
+      const judged = { stdout: printed, status: parseHostStatus(printed) };
+      const { status: counted, deleted, unconfirmed } = await withoutDeletedIssueJobs(host.github, host.sandbox, judged.status, host.signal);
+      const notReached = automaticNotReached(counted, now.budget, owner);
+      const stationReady = stationNotReached(counted, now.budget) === undefined;
+      const left = notReached !== undefined && stationReady ? leftoverWork(judged, owner, deleted) : undefined;
+      if (notReached === undefined || left) {
+        logDeletedIssueJobs((m) => host.log(masked(m)), deleted);
+        if (left)
+          host.log(masked(`not counted for the automatic job count: ${left.map((l) => `${jobLine(l.job)} (${LEFT_OUT[l.why]})`).join('; ')}`));
+        return { final: true };
+      }
+      // A message about the station quotes it as reported, with the held jobs that were left out.
+      const why = stationReady ? masked(notReached) : (stationNotReached(now.status, now.budget) as string);
       if (waitingCannotHelp(now.status, now.budget) !== undefined) return { final: true, why };
-      // With the station ready, work the Worker keeps for another, offline host is not waited for.
-      const offline = stationNotReached(now.status, now.budget) === undefined ? heldForOfflineHosts(now, owner) : undefined;
-      if (offline) return { final: true, why: heldWork(offline, owner) };
       const station = hostText(now.status);
-      const held = [why, workerWork(now, owner), ...(why.includes(station) ? [] : [station])].join('; ');
+      const held = [why, workerWork(now, owner), ...[...unconfirmed.values()].map(masked), ...(why.includes(station) ? [] : [station])].join('; ');
       if (!logged)
         host.log(`the automatic job count (R5.79) waits up to ${DEADLINE.quiesce / 1000} s for an idle station and Worker: ${held}`);
       logged = true;
@@ -380,10 +409,10 @@ interface Automatic {
 
 /**
  * Proposal R5.79 on Linux: `station add claude --jobs auto` computes the job count from the limit
- * status reports. It runs only on an idle station and Worker, which it waits for (Proposal R8.27: the
- * command gives the station `claude` beside `scripted`), and the station is put back to the
- * provisioning count on
- * `scripted` before this returns, whatever the run did.
+ * status reports. It runs only when the station and the Worker have no work that can still run, which
+ * it waits for (Proposal R8.27: the command gives the station `claude` beside `scripted`), and the
+ * station is put back to the provisioning count on `scripted` before this returns, whatever the run
+ * did.
  */
 async function checkAutomatic(
   c: Check,
