@@ -1059,7 +1059,8 @@ rule `waiting` while an open nibfin-core `scope` Issue lists it in its `Proposal
 (or its Shape's).
 
 **`mcp-anonymous`** (Linux, R14.32) reads only and needs no provisioning step. It uses one client
-without a token and, only to compare the tool lists, one with the App user token:
+without a token and one with the App user token. The signed-in one is initialized once, on first need;
+it reads the tool list and the resources to compare with, and calls the unsupported method:
 
 - without sign-in, `initialize`, `notifications/initialized`, `ping` and `tools/list` are answered;
 - that `tools/list` names the same tools, with the same definitions, as the signed-in one. The card link
@@ -1067,22 +1068,39 @@ without a token and, only to compare the tool lists, one with the App user token
   reads can differ in it. When the lists differ only there, the reason says so;
 - without sign-in, `docs_search` for `nibfin` returns results and `docs_read` of the first one (or of
   the website's root without one) returns page content. `mcp-docs-usage` judges what they say;
-- without sign-in, `tools/call whoami` and `resources/list` get HTTP 401 with a `WWW-Authenticate`
-  `Bearer` challenge whose `resource_metadata` is on the staging Worker's origin, at
-  `/.well-known/oauth-protected-resource/mcp` or `/.well-known/oauth-protected-resource`. The URL is
-  not fetched;
+- without sign-in, `resources/list`, `resources/templates/list` and `resources/read` are answered, and
+  their `resources`, `resourceTemplates` and `contents` arrays equal the signed-in ones. Only the first
+  page is read. `resources/read` reads the first resource that `resources/list` named, or
+  `ui://nibfin-e2e/none` when it named none, which still shows whether the method is open. Two answers
+  that differ are read once more at once, and only a second difference counts: one failed fetch or a new
+  publication of the view between the reads breaks no rule. When the signed-in `resources/read` is
+  refused, its contents are not compared and the reason says so;
+- the unsupported method `nibfin-e2e/unsupported` gets the JSON-RPC error `-32601` (method not found),
+  without sign-in and with the App user token;
+- without sign-in, `tools/call whoami` gets HTTP 401 with a `WWW-Authenticate` `Bearer` challenge whose
+  `resource_metadata` is on the staging Worker's origin, at
+  `/.well-known/oauth-protected-resource/mcp` or `/.well-known/oauth-protected-resource`, and that does
+  not carry `error="invalid_token"`. The URL is not fetched and the body is not judged;
 - with a random, well-formed `ghu_` token, `initialize`, `notifications/initialized`, `ping`,
-  `tools/list`, `docs_search` and `docs_read` each get HTTP 401 (only the status is judged).
+  `tools/list`, `docs_search`, `docs_read`, the three resources methods and the unsupported method each
+  get HTTP 401 (only the status is judged).
 
-A verdict on R14.32 is recorded only when the answer shows the rule is broken: for an open call, a 401,
-a 403 or a JSON-RPC error; for a call that must be refused, any other 2xx or 4xx answer, or a 401
-without that challenge. A 5xx, 408, 429 or redirect of a refused call, the JSON-RPC error `-32603` (also
-a used-up quota), no response, an unreadable answer, a tool refusal or an unexpected result of a doc
-tool, and a signed-in list that cannot be read are not judged, so the outcome has no `failedRules`.
-Its reason always ends with a note that the expired-token part of R14.32 was not exercised. While the
-Worker refuses every request without a Bearer and the other reads succeed, every failure is a verdict,
-and the [gate](#gate) reports the rule `waiting` while an open nibfin-core `scope` Issue lists it in its
-`Proposal rules:` line (or its Shape's).
+A verdict on R14.32 is recorded only when the answer shows the rule is broken:
+
+- for an open call, a 401, a 403 or a JSON-RPC error (for `resources/read`, only `-32601`; another error
+  is compared with the signed-in answer), or a resources answer that differs twice;
+- for the unsupported method, a result or another JSON-RPC error, and without sign-in a 401 or 403;
+- for a call that must be refused, any other 2xx or 4xx answer; for `whoami`, also a 401 without that
+  challenge or marked `invalid_token`.
+
+A 5xx, 408, 429 or redirect of a refused call, the JSON-RPC error `-32603` (also a used-up quota), no
+response, an unreadable answer, a tool refusal or an unexpected result of a doc tool, a resources answer
+without its array, and a signed-in answer that is needed but cannot be read or is refused with 401 or
+403 are not judged, so the outcome has no `failedRules`. Its reason always ends with a note that the
+expired-token part of R14.32 was not exercised. While the Worker refuses every request without a Bearer
+and the other reads succeed, every failure is a verdict, and the [gate](#gate) reports the rule
+`waiting` while an open nibfin-core `scope` Issue lists it in its `Proposal rules:` line (or its
+Shape's).
 
 **`mcp-status`** (Linux, R14.17, R14.19, R14.23) calls `view_person` and `view_repo` (for the execution
 sandbox) and judges the data they return. It needs the `nibfin` step.

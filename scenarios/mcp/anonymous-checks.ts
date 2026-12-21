@@ -13,6 +13,8 @@ export interface Finding {
 
 /** JSON-RPC's internal error, which the Worker also answers when its Cloudflare quota is used up. */
 const INTERNAL_ERROR = -32603;
+/** JSON-RPC's error for a method the server does not support. */
+const METHOD_NOT_FOUND = -32601;
 /** Where the protected resource metadata of `/mcp` may be (RFC 9728 section 3), the root form included. */
 const METADATA_PATHS = ['/.well-known/oauth-protected-resource/mcp', '/.well-known/oauth-protected-resource'];
 /** An HTTP token (RFC 9110 section 5.6.2): a scheme or parameter name. */
@@ -78,13 +80,85 @@ export function namesMetadata(field: string, workerUrl: string): boolean {
   });
 }
 
-/** A call that needs sign-in, made without it: a 401 whose challenge leads to the sign-in metadata. */
+/**
+ * A call that needs sign-in, made without it: a 401 whose challenge leads to the sign-in metadata and,
+ * as no token was sent, does not mark one as invalid. Only the challenge is read, not the body.
+ */
 export function judgeRefused(a: McpAnswer, workerUrl: string): Finding | undefined {
   const expected = 'expected 401 with `WWW-Authenticate: Bearer` and the protected resource metadata URL';
   if (a.status !== 401) return { problem: `${a.call} without sign-in ${shown(a)}; ${expected}`, judged: breaksRefusal(a) };
-  if (a.wwwAuthenticate !== undefined && namesMetadata(a.wwwAuthenticate, workerUrl)) return undefined;
-  const got = a.wwwAuthenticate === undefined ? 'no WWW-Authenticate' : `WWW-Authenticate "${a.wwwAuthenticate.slice(0, 200)}"`;
-  return { problem: `${a.call} without sign-in returned 401 with ${got}; ${expected}`, judged: true };
+  const field = a.wwwAuthenticate ?? '';
+  const named = namesMetadata(field, workerUrl);
+  const marked = challenges(field).some(({ scheme, params }) => scheme === 'bearer' && params.get('error') === 'invalid_token');
+  if (named && !marked) return undefined;
+  const got = a.wwwAuthenticate === undefined ? 'no WWW-Authenticate' : `WWW-Authenticate "${field.slice(0, 200)}"`;
+  const wrong = [...(named ? [] : [expected]), ...(marked ? ['error="invalid_token" is not expected when no token was sent'] : [])];
+  return { problem: `${a.call} without sign-in returned 401 with ${got}; ${wrong.join('; ')}`, judged: true };
+}
+
+/**
+ * A method the server does not support: only the JSON-RPC error method not found passes, signed in or
+ * not. Signed in, a 401 or 403 says the token was not accepted, which shows nothing about the method.
+ */
+export function judgeUnsupported(a: McpAnswer, signedIn: boolean): Finding | undefined {
+  const reply = a.status === 200 ? a.reply : undefined;
+  if (reply?.error?.code === METHOD_NOT_FOUND) return undefined;
+  return {
+    problem:
+      `${a.call} ${signedIn ? 'with the App user token' : 'without sign-in'} ${shown(a)}; ` +
+      `expected the JSON-RPC error ${METHOD_NOT_FOUND} (method not found)`,
+    judged: reply ? reply.error?.code !== INTERNAL_ERROR : !signedIn && (a.status === 401 || a.status === 403),
+  };
+}
+
+/** The array a resources method answers with, by its name in the result. */
+export type ResourceField = 'resources' | 'resourceTemplates' | 'contents';
+
+/** The array of a resources method's answer; undefined when the answer has none. */
+export function listed(a: McpAnswer, field: ResourceField): unknown[] | undefined {
+  const result = a.status === 200 ? a.reply?.result : undefined;
+  const value = result !== null && typeof result === 'object' ? (result as Record<string, unknown>)[field] : undefined;
+  return Array.isArray(value) ? value : undefined;
+}
+
+/** Whether `resources/read` was answered with a JSON-RPC error that is not the server's own failure. */
+function readRefused(a: McpAnswer): boolean {
+  const error = a.status === 200 ? a.reply?.error : undefined;
+  return error !== undefined && error.code !== INTERNAL_ERROR;
+}
+
+/**
+ * A resources method without sign-in, before it is compared: undefined when the signed-in call can tell
+ * whether the answer is right. That includes a refusal of the resource that `resources/read` asked for,
+ * which the signed-in call may get too; method not found refuses the method itself.
+ */
+export function judgeResource(a: McpAnswer, field: ResourceField): Finding | undefined {
+  if (field === 'contents' && readRefused(a) && a.reply?.error?.code !== METHOD_NOT_FOUND) return undefined;
+  const finding = judgeOpen(a);
+  if (finding) return finding;
+  if (listed(a, field)) return undefined;
+  return { problem: `${a.call} without sign-in returned no ${field} array: ${a.start}`, judged: false };
+}
+
+/**
+ * The answers of one resources method without sign-in and signed in. `'refused'` when the signed-in
+ * `resources/read` was refused, so there are no contents to compare. A judged finding is a difference.
+ */
+export function compareResource(open: McpAnswer, signed: McpAnswer, field: ResourceField): Finding | 'refused' | undefined {
+  if (field === 'contents' && readRefused(signed)) return 'refused';
+  const theirs = listed(signed, field);
+  if (!theirs)
+    return {
+      problem: `${signed.call} with the App user token ${shown(signed)}; it has no ${field} array to compare with`,
+      judged: false,
+    };
+  if (isDeepStrictEqual(listed(open, field), theirs)) return undefined;
+  return {
+    problem:
+      `${open.call} without sign-in answered differently from the signed-in call: without sign-in it ` +
+      `${shown(open)}; with the App user token it ${shown(signed)}`,
+    judged: true,
+  };
 }
 
 /** Any call with an invalid token: only the 401 status is judged. */
