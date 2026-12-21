@@ -2,7 +2,7 @@
 // read: whether the Worker of the sandboxes' owner still has work, and how that work is named.
 import { errorLine, workerOfOwner } from '../lib/host-status.ts';
 import type { HostJob, HostStatus } from '../lib/host-status.ts';
-import { heldForOfflineHosts, heldWork, ownerEntry, workerWork } from '../management/automatic-idle.ts';
+import { deletedJobEntry, heldForOfflineHosts, heldWork, ownerEntry, workerWork } from '../management/automatic-idle.ts';
 import type { ListedJob } from '../management/status-job-checks.ts';
 import { hideOutput, hideRepos } from '../management/status-view-checks.ts';
 import type { RepoNames } from '../management/status-view-checks.ts';
@@ -44,11 +44,7 @@ export function quietWorker(
   if (!entry?.worker.queue) return { unread: masked(workerWork(read, owner)) };
 
   const local = status.nibfinHost?.name;
-  const uncounted = (j: ListedJob) =>
-    j.raw.state === 'running' &&
-    local !== undefined &&
-    j.host === local &&
-    deleted.some((d) => d.repo.toLowerCase() === j.repo.toLowerCase() && d.issue === j.issue && d.stage === j.stage);
+  const uncounted = (j: ListedJob) => deletedJobEntry(j, local, deleted);
   const { queued, running } = entry.worker.queue;
   const items = entry.jobs.length + entry.unnamed;
   if (Math.max(queued + running, items) <= entry.jobs.filter(uncounted).length) return undefined;

@@ -353,23 +353,70 @@ test('work that never ends gets no automatic run, and the reason names what rema
   );
 });
 
-test('work held only for another, offline host ends the wait at once and is named', async () => {
+const OFFLINE = [
+  { repo: 'o/private', issue: 2, stage: 'shape', state: 'running', host: 'gone-1a2b', online: false, waiting: 'HOST_OFFLINE' },
+  { repo: 'o/private', issue: 2, stage: 'route', state: 'queued', waiting: 'EARLIER_JOB' },
+];
+const HELD_JOB = { id: 'j9', repo: 'o/exec', issue: 9, stage: 'deliver', state: 'held', code: 'push_failed', provider: 'scripted', startedAt: '2026-11-30T03:00:00Z' };
+const HELD_ENTRY = { repo: 'o/exec', issue: 9, stage: 'deliver', state: 'running', host: 'desk-1a2b3c4d', online: true };
+
+test('work held only for another, offline host is left out, logged, and followed by the automatic run', async () => {
   const r = await waiting((h) => {
     h.nibfin.queued = 1;
     h.nibfin.running = 1;
-    h.nibfin.workerJobs = () => [
-      { repo: 'o/private', issue: 2, stage: 'shape', state: 'running', host: 'gone-1a2b', online: false, waiting: 'HOST_OFFLINE' },
-      { repo: 'o/private', issue: 2, stage: 'route', state: 'queued', waiting: 'EARLIER_JOB' },
-    ];
+    h.nibfin.workerJobs = () => OFFLINE;
+  });
+  equal(r.out.status, 'passed', r.out.reason);
+  equal(r.autos, 1);
+  equal(r.reads, 0);
+  const logged = r.h.logs.filter((l) => l.startsWith('not counted'));
+  deepEqual(logged, [
+    'not counted for the automatic job count: running shape job of <owner>/another-repository#2, on gone-1a2b, waiting "HOST_OFFLINE" ' +
+      '(its host is offline, so it cannot run on this station); queued route job of <owner>/another-repository#2, waiting "EARLIER_JOB" ' +
+      '(its host is offline, so it cannot run on this station)',
+  ]);
+  ok(!r.h.logs.join('\n').includes('o/private'));
+});
+
+test('a held job of a deleted sandbox Issue, and the work behind it, does not block the automatic run', async () => {
+  const r = await waiting((h) => {
+    h.repo('o/exec').deletedIssues = [9];
+    h.nibfin.jobs = [HELD_JOB];
+    h.nibfin.queued = 2;
+    h.nibfin.running = 2;
+    h.nibfin.workerJobs = () => [HELD_ENTRY, { repo: 'o/exec', issue: 9, stage: 'route', state: 'queued', waiting: 'EARLIER_JOB' }, ...OFFLINE];
+  });
+  equal(r.autos, 1, r.out.reason);
+  equal(r.reads, 0);
+  const logged = r.h.logs.filter((l) => l.startsWith('not counted'));
+  equal(logged.length, 2);
+  match(logged[0] as string, /^not counted, because GitHub answers 410 \(deleted\) .*deliver of o\/exec#9 \(job j9,/);
+  match(logged[1] as string, /running deliver job of o\/exec#9, on desk-1a2b3c4d \(GitHub answers 410 \(deleted\) for its Issue\); queued route job of o\/exec#9, /);
+  match(logged[1] as string, /another-repository#2, on gone-1a2b, .*its host is offline/);
+});
+
+test('a held job whose Issue is not confirmed as deleted keeps the wait and says why', async () => {
+  const r = await waiting((h) => {
+    h.nibfin.jobs = [HELD_JOB];
+    h.nibfin.running = 1;
+    h.nibfin.workerJobs = () => [HELD_ENTRY];
   });
   equal(r.autos, 0);
-  equal(r.reads, 0);
-  match(
-    r.out.reason,
-    /the automatic job count \(R5\.79\): the Worker of owner has only work held for an offline host: running shape job of <owner>\/another-repository#2, on gone-1a2b, waiting "HOST_OFFLINE"; queued route job of <owner>\/another-repository#2, waiting "EARLIER_JOB"; .*; station add --jobs auto was not run/,
-  );
+  ok(r.reads > 1, `${r.reads} re-reads`);
+  match(r.out.reason, /still not idle after 90\d s: the station is not idle; nibfin-host .*\(1 busy\).*; deliver of o\/exec#9 \(job j9, .*\), its Issue is not confirmed as deleted: GitHub GET \/repos\/o\/exec\/issues\/9 returned 404, which does not confirm a deletion/);
+});
+
+test('offline-held work beside active work is waited for', async () => {
+  const r = await waiting((h) => {
+    h.nibfin.queued = 1;
+    h.nibfin.running = 2;
+    h.nibfin.workerJobs = () => [...OFFLINE, { repo: 'o/peer', issue: 1, stage: 'deliver', state: 'running', host: 'other', online: true }];
+  });
+  equal(r.autos, 0);
+  equal(r.reads, 90);
+  match(r.out.reason, /still not idle after 90\d s: .*has 1 queued and 2 running job\(s\); .*running deliver job of o\/peer#1, on other; .*station add --jobs auto was not run$/);
   ok(!r.out.reason.includes('o/private'), r.out.reason);
-  ok(!r.h.logs.some((l) => l.includes('waits up to 900 s')));
+  ok(!r.h.logs.some((l) => l.startsWith('not counted')));
 });
 
 test('a reason waiting cannot change is reported without waiting', async () => {

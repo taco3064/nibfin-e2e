@@ -225,8 +225,10 @@ A leg interrupted after provisioning began can leave:
   a nibfin-host that both have nibfin-core#882, the change that stops counting silent hosts. On
   a machine that keeps running, the nibfin-host keeps running too and stays online.
 - The host's registration with the Worker, which stays.
-- Jobs in the Worker, which keeps a job until a host reports it done. A host of a later run can
-  receive one after the reset deleted its Issue, and then holds it
+- Jobs in the Worker, which keeps a job until a host reports it done. A started job stays with its
+  host while that host is offline, until the offline limit (`offlineRequeueMinutes`, default 60
+  minutes); it does not stop the [automatic job count](#the-runner-add-setup-scenario). A host of a
+  later run can receive a job after the reset deleted its Issue, and then holds it
   (see [Held jobs of deleted Issues](#held-jobs-of-deleted-issues)).
 
 The gate runs no collaborator step. Where the kept
@@ -259,6 +261,9 @@ Everything else counts: a running job, a job of a commit or of another repositor
 whose Issue answers anything but 410 or could not be read. The failure then says why the deletion was
 not confirmed. A 404 is no confirmation, because GitHub also gives it to a reader without access.
 The code is `withoutDeletedIssueJobs` in `scenarios/lib/host-status.ts`.
+
+The check before [`station add --jobs auto`](#the-runner-add-setup-scenario) follows this rule too.
+It also leaves out the Worker's entry for such a job, and a job queued behind it.
 
 ## Gate
 
@@ -660,7 +665,7 @@ through another step), in this order:
 | `gh-nibfin`    | Needs `E2E_APP_USER_TOKEN`, read first. Clones gh-nibfin at `--gh-nibfin-commit`, builds `dashboard/` then the binary, installs it with `gh extension install .`, and writes the [App user token file](#the-owners-profile-and-app-user-token)                                                                                                                                                                                                                                                                                                     |
 | `podman`       | Linux: checks Podman. Windows: installs the pinned Podman MSI (sha256 checked) and runs `podman machine init`; `station add` starts the machine                                                                                                                                                                                                                                                                                   |
 | `claude-login` | Writes the Claude token into `env` of `settings.json` in the `nibfin-home-claude` volume, keeping every other key                                                                                                                                                                                                                                                                                                                |
-| `sandboxes`    | Needs `gh-nibfin`. Refuses, before any write, when `gh nibfin status --json` lists no installation of the staging App on the sandbox owner (except when it lists only the staging Worker with no installation, no owner and no error: the step then confirms the owner's installation of the staging App with `GET /user/installations` and `E2E_APP_USER_TOKEN`, goes on with `hostsCounted: false`, records the installation id as `emptyInstallation`, and refuses when that installation is not listed or the read fails) or when another host stays online on the staging Worker for 5 minutes; then resets both sandboxes and reads them back. Without this machine's station the Worker lists no hosts, so none are counted (recorded as `hostsCounted: false`) |
+| `sandboxes`    | Needs `gh-nibfin`. Refuses, before any write, when `gh nibfin status --json` lists no installation of the staging App on the sandbox owner (except when it lists only the staging Worker with no installation, no owner and no error: the step then confirms the owner's installation of the staging App with `GET /user/installations` and `E2E_APP_USER_TOKEN`, goes on with `hostsCounted: false`, records the installation id as `emptyInstallation`, and refuses when that installation is not listed or the read fails) or when another host stays online on the staging Worker for 5 minutes; then resets both sandboxes and reads them back. Without this machine's station the Worker lists no hosts, so none are counted (recorded as `hostsCounted: false`). An offline host's registration and jobs neither delay nor refuse the reset, and the step does not remove them |
 | `nibfin`       | In a clone of the execution sandbox: records the host state (`hostBefore`; on Windows it first adds a `[wsl2]` section with the default `nestedVirtualization=true` when `.wslconfig` has none), then `gh nibfin station add claude --jobs <n> --yes` (4 on Linux, 2 on Windows, recorded as `runnerCount`), run in the host user's home directory (recorded as `runnerAddDir`) because registering the host must not depend on a Repository (R5.29; the step fails when git finds that directory in one, and writes nothing there), which installs the station's nibfin-host; reads the image digest from `status --json`; puts the station on `scripted` (recorded as `provider`; with a restart, recorded as `providerRestart`, when nibfin-host is running, else written before it starts); `init` on execution then peer, both in the clone, which registers them and starts a nibfin-host not started yet. It then checks that the Worker lists both sandboxes (`registered`) and that `init` left no pull request and no commit (R5.35), and records each sandbox's `main` head and tree as its baseline and the station as `nibfinHost` |
 | `observed-job` | Runs one fixture on the execution sandbox through Shape, Deliver and Review (on the `scripted` defaults; with `--real-ai` on Claude) and records what its Jobs ran with (container projection, probe output, log facts, login volume facts, how the PR ended) for the scenarios that read it                                                                                                                                                                                        |
 
@@ -1985,17 +1990,23 @@ The scenario id stays; it judges `station add` (Proposal R5.103), the first comm
   R5.79 result kept in the reason.
   Before that, it re-reads `status --json` every 10 s for up to 15 minutes until the station has no job and no
   busy place and the owner's Worker has nothing queued or running; the first read that finds it busy is logged.
+  Work that cannot run on this station does not count, and the check then runs without waiting for it:
+  - a Worker job running on a host other than this machine's nibfin-host that is offline (`HOST_OFFLINE`);
+  - a job this station holds for a sandbox Issue GitHub answers 410 for, and the Worker's entry for it (see
+    [Held jobs of deleted Issues](#held-jobs-of-deleted-issues));
+  - a job queued (`EARLIER_JOB`) behind one of these, of the same Issue, commit or verification line.
+
+  The log names each job left out with its state, stage, Repository with Issue or commit, host and why. No
+  host is revoked and no job is changed. Anything else still blocks, also one job beside leftover work: a job
+  on an online host or on this station, a queued job that is not behind leftover work, a held job whose Issue
+  is not confirmed as deleted, and a Worker job list that does not name every counted job.
   A budget of another kind, or no installed nibfin-host, ends the wait at once, since waiting cannot change it.
-  So does, with the station idle, Worker work that is all held for another host: every counted job is listed,
-  and each one is running on a host other than this machine's nibfin-host that is offline (`HOST_OFFLINE`), or
-  is queued (`EARLIER_JOB`) behind such a job of the same Issue, commit or verification line. The Worker keeps
-  that work until the offline limit (R4.23, `offlineRequeueMinutes`, default 60 minutes), so the reason names
-  each job and that limit.
   Without an idle station and Worker or a limit to compute from, `station add --jobs auto` is not run and the
   reason says why. After a wait that ran out it gives the time waited, the last cause, the queued and running
-  counts, each listed job's state, stage, Repository with Issue or commit, host and waiting reason, and the
-  station's state; a job list that `status` does not give, or gives incompletely, is said to be so, with its
-  error. Repositories other than the two sandboxes appear as `<owner>/another-repository`.
+  counts, each listed job's state, stage, Repository with Issue or commit, host and waiting reason, why a held
+  job's Issue was not confirmed as deleted, and the station's state; a job list that `status` does not give,
+  or gives incompletely, is said to be so, with its error. Repositories other than the two sandboxes appear as
+  `<owner>/another-repository`.
 - R5.29, R5.13 (Windows), R5.15 and R6.33 are unchanged.
 
 ### The `confirm-preview` and `wording` scenarios
