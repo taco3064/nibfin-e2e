@@ -1,10 +1,14 @@
 name: CodeQL
 
-# Code scanning runs only after merge (Nibfin's implementation and verification
-# split): on pushes to main and once a week, never on pull requests. New alerts
-# on main become requests through Nibfin Plus (Proposal R13.14).
+# Code scanning follows the delivery mode in .nibfin/settings.json (Proposal R9.89):
+# it always runs on pushes to main and once a week, where new alerts become requests
+# through Nibfin Plus (R13.14). Pull requests are scanned only in the traditional mode
+# (`waitForCi: true`), where Review handles the CodeQL comments (R3.84); with
+# verification after merge (the default) the pull request scan is skipped.
 on:
   push:
+    branches: [main]
+  pull_request:
     branches: [main]
   schedule:
     - cron: "23 4 * * 1"
@@ -18,7 +22,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  mode:
+    name: Delivery mode
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      scan: ${{ steps.mode.outputs.scan }}
+    steps:
+      # Read the settings of the base branch, which the pull request cannot change.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          sparse-checkout: .nibfin
+      - id: mode
+        run: |
+          if [ -f .nibfin/settings.json ] && jq -e '.waitForCi == true' .nibfin/settings.json > /dev/null; then
+            echo "scan=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "scan=false" >> "$GITHUB_OUTPUT"
+          fi
+
   analyze:
+    needs: mode
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.mode.outputs.scan == 'true') }}
     name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-latest
     permissions:
