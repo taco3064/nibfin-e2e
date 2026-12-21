@@ -76,7 +76,7 @@ test('listByLink follows Link next cursors on the API host only, and stops at th
   const gh = createGitHub(() => 'tok', fetchFn);
   deepEqual(await gh.listByLink('/repos/o/r/activity?time_period=day'), [{ id: 1 }, { id: 2 }]);
   equal(
-    seen.some((s) => s.url.startsWith('https://evil.example')),
+    seen.some((s) => new URL(s.url).origin !== 'https://api.github.com'),
     false,
   );
   const loop: typeof fetch = async () =>

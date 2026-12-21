@@ -6,6 +6,7 @@ import type { GitHub } from '../../src/host/github.ts';
 import type { RunContext } from '../../src/types.ts';
 import { AGENT_STAGES, STAGES, markerOf, nibfinRunOf, time } from './analysis.ts';
 import type { Issue, Stage } from './analysis.ts';
+import { withoutHtmlComments } from './html-comments.ts';
 import { describeJob, readIssueJobs } from './issue-jobs.ts';
 import type { IssueJob } from './issue-jobs.ts';
 import { AUTO_CLEARED_CLASSES, briefRecord, pendingAddedAt, resolutionRecord } from './resolution.ts';
@@ -287,8 +288,7 @@ export class Kit {
       const c = (await this.obs.comments(repo, n)).filter((x) => markerOf(x.body)).at(-1);
       if (!c) return undefined;
       const text = redact(
-        (c.body ?? '')
-          .replace(/<!--[\s\S]*?-->/g, '')
+        withoutHtmlComments(c.body ?? '')
           .replace(/\s+/g, ' ')
           .trim(),
         this.ctx.secretValues(),

@@ -555,7 +555,7 @@ test('a scenario whose named cause failed in the same leg is listed in that scen
   match(body, /```text\nR5\.60: runner add registered nothing\n```/);
   match(body, /because this scenario failed in the same run.*\(Proposal R8\.20\)/);
   for (const d of dependents) {
-    match(body, new RegExp(`- Scenario \`${d.id}\`, related rules: ${d.rules.join(', ').replace(/\./g, '\\.')}; actual result:`));
+    match(body, new RegExp(`- Scenario \`${d.id}\`, related rules: ${d.rules.join(', ').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}; actual result:`));
     match(body, new RegExp(`\`\`\`text\n${d.reason}\n\`\`\``));
   }
   match(leg.output.summary, /scenario collaborator-hook \(linux\) \| listed in Scenario failed: collaborator-register \|/);

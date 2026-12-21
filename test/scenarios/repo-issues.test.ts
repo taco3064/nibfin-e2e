@@ -128,7 +128,7 @@ test('an Issue drawn after a delay is awaited', async (t) => {
   const p = await render(t, '');
   if (!p) return;
   // A page script, so the test needs no DOM types: draws the card 300 ms after the read starts.
-  await p.evaluate(`setTimeout(() => { document.querySelector('main').innerHTML = ${JSON.stringify(card(2, disabledPause))}; }, 300)`);
+  await p.evaluate(`setTimeout(() => { document.querySelector('main').innerHTML = ${JSON.stringify(card(2, disabledPause)).replace(/</g, '\\u003c')}; }, 300)`);
   const r = await readRepoIssues(p, TITLES, OPTS);
   equal(r.drawn.length, 1);
   equal(r.drawn[0]?.title, TITLES[1]);

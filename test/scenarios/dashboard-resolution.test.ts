@@ -63,7 +63,7 @@ import type { IssueRead, ScenarioRateLimits } from '../../scenarios/dashboard/re
 import { RateLimitedWait, rateLimitedNotStarted, waitFor } from '../../scenarios/lib/wait.ts';
 import type { RateLimitWaited } from '../../src/host/github.ts';
 import { createRateLimitTracker } from '../../src/host/ratelimit.ts';
-import { defineScenario } from '../../scenarios/dashboard/support.ts';
+import { defineScenario, escapeRe } from '../../scenarios/dashboard/support.ts';
 import { Checks } from '../../scenarios/lib/analysis.ts';
 import type { Comment } from '../../scenarios/lib/analysis.ts';
 import type { IssueJob } from '../../scenarios/lib/issue-jobs.ts';
@@ -413,9 +413,9 @@ test('a product-decision fixture whose finished record has no options names its 
   deepEqual(pendingCause([pend, older]), { url: pend.html_url, codes: ['STAGE_HOST_MEMORY_LOW'] });
   const why = decisionStopNotExercised({ name: 'product-decision', n: 526 }, r, [older, pend]);
   match(why, /product-decision fixture #526 stopped with pending cause STAGE_HOST_MEMORY_LOW/);
-  match(why, new RegExp(pend.html_url.replace(/[.#/]/g, '\\$&')));
+  match(why, new RegExp(escapeRe(pend.html_url)));
   match(why, /classed 維運或人為操作 with no options/);
-  match(why, new RegExp(`finished record ${r.url.replace(/[.#/]/g, '\\$&')}`));
+  match(why, new RegExp(`finished record ${escapeRe(r.url)}`));
   doesNotMatch(why, /STAGE_BLOCKED/);
   match(decisionStopNotExercised({ name: 'x', n: 1 }, r, []), /stopped with no pending comment/);
   match(

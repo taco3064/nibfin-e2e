@@ -2,6 +2,7 @@
 // (Issue #334).
 import { deepEqual, equal, match, rejects } from 'node:assert/strict';
 import { test } from 'node:test';
+import { withoutHtmlComments } from '../../scenarios/lib/html-comments.ts';
 import { DEADLINE, Kit, QUOTE_LIMIT, STALL } from '../../scenarios/lib/issue-kit.ts';
 import { Observer } from '../../scenarios/lib/observer.ts';
 import { clock, context, jobsHost, routes } from './fake.ts';
@@ -409,8 +410,7 @@ const stopBody = (reason: string) =>
   `<!-- nibfin:pending -->\nNibfin stopped and needs a person.\n\n- Code: STAGE_BLOCKED\n- Run: https://github.com/o/exec/actions/runs/46027033527\n\n\`\`\`text\n${reason}\n\`\`\``;
 const fenced = `Writer returned blocked (${blockedUrl}): ${'the rebase onto main conflicts in src/app.ts and the other side cannot hold; '.repeat(5)}see ${blockedUrl}`;
 const collapse = (body: string) =>
-  body
-    .replace(/<!--[\s\S]*?-->/g, '')
+  withoutHtmlComments(body)
     .replace(/\s+/g, ' ')
     .trim();
 const escape = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -447,6 +447,12 @@ test('a stop comment of about 600 characters appears in the pending reason in fu
       `^Error: gave up waiting for a marked review comment: #6 has pending${noRecord()}; last Nibfin comment: ${escape(text)}$`,
     ),
   );
+});
+
+test('a comment opening left by a removal is not quoted in the pending reason', async () => {
+  const k = stopKit('<!-- nibfin:pending -->\nStopped <!<!-- x -->-- hidden -->here <!-- never ends');
+  const reason = await k.stageGone('o/exec', 6, 'shape')(await k.obs.next());
+  equal(reason, `#6 has pending${noRecord(15)}; last Nibfin comment: Stopped here never ends`);
 });
 
 test('a stop comment over the limit is cut at its end on a whole token, with the dropped count and the comment URL', async () => {
