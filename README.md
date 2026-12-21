@@ -16,6 +16,7 @@
 
 <p align="center">
   <a href="https://mcptry.com/servers/io.github.taco3064/nibfin"><img src="https://mcptry.com/badge/io.github.taco3064/nibfin" alt="mcptry"></a>
+  <a href="https://scorecard.dev/viewer/?uri=github.com/taco3064/nibfin-e2e"><img src="https://api.scorecard.dev/projects/github.com/taco3064/nibfin-e2e/badge" alt="OpenSSF Scorecard"></a>
 </p>
 
 ## Nibfin
