@@ -144,7 +144,7 @@ test('an e2e Issue that changes harness code or the sandbox template selects eve
     match(
       p.summary,
       new RegExp(
-        `selected every rule \\| harness, provisioning or sandbox template changed: ${changed.replace(/\./g, '\\.')}`,
+        `selected every rule \\| harness, provisioning or sandbox template changed: ${changed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`,
       ),
     );
   }

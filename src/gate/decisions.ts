@@ -5,9 +5,9 @@ export interface Decision {
   reason: string;
 }
 
-/** A table cell: one line, pipes and backticks escaped, capped. */
+/** A table cell: one line, backslashes and pipes escaped, backticks replaced, capped. */
 function cell(text: string): string {
-  const one = text.replace(/\r?\n/g, ' ⏎ ').replace(/\|/g, '\\|').replace(/`/g, "'");
+  const one = text.replace(/\r?\n/g, ' ⏎ ').replace(/[\\|]/g, '\\$&').replace(/`/g, "'");
   return one.length > 500 ? one.slice(0, 500) + ' …' : one;
 }
 

@@ -79,8 +79,11 @@ async function fake(body: string, script = ''): Promise<Page> {
   return page;
 }
 
+/** `text` as a script string literal that cannot close the `<script>` element holding it. */
+const literal = (text: string) => JSON.stringify(text).replace(/</g, '\\u003c');
+
 const draw = (ms: number, html: string) =>
-  `setTimeout(() => document.body.insertAdjacentHTML('beforeend', ${JSON.stringify(html)}), ${ms});`;
+  `setTimeout(() => document.body.insertAdjacentHTML('beforeend', ${literal(html)}), ${ms});`;
 
 test('text drawn after a delay ends the wait as soon as it is shown', async (t) => {
   if (skipped) return t.skip(skipped);
@@ -212,7 +215,7 @@ async function repairPage(ms: number | undefined, inner: string): Promise<Page> 
   const fill =
     ms === undefined
       ? ''
-      : `setTimeout(() => { d.innerHTML = ${JSON.stringify(inner)}; }, ${ms});`;
+      : `setTimeout(() => { d.innerHTML = ${literal(inner)}; }, ${ms});`;
   return fake(
     `<article><h3>${fixture.title}</h3><a href="https://github.com/o/r/issues/7">#7</a>
       <button>Pause</button><button id="repair">排除</button></article>`,

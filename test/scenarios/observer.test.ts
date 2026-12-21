@@ -186,7 +186,7 @@ test('a wait whose refreshes keep failing ends once snapshots stopped, naming th
     match(
       err.message,
       new RegExp(
-        `^snapshots stopped while waiting for A to close: no snapshot read for \\d+ min \\(last snapshot 1 at ${iso(0).replace(/\./g, '\\.')}\\); last failed read at 20\\d\\d-.*Z: GitHub GET /repos/o/exec/issues.* returned 502: Bad Gateway; check GitHub's status and the runner's network; observed: o/exec#1 open; last read error: .*502`,
+        `^snapshots stopped while waiting for A to close: no snapshot read for \\d+ min \\(last snapshot 1 at ${iso(0).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\); last failed read at 20\\d\\d-.*Z: GitHub GET /repos/o/exec/issues.* returned 502: Bad Gateway; check GitHub's status and the runner's network; observed: o/exec#1 open; last read error: .*502`,
       ),
     );
     const took = (c.now() - started) / MIN;

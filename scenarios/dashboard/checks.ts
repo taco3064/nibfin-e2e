@@ -2,6 +2,7 @@
 import type { Comment } from '../lib/analysis.ts';
 import { markerOf, time } from '../lib/analysis.ts';
 import { PENDING_MARKER } from '../lib/marks.ts';
+import { withoutHtmlComments } from '../lib/html-comments.ts';
 import { causeCodes } from '../lib/joblog.ts';
 import { briefRecord, labelAddedAt, RESOLUTION_CLASSES, resolutionRecord } from '../lib/resolution.ts';
 import type { ResolutionRecord } from '../lib/resolution.ts';
@@ -2537,7 +2538,7 @@ function headingText(line: string): string | undefined {
 export function nextStepLines(body: string): string[] {
   const out: string[] = [];
   let inNext = false;
-  for (const line of body.replace(/<!--[\s\S]*?-->/g, '').split(/\r?\n/)) {
+  for (const line of withoutHtmlComments(body).split(/\r?\n/)) {
     if (!line.trim() || /^\s*(```|~~~)/.test(line)) continue;
     const h = headingText(line);
     if (h !== undefined) {
@@ -2578,7 +2579,7 @@ export function optionOfChoice(name: string, options: { n: number; text: string 
 export function decisionOption(body: string): number | undefined {
   const marked = /<!--\s*nibfin:[^>]*\boption\s*[=:]\s*(\d+)/i.exec(body);
   if (marked) return Number(marked[1]);
-  const text = body.replace(/<!--[\s\S]*?-->/g, '').trim();
+  const text = withoutHtmlComments(body).trim();
   const only = /^(?:option|選項)?\s*(\d+)$/i.exec(text);
   return only ? Number(only[1]) : undefined;
 }

@@ -6,6 +6,7 @@ import type { GitHub } from '../../src/host/github.ts';
 import type { Outcome } from '../../src/types.ts';
 import { markerOf, time } from './analysis.ts';
 import type { Comment, Issue } from './analysis.ts';
+import { withoutHtmlComments } from './html-comments.ts';
 import { PENDING_MARKER } from './marks.ts';
 import { redact } from './check.ts';
 
@@ -259,7 +260,7 @@ function topLevel(line: string): boolean {
  */
 export function parseRecord(c: Comment): ResolutionRecord {
   const body = c.body ?? '';
-  const lines = body.replace(/<!--[\s\S]*?-->/g, '').split(/\r?\n/);
+  const lines = withoutHtmlComments(body).split(/\r?\n/);
   let classLabel: string | undefined;
   let cause: string | undefined;
   let nextSteps = false;
