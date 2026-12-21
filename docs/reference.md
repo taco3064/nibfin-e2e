@@ -1012,17 +1012,24 @@ text only, and the Dashboard's responses are never mocked or intercepted.
 
 ## MCP scenarios
 
-e2e calls the Nibfin MCP tools directly on the staging Worker's `/mcp` with the test owner's App user
-token, and judges only the data the tools return (Proposal R14.27, R8.15). The in-chat card UI, the
-Claude client and its authorization flow are not tested.
+e2e calls the Nibfin MCP tools directly on the staging Worker's `/mcp`, with the test owner's App user
+token or, for what the Worker serves without sign-in, without any credential, and judges only the data
+the calls return (Proposal R14.27, R14.32, R8.15). The in-chat card UI, the Claude client and its
+authorization flow are not tested.
 
 **The client** (`createMcpClient`, `scenarios/lib/mcp.ts`) gives `initialize`, `listTools`, `callTool`
-and, for a call with another Bearer, `post`. It sends one JSON-RPC 2.0 message per `POST /mcp`
+and, for one message (also with another Bearer), `post`. It sends one JSON-RPC 2.0 message per `POST /mcp`
 (MCP Streamable HTTP, asking for protocol version `2025-06-18`):
 
 - headers `Content-Type: application/json`, `Accept: application/json, text/event-stream`,
   `Authorization: Bearer <token>` and `User-Agent: nibfin-e2e`; after `initialize` also
   `MCP-Protocol-Version` and, when the server gave one, `Mcp-Session-Id`;
+- a client made with a `null` token sends no `Authorization` header at all, unless `post` is given a
+  Bearer;
+- an answer's `WWW-Authenticate` header is returned when it has one;
+- an answer that arrived but is not accepted (a status other than 200, a JSON-RPC error of a request
+  other than `tools/call`, a refused notification) is thrown as `McpAnswerError`, which carries the
+  answer, so a scenario can tell it from a failed or unreadable read;
 - an answer as `application/json` or as `text/event-stream`;
 - 60 s for each call, answer included; no redirect is followed; a URL that is not the bare origin of a
   `workers.dev` Worker is refused before anything is sent;
@@ -1050,6 +1057,32 @@ not a pass of that half. While the Worker does not implement R14.27, the token g
 fails under R14.27, quoting the status and the start of the answer, and the [gate](#gate) reports the
 rule `waiting` while an open nibfin-core `scope` Issue lists it in its `Proposal rules:` line
 (or its Shape's).
+
+**`mcp-anonymous`** (Linux, R14.32) reads only and needs no provisioning step. It uses one client
+without a token and, only to compare the tool lists, one with the App user token:
+
+- without sign-in, `initialize`, `notifications/initialized`, `ping` and `tools/list` are answered;
+- that `tools/list` names the same tools, with the same definitions, as the signed-in one. The card link
+  `_meta.ui` is ignored: the Worker adds it only while it can read the in-chat view, so two correct
+  reads can differ in it. When the lists differ only there, the reason says so;
+- without sign-in, `docs_search` for `nibfin` returns results and `docs_read` of the first one (or of
+  the website's root without one) returns page content. `mcp-docs-usage` judges what they say;
+- without sign-in, `tools/call whoami` and `resources/list` get HTTP 401 with a `WWW-Authenticate`
+  `Bearer` challenge whose `resource_metadata` is on the staging Worker's origin, at
+  `/.well-known/oauth-protected-resource/mcp` or `/.well-known/oauth-protected-resource`. The URL is
+  not fetched;
+- with a random, well-formed `ghu_` token, `initialize`, `notifications/initialized`, `ping`,
+  `tools/list`, `docs_search` and `docs_read` each get HTTP 401 (only the status is judged).
+
+A verdict on R14.32 is recorded only when the answer shows the rule is broken: for an open call, a 401,
+a 403 or a JSON-RPC error; for a call that must be refused, any other 2xx or 4xx answer, or a 401
+without that challenge. A 5xx, 408, 429 or redirect of a refused call, the JSON-RPC error `-32603` (also
+a used-up quota), no response, an unreadable answer, a tool refusal or an unexpected result of a doc
+tool, and a signed-in list that cannot be read are not judged, so the outcome has no `failedRules`.
+Its reason always ends with a note that the expired-token part of R14.32 was not exercised. While the
+Worker refuses every request without a Bearer and the other reads succeed, every failure is a verdict,
+and the [gate](#gate) reports the rule `waiting` while an open nibfin-core `scope` Issue lists it in its
+`Proposal rules:` line (or its Shape's).
 
 **`mcp-status`** (Linux, R14.17, R14.19, R14.23) calls `view_person` and `view_repo` (for the execution
 sandbox) and judges the data they return. It needs the `nibfin` step.
@@ -1461,8 +1494,8 @@ Scenarios that run fixture Issues use the shared library in `scenarios/lib/`:
   `readLiveBuild` makes the same call and returns the commit the Worker was built from;
   `readLiveSummary` returns the call, the start of the answer, the build and the whole JSON object, which
   `live-page` reads the staging station summary from.
-- `createMcpClient` (`mcp.ts`) calls the staging Worker's `/mcp` with the App user token; see
-  [MCP scenarios](#mcp-scenarios).
+- `createMcpClient` (`mcp.ts`) calls the staging Worker's `/mcp` with the App user token or without
+  any credential; see [MCP scenarios](#mcp-scenarios).
 - `readHostPorts` (`listeners.ts`) reads what nibfin-host's container publishes
   (`HostConfig.NetworkMode` and `HostConfig.PortBindings` only) and which TCP sockets listen inside it
   (`/proc/net/tcp` and `/proc/net/tcp6`). With the host's network the sockets cannot be told apart,
