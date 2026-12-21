@@ -427,6 +427,14 @@ test('release checks again and writes nothing when a tag appeared during the wai
   deepEqual(w.writes, []);
 });
 
+test("release uploads the workflow's attestation bundle with the executables", async () => {
+  const w = new World();
+  const r = await release(w, { assets: { ...goodAssets, 'gh-nibfin_v1.2.3_provenance.intoto.jsonl': '{"mediaType":"bundle"}' } });
+  equal(r.code, 0, r.stderr);
+  equal(w.writes.filter((line) => line.startsWith('POST https://uploads.github.com/')).length, 4);
+  ok(r.json.written.some((line: string) => line.includes('gh-nibfin_v1.2.3_provenance.intoto.jsonl')));
+});
+
 test('release validates the assets before any write', async () => {
   const cases: [Record<string, string | null>, RegExp][] = [
     [{}, /assets directory is empty/],
