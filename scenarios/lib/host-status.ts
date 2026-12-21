@@ -257,11 +257,22 @@ export function commandOutput(r: ExecResult): string {
   return `stderr: ${end(r.stderr)}; stdout: ${end(r.stdout)}`;
 }
 
-/** Runs `gh nibfin status --json` through `run` and parses it; a non-zero exit throws with the end of both streams. */
-export async function readHostStatus(run: (args: string[]) => Promise<ExecResult>): Promise<HostStatus> {
+/**
+ * Runs `gh nibfin status --json` through `run` once and returns the printed output with what it parses
+ * to, for a caller that also reads what the parsed status does not hold, such as the Worker's job list.
+ * A non-zero exit throws with the end of both streams.
+ */
+export async function readHostStatusOutput(
+  run: (args: string[]) => Promise<ExecResult>,
+): Promise<{ stdout: string; status: HostStatus }> {
   const r = await run(['status', '--json']);
   if (r.code !== 0) throw new Error(`gh nibfin status --json exited ${r.code}: ${commandOutput(r)}`);
-  return parseHostStatus(r.stdout);
+  return { stdout: r.stdout, status: parseHostStatus(r.stdout) };
+}
+
+/** Runs `gh nibfin status --json` through `run` and parses it; a non-zero exit throws with the end of both streams. */
+export async function readHostStatus(run: (args: string[]) => Promise<ExecResult>): Promise<HostStatus> {
+  return (await readHostStatusOutput(run)).status;
 }
 
 /** What the repository view says of one Repository's registration (Proposal R5.49). */
