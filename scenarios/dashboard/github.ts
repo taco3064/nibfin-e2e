@@ -2,18 +2,17 @@
 import type { GitHub } from '../../src/host/github.ts';
 import { runningJobContainers } from '../lib/containers.ts';
 import {
-  errorLine,
   jobListProblem,
   jobText,
   logDeletedIssueJobs,
-  readHostStatus,
+  readHostStatusOutput,
   withoutDeletedIssueJobs,
-  workerOfOwner,
 } from '../lib/host-status.ts';
 import type { HostJob } from '../lib/host-status.ts';
 import type { RunnerHost } from '../lib/runners.ts';
 import { ALL_FIXTURE_TITLES, FIXTURES, fixtureTitle, labelMismatch, quietProblems } from './checks.ts';
 import type { FixtureKey, FixtureSpec, IssueState, QuietInput } from './checks.ts';
+import { quietWorker } from './quiet-worker.ts';
 
 export interface Issue extends IssueState {
   id: number;
@@ -171,46 +170,47 @@ export interface QuietDeps {
 }
 
 /**
- * The running Job containers of both sandboxes, nibfin-host's jobs and the Worker's queue, as
- * `quietProblems` takes them. The held jobs whose sandbox Issue GitHub confirms as deleted are not
- * in `jobs` but in `deleted`.
+ * The running Job containers of both sandboxes, nibfin-host's jobs and the Worker's queued and running
+ * jobs, as `quietProblems` takes them. The held jobs whose sandbox Issue GitHub confirms as deleted
+ * are not in `jobs` but in `deleted`. `held` is set when all the Worker's remaining work is held for
+ * another, offline host.
  */
 async function activeJobs({
   github,
   sandboxes,
   host,
-}: QuietDeps): Promise<Pick<QuietInput, 'containers' | 'jobs' | 'queued'> & { deleted: HostJob[] }> {
+}: QuietDeps): Promise<Pick<QuietInput, 'containers' | 'jobs' | 'worker'> & { deleted: HostJob[]; held: boolean }> {
   const containers = [];
   for (const repo of [sandboxes.execution, sandboxes.peer])
     containers.push({ repo, ids: await runningJobContainers(host.exec, repo) });
-  const status = await readHostStatus(host.ghNibfin);
+  const read = await readHostStatusOutput(host.ghNibfin);
+  const { status } = read;
   const unread = jobListProblem(status);
   const counted = unread === undefined ? await withoutDeletedIssueJobs(github, sandboxes, status) : undefined;
-  const owner = sandboxes.execution.split('/')[0] as string;
-  const w = workerOfOwner(status, owner);
-  const error = w ? w.queueError : (status.error ?? status.hostError);
+  const deleted = counted?.deleted ?? [];
+  const work = quietWorker(read, sandboxes, deleted);
   return {
     containers,
     jobs: counted
       ? { list: (counted.status.nibfinHost?.jobs ?? []).map((j) => counted.unconfirmed.get(j) ?? jobText(j)) }
       : { unread: String(unread) },
-    deleted: counted?.deleted ?? [],
-    queued: w?.queue?.queued ?? {
-      unread: error ? errorLine(error) : w ? 'status reports none and no error' : `status lists no Nibfin Worker of ${owner}`,
-    },
+    deleted,
+    worker: work && ('remaining' in work ? work.remaining : work),
+    held: work !== undefined && 'held' in work && work.held,
   };
 }
 
 /**
  * Read-only precondition: nothing outside this Issue's fixtures can start a local agent
- * Job. Throws, naming each item, when earlier work in the sandboxes is still active.
+ * Job. Throws, naming each item, when earlier work in the sandboxes is still active. It waits for that
+ * work for a bounded time, but not once all the Worker's remaining work is held for an offline host.
  */
 export async function assertQuietSandboxes(deps: QuietDeps): Promise<void> {
   const { github: gh, sandboxes } = deps;
   const r = `/repos/${sandboxes.execution}`;
   const active = await until(
     () => activeJobs(deps),
-    (a) => !quietProblems({ ...a, issues: [], pulls: [], fixtures: [] }).length,
+    (a) => a.held || !quietProblems({ ...a, issues: [], pulls: [], fixtures: [] }).length,
     deps.jobsTimeoutMs ?? 300_000,
     10_000,
   );

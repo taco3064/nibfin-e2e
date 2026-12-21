@@ -83,7 +83,7 @@ test('quiet sandboxes: unpaused non-fixture stage Issues, open PRs, Job containe
   const base: Parameters<typeof quietProblems>[0] = {
     containers: [{ repo: 'o/x', ids: [] }],
     jobs: { list: [] },
-    queued: 0,
+    worker: undefined,
     issues: [],
     pulls: [],
     fixtures: ['[e2e #298] Dashboard fixture E'],
@@ -94,7 +94,7 @@ test('quiet sandboxes: unpaused non-fixture stage Issues, open PRs, Job containe
       ...base,
       containers: [{ repo: 'o/x', ids: ['0123456789abcdef'] }],
       jobs: { list: ['shape of o/x#1 (held with AGENT_RUN_FAILED)'] },
-      queued: 2,
+      worker: 'the Worker of o counts 2 queued and 0 running job(s)',
       issues: [
         {
           repo: 'o/x',
@@ -113,13 +113,13 @@ test('quiet sandboxes: unpaused non-fixture stage Issues, open PRs, Job containe
     [
       'Job container 0123456789ab of o/x is running',
       'nibfin-host has the shape of o/x#1 (held with AGENT_RUN_FAILED)',
-      "2 job(s) wait in the Worker's queue",
+      'the Worker of o counts 2 queued and 0 running job(s)',
       'o/x#1 is open with scope and neither pause nor pending',
       'o/x#6 is open with request and neither pause nor pending',
       'pull request #7 is open',
     ],
   );
-  deepEqual(quietProblems({ ...base, jobs: { unread: 'its service is inactive' }, queued: { unread: 'HTTP 502' } }), [
+  deepEqual(quietProblems({ ...base, jobs: { unread: 'its service is inactive' }, worker: { unread: 'HTTP 502' } }), [
     "nibfin-host's jobs could not be read: its service is inactive",
     "the Worker's queue could not be read: HTTP 502",
   ]);

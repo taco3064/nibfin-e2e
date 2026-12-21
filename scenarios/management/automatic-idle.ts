@@ -1,5 +1,6 @@
-// The work the owner's Worker still has, as runner-add-setup names it when that work keeps it from
-// running `station add --jobs auto` (Proposal R5.43, R1.14).
+// The work the owner's Worker still has, as it is named when that work keeps runner-add-setup from
+// running `station add --jobs auto`, or keeps the sandboxes from being quiet for dashboard-updates
+// (Proposal R5.43, R1.14).
 import { redact } from '../lib/check.ts';
 import { errorLine, workerOfOwner } from '../lib/host-status.ts';
 import type { HostStatus } from '../lib/host-status.ts';
@@ -33,8 +34,11 @@ function ownerlessErrors(status: HostStatus): string[] {
     });
 }
 
-/** The parsed entry of the Worker of `owner` with the job list of the entry as printed; undefined when status lists none. */
-function ownerEntry(read: { stdout: string; status: HostStatus }, owner: string) {
+/**
+ * The parsed entry of the Worker of `owner` with the job list of the entry as printed, and the number
+ * of its items that name no Repository and stage; undefined when status lists none.
+ */
+export function ownerEntry(read: { stdout: string; status: HostStatus }, owner: string) {
   const worker = workerOfOwner(read.status, owner);
   if (!worker) return undefined;
   // The parsed Workers keep the printed order; one shared Worker is listed once for each installation.
@@ -83,9 +87,14 @@ const sameSubject = (a: ListedJob, b: ListedJob): boolean =>
  * wait: each job is running for a host other than this machine's nibfin-host that is offline, or is
  * queued behind such a job of the same subject. The Worker keeps that work until its offline limit
  * (Proposal R4.23). Undefined for any other work, and whenever the list is not known to name every
- * counted job, so that a missing list is never taken as no jobs.
+ * counted job, so that a missing list is never taken as no jobs. Listed jobs that `uncounted` matches
+ * are left out of the judgement and of the result, after the list was checked against the counts.
  */
-export function heldForOfflineHosts(read: { stdout: string; status: HostStatus }, owner: string): ListedJob[] | undefined {
+export function heldForOfflineHosts(
+  read: { stdout: string; status: HostStatus },
+  owner: string,
+  uncounted: (job: ListedJob) => boolean = () => false,
+): ListedJob[] | undefined {
   const local = read.status.nibfinHost?.name;
   const entry = ownerEntry(read, owner);
   if (local === undefined || !entry?.worker.queue) return undefined;
@@ -93,11 +102,12 @@ export function heldForOfflineHosts(read: { stdout: string; status: HostStatus }
   const total = entry.worker.queue.queued + entry.worker.queue.running;
   // A `jobs` value that is not a list reads as `absent`.
   if (list === 'absent' || jobsError !== undefined || unnamed > 0 || total === 0 || jobs.length !== total) return undefined;
-  const held = jobs.filter(
+  const counted = jobs.filter((j) => !uncounted(j));
+  const held = counted.filter(
     (j) => j.raw.state === 'running' && j.host !== undefined && j.host !== local && j.raw.online === false && isCode(j.raw.waiting, 'HOST_OFFLINE'),
   );
   const behind = (j: ListedJob) => j.raw.state === 'queued' && isCode(j.raw.waiting, 'EARLIER_JOB') && held.some((h) => sameSubject(h, j));
-  return held.length && jobs.every((j) => held.includes(j) || behind(j)) ? jobs : undefined;
+  return held.length && counted.every((j) => held.includes(j) || behind(j)) ? counted : undefined;
 }
 
 /** Why the wait ends on the jobs `heldForOfflineHosts` returned: each job, how long the Worker keeps it, and what to do. */

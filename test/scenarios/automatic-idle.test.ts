@@ -1,5 +1,5 @@
 // The text runner-add-setup gives of the work left on the owner's Worker.
-import { equal, match } from 'node:assert/strict';
+import { deepEqual, equal, match } from 'node:assert/strict';
 import { test } from 'node:test';
 import { heldForOfflineHosts, heldWork, workerWork } from '../../scenarios/management/automatic-idle.ts';
 import { parseHostStatus } from '../../scenarios/lib/host-status.ts';
@@ -106,6 +106,21 @@ test('any other work, alone or beside held jobs, is left to the bounded wait', (
   // EARLIER_JOB behind a job that is not held.
   equal(held([{ ...running, host: 'other', online: true }, { ...BEHIND, repo: 'o/peer', issue: 1 }], 1, 1), undefined);
   equal(held([BEHIND], 1, 0), undefined);
+});
+
+test('jobs the caller does not count are left out, after the list was checked against the counts', () => {
+  const own = { repo: 'o/peer', issue: 5, stage: 'shape', state: 'running', host: 'desk', online: true };
+  const uncounted = (j: { repo: string; issue?: number }) => j.repo === 'o/peer' && j.issue === 5;
+  const read = (jobs: unknown[], running: number) => {
+    const workers = [entry({ queue: queue(0, running), jobs })];
+    const stdout = JSON.stringify({ host: { nibfinHost: { installed: true, name: 'desk', slots: [], jobs: [] } }, nibfin: { path: 'worker', host: 'present', workers } });
+    return heldForOfflineHosts({ stdout, status: parseHostStatus(stdout) }, 'o', uncounted);
+  };
+  equal(held([HELD, own], 0, 2), undefined);
+  deepEqual(read([HELD, own], 2)?.map((j) => j.issue), [3]);
+  equal(read([own], 1), undefined);
+  // The uncounted job does not stand in for one the list lacks.
+  equal(read([HELD, own], 3), undefined);
 });
 
 test('a missing or incomplete job list, or unknown counts or host name, never ends the wait', () => {

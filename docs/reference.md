@@ -909,11 +909,20 @@ text only, and the Dashboard's responses are never mocked or intercepted.
   only fixture E (created by `dashboard-updates`) starts one local Job.
 - `dashboard-updates` requires earlier work in the sandboxes to have settled:
   no running Job container of either sandbox, no job nibfin-host runs or holds (except
-  [held jobs of deleted Issues](#held-jobs-of-deleted-issues)), none waiting in the Worker's
-  queue, no unpaused `scope` or `request` Issue other than the fixtures, and no
+  [held jobs of deleted Issues](#held-jobs-of-deleted-issues)), no job queued or running
+  in the Worker on any host (except the Worker's running entry, on this machine, of such a
+  deleted Issue's job), no unpaused `scope` or `request` Issue other than the fixtures, and no
   open pull request in the execution sandbox. nibfin-host's own container always runs and does not count. A source that cannot be read is not quiet.
-  Otherwise it fails with a precondition reason naming what is still active, and
-  asserts nothing about the product.
+  It waits up to 5 minutes for containers and jobs to end. It stops waiting at once when all
+  the Worker's remaining work is held for another, offline host, or queued behind such work:
+  the Worker keeps that work until its offline limit, so run again once that host reconnects
+  or the Worker has taken the work back.
+  Otherwise, or after that time, it fails with a precondition reason naming what is still
+  active, and asserts nothing about the product. For the Worker it gives the queued and
+  running counts and each listed job (state, stage, Repository with Issue or commit, host and
+  waiting reason), and says when the counts or the list are missing or incomplete; a stop for
+  held work names those jobs without the counts. Repositories other than the two sandboxes
+  appear as `<owner>/another-repository` in this Worker text.
 - `dashboard-updates` creates fixture E only when every concurrent job of the station is idle on
   `scripted`. The start and end of E's job are those of its container in Podman's
   events. If the job ends before the checks of a busy station are done, the scenario

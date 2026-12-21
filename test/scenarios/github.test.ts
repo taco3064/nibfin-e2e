@@ -219,7 +219,7 @@ test('the quiet check names a job nibfin-host holds, a queued job and each sourc
     }),
     /nibfin-host has the shape of o\/exec#5 \(job [0-9a-f-]+, scripted, held with AGENT_USAGE_LIMIT,/,
   );
-  match(await problems((h) => (h.queued = 1)), /1 job\(s\) wait in the Worker's queue/);
+  match(await problems((h) => (h.queued = 1)), /the Worker of o counts 1 queued and 0 running job\(s\); status gives no job list/);
   match(
     await problems((h) => (h.error = { code: 'host_unreachable', message: 'no answer' })),
     /nibfin-host's jobs could not be read: it reports host_unreachable: no answer/,
@@ -247,7 +247,7 @@ test('the quiet check does not count a held job of a deleted sandbox Issue, and 
   match(unconfirmed.said, /nibfin-host has the shape of o\/peer#5 \(job [^)]*\), its Issue is not confirmed as deleted: GitHub GET \/repos\/o\/peer\/issues\/5 returned 200/);
   deepEqual(unconfirmed.logs, []);
 
-  match((await check([5], (h) => (h.queued = 1))).said, /still active.*: 1 job\(s\) wait in the Worker's queue$/);
+  match((await check([5], (h) => (h.queued = 1))).said, /still active.*: the Worker of o counts 1 queued and 0 running job\(s\); status gives no job list \(no jobs field\)$/);
   const running = await check([5], (h) => (h.jobs = [{ ...held, state: 'running', code: undefined }]));
   match(running.said, /nibfin-host has the shape of o\/peer#5 \(job [^)]*, running, [^)]*\)$/);
   // An incomplete job list is judged as unread, whatever the Issues of its jobs are.

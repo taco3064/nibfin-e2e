@@ -62,8 +62,8 @@ export interface QuietInput {
   containers: { repo: string; ids: string[] }[];
   /** The jobs nibfin-host runs or holds, as text, or why they could not be read in full. */
   jobs: { list: string[] } | { unread: string };
-  /** How many jobs wait in the Worker's queue, or why that could not be read. */
-  queued: number | { unread: string };
+  /** The work the Worker still has, as text, or why its queue could not be read; undefined when it has none. */
+  worker: string | { unread: string } | undefined;
   /** Open Issues per sandbox. */
   issues: { repo: string; issues: IssueState[] }[];
   /** Open pull requests of the execution sandbox. */
@@ -79,8 +79,8 @@ export function quietProblems(input: QuietInput): string[] {
     for (const id of ids) out.push(`Job container ${id.slice(0, 12)} of ${repo} is running`);
   if ('unread' in input.jobs) out.push(`nibfin-host's jobs could not be read: ${input.jobs.unread}`);
   else for (const j of input.jobs.list) out.push(`nibfin-host has the ${j}`);
-  if (typeof input.queued !== 'number') out.push(`the Worker's queue could not be read: ${input.queued.unread}`);
-  else if (input.queued) out.push(`${input.queued} job(s) wait in the Worker's queue`);
+  if (typeof input.worker === 'string') out.push(input.worker);
+  else if (input.worker) out.push(`the Worker's queue could not be read: ${input.worker.unread}`);
   for (const { repo, issues } of input.issues) {
     for (const i of issues) {
       if (input.fixtures.includes(i.title)) continue;
