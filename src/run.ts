@@ -24,8 +24,6 @@ import type {
   StepOutcome,
 } from './types.ts';
 
-export { scenarioGroups } from './order.ts';
-
 /** Why an `--all` run without real AI cannot release: its real-AI smoke rules did not run (Proposal R8.16, R8.27). */
 export function releaseCheckReason(count: number): string {
   return `${count} real-AI smoke rule${count === 1 ? ' is' : 's are'} not run without real AI; a release needs a full run with real AI (R8.16, R8.27)`;

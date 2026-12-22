@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { main } from '../../src/gate/cli.ts';
 import { makePlan } from '../../src/gate/plan.ts';
 import type { Plan, PlanRequest } from '../../src/gate/plan.ts';
-import { lastRetestStart, retestHistory } from '../../src/gate/retest.ts';
+import { retestHistory } from '../../src/gate/retest.ts';
 import type { Env } from '../../src/host/exec.ts';
 import { map, scenarios } from '../fixtures.ts';
 import { FakeGate } from './fake.ts';
@@ -144,6 +144,9 @@ const run = (id: number, over: Partial<FakeWorkflowRun> = {}): FakeWorkflowRun =
   run_started_at: '2026-11-27T10:00:00Z',
   ...over,
 });
+
+/** When the newest retest run that tested its selection was queued, or null. */
+const lastRetestStart = async (...args: Parameters<typeof retestHistory>) => (await retestHistory(...args)).last;
 
 test('lastRetestStart skips cancelled, Proposal-update, unfinished and own runs, and takes the earlier time', async () => {
   const gh = new FakeGate();

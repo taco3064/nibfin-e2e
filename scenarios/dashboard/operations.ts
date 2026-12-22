@@ -84,7 +84,6 @@ export const STATION_UPGRADE = /^upgrade\b/i;
 
 /** The repo view's operation (R9.15): Init where Nibfin is not used yet. Upgrade belongs to the host, in the Station view. */
 export const REPO_OPERATION = { init: /^init\b/i } as const;
-export { repoViewOf } from './support.ts';
 
 /**
  * Opens `repo` in the repo view and returns its `op` button. When the view does not show

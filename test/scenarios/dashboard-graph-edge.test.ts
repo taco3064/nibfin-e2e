@@ -4,7 +4,7 @@
 import { deepEqual, equal, match } from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  edgeNamesPair,
+  namesPair,
   FIXTURES,
   fixtureTitle,
   GRAPH_NAMES_MAX,
@@ -36,7 +36,7 @@ function issues(numbers: Partial<Record<Key, number>> = {}, titles: Partial<Reco
 const ISSUES = issues();
 const of = (set: GraphIssues, key: Key) => set.fixtures.find((f) => f.key === key) as GraphFixture;
 const edge = (name: string, from: Key = 'B', to: Key = 'A', set = ISSUES) =>
-  edgeNamesPair(name, [of(set, from), of(set, to)], set);
+  namesPair(readName(name, set), of(set, from), of(set, to));
 
 test('the fixtures carry their repository, URL, blockers by key and closed state', () => {
   deepEqual(of(ISSUES, 'B').blockedBy, ['A', 'C', 'P']);

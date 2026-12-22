@@ -129,14 +129,9 @@ export const SHAPE_MARKER = '<!-- nibfin:shape -->';
 /** The label of the Issues the gate requests (Proposal R3.2, R8.20). */
 export const REQUEST_LABEL = 'request';
 
-/** The hidden first line of every body and comment filed for a gate run before Nibfin Plus's public list format. */
-export function runMarker(runId: string): string {
-  return `<!-- nibfin-e2e:run ${runId} -->`;
-}
-
 /**
  * A body or comment filed for a gate run: it starts with the run-marker line of Nibfin Plus, or
- * with `runMarker`'s, which earlier filings carry; the first group is the run id. A leg or entry
+ * with the older `<!-- nibfin-e2e:run <id> -->` line, which earlier filings carry; the first group is the run id. A leg or entry
  * marker, whose id is followed by more words, never matches.
  */
 export const RUN_MARKER_LINE = /^<!-- nibfin-(?:e2e|plus):run ([^\s>]+) -->(?:\r?\n|$)/;

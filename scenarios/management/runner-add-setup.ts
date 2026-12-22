@@ -1,7 +1,7 @@
 import { mkdirSync, rmSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseIni, readHostState, readTask, userRuntimeDir } from '../../src/host/hoststate.ts';
-import type { HostRun, LinuxHostState, WindowsHostState } from '../../src/host/hoststate.ts';
+import type { HostRun, WindowsHostState } from '../../src/host/hoststate.ts';
 import { STAGING_WORKER_URL } from '../../src/host/config.ts';
 import type { RunContext, Scenario } from '../../src/types.ts';
 import { Check, message, outcomeOf, redact, tail } from '../lib/check.ts';
@@ -38,12 +38,6 @@ export const hostRun =
   (ctx: RunContext): HostRun =>
     (argv, env) =>
       ctx.exec(argv, { env });
-
-/** User units enabled now that were not enabled before station add. */
-export function newEnabledUnits(before: LinuxHostState, now: LinuxHostState): string[] {
-  const had = new Set(before.units.filter((u) => u.state === 'enabled').map((u) => u.name));
-  return now.units.filter((u) => u.state === 'enabled' && !had.has(u.name)).map((u) => u.name);
-}
 
 export const newTasks = (before: WindowsHostState, now: WindowsHostState) =>
   now.tasks.filter((t) => !before.tasks.includes(t));

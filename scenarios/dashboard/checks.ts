@@ -989,12 +989,6 @@ export function clockSeconds(text: string): number | undefined {
   return h * 3600 + Number(m[2]) * 60 + Number(m[3] ?? 0);
 }
 
-/** Minutes after midnight of the first clock time in a text. */
-export function clockMinutes(text: string): number | undefined {
-  const s = clockSeconds(text);
-  return s === undefined ? undefined : Math.floor(s / 60);
-}
-
 /** Seconds after midnight of every clock time in a text, in order. */
 export function clockValues(text: string): number[] {
   return [...text.matchAll(new RegExp(CLOCK.source, 'gi'))].map((m) => clockSeconds(m[0]) as number);
@@ -1132,27 +1126,6 @@ export function shiftedBy(
     }
   }
   return closest ? { ok: best <= toleranceSeconds, closest } : { ok: false };
-}
-
-/** True when the shown clock times bracket the job within a minute (UTC times shown in UTC). */
-export function intervalMatches(
-  shown: string[],
-  startedAt: string,
-  completedAt: string,
-  toleranceMs = 60_000,
-): boolean {
-  const minuteOf = (iso: string) => {
-    const d = new Date(iso);
-    return d.getUTCHours() * 60 + d.getUTCMinutes() + d.getUTCSeconds() / 60;
-  };
-  const near = (shownMin: number, iso: string) => {
-    const diff = Math.abs(shownMin - minuteOf(iso));
-    return Math.min(diff, 1440 - diff) * 60_000 <= toleranceMs;
-  };
-  const mins = shown.flatMap((t) =>
-    [...t.matchAll(new RegExp(CLOCK.source, 'gi'))].map((m) => clockMinutes(m[0]) as number),
-  );
-  return mins.some((s) => near(s, startedAt)) && mins.some((e) => near(e, completedAt));
 }
 
 /** Why fixture F cannot be the R9.20 target: F must be scope+pause without shaped and Blocked by the open, undelivered, paused A. */
@@ -2488,16 +2461,6 @@ export function autoProblem(
   return undefined;
 }
 
-/** Whether an Issue may show 自動排除中 when read at `readAt` (see `autoProblem`). */
-export function autoEligible(
-  issue: { labels: string[] },
-  events: LabelEvent[],
-  comments: Comment[],
-  readAt: number,
-): boolean {
-  return autoProblem(issue, events, comments, readAt) === undefined;
-}
-
 /** R9.1's expected needs-intervention Issues: the held ones minus those shown as 自動排除中 and eligible (R9.52). */
 export function needsExpected<T extends { html_url: string }>(held: T[], autoShownEligible: T[]): T[] {
   const out = new Set(autoShownEligible.map((i) => i.html_url));
@@ -2903,7 +2866,7 @@ export function readName(name: string, { fixtures, viewed }: GraphIssues): NameR
 }
 
 /** Whether a reading names exactly the Issues `x` and `y`, in either order, and no other number. */
-function namesPair(r: NameReading, x: GraphFixture, y: GraphFixture): boolean {
+export function namesPair(r: NameReading, x: GraphFixture, y: GraphFixture): boolean {
   return (
     x !== y &&
     !(r.hashed && r.numbers.length) &&
@@ -2911,16 +2874,6 @@ function namesPair(r: NameReading, x: GraphFixture, y: GraphFixture): boolean {
     r.issues.includes(x) &&
     r.issues.includes(y)
   );
-}
-
-/**
- * Whether the accessible name `name` names exactly the edge between the two fixtures of `pair`
- * (Proposal R9.3: an edge's name contains the numbers of the dependent and the blocker; their order
- * and the connecting words are free). A name that also mentions a third Issue or another number,
- * such as one naming several edges, is not this edge's.
- */
-export function edgeNamesPair(name: string, pair: [GraphFixture, GraphFixture], issues: GraphIssues): boolean {
-  return namesPair(readName(name, issues), ...pair);
 }
 
 /** One element of the browser's accessibility tree (see `readNames` in views.ts). */

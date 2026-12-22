@@ -80,12 +80,6 @@ export async function restore(c: Check, what: string, fn: () => Promise<void>): 
   }
 }
 
-/** The slugs of the Apps whose install link a text has, each once. */
-export function installSlugs(text: string): string[] {
-  const links = text.matchAll(/https:\/\/github\.com\/apps\/([a-z0-9][a-z0-9_-]*)\/installations\/new(?![\w/-])/gi);
-  return [...new Set([...links].map((m) => m[1] as string))];
-}
-
 /**
  * The id of the staging App's installation on the Owner's account, read from the Owner's `gh nibfin
  * status --json`; it throws naming what was read when status lists none.

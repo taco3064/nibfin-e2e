@@ -10,11 +10,13 @@ import {
 } from '../../src/gate/history.ts';
 import { makePlan } from '../../src/gate/plan.ts';
 import type { Plan, PlanRequest } from '../../src/gate/plan.ts';
-import { runMarker } from '../../src/host/config.ts';
 import { ordered } from '../../src/order.ts';
 import { parsePlan } from '../../src/plan-file.ts';
 import type { MapEntry, Scenario } from '../../src/types.ts';
 import { passed, scenario } from '../fixtures.ts';
+
+/** The older run marker line that earlier filings carry. */
+const runMarker = (runId: string) => `<!-- nibfin-e2e:run ${runId} -->`;
 import { FakeGate } from './fake.ts';
 import type { FakeIssue } from './fake.ts';
 

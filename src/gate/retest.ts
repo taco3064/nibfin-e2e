@@ -106,11 +106,3 @@ export async function retestHistory(gh: GitHub, ownRunId: string | undefined, re
     if (runs.length < PER_PAGE) return { last: null, interrupted };
   }
 }
-
-/**
- * When the newest completed, non-cancelled retest run (other than `ownRunId`) that tested its
- * selection was queued; null when there is none.
- */
-export async function lastRetestStart(gh: GitHub, ownRunId: string | undefined, registry: Registry): Promise<string | null> {
-  return (await retestHistory(gh, ownRunId, registry)).last;
-}

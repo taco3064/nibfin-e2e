@@ -12,6 +12,13 @@ npm ci --ignore-scripts
 npm run verify        # typecheck, lint and unit tests (the CI entry point)
 ```
 
+`npm run lint` (part of `verify`) also runs the dead-code check, `npm run deadcode`, in two passes:
+
+- the whole repository: files, exports and packages nothing uses;
+- production only, from `src/cli.ts` and `src/gate/cli.ts`: code that only tests reach.
+
+Every exception, with its reason, is written in `knip.jsonc` at the repository root.
+
 ## Running
 
 Every mode prints one JSON document to stdout; logs go to stderr.

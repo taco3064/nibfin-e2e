@@ -13,16 +13,6 @@ import type { ProviderRestart } from './runners.ts';
  */
 export const READ_ONLY_REPO = 'octocat/git-consortium';
 
-export interface Registration {
-  id: number;
-  name: string;
-  status: string;
-  busy: boolean;
-  /** The runner's operating system as GitHub reports it (for example `Linux`). */
-  os: string;
-  labels: { name: string }[];
-}
-
 export interface Issue {
   number: number;
   id: number;
@@ -108,9 +98,6 @@ export async function whoami(gh: GitHub): Promise<{ login: string; id: number }>
   return { login: data.login, id: data.id };
 }
 
-export const registrations = (gh: GitHub, repo: string) =>
-  gh.list<Registration>(`/repos/${repo}/actions/runners`, 'runners');
-
 export async function labelsOf(gh: GitHub, repo: string, n: number): Promise<string[]> {
   return (await gh.list<{ name: string }>(`/repos/${repo}/issues/${n}/labels`)).map((l) => l.name).sort();
 }
@@ -138,17 +125,6 @@ export async function readFile(
   );
   if (r.status === 404) return undefined;
   return { sha: r.data.sha, text: Buffer.from(r.data.content, 'base64').toString('utf8') };
-}
-
-/** Creates or replaces a file on main with the Contents API. */
-export async function putFile(gh: GitHub, repo: string, file: string, text: string, message: string): Promise<void> {
-  const existing = await readFile(gh, repo, file);
-  await gh.rest('PUT', `/repos/${repo}/contents/${path(file)}`, {
-    message,
-    content: Buffer.from(text, 'utf8').toString('base64'),
-    branch: 'main',
-    ...(existing ? { sha: existing.sha } : {}),
-  });
 }
 
 export const openPulls = (gh: GitHub, repo: string) =>

@@ -1,7 +1,7 @@
-// The Worker's host counts (Proposal R6.33) and build (R5.38) from its public GET /live, read without any credential.
+// The Worker's build (R5.38) from its public GET /live, read without any credential.
 import { deepEqual, equal, rejects } from 'node:assert/strict';
 import { test } from 'node:test';
-import { WorkerLiveError, readLiveBuild, readLiveSummary, readWorkerLive } from '../../scenarios/lib/worker-live.ts';
+import { WorkerLiveError, readLiveBuild, readLiveSummary } from '../../scenarios/lib/worker-live.ts';
 
 const workerUrl = 'https://nibfin-42.sub.workers.dev';
 const owner = { workerUrl };
@@ -15,15 +15,6 @@ function answering(body: string, status = 200, headers: Record<string, string> =
   return { fetchFn, calls };
 }
 
-test('one GET without a credential returns the two counts and follows no redirect', async () => {
-  const { fetchFn, calls } = answering('{"build":"abc","hosts":{"online":1,"total":3}}');
-  deepEqual(await readWorkerLive(fetchFn, { ...owner, workerUrl: `${workerUrl}/` }), { online: 1, total: 3 });
-  equal(calls.length, 1);
-  equal(calls[0]?.url, `${workerUrl}/live`);
-  deepEqual([calls[0]?.init.method, calls[0]?.init.redirect], ['GET', 'manual']);
-  equal(new Headers(calls[0]?.init.headers).has('authorization'), false);
-});
-
 test('the build is read from the same call; a Worker that names none gives null', async () => {
   const { fetchFn, calls } = answering('{"build":"abc","jobs":1}');
   equal(await readLiveBuild(fetchFn, owner), 'abc');
@@ -33,23 +24,20 @@ test('the build is read from the same call; a Worker that names none gives null'
   await rejects(readLiveBuild(answering('', 302).fetchFn, owner), { message: `GET ${workerUrl}/live returned 302: an empty body` });
 });
 
-test('each answer that is not the counts fails naming the URL and what came back', async () => {
+test('each answer that is not a JSON 200 fails naming the URL and what came back', async () => {
   const cases: [string, number, string][] = [
     ['no such route', 404, 'returned 404: no such route'],
     ['', 302, 'returned 302: an empty body'],
     ['<html>', 200, 'returned 200 without valid JSON: <html>'],
-    ['null', 200, 'returned 200 without the counts hosts.online and hosts.total: null'],
-    ['{"hosts":{"online":1}}', 200, 'returned 200 without the counts hosts.online and hosts.total: {"hosts":{"online":1}}'],
-    ['{"hosts":{"online":1,"total":-1}}', 200, 'returned 200 without the counts hosts.online and hosts.total: {"hosts":{"online":1,"total":-1}}'],
   ];
   for (const [body, status, want] of cases) {
     const { fetchFn } = answering(body, status, status === 302 ? { location: 'https://elsewhere.example' } : {});
-    await rejects(readWorkerLive(fetchFn, owner), { message: `GET ${workerUrl}/live ${want}` });
+    await rejects(readLiveBuild(fetchFn, owner), { message: `GET ${workerUrl}/live ${want}` });
   }
   const down: typeof fetch = async () => {
     throw new TypeError('fetch failed', { cause: Object.assign(new Error('x'), { code: 'ENOTFOUND' }) });
   };
-  await rejects(readWorkerLive(down, owner), { message: `GET ${workerUrl}/live got no response: ENOTFOUND` });
+  await rejects(readLiveBuild(down, owner), { message: `GET ${workerUrl}/live got no response: ENOTFOUND` });
 });
 
 test('a URL that is not a bare workers.dev origin is refused before any call', async () => {
@@ -67,7 +55,7 @@ test('a URL that is not a bare workers.dev origin is refused before any call', a
     '',
   ];
   for (const url of refused)
-    await rejects(readWorkerLive(fetchFn, { workerUrl: url }), {
+    await rejects(readLiveBuild(fetchFn, { workerUrl: url }), {
       message: `"${url}" is not the bare URL of a workers.dev Worker; GET /live was not sent`,
     });
   deepEqual(calls, []);

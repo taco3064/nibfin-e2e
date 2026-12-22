@@ -17,7 +17,6 @@ import type { Projection } from '../../scenarios/lib/containers.ts';
 import type { FixtureState } from '../../scenarios/lib/fixture.ts';
 import {
   recordRunnerEvent,
-  runnerSlot,
   slotsOf,
   waitForIdleRunners,
   withRunnerHistory,
@@ -29,18 +28,6 @@ import { createGitHub } from '../../src/host/github.ts';
 import type { FakeRuleset } from '../host/fakes.ts';
 import { EXEC, PEER, BASE_TREE, mainFiles, setup } from './kit.ts';
 import { eventLine } from './nibfin-host.ts';
-
-test('runnerSlot reads the slot from the registration suffix only', () => {
-  equal(runnerSlot('myhost-1a2b3c4d-claude-1'), 'claude-1');
-  equal(runnerSlot('myhost-1a2b3c4d-claude-12'), 'claude-12');
-  equal(runnerSlot('claude-1'), undefined);
-  equal(runnerSlot('x-other-1'), undefined);
-  equal(runnerSlot('x-claude-0'), undefined);
-  // Names with the running account's User ID keep the slot as the suffix, also without a node part.
-  equal(runnerSlot('ip-10-0-128-241-ca1872b2-u333159609-claude-1'), 'claude-1');
-  equal(runnerSlot('ip-10-0-128-241-ca1872b2-u333159609-claude-12'), 'claude-12');
-  equal(runnerSlot('ca1872b2-u127829492-claude-2'), 'claude-2');
-});
 
 test('slotsOf lists claude-1 to claude-<count>', () => {
   deepEqual(slotsOf(2), ['claude-1', 'claude-2']);

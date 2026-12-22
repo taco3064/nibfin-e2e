@@ -39,32 +39,6 @@ export async function removeLoginKey(exec: Exec, key: string): Promise<LoginFact
   return loginFacts(after.settings);
 }
 
-/** Paths (relative to the volume root) under `path` whose name matches the `find -name` pattern. */
-export async function listVolume(exec: Exec, volume: string, path = '.', name = '*'): Promise<string[]> {
-  const dir = path === '.' ? '/v' : `/v/${path}`;
-  const r = await exec([
-    'podman',
-    'run',
-    '--rm',
-    '-v',
-    `${volume}:/v:ro`,
-    HELPER_IMAGE,
-    'sh',
-    '-c',
-    'if [ -e "$1" ]; then find "$1" -name "$2"; fi',
-    'sh',
-    dir,
-    name,
-  ]);
-  if (r.code !== 0) throw new Error(`listing ${volume}:${path} exited ${r.code}: ${r.stderr.trim().slice(-2000)}`);
-  return r.stdout
-    .split('\n')
-    .map((l) => l.trim())
-    .filter(Boolean)
-    .map((l) => l.replace(/^\/v\/?/, ''))
-    .sort();
-}
-
 /** One regular file of a volume: its path relative to the volume root, size in bytes and mtime in epoch seconds. */
 export interface VolumeFile {
   path: string;
