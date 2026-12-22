@@ -29,8 +29,7 @@ import { hostUnit, latestProviderRestart, restartHost, runnerHostOf } from '../l
 import type { RunnerHost } from '../lib/runners.ts';
 import { startTask } from '../lib/start-task.ts';
 import { DEADLINE, remoteReads, remoteWait } from '../lib/waits.ts';
-import { jobLine, leftoverWork, workerWork } from './automatic-idle.ts';
-import type { LeftoverJob } from './automatic-idle.ts';
+import { jobLine, LEFT_OUT, leftoverWork, workerWork } from './automatic-idle.ts';
 import { hideOutput, hideRepos } from './status-view-checks.ts';
 import type { RepoNames } from './status-view-checks.ts';
 
@@ -322,11 +321,6 @@ async function checkSlice(c: Check, ctx: RunContext, host: RunnerHost): Promise<
   );
   return { limit: `${budget.limitKB} KiB` };
 }
-
-const LEFT_OUT: Record<LeftoverJob['why'], string> = {
-  offline: 'its host is offline, so it cannot run on this station',
-  deleted: 'GitHub answers 410 (deleted) for its Issue',
-};
 
 /**
  * Re-reads status every 10 s, for a bounded time, until the automatic run can be made: work left by

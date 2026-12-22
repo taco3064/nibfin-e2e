@@ -66,6 +66,8 @@ import type { RunnerHost } from '../lib/runners.ts';
 import { withScript } from '../lib/script.ts';
 import { remoteWait } from '../lib/waits.ts';
 import type { Issue } from './github.ts';
+import { leftoverStarted } from './leftover-start.ts';
+import type { LeftoverWatch } from './leftover-start.ts';
 import {
   bodyText,
   button,
@@ -594,7 +596,14 @@ type Late = string[];
  * (Proposal R9.23, R9.5): busy with its local log and a 24-hour peak of at least 1, then back to
  * 0 busy once the job ended by itself.
  */
-async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<string, string>, notes: string[], late: Late) {
+async function localJob(
+  ctx: RunContext,
+  secrets: Secrets,
+  markers: Record<string, string>,
+  notes: string[],
+  late: Late,
+  quiet: { watch?: LeftoverWatch },
+) {
   const gh = ctx.github;
   const exec = ctx.sandbox.execution;
   const host = runnerHostOf(ctx);
@@ -603,7 +612,7 @@ async function localJob(ctx: RunContext, secrets: Secrets, markers: Record<strin
     throw new Error(
       'precondition: fixture E already exists in this run; nothing was created and nothing is asserted about the product',
     );
-  await assertQuietSandboxes({ github: gh, sandboxes: ctx.sandbox, host });
+  quiet.watch = await assertQuietSandboxes({ github: gh, sandboxes: ctx.sandbox, host });
   const total = runnerCount(ctx.facts);
 
   const dashP = await startDashboard(ctx, secrets);
@@ -1199,13 +1208,36 @@ export const dashboardUpdates = defineScenario({
     const notes: string[] = [];
     const markers: Record<string, string> = {};
     const late: Late = [];
+    const quiet: { watch?: LeftoverWatch } = {};
+    let thrown: Error | undefined;
     try {
       await remoteChange(ctx, secrets, markers, notes);
-      await localJob(ctx, secrets, markers, notes, late);
+      await localJob(ctx, secrets, markers, notes, late, quiet);
       await failures(ctx, secrets, markers, notes);
     } catch (error) {
-      if (!late.length) throw error;
-      throw new Error(`${(error as Error).message}; a check before it had failed too: ${late.join('; ')}`, { cause: error });
+      thrown = error as Error;
+    }
+    // Work the quiet check left out can be handed to this station later; a Job of it would not be a
+    // fixture's, so no verdict of this run can be trusted once one started, or could not be ruled out.
+    const started =
+      quiet.watch && !ctx.signal?.aborted ? await leftoverStarted(runnerHostOf(ctx), quiet.watch) : undefined;
+    if (started !== undefined) {
+      const replaced = thrown
+        ? thrown.message + (late.length ? `; a check before it had failed too: ${late.join('; ')}` : '')
+        : late.length
+          ? late.join('; ')
+          : 'the checks had passed';
+      throw new Error(
+        `harness: work the sandboxes' quiet check left out, because it could not run on this station, ${started}; ` +
+          'a Job that is not a fixture\'s can distort what this scenario reads, so nothing is asserted about the product; ' +
+          'run again once that host has reconnected, or the Worker has taken the work back and it has run. ' +
+          `The outcome this replaces: ${replaced}`,
+        { cause: thrown },
+      );
+    }
+    if (thrown) {
+      if (!late.length) throw thrown;
+      throw new Error(`${thrown.message}; a check before it had failed too: ${late.join('; ')}`, { cause: thrown });
     }
     if (late.length) throw new Error(`${late.join('; ')}; the checks after it passed: ${notes.join('; ')}`);
     notes.unshift(

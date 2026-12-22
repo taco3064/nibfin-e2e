@@ -1,17 +1,24 @@
 // The Worker part of dashboard-updates' quiet-sandbox check, judged from one `gh nibfin status --json`
 // read: whether the Worker of the sandboxes' owner still has work, and how that work is named.
+import { redact } from '../lib/check.ts';
 import { errorLine, workerOfOwner } from '../lib/host-status.ts';
 import type { HostJob, HostStatus } from '../lib/host-status.ts';
-import { deletedJobEntry, heldForOfflineHosts, heldWork, ownerEntry, workerWork } from '../management/automatic-idle.ts';
+import { deletedJobEntry, jobLine, LEFT_OUT, leftoverWork, ownerEntry, workerWork } from '../management/automatic-idle.ts';
+import type { LeftoverJob } from '../management/automatic-idle.ts';
 import type { ListedJob } from '../management/status-job-checks.ts';
 import { hideOutput, hideRepos } from '../management/status-view-checks.ts';
 import type { RepoNames } from '../management/status-view-checks.ts';
 
 /**
- * The Worker's remaining work, with `held` set when waiting cannot end it, or why its queue could not
- * be read; undefined when it has no work.
+ * The Worker's remaining work that can still end; or only work that cannot run on this station
+ * (`leftover`, with `text` naming each job and why it is left out, and `mask` that hides other
+ * repositories in text about it); or why its queue could not be read; undefined when it has no work.
  */
-export type QuietWorker = { remaining: string; held: boolean } | { unread: string } | undefined;
+export type QuietWorker =
+  | { remaining: string }
+  | { leftover: LeftoverJob[]; text: string; mask: (text: string) => string }
+  | { unread: string }
+  | undefined;
 
 /**
  * Judges the Worker's queued and running jobs on every host. The Worker keeps a job until its host
@@ -49,6 +56,10 @@ export function quietWorker(
   const items = entry.jobs.length + entry.unnamed;
   if (Math.max(queued + running, items) <= entry.jobs.filter(uncounted).length) return undefined;
 
-  const held = heldForOfflineHosts(read, owner, uncounted);
-  return { remaining: masked(held ? heldWork(held, owner) : workerWork(read, owner)), held: held !== undefined };
+  // Work that cannot run on this station is not waited for: the Worker keeps it until its offline
+  // limit (Proposal R4.23), so waiting here cannot end it.
+  const leftover = leftoverWork(read, owner, deleted);
+  if (!leftover) return { remaining: masked(workerWork(read, owner)) };
+  const text = leftover.map((l) => `${jobLine(l.job)} (${LEFT_OUT[l.why]})`).join('; ');
+  return { leftover, text: masked(redact(text)), mask: masked };
 }

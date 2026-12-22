@@ -25,7 +25,12 @@ function lists(h: FakeNibfinHost, jobs: Record<string, unknown>[]) {
 }
 
 /** The check against a station and its Worker; `onRead` runs before each read of status, counted from 1. */
-async function check(change: (h: FakeNibfinHost) => void, onRead: (h: FakeNibfinHost, read: number) => void = () => {}, deleted: number[] = []) {
+async function check(
+  change: (h: FakeNibfinHost) => void,
+  onRead: (h: FakeNibfinHost, read: number) => void = () => {},
+  deleted: number[] = [],
+  logs: string[] = [],
+) {
   const nibfin = new FakeNibfinHost({ dataHome: testDataHome() }).install({ scripted: 2 });
   change(nibfin);
   let reads = 0;
@@ -34,7 +39,7 @@ async function check(change: (h: FakeNibfinHost) => void, onRead: (h: FakeNibfin
     list: async () => [],
   } as unknown as GitHub;
   const host = {
-    log: () => {},
+    log: (m: string) => void logs.push(m),
     exec: async (argv: string[]) => nibfin.respond(argv) ?? { code: 0, stdout: '', stderr: '' },
     ghNibfin: async (args: string[]) => {
       onRead(nibfin, ++reads);
@@ -66,14 +71,23 @@ test('work that can still end is waited for, a running job alone included', asyn
   deepEqual(got, { said: 'quiet', reads: 3 });
 });
 
-test('work held for an offline host ends the check at once, with and without jobs queued behind it', async () => {
+test('work held for an offline host is not counted, alone or with a job queued behind it, and is logged', async () => {
   for (const jobs of [[HELD], [HELD, BEHIND]]) {
-    const got = await check((h) => lists(h, jobs));
-    equal(got.reads, 1);
-    match(got.said, /^precondition: .*nothing was written and nothing is asserted about the product: the Worker of o has only work held for an offline host: running shape job of o\/exec#3, on gone, waiting "HOST_OFFLINE"/);
-    match(got.said, /run again once that host reconnects or the Worker has taken the work back$/);
-    equal(got.said.includes('queued route job'), jobs.length === 2);
+    const logs: string[] = [];
+    const got = await check((h) => lists(h, jobs), undefined, [], logs);
+    deepEqual(got, { said: 'quiet', reads: 1 });
+    const line = logs.find((l) => l.startsWith('not counted for the quiet sandboxes')) ?? '';
+    match(line, /running shape job of o\/exec#3, on gone, waiting "HOST_OFFLINE" \(its host is offline, so it cannot run on this station\)/);
+    equal(line.includes('queued route job'), jobs.length === 2);
   }
+});
+
+test('held work with the other work that stays still fails, naming the other work', async () => {
+  const other = { ...RUNNING, repo: 'o/peer', issue: 4 };
+  const got = await check((h) => lists(h, [HELD, other]));
+  equal(got.reads > 1, true);
+  match(got.said, new RegExp(`^${PREFIX}`));
+  match(got.said, /listed: running shape job of o\/exec#3, on gone, waiting "HOST_OFFLINE"; running shape job of o\/peer#4, on other/);
 });
 
 test('work held for this station itself is waited for', async () => {
@@ -85,17 +99,15 @@ test('work held for this station itself is waited for', async () => {
 test('held work beside other work is waited for until only the held work is left', async () => {
   const other = { ...RUNNING, repo: 'o/peer', issue: 4 };
   const got = await check((h) => lists(h, [HELD, other]), (h, n) => n === 3 && lists(h, [HELD]));
-  equal(got.reads, 3);
-  match(got.said, /has only work held for an offline host/);
+  deepEqual(got, { said: 'quiet', reads: 3 });
 });
 
-test('the other quiet conditions are still reported after an early end', async () => {
+test('the other quiet conditions are still reported beside held work', async () => {
   const got = await check((h) => {
     lists(h, [HELD]);
     h.containers = [{ id: 'c'.repeat(64), repo: 'o/peer', issue: 3, job: jobId(3), stage: 'route', startedAt: 0 }];
   });
-  equal(got.reads, 1);
-  match(got.said, /Job container c{12} of o\/peer is running; the Worker of o has only work held/);
+  match(got.said, new RegExp(`^${PREFIX}Job container c{12} of o/peer is running$`));
 });
 
 test('a missing, incomplete or unreadable list is said to be so and never ends the wait early', async () => {
@@ -125,11 +137,9 @@ test("the Worker's running entry of a deleted Issue's job on this machine is not
     check((h) => ((h.jobs = [HELD_HERE]), lists(h, [{ ...DELETED, repo: 'O/Peer', host: h.name, ...job }, ...more])), undefined, [5]);
   deepEqual(await run([]), { said: 'quiet', reads: 1 });
   const beside = await run([HELD]);
-  equal(beside.reads, 1);
-  match(beside.said, /has only work held for an offline host: running shape job of o\/exec#3/);
-  equal(beside.said.includes('o/peer'), false);
-  // A job queued behind it, another stage of the Issue, or an entry on another host still counts.
-  match((await run([{ ...BEHIND, repo: 'o/peer', issue: 5 }])).said, /counts 1 queued and 1 running/);
+  deepEqual(beside, { said: 'quiet', reads: 1 });
+  // A job queued behind it is left out too; another stage of the Issue, or an entry on another host still counts.
+  deepEqual(await run([{ ...BEHIND, repo: 'o/peer', issue: 5 }]), { said: 'quiet', reads: 1 });
   match((await run([], { stage: 'deliver' })).said, /running deliver job of O\/Peer#5/);
   match((await run([], { host: 'other' })).said, /running shape job of O\/Peer#5, on other$/);
 });
@@ -138,7 +148,9 @@ test('repositories other than the sandboxes are not named, and do not match by t
   const named = await check((h) => lists(h, [{ ...RUNNING, repo: 'o/private' }]));
   match(named.said, /listed: running shape job of <owner>\/another-repository#3, on other$/);
   equal(named.said.includes('private'), false);
-  const got = await check((h) => lists(h, [{ ...HELD, repo: 'o/private' }, { ...BEHIND, repo: 'o/secret' }]));
-  equal(got.reads > 1, true);
-  equal(/private|secret/.test(got.said), false);
+  const logs: string[] = [];
+  const got = await check((h) => lists(h, [{ ...HELD, repo: 'o/private' }, { ...BEHIND, repo: 'o/private' }]), undefined, [], logs);
+  equal(got.said, 'quiet');
+  equal(/private/.test(logs.join('\n')), false);
+  match(logs.join('\n'), /<owner>\/another-repository#3/);
 });

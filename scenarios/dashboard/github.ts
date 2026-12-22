@@ -12,6 +12,7 @@ import type { HostJob } from '../lib/host-status.ts';
 import type { RunnerHost } from '../lib/runners.ts';
 import { ALL_FIXTURE_TITLES, FIXTURES, fixtureTitle, labelMismatch, quietProblems } from './checks.ts';
 import type { FixtureKey, FixtureSpec, IssueState, QuietInput } from './checks.ts';
+import type { LeftoverWatch } from './leftover-start.ts';
 import { quietWorker } from './quiet-worker.ts';
 
 export interface Issue extends IssueState {
@@ -172,14 +173,21 @@ export interface QuietDeps {
 /**
  * The running Job containers of both sandboxes, nibfin-host's jobs and the Worker's queued and running
  * jobs, as `quietProblems` takes them. The held jobs whose sandbox Issue GitHub confirms as deleted
- * are not in `jobs` but in `deleted`. `held` is set when all the Worker's remaining work is held for
- * another, offline host.
+ * are not in `jobs` but in `deleted`. Work the Worker holds that cannot run on this station is not
+ * in `worker` but in `leftover`, with the time of the read.
  */
 async function activeJobs({
   github,
   sandboxes,
   host,
-}: QuietDeps): Promise<Pick<QuietInput, 'containers' | 'jobs' | 'worker'> & { deleted: HostJob[]; held: boolean }> {
+}: QuietDeps): Promise<
+  Pick<QuietInput, 'containers' | 'jobs' | 'worker'> & {
+    deleted: HostJob[];
+    leftover?: Pick<LeftoverWatch, 'jobs' | 'mask'> & { text: string };
+    at: number;
+  }
+> {
+  const at = Date.now();
   const containers = [];
   for (const repo of [sandboxes.execution, sandboxes.peer])
     containers.push({ repo, ids: await runningJobContainers(host.exec, repo) });
@@ -195,26 +203,33 @@ async function activeJobs({
       ? { list: (counted.status.nibfinHost?.jobs ?? []).map((j) => counted.unconfirmed.get(j) ?? jobText(j)) }
       : { unread: String(unread) },
     deleted,
-    worker: work && ('remaining' in work ? work.remaining : work),
-    held: work !== undefined && 'held' in work && work.held,
+    worker: work && 'leftover' in work ? undefined : work && ('remaining' in work ? work.remaining : work),
+    leftover: work && 'leftover' in work ? { jobs: work.leftover, text: work.text, mask: work.mask } : undefined,
+    at,
   };
 }
 
 /**
  * Read-only precondition: nothing outside this Issue's fixtures can start a local agent
  * Job. Throws, naming each item, when earlier work in the sandboxes is still active. It waits for that
- * work for a bounded time, but not once all the Worker's remaining work is held for an offline host.
+ * work for a bounded time. Work the Worker holds that cannot run on this station (for another, offline
+ * host, or for a deleted Issue, and jobs queued behind it) does not count: it is logged and returned
+ * as the watch that `leftoverStarted` later checks.
  */
-export async function assertQuietSandboxes(deps: QuietDeps): Promise<void> {
+export async function assertQuietSandboxes(deps: QuietDeps): Promise<LeftoverWatch> {
   const { github: gh, sandboxes } = deps;
   const r = `/repos/${sandboxes.execution}`;
   const active = await until(
     () => activeJobs(deps),
-    (a) => a.held || !quietProblems({ ...a, issues: [], pulls: [], fixtures: [] }).length,
+    (a) => !quietProblems({ ...a, issues: [], pulls: [], fixtures: [] }).length,
     deps.jobsTimeoutMs ?? 300_000,
     10_000,
   );
   logDeletedIssueJobs(deps.host.log, active.deleted);
+  if (active.leftover)
+    deps.host.log(
+      `not counted for the quiet sandboxes, because it cannot run as a fixture's: ${active.leftover.text} — the scenario fails as run state if any of them starts on this station before it ends`,
+    );
   const problems = quietProblems({
     ...active,
     issues: [
@@ -229,4 +244,11 @@ export async function assertQuietSandboxes(deps: QuietDeps): Promise<void> {
       `precondition: earlier work in the sandboxes is still active, so local Jobs cannot be attributed; nothing was written and nothing is asserted about the product: ${problems.join('; ')}`,
     );
   }
+  return {
+    owner: sandboxes.execution.split('/')[0] as string,
+    since: active.at - 60_000,
+    jobs: active.leftover?.jobs ?? [],
+    held: active.deleted,
+    mask: active.leftover?.mask ?? ((text) => text),
+  };
 }
