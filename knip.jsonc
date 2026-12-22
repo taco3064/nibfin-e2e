@@ -1,0 +1,28 @@
+// Dead-code check (`npm run deadcode`, part of `npm run lint`). Two passes:
+//   knip              whole repository: unused files, exports and packages
+//   knip --production only what src/cli.ts and src/gate/cli.ts reach: code that only tests use
+// Every setting that narrows the check carries its reason here.
+{
+  "$schema": "https://unpkg.com/knip@6/schema-jsonc.json",
+  // Production entries are src/cli.ts and src/gate/cli.ts. knip hints that they are redundant
+  // in the default pass (it reads them from the `e2e` and `gate` scripts), but the production
+  // The `!` marks production entries; test files are entries only in the default pass, so
+  // code reachable only from test/ fails the production pass.
+  // only in the default pass, so code reachable only from test/ fails the production pass.
+  "entry": ["test/**/*.test.ts", "src/cli.ts!", "src/gate/cli.ts!"],
+  // Only harness code is analyzed. sandbox-template/ is a fixture repository copied into
+  // sandboxes and run there, not harness code (its scripts/e2e-hook.js would show as
+  // unused). docs/, assets/ and coverage-map.json are data, not code.
+  "project": ["src/**/*.ts!", "scenarios/**/*.ts!", "test/**/*.ts"],
+  // Functions that production code calls inside their own file are exported so unit
+  // tests can import them. They run in production, so they are not dead code. An export
+  // that no file uses outside its own file still fails.
+  "ignoreExportsUsedInFile": true,
+  // src/host/exec.ts spawns the system `script` utility, which is not an npm package.
+  "ignoreBinaries": ["script"],
+  "rules": {
+    // Alias exports (the MANUAL_PAUSE_* constants) are not dead code and are outside
+    // the purpose of this check.
+    "duplicates": "off"
+  }
+}

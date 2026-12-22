@@ -4,7 +4,7 @@ import type { ExecResult } from '../../src/host/exec.ts';
 import { createGitHub } from '../../src/host/github.ts';
 import { STAGING_WORKER_URL } from '../../src/host/config.ts';
 import type { GhNibfinOptions } from '../../src/types.ts';
-import { hider, parseReadBack, setup, stateOf } from '../../scenarios/management/setup.ts';
+import { hider, parseReadBack, setup } from '../../scenarios/management/setup.ts';
 import { context, routes } from './fake.ts';
 
 const SECRET = 'gh-login-made-up-value';
@@ -113,8 +113,5 @@ test('the hider removes secret values, 32-hex ids and email addresses, and keeps
 test('the read-back is parsed into one item per line', () => {
   const r = parseReadBack(output({ extra: ['  [not confirmed] pull image x: absent (timeout)'] }).replaceAll('\n', '\r\n'));
   equal(r.items.length, 3);
-  deepEqual(stateOf(r.items, 'pull image x'), { confirmed: false, state: 'absent (timeout)' });
-  deepEqual(stateOf(r.items, INSTALL), { confirmed: true, state: 'installed on all repositories' });
-  match((stateOf(r.items, 'nothing') as { problem: string }).problem, /lists "nothing" not at all; lines read: \[confirmed\]/);
   deepEqual(parseReadBack('').items, []);
 });

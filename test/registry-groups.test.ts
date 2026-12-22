@@ -1,7 +1,7 @@
 import { deepEqual, equal } from 'node:assert/strict';
 import { test } from 'node:test';
 import { scenarios } from '../src/registry.ts';
-import { scenarioGroups } from '../src/run.ts';
+import { scenarioGroups } from '../src/order.ts';
 
 const groups = () =>
   scenarioGroups(scenarios)

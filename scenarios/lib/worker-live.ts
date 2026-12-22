@@ -1,18 +1,10 @@
 /*
- * Reads the Nibfin Worker's public `GET /live`: how many hosts it has registered, the commit it
+ * Reads the Nibfin Worker's public `GET /live`: the commit it
  * was built from, and the station summary it adds when it names an Owner installation. It needs no credential, so it still answers after `runner remove` revoked this
  * host's key, when `gh nibfin status` can no longer read the Worker's hosts.
  */
 
 const TIMEOUT_MS = 60_000;
-
-/** The Worker's hosts: `online` now, and `total` registered, without the revoked ones. */
-export interface LiveHosts {
-  online: number;
-  total: number;
-}
-
-const isCount = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
 
 interface LiveWorker {
   workerUrl: string;
@@ -82,14 +74,6 @@ async function getLive(fetchFn: typeof fetch, { workerUrl }: LiveWorker, signal?
   } catch {
     throw new Error(`${call} returned 200 without valid JSON: ${body}`);
   }
-}
-
-/** The Worker's host counts, from one `GET /live`; an answer without both counts fails. */
-export async function readWorkerLive(fetchFn: typeof fetch, worker: LiveWorker, signal?: AbortSignal): Promise<LiveHosts> {
-  const { call, body, data } = await getLive(fetchFn, worker, signal);
-  const { online, total } = data?.hosts ?? {};
-  if (!isCount(online) || !isCount(total)) throw new Error(`${call} returned 200 without the counts hosts.online and hosts.total: ${body}`);
-  return { online, total };
 }
 
 /** The nibfin-core commit the Worker says it was built from, from one `GET /live`; null when it names none. */

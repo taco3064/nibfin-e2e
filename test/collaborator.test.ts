@@ -13,7 +13,7 @@ import { collaboratorScenarios } from '../scenarios/collaborator/index.ts';
 import { shapeContainer } from '../scenarios/collaborator/issue.ts';
 import { restoreLabel, settingsChanges } from '../scenarios/collaborator/register.ts';
 import type { Settings } from '../scenarios/collaborator/register.ts';
-import { installSlugs, ownerInstallation } from '../scenarios/collaborator/support.ts';
+import { ownerInstallation } from '../scenarios/collaborator/support.ts';
 import { Check } from '../scenarios/lib/check.ts';
 import { QUIET_MS, judgeWithdrawnInit } from '../scenarios/collaborator/withdraw.ts';
 import { approveApp, withdrawApp } from '../scenarios/lib/installation.ts';
@@ -307,10 +307,6 @@ test('the scenarios keep their ids, and with their step form a valid registry by
   deepEqual(list.map((s) => s.order?.after), ids.map((_, i) => ids.slice(0, i)));
   const host = createServices('/none', () => {}, {});
   deepEqual(validateRegistry(list, [...createProvisioning(host), collaboratorStep(host)]), []);
-});
-
-test('install links are read once for each App, and no other link of an App counts', () => {
-  deepEqual(installSlugs(`a ${LINK} b ${LINK}.\nhttps://github.com/apps/x/installations/newer https://github.com/apps/y`), [SLUG]);
 });
 
 test('register: an init that only registers passes, the label is put back as it was, and the fallback then writes nothing', async () => {

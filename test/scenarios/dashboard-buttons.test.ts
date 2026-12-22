@@ -9,14 +9,13 @@ import {
 } from '../../scenarios/dashboard/checks.ts';
 import {
   REPO_OPERATION,
-  repoViewOf,
   STATION_ADD,
   STATION_LOGIN,
   STATION_REMOVE,
   STATION_SETUP,
   STATION_UPGRADE,
 } from '../../scenarios/dashboard/operations.ts';
-import { missingViewsMessage, VIEW_NAME } from '../../scenarios/dashboard/support.ts';
+import { missingViewsMessage, repoViewOf, VIEW_NAME } from '../../scenarios/dashboard/support.ts';
 
 test('the station add matcher takes the add control of a provider, on or off the station, and the guide\'s', () => {
   for (const name of ['Add to station…', 'Station options…', 'Add Claude…', 'Add', 'station add']) ok(STATION_ADD.test(name), name);

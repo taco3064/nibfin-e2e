@@ -12,7 +12,6 @@ import {
   commandInputs,
   commandSchemaFrom,
   countNear,
-  clockMinutes,
   clockSeconds,
   clockValues,
   dateFormat,
@@ -20,7 +19,6 @@ import {
   fieldProblems,
   fieldsFromAriaSnapshot,
   hasCount,
-  intervalMatches,
   liveLeaks,
   liveWorkNames,
   localeProblems,
@@ -386,13 +384,6 @@ test('cross-repository blockedBy, runs and runners objects never bind a reposito
   deepEqual(snapshotRepos(runnersOnly), []);
 });
 
-test('the timeline interval matches the job record within one minute', () => {
-  ok(intervalMatches(['Busy 10:04 – 10:09'], '2026-11-26T10:04:40Z', '2026-11-26T10:09:10Z'));
-  ok(intervalMatches(['10:04 AM', '10:09 AM'], '2026-11-26T10:04:10Z', '2026-11-26T10:09:10Z'));
-  equal(intervalMatches(['Busy 10:04 – 10:09'], '2026-11-26T10:07:00Z', '2026-11-26T10:09:10Z'), false);
-  equal(intervalMatches([], '2026-11-26T10:04:00Z', '2026-11-26T10:09:00Z'), false);
-});
-
 test('dates are compared across locales by format and shifted across time zones', () => {
   const utc = dateTexts(['Nov 26, 2026, 10:04', 'Runner 1', '24 hours', 'started 10:15 PM']);
   deepEqual(utc, ['Nov 26, 2026, 10:04', 'started 10:15 PM']);
@@ -405,7 +396,6 @@ test('clock values are read to the second and minutes stay as before', () => {
   equal(clockSeconds('10:15 PM'), 22 * 3600 + 15 * 60);
   equal(clockSeconds('12:05:09 AM'), 5 * 60 + 9);
   equal(clockSeconds('Runner 1'), undefined);
-  equal(clockMinutes('20:22:59'), 20 * 60 + 22);
   deepEqual(clockValues('Busy 10:04 – 10:09:30'), [10 * 3600 + 4 * 60, 10 * 3600 + 9 * 60 + 30]);
 });
 

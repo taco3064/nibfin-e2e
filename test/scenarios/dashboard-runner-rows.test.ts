@@ -11,7 +11,7 @@ import { chromium } from 'playwright-core';
 import type { BrowserContext, Page } from 'playwright-core';
 import { guideInOrder, guideSteps, judgeRows, rowsWithin, slotRows, stationBusy, stationIdle } from '../../scenarios/dashboard/runner-checks.ts';
 import type { JudgeRead } from '../../scenarios/dashboard/runner-checks.ts';
-import { browserLaunchOptions, labelTexts, readLists, readRunnerRows, readStationNow, readStationView } from '../../scenarios/dashboard/support.ts';
+import { browserLaunchOptions, readLists, readRunnerRows, readStationNow, readStationView } from '../../scenarios/dashboard/support.ts';
 import { localLog } from '../../scenarios/dashboard/updates.ts';
 import { childEnv } from '../../src/host/exec.ts';
 import { setup } from './kit.ts';
@@ -188,7 +188,7 @@ test('the Station view is read with its cards, meter, running items and one sect
   equal(v.chart, 'Peak 1 job at once, first at 10:00.');
   deepEqual(v.meter, { label: 'Memory budget', valueNow: '25', valueText: null, text: '2.0 GiB used of 8.0 GiB · Podman machine' });
   ok(v.text.includes('Peak 1 job at once'));
-  deepEqual(await labelTexts(p.locator('body')), [
+  deepEqual([...new Set((await p.locator('body').locator('[title], [aria-label]').evaluateAll((els) => els.flatMap((e) => [e.getAttribute('title') ?? '', e.getAttribute('aria-label') ?? '']))).map((l) => l.trim()).filter(Boolean))], [
     'Concurrent jobs',
     'Running jobs',
     'Memory budget',

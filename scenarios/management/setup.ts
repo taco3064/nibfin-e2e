@@ -26,22 +26,6 @@ export function parseReadBack(stdout: string): ReadBack {
   return out;
 }
 
-/** The item with this action and target, or why there is not exactly one, quoting the lines read. */
-export function stateOf(
-  items: ReadBackItem[],
-  label: string,
-): { confirmed: boolean; state: string } | { problem: string } {
-  const found = items.filter((i) => i.text.startsWith(`${label}:`));
-  const [item] = found;
-  if (item && found.length === 1) return { confirmed: item.confirmed, state: item.text.slice(label.length + 1).trim() };
-  const lines = (found.length ? found : items).map((i) => `[${i.confirmed ? 'confirmed' : 'not confirmed'}] ${i.text}`);
-  return {
-    problem:
-      `the read-back lists "${label}" ${found.length ? `${found.length} times` : 'not at all'}; ` +
-      `lines read: ${lines.join(' | ') || 'none'}`,
-  };
-}
-
 /**
  * Hides what a reason or a log must not show: the secret values, long hexadecimal ids and email
  * addresses. Apply it to a whole text before the text is shortened, so no part of a value is left at

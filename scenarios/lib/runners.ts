@@ -20,19 +20,6 @@ import { readMachine, shQuote, vmExec } from './vm.ts';
 import { DEADLINE, remoteWait } from './waits.ts';
 
 /**
- * The Runner slot (`claude-<n>`, its directory and service name) of a registration.
- * gh-nibfin names registrations `<node>-<hostid>-u<User ID>-<slot>` (older releases used
- * `<node>-<hostid>-<slot>`), and it shortens or drops the node part to fit GitHub's length
- * limit, so only the slot suffix is read; both forms give the same slot.
- *
- * nibfin-host registers no GitHub runner, so this only serves the scenarios that still read
- * registrations; the Issues that rewrite those scenarios remove it.
- */
-export function runnerSlot(registrationName: string): string | undefined {
-  return /-(claude-[1-9][0-9]*)$/.exec(registrationName)?.[1];
-}
-
-/**
  * The names `claude-1` … `claude-<count>` for the concurrent jobs `station add claude --jobs <count>`
  * gives the station. nibfin-host only counts them, so the names are ordinals for messages.
  */

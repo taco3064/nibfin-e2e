@@ -1,7 +1,6 @@
 import { deepEqual, doesNotMatch, equal, match, ok, rejects, throws } from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  autoEligible,
   autoProblem,
   causeShown,
   chooseDialogProblems,
@@ -77,6 +76,9 @@ import { parseRecord, resolutionRecord } from '../../scenarios/lib/resolution.ts
 import type { RunContext } from '../../src/types.ts';
 
 const T0 = Date.parse('2026-11-28T10:00:00Z');
+
+/** Whether an Issue may show 自動排除中: `autoProblem` finds nothing wrong. */
+const autoEligible = (...args: Parameters<typeof autoProblem>) => autoProblem(...args) === undefined;
 const at = (ms: number) => new Date(T0 + ms).toISOString();
 let nextId = 1;
 const comment = (body: string, created: number, updated = created): Comment => {

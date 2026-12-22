@@ -6,10 +6,10 @@ import {
   SAMPLE_CAP,
   detectPlatform,
   run,
-  scenarioGroups,
   short,
   verdictLine,
 } from '../src/run.ts';
+import { scenarioGroups } from '../src/order.ts';
 import { select } from '../src/select.ts';
 import type { MapEntry, Outcome, ProvisioningStep, RunContext, RunTarget, Scenario } from '../src/types.ts';
 import { fakeHostContext as host, passed, scenario, step } from './fixtures.ts';

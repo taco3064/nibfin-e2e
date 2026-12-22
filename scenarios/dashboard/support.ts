@@ -498,14 +498,6 @@ export function readLists(p: Page): Promise<string[][]> {
   );
 }
 
-/** The `title` and `aria-label` texts inside `scope`, each on its own, so two labels are never read as one. */
-export async function labelTexts(scope: Locator): Promise<string[]> {
-  const labels = await scope
-    .locator('[title], [aria-label]')
-    .evaluateAll((els) => els.flatMap((e) => [e.getAttribute('title') ?? '', e.getAttribute('aria-label') ?? '']));
-  return [...new Set(labels.map((l) => l.trim()).filter(Boolean))];
-}
-
 /** The minimal DOM the Issue selector engine reads; the project has no DOM typings. */
 interface EngineNode {
   nodeType: number;

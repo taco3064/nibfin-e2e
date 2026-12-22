@@ -9,12 +9,13 @@
   },
   "scripts": {
     "typecheck": "tsc -p .",
-    "lint": "eslint .",
+    "lint": "eslint . && npm run deadcode",
     "format": "eslint . --fix",
     "test": "node --test \"test/**/*.test.ts\"",
     "verify": "npm run typecheck && npm run lint && npm test",
     "e2e": "node src/cli.ts",
-    "gate": "node src/gate/cli.ts"
+    "gate": "node src/gate/cli.ts",
+    "deadcode": "knip && knip --production"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
@@ -22,6 +23,7 @@
     "@types/node": "^24.19.4",
     "ajv": "^8.20.0",
     "eslint": "^10.15.0",
+    "knip": "6.57.0",
     "playwright-core": "1.65.1",
     "typescript": "~6.0.3",
     "typescript-eslint": "^8.74.0"
