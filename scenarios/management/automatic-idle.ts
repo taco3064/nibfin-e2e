@@ -1,6 +1,6 @@
-// The work the owner's Worker still has: which of it runner-add-setup leaves out before it runs
-// `station add --jobs auto`, and how it is named when it keeps that command from running, or keeps
-// the sandboxes from being quiet for dashboard-updates (Proposal R5.43, R1.14).
+// The work the owner's Worker still has: which of it the checks leave out because it cannot run on
+// this station (runner-add-setup before `station add --jobs auto`, and dashboard-updates' quiet
+// sandboxes), and how it is named when it keeps them from going on (Proposal R5.43, R1.14).
 import { redact } from '../lib/check.ts';
 import { errorLine, workerOfOwner } from '../lib/host-status.ts';
 import type { HostJob, HostStatus } from '../lib/host-status.ts';
@@ -116,26 +116,6 @@ export const deletedJobEntry = (j: ListedJob, local: string | undefined, deleted
   j.host === local &&
   deleted.some((d) => d.repo.toLowerCase() === j.repo.toLowerCase() && d.issue === j.issue && d.stage === j.stage);
 
-/**
- * The jobs of the Worker of `owner` when none of the work it counts can be expected to end during a
- * wait: each job is running for a host other than this machine's nibfin-host that is offline, or is
- * queued behind such a job of the same subject. The Worker keeps that work until its offline limit
- * (Proposal R4.23). Undefined for any other work, and whenever the list is not known to name every
- * counted job. Listed jobs that `uncounted` matches are left out of the judgement and of the result,
- * after the list was checked against the counts.
- */
-export function heldForOfflineHosts(
-  read: { stdout: string; status: HostStatus },
-  owner: string,
-  uncounted: (job: ListedJob) => boolean = () => false,
-): ListedJob[] | undefined {
-  const all = countedList(read, owner);
-  if (!all) return undefined;
-  const counted = all.jobs.filter((j) => !uncounted(j));
-  const held = counted.filter((j) => heldElsewhere(j, all.local));
-  return held.length && counted.every((j) => held.includes(j) || queuedBehind(j, held)) ? counted : undefined;
-}
-
 /** A job that cannot run on this station: its host is offline, or its Issue is deleted. */
 export interface LeftoverJob {
   job: ListedJob;
@@ -166,12 +146,8 @@ export function leftoverWork(
   return left;
 }
 
-/** Why the wait ends on the jobs `heldForOfflineHosts` returned: each job, how long the Worker keeps it, and what to do. */
-export function heldWork(jobs: ListedJob[], owner: string): string {
-  return redact(
-    `the Worker of ${owner} has only work held for an offline host: ${jobs.map(jobLine).join('; ')}; ` +
-      'the Worker keeps work held for an offline host until the offline limit (R4.23; offlineRequeueMinutes, default 60 minutes, R7.14), ' +
-      'and a queued job of the same Issue, commit or verification line waits behind it, so waiting here cannot end it; ' +
-      'run again once that host reconnects or the Worker has taken the work back',
-  );
-}
+/** Why each kind of left-out job is not counted, as the log line of the checks that leave it out says it. */
+export const LEFT_OUT: Record<LeftoverJob['why'], string> = {
+  offline: 'its host is offline, so it cannot run on this station',
+  deleted: 'GitHub answers 410 (deleted) for its Issue',
+};

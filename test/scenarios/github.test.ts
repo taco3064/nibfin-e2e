@@ -255,3 +255,31 @@ test('the quiet check does not count a held job of a deleted sandbox Issue, and 
   match(unread.said, /nibfin-host's jobs could not be read: it reports podman_failed: 1 job left out$/);
   equal(unread.calls.includes('GET /repos/o/peer/issues/5'), false);
 });
+
+test('the quiet check returns the work it left out, the held jobs known then and the time of its read', async () => {
+  const held = { id: jobId(1), repo: 'o/peer', issue: 5, stage: 'shape', provider: 'scripted', state: 'held', code: 'GITHUB_READ_FAILED', startedAt: '2026-12-01T10:00:00Z' };
+  const offline = { repo: 'o/exec', issue: 3, stage: 'shape', state: 'running', host: 'gone', online: false, waiting: 'HOST_OFFLINE' };
+  const run = async (change: (h: FakeNibfinHost) => void) => {
+    const { nibfin, host } = quietHost();
+    change(nibfin);
+    const f = fakeGitHub();
+    f.extra.deleted = [5];
+    const before = Date.now();
+    return { watch: await assertQuietSandboxes({ github: f.gh, sandboxes, host, jobsTimeoutMs: 0 }), before };
+  };
+  const got = await run((h) => {
+    h.jobs = [held];
+    h.workerJobs = () => [offline];
+    h.running = 1;
+  });
+  equal(got.watch.owner, 'o');
+  deepEqual(
+    got.watch.jobs.map((l) => [l.job.repo, l.job.issue, l.why]),
+    [['o/exec', 3, 'offline']],
+  );
+  deepEqual(got.watch.held.map((j) => j.id), [jobId(1)]);
+  equal(got.watch.since >= got.before - 60_000 && got.watch.since <= Date.now() - 60_000, true);
+
+  // Nothing left out: an empty watch, so nothing is read afterwards.
+  deepEqual((await run(() => {})).watch.jobs, []);
+});
