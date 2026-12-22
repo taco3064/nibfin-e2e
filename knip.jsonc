@@ -6,9 +6,8 @@
   "$schema": "https://unpkg.com/knip@6/schema-jsonc.json",
   // Production entries are src/cli.ts and src/gate/cli.ts. knip hints that they are redundant
   // in the default pass (it reads them from the `e2e` and `gate` scripts), but the production
-  // The `!` marks production entries; test files are entries only in the default pass, so
-  // code reachable only from test/ fails the production pass.
-  // only in the default pass, so code reachable only from test/ fails the production pass.
+  // pass needs them marked with `!`. Test files are entries only in the default pass, so code
+  // reachable only from test/ fails the production pass.
   "entry": ["test/**/*.test.ts", "src/cli.ts!", "src/gate/cli.ts!"],
   // Only harness code is analyzed. sandbox-template/ is a fixture repository copied into
   // sandboxes and run there, not harness code (its scripts/e2e-hook.js would show as
