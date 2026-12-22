@@ -471,6 +471,7 @@
   { "id": "R9.90", "notE2e": "網站文字" },
   { "id": "R9.91", "notE2e": "網站文字" },
   { "id": "R9.92", "notE2e": "網站文字" },
+  { "id": "R9.93", "notE2e": "網站文字" },
   { "id": "R9.47", "notE2e": "網站部署" },
   { "id": "R9.48", "notE2e": "網站部署由驗證線啟動，由 Nibfin 自我開發驗證（R8.15）" },
   { "id": "R9.49", "notE2e": "網站文字" },
@@ -536,5 +537,7 @@
   { "id": "R14.29", "notE2e": "交付趨勢卡，同 R14.28 屬 R8.15 不在 e2e 驗的 Owner 日常使用工具；R8.15 也只驗工具回傳的資料，不驗對話內卡片" },
   { "id": "R14.30", "notE2e": "品質檢視方法工具，Owner 日常使用的 MCP 工具，R8.15 不在 e2e 驗，由 Worker 的單元測試與日常使用涵蓋" },
   { "id": "R14.31", "notE2e": "品質檢視的區間指標工具，同 R14.30 屬 R8.15 不在 e2e 驗的 Owner 日常使用工具，由 Worker 的單元測試與日常使用涵蓋" },
-  { "id": "R14.32", "platforms": ["linux"], "scenarios": ["mcp-anonymous"] }
+  { "id": "R14.32", "platforms": ["linux"], "scenarios": ["mcp-anonymous"] },
+  { "id": "R14.33", "notE2e": "下一步建議工具，Owner 日常使用的 MCP 工具，R8.15 不在 e2e 驗，由 Worker 的單元測試與日常使用涵蓋" },
+  { "id": "R14.34", "notE2e": "回覆指路到 Claude Code，同 R14.33 屬 R8.15 不在 e2e 驗的 Owner 日常使用工具，由 Worker 的單元測試與日常使用涵蓋" }
 ]
