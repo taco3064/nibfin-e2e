@@ -1,11 +1,13 @@
-# Keeps the GitHub Actions pinned to commit SHAs in .github/workflows up to date:
-# one grouped pull request a month.
+# Version updates are off: Dependabot would open pull requests outside Nibfin's flow,
+# where every change starts from an Issue. Vulnerabilities still reach Nibfin through
+# Dependabot alerts, which Nibfin Plus turns into requests (Proposal R13.15).
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: monthly
+    open-pull-requests-limit: 0
     groups:
       github-actions:
         patterns: ["*"]
