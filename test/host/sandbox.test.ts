@@ -669,3 +669,104 @@ test('createTree sends sha null for a deletion entry only; files and symlinks ke
     },
   ]);
 });
+
+const SERVER_ERROR =
+  'Something went wrong while executing your query on 2026-12-21T23:37:46Z. Please include `5C10:99459:442C889:C40831B:6B29B849` when reporting this issue.';
+
+/**
+ * Wraps the fake so each deleteIssue mutation is answered by `answer(n, route)`, n counting the
+ * mutations from 1; `route` applies it on the fake. Node queries go to the fake unchanged
+ * unless `afterNodeRead` is given.
+ */
+function mutationAnswers(
+  fake: FakeGitHub,
+  deps: ReturnType<typeof setup>['deps'],
+  answer: (n: number, apply: () => Promise<Response>) => Promise<Response>,
+  afterNodeRead?: (n: number) => void,
+): { mutations: () => number } {
+  const route = fake.fetch;
+  let mutations = 0;
+  let nodeReads = 0;
+  fake.fetch = async (input, init) => {
+    const body = String(init?.body ?? '');
+    if (/"query":"\s*mutation\b/.test(body)) return answer(++mutations, () => route(input, init));
+    const res = await route(input, init);
+    if (body.includes('node(id:')) afterNodeRead?.(++nodeReads);
+    return res;
+  };
+  deps.github = createGitHub(() => 'tok', (i, o) => fake.fetch(i, o));
+  return { mutations: () => mutations };
+}
+
+const errorAnswer = (extra: object = {}) =>
+  new Response(JSON.stringify({ data: { deleteIssue: null }, errors: [{ message: SERVER_ERROR, ...extra }] }), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  });
+
+test('a deleteIssue server error whose delete applied is confirmed gone and not sent twice', async () => {
+  const { fake, repo, deps, logs } = setup();
+  repo.issues.push({ number: 1, node_id: 'I1' });
+  const sent = mutationAnswers(fake, deps, async (_n, apply) => (await apply(), errorAnswer()));
+  deepEqual(await resetSandbox(deps, 'o/exec', 'public'), []);
+  equal(sent.mutations(), 1);
+  equal(logs.some((l) => l.includes('Issue #1') && l.includes('I1') && l.includes('counts as deleted')), true);
+});
+
+test('a deleteIssue server error that did not apply is sent again in the next pass', async () => {
+  const { fake, repo, deps, logs } = setup();
+  repo.issues.push({ number: 1, node_id: 'I1' });
+  const sent = mutationAnswers(fake, deps, (n, apply) => (n === 1 ? Promise.resolve(errorAnswer()) : apply()));
+  deepEqual(await resetSandbox(deps, 'o/exec', 'public'), []);
+  equal(sent.mutations(), 2);
+  equal(logs.some((l) => l.includes('pass 2 of 3')), true);
+});
+
+test('a deleteIssue server error on every pass fails naming the Issue, its node and GitHub\'s message', async () => {
+  const { fake, repo, deps } = setup();
+  repo.issues.push({ number: 7, node_id: 'I7' });
+  const sent = mutationAnswers(fake, deps, async () => errorAnswer());
+  await rejects(resetSandbox(deps, 'o/exec', 'public'), (err: Error) => {
+    match(err.message, /o\/exec/);
+    match(err.message, /Issue #7 \(node I7\)/);
+    match(err.message, /3 of 3/);
+    equal(err.message.includes(SERVER_ERROR), true);
+    return true;
+  });
+  equal(sent.mutations(), 3);
+});
+
+for (const extra of [{ type: 'FORBIDDEN' }, {}]) {
+  test(`a non-transient deleteIssue error (${JSON.stringify(extra)}) still fails at once`, async () => {
+    const { fake, repo, deps } = setup();
+    repo.issues.push({ number: 1, node_id: 'I1' });
+    const sent = mutationAnswers(
+      fake,
+      deps,
+      async () =>
+        new Response(JSON.stringify({ errors: [{ message: 'Resource not accessible by integration', ...extra }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    );
+    await rejects(resetSandbox(deps, 'o/exec', 'public'), /GitHub GraphQL: Resource not accessible by integration.*I1/);
+    equal(sent.mutations(), 1);
+  });
+}
+
+test('a deleteIssue that applies late, after the node read, counts as deleted though the listing no longer shows it', async () => {
+  const { fake, repo, deps, logs } = setup();
+  repo.issues.push({ number: 1, node_id: 'I1' });
+  const sent = mutationAnswers(
+    fake,
+    deps,
+    async () => errorAnswer(),
+    // Read 1 is the in-loop read, read 2 the pass's last one; the delete lands after it.
+    (n) => {
+      if (n === 2) repo.issues.length = 0;
+    },
+  );
+  deepEqual(await resetSandbox(deps, 'o/exec', 'public'), []);
+  equal(sent.mutations(), 1);
+  equal(logs.some((l) => l.includes('reads back gone') && l.includes('I1')), true);
+});

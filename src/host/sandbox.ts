@@ -494,6 +494,13 @@ const ISSUE_GONE_POLL_MS = 3_000;
 interface DeletedIssues {
   deleted: Map<string, number>;
   confirmed: Set<string>;
+  /**
+   * Issues whose deleteIssue answer carried a GitHub server-side error and whose node still
+   * resolved at the last read (node id → number, GitHub's message, first pass of the streak).
+   * Kept across passes so a later pass can read, or send the delete to, an Issue the sandbox's
+   * listing no longer shows. It lives for one reset and is never persisted.
+   */
+  serverErrors: Map<string, { number: number; message: string; firstPass: number }>;
 }
 
 /** A visibility change a pass sent: the value the sandbox had and the value it was set to. */
@@ -520,7 +527,12 @@ interface VisibilityChange {
  * once it reports the new value. So after a pass of this reset has changed the visibility,
  * a 403 is handled the same way: a short pause, then a fresh read and another pass, within
  * the same RESET_PASSES. A 403 still there on the last pass fails the reset naming the
- * visibility change, GitHub's refusal and the passes made. Every other error, and a 403 in
+ * visibility change, GitHub's refusal and the passes made.
+ *
+ * A deleteIssue answer that carries a GitHub server-side error is not final: the Issue's node is
+ * read back, and one that still resolves is sent the delete again in the next pass, within the
+ * same RESET_PASSES, whether or not the listing still shows it. An Issue that got the error on
+ * the last pass and still resolves fails the reset with GitHub's message. Every other error, and a 403 in
  * a reset that changed no visibility, fails it at once.
  */
 export async function resetSandbox(deps: SandboxDeps, repo: string, visibility: Visibility): Promise<string[]> {
@@ -532,7 +544,7 @@ export async function resetSandbox(deps: SandboxDeps, repo: string, visibility: 
   let refused = 0;
   // Kept across passes, so a later pass whose listing still shows a deleted Issue neither
   // deletes it again nor counts it once its node read back gone.
-  const issues: DeletedIssues = { deleted: new Map(), confirmed: new Set() };
+  const issues: DeletedIssues = { deleted: new Map(), confirmed: new Set(), serverErrors: new Map() };
   // The settings writes and the reads after them, for the failure message.
   const trail: SettingsTrail = { writes: [], reads: [] };
   const now = deps.now ?? Date.now;
@@ -541,9 +553,20 @@ export async function resetSandbox(deps: SandboxDeps, repo: string, visibility: 
       const s = await read(deps.github, repo);
       recordRead(trail, now(), s.settings);
       const done = await convergePass(deps, repo, visibility, tree, s, pass, (c) => void (changed ??= c), issues, trail);
-      if (done.settingsDiffer && pass < RESET_PASSES) {
+      if (done.issuesFailed.length && pass >= RESET_PASSES)
+        throw new Error(
+          done.issuesFailed
+            .map(
+              (f) =>
+                `${repo}: GitHub answered deleteIssue for Issue #${f.number} (node ${f.node_id}) with a server error in each of the last ${pass - f.firstPass + 1} of ${RESET_PASSES} passes, and its node still resolves; last answer: ${f.message}; rerun the sandboxes step, and if it repeats, check GitHub's status`,
+            )
+            .join('\n'),
+        );
+      if ((done.settingsDiffer || done.issuesFailed.length) && pass < RESET_PASSES) {
         deps.log(
-          `${repo}: settings ${done.settingsDiffer.join(', ')} still read back old values; reading the sandbox again and converging (pass ${pass + 1} of ${RESET_PASSES})`,
+          done.settingsDiffer
+            ? `${repo}: settings ${done.settingsDiffer.join(', ')} still read back old values; reading the sandbox again and converging (pass ${pass + 1} of ${RESET_PASSES})`
+            : `${repo}: deleteIssue for ${done.issuesFailed.map((f) => `Issue #${f.number}`).join(', ')} got a GitHub server error and the node still resolves; reading the sandbox again and sending it again (pass ${pass + 1} of ${RESET_PASSES})`,
         );
         continue;
       }
@@ -586,7 +609,9 @@ export async function resetSandbox(deps: SandboxDeps, repo: string, visibility: 
  * When it changes the visibility, it tells `onVisibility` and waits for GitHub to report the
  * new value before it sends any other write. An Issue whose delete already succeeded in this
  * reset is not deleted again; before the read-back, every deleted Issue not yet confirmed is
- * read by its node until it is gone or ISSUE_GONE_WAIT_MS has passed.
+ * read by its node until it is gone or ISSUE_GONE_WAIT_MS has passed. An Issue whose delete got
+ * a server-side error is tracked in `issues.serverErrors` and returned as `issuesFailed` while
+ * its node still resolves at the end of the pass.
  */
 async function convergePass(
   deps: SandboxDeps,
@@ -598,7 +623,11 @@ async function convergePass(
   onVisibility: (change: VisibilityChange) => void,
   issues: DeletedIssues,
   trail: SettingsTrail,
-): Promise<{ differences: string[]; settingsDiffer?: string[] }> {
+): Promise<{
+  differences: string[];
+  settingsDiffer?: string[];
+  issuesFailed: { number: number; node_id: string; message: string; firstPass: number }[];
+}> {
   const { github: gh, log } = deps;
   const r = `/repos/${repo}`;
   if (s.mainCommit === undefined)
@@ -624,12 +653,36 @@ async function convergePass(
   if (s.protection) await gh.rest('DELETE', `${r}/branches/main/protection`);
   for (const p of s.pulls) await gh.rest('PATCH', `${r}/pulls/${p.number}`, { state: 'closed' });
   for (const b of s.branches) if (b !== 'main') await gh.rest('DELETE', `${r}/git/refs/heads/${ref(b)}`);
-  for (const i of s.issues) {
-    if (issues.deleted.has(i.node_id)) continue;
-    await gh.graphql('mutation($id: ID!) { deleteIssue(input: {issueId: $id}) { clientMutationId } }', {
-      id: i.node_id,
-    });
-    issues.deleted.set(i.node_id, i.number);
+  // Issues that got a server error in an earlier pass: one whose node reads gone now counts as
+  // deleted, even when the listing no longer shows it.
+  await settleServerErrors(gh, log, repo, issues);
+  const handled = new Map<string, number>(s.issues.map((i) => [i.node_id, i.number]));
+  for (const [id, e] of issues.serverErrors) if (!handled.has(id)) handled.set(id, e.number);
+  for (const [node_id, number] of handled) {
+    if (issues.deleted.has(node_id)) continue;
+    const answer = await deleteIssue(gh, node_id);
+    if ('ok' in answer) {
+      issues.deleted.set(node_id, number);
+      issues.serverErrors.delete(node_id);
+      continue;
+    }
+    if ((await issueNode(gh, node_id)) === 'gone') {
+      log(
+        `${repo}: GitHub answered deleteIssue for Issue #${number} (node ${node_id}) with a server error (${answer.serverError}), but its node reads back gone, so it counts as deleted`,
+      );
+      issues.deleted.set(node_id, number);
+      issues.confirmed.add(node_id);
+      issues.serverErrors.delete(node_id);
+    } else {
+      log(
+        `${repo}: GitHub answered deleteIssue for Issue #${number} (node ${node_id}) with a server error (${answer.serverError}) and its node still resolves; the rest of the pass goes on and the delete is sent again in the next pass`,
+      );
+      issues.serverErrors.set(node_id, {
+        number,
+        message: answer.serverError,
+        firstPass: issues.serverErrors.get(node_id)?.firstPass ?? pass,
+      });
+    }
   }
   for (const l of s.labels) await gh.rest('DELETE', `${r}/labels/${encodeURIComponent(l)}`);
   for (const name of s.secrets) await gh.rest('DELETE', `${r}/actions/secrets/${encodeURIComponent(name)}`);
@@ -652,6 +705,9 @@ async function convergePass(
     await commitOnMain(gh, repo, tree, s.mainCommit, 'Reset the sandbox to the nibfin-e2e template');
   }
 
+  // A delete that GitHub answered with a server error may apply during the rest of the pass.
+  await settleServerErrors(gh, log, repo, issues);
+  const issuesFailed = [...issues.serverErrors].map(([node_id, e]) => ({ node_id, ...e }));
   const check = await issuesGone(deps, repo, issues);
   const final = await read(gh, repo);
   recordRead(trail, (deps.now ?? Date.now)(), final.settings);
@@ -659,7 +715,59 @@ async function convergePass(
   return {
     differences: differences(repo, final, visibility, tree, check, trail),
     settingsDiffer: left.length ? left : undefined,
+    issuesFailed,
   };
+}
+
+const DELETE_ISSUE = 'mutation($id: ID!) { deleteIssue(input: {issueId: $id}) { clientMutationId } }';
+/** GraphQL error types GitHub answers for the caller's own request, never as a temporary server problem. */
+const CLIENT_ERROR_TYPES = new Set(['NOT_FOUND', 'FORBIDDEN', 'UNPROCESSABLE', 'INSUFFICIENT_SCOPES']);
+
+/**
+ * Sends deleteIssue once for the Issue's node. It goes through `rest`, not `graphql`, because
+ * `graphql` drops the error type. An answer without errors is `ok`. When every error is a
+ * server-side one (GitHub's "Something went wrong while executing your query", or a type
+ * outside CLIENT_ERROR_TYPES) the answer is `serverError`, holding GitHub's messages whole.
+ * Any other GraphQL error throws at once. HTTP errors and lost responses throw from `rest`.
+ */
+async function deleteIssue(gh: GitHub, nodeId: string): Promise<{ ok: true } | { serverError: string }> {
+  const { data } = await gh.rest<{ errors?: { type?: string; message?: string }[] } | undefined>(
+    'POST',
+    '/graphql',
+    { query: DELETE_ISSUE, variables: { id: nodeId } },
+    [],
+  );
+  const errors = Array.isArray(data?.errors) ? data.errors : [];
+  if (!errors.length) return { ok: true };
+  const messages = errors.map((e) => String(e?.message ?? '')).join('; ');
+  const serverSide = errors.every((e) =>
+    e?.type === undefined
+      ? String(e?.message ?? '').startsWith('Something went wrong while executing your query')
+      : !CLIENT_ERROR_TYPES.has(e.type),
+  );
+  if (serverSide) return { serverError: messages };
+  throw new Error(`GitHub GraphQL: ${messages} (deleteIssue, node ${nodeId})`);
+}
+
+/**
+ * Reads the node of every Issue that got a server error on deleteIssue. One that reads gone
+ * counts as deleted and confirmed; one that still resolves stays tracked.
+ */
+async function settleServerErrors(
+  gh: GitHub,
+  log: (line: string) => void,
+  repo: string,
+  issues: DeletedIssues,
+): Promise<void> {
+  for (const [id, e] of [...issues.serverErrors]) {
+    if ((await issueNode(gh, id)) !== 'gone') continue;
+    log(
+      `${repo}: Issue #${e.number} (node ${id}), whose deleteIssue got a GitHub server error, reads back gone, so it counts as deleted`,
+    );
+    issues.deleted.set(id, e.number);
+    issues.confirmed.add(id);
+    issues.serverErrors.delete(id);
+  }
 }
 
 const ISSUE_NODE = 'query($id: ID!) { node(id: $id) { id } }';
