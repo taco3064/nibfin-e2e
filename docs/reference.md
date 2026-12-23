@@ -5,7 +5,7 @@ previous suite is no longer used; its last state is commit `cdcb146`.
 
 ## Setup
 
-Node 24 or later. No build step: Node runs the TypeScript sources directly.
+Node 26 or later. No build step: Node runs the TypeScript sources directly.
 
 ```sh
 npm ci --ignore-scripts
@@ -499,7 +499,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
-          node-version: '24'
+          node-version: '26'
           package-manager-cache: false
       - run: npm ci --ignore-scripts
       - id: check
@@ -593,7 +593,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
-          node-version: '24'
+          node-version: '26'
           package-manager-cache: false
       - run: npm ci --ignore-scripts
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -805,7 +805,7 @@ the user who starts it:
 
 ### What to set up first
 
-- **Tools:** those the [Owner steps](#host-provisioning) use (Node 24 or later, Git, Go, `gh`,
+- **Tools:** those the [Owner steps](#host-provisioning) use (Node 26 or later, Git, Go, `gh`,
   rootless Podman with a systemd user manager), with `gh`, `git` and `podman` installed system-wide,
   so that `e2epeer` runs them too, and `sudo` without a password.
 - **gh login:** `gh auth login` on this machine as the development account, with the scope `repo`
