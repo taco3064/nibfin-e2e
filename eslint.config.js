@@ -1,11 +1,12 @@
 import js from '@eslint/js';
 import stylistic from '@stylistic/eslint-plugin';
+import { defineConfig, globalIgnores } from 'eslint/config';
 import tseslint from 'typescript-eslint';
 
-export default tseslint.config(
-  { ignores: ['node_modules/', 'sandbox-template/', '.e2e-work/'] },
+export default defineConfig(
+  globalIgnores(['node_modules/', 'sandbox-template/', '.e2e-work/']),
   js.configs.recommended,
-  ...tseslint.configs.strict,
+  tseslint.configs.strict,
   stylistic.configs.customize({
     indent: 2,
     quotes: 'single',
