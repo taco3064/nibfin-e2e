@@ -1,4 +1,4 @@
-// The mcp-status scenario (Proposal R14.17, R14.19, R14.23): its judges and its refusal to write
+// The mcp-status scenario (Proposal R14.17, R14.19, R14.23, R14.37): its judges and its refusal to write
 // without an MCP session.
 import { deepEqual, equal, match, ok } from 'node:assert/strict';
 import { test } from 'node:test';
@@ -10,6 +10,7 @@ import {
   issueProblems,
   localOnlyProblems,
   needsYouProblems,
+  repeatedProblems,
   summaryProblems,
 } from '../../scenarios/mcp/status-checks.ts';
 import type { Fixture } from '../../scenarios/mcp/status-checks.ts';
@@ -178,6 +179,81 @@ test('a missing fixture fails, and is not reached when the list is not whole', (
     fixtureStageProblems(repoView([{ number: 5, stage: 'done' }]), 'RepoView', [fixture(5)]).problems.join(),
     /stage "done", expected "shape"/,
   );
+});
+
+const job = (hour: number, result = 'success', stage = 'deliver') => ({
+  stage,
+  result,
+  endedAt: `2026-12-01T${hour}:00:00.000Z`,
+});
+const redone = (number: number, more: Record<string, unknown> = {}) => ({
+  number,
+  url: `https://github.com/o/r/issues/${number}`,
+  labels: ['scope', 'shaped'],
+  jobs: [job(12), job(10), job(13, 'JOB_FAILED'), job(14, 'success', 'shape')],
+  ...more,
+});
+const entry = (number: number, more: Record<string, unknown> = {}) => ({
+  repo: 'O/R',
+  number,
+  url: `https://github.com/o/r/issues/${number}`,
+  delivers: 2,
+  lastDeliverEndedAt: '2026-12-01T12:00:00Z',
+  ...more,
+});
+/** The problems of the same list in both views, which must be judged alike. */
+const repeatedIn = (issues: Record<string, unknown>[], repeated: unknown): string[] => {
+  const problems = repeatedProblems({ repo: 'o/r', issues, summary: { repeated } }, 'RepoView');
+  deepEqual(repeatedProblems({ repos: [{ repo: 'o/r', issues }], summary: { repeated } }, 'PersonView'), problems);
+  return problems;
+};
+
+test('a repeated list naming exactly the Issues redone without delivery passes, in any order', () => {
+  deepEqual(repeatedIn([], []), []);
+  deepEqual(repeatedIn([redone(1), redone(2)], [entry(2), entry(1)]), []);
+  const others = [
+    redone(1, { labels: ['scope', 'Delivered'] }),
+    redone(2, { jobs: [job(10)] }),
+    redone(3, { jobs: [job(10, 'JOB_FAILED'), job(11, 'ISSUE_CLOSED')] }),
+    redone(4, { jobs: [job(10, 'success', 'shape'), job(11, 'success', 'repair')] }),
+    redone(5, { jobs: undefined, jobsError: { code: 'X' } }),
+  ];
+  deepEqual(repeatedIn(others, []), []);
+  equal(repeatedIn(others, [1, 2, 3, 4, 5].map((n) => entry(n))).length, 5);
+});
+
+test('a repeated list that is absent, or not an array, is one problem', () => {
+  for (const repeated of [undefined, null, {}]) {
+    const problems = repeatedIn([redone(1)], repeated);
+    equal(problems.length, 1);
+    match(problems.join(), /no summary\.repeated array/);
+  }
+  equal(repeatedProblems({ repo: 'o/r', issues: [] }, 'RepoView').length, 1);
+});
+
+test('a missing, extra, duplicated or malformed repeated entry is named', () => {
+  match(repeatedIn([redone(1)], []).join(), /no summary\.repeated entry for o\/r#1/);
+  match(repeatedIn([redone(1)], [entry(1), entry(9)]).join(), /entry O\/R#9 for no listed Issue/);
+  match(repeatedIn([redone(1)], [entry(1), entry(1)]).join(), /second summary\.repeated entry O\/R#1/);
+  match(repeatedIn([], ['o/r#1']).join(), /entry 0 that is not an object/);
+  equal(repeatedIn([redone(1)], [entry(1, { repo: undefined })]).length, 2);
+});
+
+test('a wrong or absent count, URL or end time of a repeated entry is named', () => {
+  const cases: [string, unknown][] = [
+    ['delivers', 3],
+    ['delivers', undefined],
+    ['url', 'https://github.com/o/r/issues/2'],
+    ['url', undefined],
+    ['lastDeliverEndedAt', '2026-12-01T14:00:00.000Z'],
+    ['lastDeliverEndedAt', 'later'],
+    ['lastDeliverEndedAt', undefined],
+  ];
+  for (const [field, value] of cases) {
+    const problems = repeatedIn([redone(1)], [entry(1, { [field]: value })]);
+    equal(problems.length, 1, `${field} ${String(value)}`);
+    match(problems.join(), new RegExp(`O/R#1 with ${field} `));
+  }
 });
 
 test('a Worker that refuses the token is a precondition not reached, before any write', async () => {

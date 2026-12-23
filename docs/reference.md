@@ -1170,7 +1170,7 @@ and the other reads succeed, every failure is a verdict, and the [gate](#gate) r
 `waiting` while an open nibfin-core `scope` Issue lists it in its `Proposal rules:` line (or its
 Shape's).
 
-**`mcp-status`** (Linux, R14.17, R14.19, R14.23) calls `view_person` and `view_repo` (for the execution
+**`mcp-status`** (Linux, R14.17, R14.19, R14.23, R14.37) calls `view_person` and `view_repo` (for the execution
 sandbox) and judges the data they return. It needs the `nibfin` step.
 
 It files these fixture Issues, assigned to the test owner, and closes them as not planned at its end:
@@ -1212,6 +1212,12 @@ Worker's other work, naming no Repository but the sandboxes.
   total stations. The `pause` fixture has `pause: true`; the `pending` one has `pending: true` outside
   `repairing`; the `failed` one has a failed newest job agreeing with the Worker record and `latestRun`
   `failed`; the controls have neither label and no failed `latestRun`.
+- **R14.37:** in both answers, `summary.repeated` is an array naming exactly the listed Issues, not only
+  the fixtures, without `delivered` that have at least two `deliver` jobs with the result `success` under
+  `jobs`. Each entry has its `repo` and `number`, that count as `delivers`, the Issue's `url` and the
+  newest of those jobs' end time as `lastDeliverEndedAt`; the order is not judged. An empty list is right
+  when no Issue qualifies. The scenario makes no Issue go through Deliver twice, so the list is usually
+  empty.
 
 A check is a precondition not reached, never a pass, when the slots are not all on `scripted` or the
 `failed` fixture does not stop in time; when a fixture is closed or relabelled during the run; when a

@@ -1,6 +1,7 @@
 // The judges of the mcp-status scenario: what `view_person` and `view_repo` return, against
-// Proposal R14.17 (the R5.47 format, no local-only data), R14.19 (the card's data) and R14.23
-// (the stage told from the labels). Each returns its problems without a rule id.
+// Proposal R14.17 (the R5.47 format, no local-only data), R14.19 (the card's data), R14.23 (the
+// stage told from the labels) and R14.37 (the Issues redone without being delivered). Each returns
+// its problems without a rule id.
 import type { IssueJob } from '../lib/issue-jobs.ts';
 import { schemaValidator } from '../lib/schema.ts';
 
@@ -37,6 +38,8 @@ const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
 const objects = (v: unknown): Json[] => list(v).filter(isObject);
 const quote = (v: unknown): string => (v === undefined ? 'absent' : JSON.stringify(v).slice(0, 120));
 const same = (a: unknown, b: string): boolean => typeof a === 'string' && a.toLowerCase() === b.toLowerCase();
+const newest = <T extends { endedAt?: unknown }>(jobs: readonly T[]): T | undefined =>
+  [...jobs].sort((a, b) => Date.parse(String(b.endedAt)) - Date.parse(String(a.endedAt)))[0];
 
 /** The stage the labels alone give (Proposal R14.23), whatever their case. */
 export function expectedStage(labels: readonly string[]): Stage {
@@ -162,6 +165,56 @@ export function summaryProblems(answer: Json, view: View): string[] {
   return problems;
 }
 
+/**
+ * `summary.repeated` against the Issues and finished jobs of the same answer (Proposal R14.37): it
+ * names each listed Issue without `delivered` whose `deliver` jobs ended with `success` two or more
+ * times, with that count, the Issue's URL and the newest end time. The order is free.
+ */
+export function repeatedProblems(answer: Json, view: View): string[] {
+  const entries = isObject(answer.summary) ? answer.summary.repeated : undefined;
+  if (!Array.isArray(entries)) return [`returns no summary.repeated array: ${quote(entries)}`];
+  const expected = issuesOf(answer, view).flatMap(({ repo, issue }) => {
+    if (list(issue.labels).some((l) => same(l, 'delivered'))) return [];
+    const done = objects(issue.jobs).filter((j) => j.stage === 'deliver' && j.result === 'success');
+    return done.length < 2 ? [] : [{ repo, issue, done }];
+  });
+  const problems: string[] = [];
+  const matched = new Set<(typeof expected)[number]>();
+  entries.forEach((entry: unknown, i) => {
+    if (!isObject(entry)) {
+      problems.push(`has a summary.repeated entry ${i} that is not an object`);
+      return;
+    }
+    const name = `summary.repeated entry ${String(entry.repo)}#${String(entry.number)}`;
+    const found = expected.find((e) => same(entry.repo, e.repo) && e.issue.number === entry.number);
+    if (!found) {
+      problems.push(`has a ${name} for no listed Issue with two successful Deliver jobs and without delivered`);
+      return;
+    }
+    if (matched.has(found)) {
+      problems.push(`has a second ${name}`);
+      return;
+    }
+    matched.add(found);
+    if (entry.delivers !== found.done.length)
+      problems.push(`has a ${name} with delivers ${quote(entry.delivers)}, but the Issue has ${found.done.length} such jobs`);
+    if (typeof entry.url !== 'string' || entry.url !== found.issue.url)
+      problems.push(`has a ${name} with url ${quote(entry.url)}, but the Issue's is ${quote(found.issue.url)}`);
+    const ended = newest(found.done)?.endedAt;
+    // An absent or unreadable time parses to NaN, which equals nothing.
+    if (Date.parse(String(entry.lastDeliverEndedAt)) !== Date.parse(String(ended)))
+      problems.push(
+        `has a ${name} with lastDeliverEndedAt ${quote(entry.lastDeliverEndedAt)}, but the newest such job ended at ${quote(ended)}`,
+      );
+  });
+  for (const e of expected)
+    if (!matched.has(e))
+      problems.push(
+        `has no summary.repeated entry for ${e.repo}#${String(e.issue.number)}, which has ${e.done.length} successful Deliver jobs`,
+      );
+  return problems;
+}
+
 /** Why a fixture the answer does not list may still be there: the list was cut or not read. */
 function unlisted(answer: Json): string | undefined {
   if (answer.truncated === true) return 'the list is truncated';
@@ -194,9 +247,6 @@ export function fixtureStageProblems(answer: Json, view: View, fixtures: readonl
   }
   return out;
 }
-
-const newest = <T extends { endedAt?: unknown }>(jobs: readonly T[]): T | undefined =>
-  [...jobs].sort((a, b) => Date.parse(String(b.endedAt)) - Date.parse(String(a.endedAt)))[0];
 
 /** Whether a finished job's result counts as failed: a stop because its Issue was closed does not. */
 export const failedResult = (result: unknown): boolean =>
