@@ -1445,18 +1445,25 @@ the `nibfin` step. It reads `tools/list` before any write, which must mark `docs
 - **The forged comment:** it files one paused fixture without `scope`, so no Job runs, and the test owner
   posts on it a comment in Core's usage format with a model unique to the run. It is not the App bot's,
   so it must be counted nowhere (R4.60).
+- **The counted fixture:** unless a Runner slot is not on `scripted` (then none is filed), it files a
+  second fixture with `scope`, assigned to the test owner, before the docs are compared. Its script makes
+  the Shape Author answer blocked and the repair agent fail, so no AI runs and the Job stops by itself after
+  Core wrote its usage comment with zero tokens. Before the summary, the scenario reads the fixture's
+  comments every 15 s for up to 8 min after filing, until a usage-marked comment shows.
 - **Periods:** `usage_summary` refuses 7 days and 1 s with `INVALID_ARGUMENT`, and answers exactly 7 days
   with the documented fields, token counts only. An incomplete answer is followed by its cursor, at most
   3 times. Neither the forged model nor the fixture appears in it.
 - **One Issue:** `issue_usage` for the fixture answers state `OPEN`, `usage: null`, `delivered: null` and
-  lists the forged comment under `skipped.other_author`. When the summary counts an Issue, `issue_usage`
-  for the first of `top_tokens` returns usage whose total matches the summary's.
+  lists the forged comment under `skipped.other_author`. `issue_usage` for the first of `top_tokens`
+  returns usage whose total matches the summary's. When Core's usage comment was seen and every followed
+  answer is complete yet counts no Issue, that is a failure of R14.25.
 
 The fixture is closed as not planned. A check is a precondition not reached, never a pass, when its tool
 is not listed; when the public file cannot be read or the Worker's results lie off the public site (the
 fields are still judged); when no heading word is unique to its line; when the forged comment cannot be
-written or someone else changed the fixture; when the summary counts no Issue, or a Job updated that
-Issue's usage comment in between. A reason of a run that opened the session ends with notes: the
+written or someone else changed the fixture; when the counted fixture was not filed (slots not all `scripted`, or the filing failed), was closed by
+someone, or got no usage comment within 8 min of filing; when the summary stayed incomplete and named no
+Issue; or when a Job updated the counted Issue's usage comment in between. A reason of a run that opened the session ends with notes: the
 guidance to the model is not judged (R14.26), and the over-limit cursor is not exercised, as no
 deterministic trigger exists (unless a summary was incomplete). While the Worker does not implement
 R14.27, `initialize` gets 401: the scenario is a precondition not reached and writes nothing.

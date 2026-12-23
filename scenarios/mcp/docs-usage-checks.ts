@@ -6,6 +6,8 @@
 // followed by its `# title`, and each section heading outside code fences ends in ` {#anchor}`.
 import type { McpTool, McpToolAnswer } from '../lib/mcp.ts';
 import { LIVE_URL } from '../site/live-page.ts';
+import { markerOf } from '../lib/analysis.ts';
+import { withScript } from '../lib/script.ts';
 import { answerQuote, quote, refusalCode } from './issue-card-checks.ts';
 
 type Json = Record<string, unknown>;
@@ -500,4 +502,30 @@ export function issueUsageProblems(
     else problems.push(`has ${sum} tokens in usage.total, but the summary counted ${top.tokens}`);
   }
   return verdict;
+}
+
+// ---- the counted fixture ----
+
+/**
+ * The body of the fixture whose Job leaves a usage comment the summary counts: the test-only `scripted`
+ * provider makes the Shape Author answer blocked and the repair agent fail, so no AI runs and the Job
+ * stops by itself after Core recorded the run's zero tokens (Proposal R6.36, R8.26).
+ */
+export function countedFixtureBody(): string {
+  return withScript('A fixture of the release gate for the MCP token usage tools. It asks for no work.', {
+    'shape-author': { result: { outcome: 'blocked', reason: 'This is a test fixture of the release gate; it asks for no work.' } },
+    repair: { fail: { code: 'AGENT_RUN_FAILED' } },
+  });
+}
+
+export interface UsageCommentRead {
+  body?: string | null;
+  html_url?: string;
+  updated_at?: string;
+}
+
+/** The first comment of the counted fixture that carries Core's usage marker; the scenario writes none there. */
+export function coreUsageComment(list: UsageCommentRead[]): { url: string; updatedAt: string } | undefined {
+  const found = list.find((c) => markerOf(c.body ?? undefined) === 'usage');
+  return found && { url: found.html_url ?? '', updatedAt: found.updated_at ?? '' };
 }

@@ -2,23 +2,30 @@
 // heading word of the public website's `llms-full.txt` answers that section, and reading its page gives
 // the file's text. `usage_summary` refuses a period over 7 days and answers one of exactly 7 days; the
 // usage-marked comment the test owner writes on a paused fixture Issue is counted nowhere (R4.60).
+// A second, scripted fixture Issue makes Core write a usage comment the summary counts, so the counted-Issue
+// check is judged on a freshly reset sandbox (the scripted run leaves zero tokens; no AI runs).
 // The tools' guidance to the model is not judged (R14.26, R8.15).
 import { throwIfAborted } from '../../src/abort.ts';
 import { STAGING_WORKER_URL, requireEnv } from '../../src/host/config.ts';
 import type { HostServices } from '../../src/host/services.ts';
 import type { RunContext, Scenario } from '../../src/types.ts';
 import { Check, message, outcomeOf, precondition, redact, withNote } from '../lib/check.ts';
-import { close } from '../lib/fixture.ts';
+import { close, issueState } from '../lib/fixture.ts';
+import { slotProblem } from '../lib/hold.ts';
+import { readHostStatus } from '../lib/host-status.ts';
 import { kitFor } from '../lib/issue-kit.ts';
 import { createKit } from '../lib/kit.ts';
+import type { Kit } from '../lib/kit.ts';
 import { createMcpClient } from '../lib/mcp.ts';
 import type { McpTool, McpToolAnswer } from '../lib/mcp.ts';
-import { remoteReads } from '../lib/waits.ts';
+import { remoteReads, remoteWait } from '../lib/waits.ts';
 import { hideRepos } from '../management/status-view-checks.ts';
 import type { RepoNames } from '../management/status-view-checks.ts';
 import {
   DOCS_TOOLS,
   USAGE_TOOLS,
+  coreUsageComment,
+  countedFixtureBody,
   docsFileUrl,
   forgedUsageComment,
   issueEmptyProblems,
@@ -32,7 +39,7 @@ import {
   siteRoot,
   summaryProblems,
 } from './docs-usage-checks.ts';
-import type { DocsFile, DocsQuery, DocsVerdict, SummaryExpected, TopIssue } from './docs-usage-checks.ts';
+import type { DocsFile, DocsQuery, DocsVerdict, SummaryExpected, TopIssue, UsageCommentRead } from './docs-usage-checks.ts';
 import { quote } from './issue-card-checks.ts';
 
 const ID = 'mcp-docs-usage';
@@ -46,6 +53,9 @@ const FETCH_MS = 60_000;
 const CURSOR_CALLS = 3;
 /** Searched when the public file cannot give a word. */
 const ANY_WORD = 'nibfin';
+/** How long after filing the counted fixture Core's usage comment is waited for, and how often it is read. */
+const COUNTED_WAIT_MS = 8 * MIN;
+const COUNTED_READ_MS = 15_000;
 const BODY = 'A fixture of the release gate for the MCP token usage tools. It asks for no work.';
 const MODEL_NOTE = "the tool descriptions' guidance to the model is not judged (R14.26)";
 const NO_CURSOR_NOTE = 'the over-limit cursor is not exercised: no deterministic trigger exists';
@@ -53,7 +63,8 @@ const CURSOR_NOTE = 'the over-limit cursor was exercised: a summary answered inc
 
 type Json = Record<string, unknown>;
 
-export function mcpDocsUsage(host: HostServices): Scenario {
+/** `clock` replaces the wait's time source; tests only. */
+export function mcpDocsUsage(host: HostServices, clock: Partial<Pick<Kit, 'now' | 'sleep'>> = {}): Scenario {
   return {
     id: 'mcp-docs-usage',
     rules: ['R14.24', 'R14.25'],
@@ -115,7 +126,31 @@ export function mcpDocsUsage(host: HostServices): Scenario {
         for (const p of problems) c.fail(rule, `${tool} ${quote(args)}: ${p}`);
       };
 
-      const base = createKit(host, ctx);
+      const base = { ...createKit(host, ctx), ...clock };
+
+      // ---- the counted fixture: a scripted Job whose usage comment the summary counts ----
+      // Filed first so its Job runs while the docs are compared.
+      let counted: { number: number; url: string; filedAt: number } | undefined;
+      if (names.includes('usage_summary') && names.includes('issue_usage')) {
+        try {
+          const slots = slotProblem(await readHostStatus(base.ghNibfin));
+          if (slots) notReached.push(`a counted Issue's usage was not judged: the counted fixture needs every Runner slot on scripted (${slots})`);
+          else {
+            const issue = await kitFor(ctx).file(repo, {
+              scenario: ID,
+              title: 'Counted usage fixture',
+              body: countedFixtureBody(),
+              labels: ['scope'],
+              assignees: [await ctx.ownerLogin()],
+            });
+            ctx.defer(() => close(base, repo, issue.number));
+            counted = { number: issue.number, url: issue.html_url, filedAt: base.now() };
+          }
+        } catch (error) {
+          throwIfAborted(ctx.signal);
+          notReached.push(`a counted Issue's usage was not judged: the counted fixture was not filed: ${message(error)}`);
+        }
+      }
 
       // ---- the docs ----
       /** The public docs file, read without any credential; why not, else. */
@@ -226,8 +261,43 @@ export function mcpDocsUsage(host: HostServices): Scenario {
         }
       }
 
+      // Wait for Core's usage comment on the counted fixture, so the summary has an Issue to count.
+      let coreComment: { url: string; updatedAt: string } | undefined;
+      if (counted && summaryListed) {
+        const at = counted;
+        let closed = false;
+        try {
+          const found = await remoteWait(
+            base,
+            `Core's usage comment on ${repo}#${at.number}`,
+            Math.max(0, at.filedAt + COUNTED_WAIT_MS - base.now()),
+            COUNTED_READ_MS,
+            async () => {
+              const read = coreUsageComment(await base.github.list<UsageCommentRead>(`/repos/${repo}/issues/${at.number}/comments`));
+              if (read) return read;
+              const { data } = await ctx.github.rest<{ state: string }>('GET', `/repos/${repo}/issues/${at.number}`);
+              if (data.state !== 'open') {
+                closed = true;
+                return { url: '', updatedAt: '' };
+              }
+              return undefined;
+            },
+          );
+          if (closed)
+            notReached.push(`a counted Issue's usage was not judged: ${repo}#${at.number} was closed before Core wrote its usage comment`);
+          else coreComment = found;
+        } catch (error) {
+          throwIfAborted(ctx.signal);
+          notReached.push(
+            `a counted Issue's usage was not judged: Core wrote no usage comment on ${repo}#${at.number} within ` +
+              `${COUNTED_WAIT_MS / MIN} min of filing it (${message(error)}); ${await issueState(base, repo, at.number)}`,
+          );
+        }
+      }
+
       let top: TopIssue | undefined;
       let summaryAt = 0;
+      let lastComplete: boolean | undefined;
       if (summaryListed) {
         const untilMs = base.now() + MIN;
         const until = new Date(untilMs).toISOString();
@@ -254,6 +324,7 @@ export function mcpDocsUsage(host: HostServices): Scenario {
           fail('R14.25', 'usage_summary', args, summaryProblems(answer, expected));
           const first = Array.isArray(d.top_tokens) ? (d.top_tokens[0] as TopIssue | undefined) : undefined;
           if (first && typeof first.url === 'string') top ??= first;
+          lastComplete = d.complete !== false;
           if (d.complete !== false || typeof d.next_cursor !== 'string') break;
           sawPartial = true;
           args = { repo, cursor: d.next_cursor };
@@ -284,8 +355,21 @@ export function mcpDocsUsage(host: HostServices): Scenario {
             }
           }
         }
-        if (!top) notReached.push("a counted Issue's usage was not judged: the summary counted no Issue in the period");
-        else {
+        if (!top) {
+          if (!summaryListed)
+            notReached.push("a counted Issue's usage was not judged: usage_summary is not listed, so no counted Issue was named");
+          else if (coreComment && lastComplete === true)
+            c.fail(
+              'R14.25',
+              `usage_summary counted no Issue in the period although the usage comment Core updated on ${counted?.url} ` +
+                `(updated ${coreComment.updatedAt}) lies in it`,
+            );
+          else if (coreComment && lastComplete === false)
+            notReached.push(
+              `a counted Issue's usage was not judged: the summary stayed incomplete after ${CURSOR_CALLS} cursor calls and named no Issue`,
+            );
+          // Otherwise the counted fixture's own entry above says why there was none, or a failed call is already judged.
+        } else {
           const args = { repo, issue: top.number };
           const answer = await call('R14.25', 'issue_usage', args);
           if (answer) {
@@ -297,11 +381,12 @@ export function mcpDocsUsage(host: HostServices): Scenario {
         }
       }
 
-      if (fixture) {
+      for (const f of [fixture, counted]) {
+        if (!f) continue;
         try {
-          await close(base, repo, fixture.number);
+          await close(base, repo, f.number);
         } catch (error) {
-          ctx.log(redact(`${ID}: could not close ${repo}#${fixture.number}: ${message(error)}`));
+          ctx.log(redact(`${ID}: could not close ${repo}#${f.number}: ${message(error)}`));
         }
       }
       const out = withNote(

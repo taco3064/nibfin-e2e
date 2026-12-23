@@ -83,8 +83,9 @@ const late = (s: Scenario, after: string[] = []) => ordered(s, { after: [...MANA
 // mcp-planning publishes fixture Issues but starts no agent Job, because its `scope` Issue stays blocked
 // by an open manual Issue, so it comes after the same scenarios and mcp-operations, and it closes its
 // fixtures before those two.
-// mcp-docs-usage files one paused fixture without `scope` and starts no Job, so it comes after the same
-// scenarios and mcp-planning, closes its fixture before those two, and is not concurrent.
+// mcp-docs-usage files a paused fixture without `scope` (no Job) and a scripted fixture whose Job runs no AI and
+// leaves a usage comment, so it comes after the same scenarios and mcp-planning, closes both fixtures before
+// dashboard-login-relay and login-command, and is not concurrent.
 // runner-remove, which removes the station,
 // its host key and the login volume and then restores the station, runs last. Each dependency is declared in `order` (see
 // `Scenario.order`): a leg ordered by failure history (`orderScenarios`) moves scenarios only as
