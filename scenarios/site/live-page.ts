@@ -34,7 +34,7 @@ import {
 } from './live-runners.ts';
 import type { PageWatch } from './live-runners.ts';
 
-export const LIVE_URL = 'https://taco3064.github.io/gh-nibfin/live/';
+export const LIVE_URL = 'https://nibfin.com/live/';
 export const NIBFIN_REPOS = ['nibfin-core', 'gh-nibfin', 'nibfin-e2e', 'nibfin-plugin'];
 const OWNER = 'taco3064';
 /** How long the page has to show the grid and a job of the latest data. */

@@ -28,4 +28,4 @@ Update with `gh nibfin upgrade`.
 ## How Nibfin is secured
 
 Where Nibfin runs, which secrets each part holds and what a Job can reach are described
-on the website: [Architecture and security](https://taco3064.github.io/gh-nibfin/how-it-works/security/).
+on the website: [Architecture and security](https://nibfin.com/how-it-works/security/).
