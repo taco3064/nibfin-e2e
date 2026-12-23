@@ -1591,7 +1591,7 @@ Scenarios that run fixture Issues use the shared library in `scenarios/lib/`:
   rewritten for nibfin-host.
 - `readWorkerLive` (`worker-live.ts`) reads the Worker's public `GET /live` once and returns how many
   hosts are online and registered. It sends no credential, refuses any URL but the bare origin of a
-  `workers.dev` Worker and follows no redirect. After `runner remove` has revoked the host key, status can no
+  `workers.dev` Worker or the production Worker `https://mcp.nibfin.com` and follows no redirect. After `runner remove` has revoked the host key, status can no
   longer read the Worker's hosts; the registered count is then the independent read.
   `readLiveBuild` makes the same call and returns the commit the Worker was built from;
   `readLiveSummary` returns the call, the start of the answer, the build and the whole JSON object, which

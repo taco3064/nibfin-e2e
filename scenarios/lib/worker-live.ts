@@ -42,13 +42,27 @@ export function isWorkersDevOrigin(url: string): boolean {
   return u.protocol === 'https:' && u.port === '' && u.hostname.endsWith('.workers.dev') && u.origin === url.replace(/\/$/, '');
 }
 
+/** The production Nibfin Worker's origin (Proposal R2.17); its workers.dev URL answers the same. */
+export const PRODUCTION_WORKER_ORIGIN = 'https://mcp.nibfin.com';
+
+/** Whether a URL may receive `GET /live`: a bare `workers.dev` origin or exactly the production Worker origin. */
+export function isLiveWorkerOrigin(url: string): boolean {
+  if (isWorkersDevOrigin(url)) return true;
+  if (!URL.canParse(url)) return false;
+  const u = new URL(url);
+  return u.protocol === 'https:' && u.port === '' && u.origin === PRODUCTION_WORKER_ORIGIN && u.origin === url.replace(/\/$/, '');
+}
+
 /**
- * Calls `GET /live` once, without any credential. Any URL but a bare `workers.dev` origin is refused
- * before the call, and redirects are not followed. Every failure names the URL and what came back.
+ * Calls `GET /live` once, without any credential. Any URL but a bare `workers.dev` origin or the
+ * production Worker origin is refused before the call, and redirects are not followed. Every failure
+ * names the URL and what came back.
  */
 async function getLive(fetchFn: typeof fetch, { workerUrl }: LiveWorker, signal?: AbortSignal): Promise<LiveAnswer> {
-  if (!isWorkersDevOrigin(workerUrl))
-    throw new Error(`"${workerUrl}" is not the bare URL of a workers.dev Worker; GET /live was not sent`);
+  if (!isLiveWorkerOrigin(workerUrl))
+    throw new Error(
+      `"${workerUrl}" is not the bare URL of a workers.dev Worker or of the production Worker ${PRODUCTION_WORKER_ORIGIN}; GET /live was not sent`,
+    );
   const url = new URL('/live', workerUrl);
   const call = `GET ${url.href}`;
   const timeout = AbortSignal.timeout(TIMEOUT_MS);

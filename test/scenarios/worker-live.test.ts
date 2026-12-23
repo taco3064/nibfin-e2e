@@ -52,11 +52,19 @@ test('a URL that is not a bare workers.dev origin is refused before any call', a
     'https://nibfin.sub.workers.dev/path',
     'https://nibfin.sub.workers.dev?q=1',
     'https://nibfin.sub.workers.dev#f',
+    'http://mcp.nibfin.com',
+    'https://mcp.nibfin.com:8443',
+    'https://mcp.nibfin.com/path',
+    'https://user@mcp.nibfin.com',
+    'https://nibfin.com',
+    'https://live.nibfin.com',
+    'https://plus.nibfin.com',
+    'https://mcp.nibfin.com.evil.example',
     '',
   ];
   for (const url of refused)
     await rejects(readLiveBuild(fetchFn, { workerUrl: url }), {
-      message: `"${url}" is not the bare URL of a workers.dev Worker; GET /live was not sent`,
+      message: `"${url}" is not the bare URL of a workers.dev Worker or of the production Worker https://mcp.nibfin.com; GET /live was not sent`,
     });
   deepEqual(calls, []);
 });
@@ -80,4 +88,12 @@ test('readLiveSummary gives the build and the whole object from one credential-f
   deepEqual((await readLiveSummary(answering('[1]').fetchFn, owner)).data, {});
   equal((await readLiveSummary(answering('{}').fetchFn, owner)).build, null);
   await rejects(readLiveSummary(answering('no', 404).fetchFn, owner), { message: `GET ${workerUrl}/live returned 404: no` });
+});
+
+test('the production Worker origin is accepted, with or without a trailing slash', async () => {
+  for (const url of ['https://mcp.nibfin.com', 'https://mcp.nibfin.com/']) {
+    const { fetchFn, calls } = answering('{"build":"abc"}');
+    await readLiveBuild(fetchFn, { workerUrl: url });
+    deepEqual(calls.map((c) => c.url), ['https://mcp.nibfin.com/live']);
+  }
 });

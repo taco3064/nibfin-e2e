@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import type { RunnerRow } from '../../scenarios/dashboard/runner-checks.ts';
 import { placeAgainstImage, placeBuild } from '../../scenarios/lib/image.ts';
 import { STAGING_WORKER_URL } from '../../src/host/config.ts';
-import { NIBFIN_REPOS, failureReason, judgeData, judgeStagingData } from '../../scenarios/site/live-page.ts';
+import { LIVE_URL, NIBFIN_REPOS, failureReason, judgeData, judgeStagingData } from '../../scenarios/site/live-page.ts';
 import type { PlaceReads } from '../../scenarios/site/live-page.ts';
 import {
   GRID_NOT_JUDGED,
@@ -315,7 +315,7 @@ test('the production Worker is placed once, and only for what an older build doe
 
   for (const [over, why] of [
     [{ build: NEW }, /place: current/],
-    [{ live: 500 }, /GET https:\/\/nibfin-worker\.tabacotaco\.workers\.dev\/live returned 500.*unmatched/],
+    [{ live: 500 }, /GET https:\/\/mcp\.nibfin\.com\/live returned 500.*unmatched/],
     [{ build: far, compare: 'behind' }, /unmatched: f+ is ahead of 2+/],
     [{ build: far, compare: 'diverged' }, /unmatched: .*diverged/],
     [{ build: far, compare: new Error('GitHub returned 500') }, /failed: GitHub returned 500/],
@@ -394,8 +394,9 @@ test('every /live read goes to the shared production Worker, never to a derived 
   const r = reads();
   await judgeData([busy], r.reads);
   const live = r.calls.filter((c) => c.endsWith('/live'));
-  deepEqual(live, ['https://nibfin-worker.tabacotaco.workers.dev/live']);
-  equal(PRODUCTION_WORKER_URL, 'https://nibfin-worker.tabacotaco.workers.dev');
+  deepEqual(live, ['https://mcp.nibfin.com/live']);
+  equal(PRODUCTION_WORKER_URL, 'https://mcp.nibfin.com');
+  equal(LIVE_URL, 'https://nibfin.com/live/');
   ok(!r.calls.some((c) => /nibfin-\d+\.|nibfin-live|\/users\//.test(c)));
 });
 
