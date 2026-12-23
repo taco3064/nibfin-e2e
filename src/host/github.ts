@@ -105,7 +105,23 @@ export interface NoResponseRetry {
   delayMs?: number;
   /** Defaults to a timer; tests inject one that does not really wait. */
   sleep?: (ms: number) => Promise<void>;
+  /**
+   * Opt-in time window for a repeat-safe call that gets a server error. When set, such a
+   * call is sent again with exponential back-off (`delayMs`, doubled each time, at most
+   * `maxDelayMs`) while the next pause still ends inside this window, counted from the
+   * request's first server error; `tries` then no longer bounds it. A server error that
+   * outlasts the window is thrown with a `run state: ` prefix, since it says nothing about
+   * what a scenario checks. No-response retries ignore it.
+   */
+  serverWindowMs?: number;
+  /** Longest pause between server-error tries; default 30 000 ms. */
+  maxDelayMs?: number;
+  /** Clock for the server-error window; defaults to `Date.now`, tests inject one. */
+  now?: () => number;
 }
+
+/** The server-error retry window the owner and App-read clients opt into: three minutes. */
+export const DEFAULT_SERVER_ERROR_WINDOW_MS = 180_000;
 
 /** The bound on each try of a request: its response headers and its body together. */
 export interface ResponseTimeout {
@@ -393,10 +409,28 @@ export function createGitHub(
     let waited = 0;
     let secondaryTries = 0;
     let serverTries = 0;
+    let serverStart: number | undefined;
     for (;;) {
       const a = await send();
       if (!a.error) return a.result;
       let err = a.error;
+      if (retry?.serverWindowMs !== undefined && repeatable && RETRYABLE_STATUSES.includes(a.res.status)) {
+        const windowMs = retry.serverWindowMs;
+        const clock = retry.now ?? Date.now;
+        serverStart ??= clock();
+        serverTries++;
+        const elapsed = clock() - serverStart;
+        const pause = Math.min(retryDelayMs * 2 ** (serverTries - 1), retry.maxDelayMs ?? 30_000);
+        if (elapsed + pause <= windowMs) {
+          retry.log(
+            `GitHub ${method} ${path} returned ${a.res.status}; trying again in ${seconds(pause)} s (try ${serverTries + 1})`,
+          );
+          await retrySleep(pause);
+          continue;
+        }
+        err.message = `run state: ${err.message} (after ${serverTries} tries over ${seconds(elapsed)} s); GitHub's servers kept failing this call for longer than the ${seconds(windowMs)} s retry window, so this failure says nothing about the behaviour the scenario checks`;
+        throw err;
+      }
       if (retry && repeatable && RETRYABLE_STATUSES.includes(a.res.status)) {
         serverTries++;
         if (serverTries < retryTries) {
