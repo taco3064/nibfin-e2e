@@ -1432,7 +1432,7 @@ the `nibfin` step. It reads `tools/list` before any write, which must mark `docs
 `usage_summary` and `issue_usage` `readOnlyHint: true`.
 
 - **The query word** comes from the public `llms-full.txt`
-  (`https://taco3064.github.io/gh-nibfin/llms-full.txt`, read without a credential): a word of an
+  (`https://nibfin.com/llms-full.txt`, read without a credential): a word of an
   anchored section heading that the file holds nowhere but on that heading's line. The Worker scores a
   section by the word's hits in it and by the word in its page title and heading, so only that section
   can score. Without such a word, the first heading's rarest one is searched and the exact first result
