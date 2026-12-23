@@ -1986,6 +1986,11 @@ setup, not a verdict on `init`. After every step the restore writes `init`'s set
 them first and reads them back for the same window; settings that do not read back are named with the
 other leftovers.
 
+`init-settings` covers the part of R4.3 that users operate: `gh nibfin init` creates the `pending` label. The part where
+Nibfin Plus adds `pending` to a request it opens while waiting for a person's decision, and gives the reason in the body,
+is not tested by e2e: it is plugin behaviour and not part of the product (Proposal R4.3, R13.1).
+The coverage map has no field for partial coverage, so this is recorded here.
+
 ### The `runner-add-setup` scenario
 
 The scenario id stays; it judges `station add` (Proposal R5.103), the first command of the `nibfin` step.
