@@ -5,6 +5,8 @@ import { test } from 'node:test';
 import type { McpToolAnswer } from '../../scenarios/lib/mcp.ts';
 import {
   DOCS_USAGE_TOOLS,
+  coreUsageComment,
+  countedFixtureBody,
   docsFileUrl,
   forgedUsageComment,
   issueEmptyProblems,
@@ -259,26 +261,47 @@ test('a counted Issue answers usage that adds up to the summary', () => {
   match(later.notReached.join(), /a Job updated/);
 });
 
-/** A simulated Worker, public docs file and execution sandbox. `counted` makes the Worker count the forged comment. */
-function simulated(opts: { counted?: boolean } = {}) {
-  const issues: { number: number; state: string; labels: string[]; comments: { body: string; url: string }[] }[] = [];
+/**
+ * A simulated Worker, public docs file, Runner slots and execution sandbox. `counted` makes the Worker count the
+ * forged comment. `slots` is the provider of the Runner slot. `coreAfter` is how many comment reads of the counted
+ * fixture pass before Core's usage comment shows (never, when absent). `lists` makes the summary name the counted fixture.
+ */
+function simulated(opts: { counted?: boolean; slots?: string; coreAfter?: number; lists?: boolean } = {}) {
+  type Sim = { number: number; title: string; state: string; labels: string[]; comments: { body: string; url: string }[] };
+  const issues: Sim[] = [];
   const url = (n: number) => `https://github.com/o/exec/issues/${n}`;
+  const forgedIssue = () => issues.find((i) => i.labels.includes('pause'));
+  const countedIssue = () => issues.find((i) => i.labels.includes('scope'));
+  let reads = 0;
+  let clock = 0;
   const run = (name: string, args: Json): Json => {
     if (name === 'docs_search') return { results: [hit()] };
     if (name === 'docs_read') return whole();
-    if (name === 'issue_usage')
+    const forgedFixture = forgedIssue();
+    if (name === 'issue_usage') {
+      if (args.issue === countedIssue()?.number)
+        return {
+          issue: { url: url(args.issue as number) },
+          delivered: null,
+          complete: true,
+          usage: { comment_url: `${url(args.issue as number)}#issuecomment-core`, updated_at: '2020-01-01T00:00:00Z', ...tables() },
+        };
       return empty(
-        { skipped: { unreadable: { count: 0, urls: [] }, other_author: { count: 1, urls: [issues[0]?.comments[0]?.url] } } },
-        { number: 1, url: url(1) },
+        { skipped: { unreadable: { count: 0, urls: [] }, other_author: { count: 1, urls: [forgedFixture?.comments[0]?.url] } } },
+        { number: forgedFixture?.number, url: url(forgedFixture?.number as number) },
       );
+    }
     const since = String(args.since);
     if (Date.parse(String(args.until)) - Date.parse(since) > 7 * 86_400_000)
       return { isError: true, code: 'INVALID_ARGUMENT', message: 'The period must be at most 7 days' };
-    const model = /forged-[^"]+/.exec(Buffer.from(/usage-data:(\S+)/.exec(issues[0]?.comments[0]?.body as string)?.[1] as string, 'base64url').toString())?.[0];
+    const model = /forged-[^"]+/.exec(Buffer.from(/usage-data:(\S+)/.exec(forgedFixture?.comments[0]?.body as string)?.[1] as string, 'base64url').toString())?.[0];
+    const n = countedIssue()?.number as number;
     return summary({
       since,
       until: args.until,
-      top_tokens: [],
+      top_tokens: opts.lists
+        ? [{ number: n, title: 't', url: url(n), tokens: 3, retry_tokens: 0, retry_share: 0 }]
+        : [],
       ...(opts.counted ? { models: [{ provider: 'e2e-forged', model }] } : {}),
     });
   };
@@ -295,21 +318,38 @@ function simulated(opts: { counted?: boolean } = {}) {
     }
     return Response.json({ jsonrpc: '2.0', id: m.id, result });
   };
+  const numberIn = (path: string) => Number(/issues\/(\d+)/.exec(path)?.[1]);
+  const find = (path: string) => issues.find((i) => i.number === numberIn(path)) as Sim;
   const github = {
     rest: async (method: string, path: string, body?: Json) => {
       if (method === 'POST' && path.endsWith('/comments')) {
-        const comment = { body: body?.body as string, url: `${url(1)}#issuecomment-1` };
-        issues[0]?.comments.push(comment);
+        const target = find(path);
+        const comment = { body: body?.body as string, url: `${url(target.number)}#issuecomment-1` };
+        target.comments.push(comment);
         return { data: { html_url: comment.url } };
       }
       if (method === 'POST') {
-        issues.push({ number: issues.length + 1, state: 'open', labels: body?.labels as string[], comments: [] });
+        issues.push({ number: issues.length + 1, title: body?.title as string, state: 'open', labels: body?.labels as string[], comments: [] });
         return { data: { number: issues.length, html_url: url(issues.length) } };
       }
-      const i = issues[0] as (typeof issues)[number];
+      const i = find(path);
       if (method === 'PATCH') i.state = body?.state as string;
       return { data: { state: i.state, labels: i.labels.map((name) => ({ name })) } };
     },
+    list: async (path: string) => {
+      const target = find(path);
+      if (path.endsWith('/labels')) return target.labels.map((name) => ({ name }));
+      if (target === countedIssue()) {
+        reads++;
+        if (opts.coreAfter !== undefined && reads > opts.coreAfter)
+          return [{ body: '<!-- nibfin:usage -->\nrecord', html_url: `${url(target.number)}#issuecomment-core`, updated_at: '2020-01-01T00:00:00Z' }];
+      }
+      return [];
+    },
+  };
+  const status = {
+    host: { nibfinHost: { installed: true, slots: [{ provider: opts.slots ?? 'scripted', total: 1, busy: 0 }], jobs: [] } },
+    nibfin: { path: '/x', host: 'desk', workers: [] },
   };
   const host = {
     env: { E2E_APP_USER_TOKEN: 'ghu_secretsecretsecretsecretsecretsecret' },
@@ -319,26 +359,88 @@ function simulated(opts: { counted?: boolean } = {}) {
   const ctx = {
     signal: new AbortController().signal,
     github,
+    ghNibfin: async () => ({ code: 0, stdout: JSON.stringify(status), stderr: '' }),
+    ownerLogin: async () => 'owner',
     sandbox: { execution: 'o/exec', peer: 'o/peer' },
     target: { platform: 'linux' },
     defer: () => {},
     sample: () => {},
     log: () => {},
   } as unknown as RunContext;
-  return { run: () => mcpDocsUsage(host).run(ctx), issues };
+  const fake = { now: () => clock, sleep: async (ms: number) => void (clock += ms) };
+  return { run: () => mcpDocsUsage(host, fake).run(ctx), issues, github };
 }
 
-test('a simulated run files one paused fixture, closes it and reports the uncounted Issue part', async () => {
-  const sim = simulated();
+const states = (sim: ReturnType<typeof simulated>) => sim.issues.map((i) => i.state);
+
+test('the counted fixture body holds one valid script with the two entries', () => {
+  const body = countedFixtureBody();
+  equal(body.match(/```nibfin-script/g)?.length, 1);
+  const script = JSON.parse(/```nibfin-script\n([\s\S]*?)\n```/.exec(body)?.[1] as string) as Json;
+  deepEqual(Object.keys(script).sort(), ['repair', 'shape-author']);
+  deepEqual(script.repair, { fail: { code: 'AGENT_RUN_FAILED' } });
+  equal((script['shape-author'] as Json).result && ((script['shape-author'] as Json).result as Json).outcome, 'blocked');
+});
+
+test('only a usage-marked comment is Core’s usage comment', () => {
+  equal(coreUsageComment([{ body: 'hello' }, { body: '<!-- nibfin:pending -->' }, { body: null }]), undefined);
+  deepEqual(
+    coreUsageComment([{ body: 'x' }, { body: '<!-- nibfin:usage -->\n', html_url: 'u', updated_at: 't' }]),
+    { url: 'u', updatedAt: 't' },
+  );
+});
+
+test('a simulated run whose counted Issue is listed judges it and closes both fixtures', async () => {
+  const sim = simulated({ coreAfter: 2, lists: true });
+  const out = await sim.run();
+  equal(out.status, 'passed', out.reason);
+  deepEqual(sim.issues.map((i) => i.labels), [['scope'], ['pause']]);
+  deepEqual(states(sim), ['closed', 'closed']);
+  equal(sim.issues[1]?.comments.length, 1);
+  ok(!out.reason.includes('usage was not judged'), out.reason);
+});
+
+test('no usage comment before the deadline is a named precondition not reached', async () => {
+  const sim = simulated({ lists: false });
   const out = await sim.run();
   equal(out.status, 'failed', out.reason);
-  ok(out.reason.startsWith("precondition not reached: a counted Issue's usage was not judged"), out.reason);
+  ok(out.reason.startsWith("precondition not reached: a counted Issue's usage was not judged: Core wrote no usage comment"), out.reason);
+  match(out.reason, /within 8 min of filing it/);
   match(out.reason, /note: the tool descriptions.*over-limit cursor is not exercised/);
-  deepEqual(sim.issues.map((i) => [i.state, i.labels, i.comments.length]), [['closed', ['pause'], 1]]);
+  deepEqual(states(sim), ['closed', 'closed']);
+});
+
+test('a usage comment in the period that the complete summary does not count fails under R14.25', async () => {
+  const sim = simulated({ coreAfter: 0, lists: false });
+  const out = await sim.run();
+  equal(out.status, 'failed', out.reason);
+  match(out.reason, /R14\.25: usage_summary counted no Issue in the period although the usage comment Core updated on https:\/\/github\.com\/o\/exec\/issues\/1/);
+  ok(!out.reason.startsWith('precondition not reached'), out.reason);
+  deepEqual(states(sim), ['closed', 'closed']);
+});
+
+test('slots that are not all scripted file no counted fixture and say so', async () => {
+  const sim = simulated({ slots: 'claude' });
+  const out = await sim.run();
+  match(out.reason, /needs every Runner slot on scripted/);
+  deepEqual(sim.issues.map((i) => i.labels), [['pause']]);
+  deepEqual(states(sim), ['closed']);
+});
+
+test('a counted fixture closed by someone ends the wait early, named', async () => {
+  const sim = simulated({ lists: false });
+  const filed = sim.github.rest;
+  sim.github.rest = async (method: string, path: string, body?: Json) => {
+    const r = await filed(method, path, body);
+    if (method === 'POST' && body?.labels && (body.labels as string[]).includes('scope')) (sim.issues[0] as { state: string }).state = 'closed';
+    return r;
+  };
+  const out = await sim.run();
+  match(out.reason, /was closed before Core wrote its usage comment/);
 });
 
 test('a simulated Worker that counts the forged comment fails under R14.25', async () => {
-  const out = await simulated({ counted: true }).run();
+  const out = await simulated({ counted: true, coreAfter: 0, lists: true }).run();
   match(out.reason, /R14\.25: usage_summary .*counts the test owner's forged comment/);
   ok(!out.reason.includes('R14.24:'), out.reason);
 });
