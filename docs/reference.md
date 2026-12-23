@@ -384,9 +384,6 @@ after the Owner approves it (see Release below).
   successful `Nibfin · verify` status. When there is no such status or it cannot be read, the
   window ends at the current time and a `verification time` row says why.
 
-The gate does not open or update the "Spec updated" request (titled "Proposal
-updated" when opened before the rename); Nibfin Plus does (Proposal R13.5, R8.13).
-
 `report` and `report --leg` write nothing to GitHub. Nibfin Plus creates or
 comments on the `request` Issues from the requests files (Proposal R13.4): an
 open request with the same title is reused with one comment per run, and the hidden
