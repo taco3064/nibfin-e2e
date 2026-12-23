@@ -390,6 +390,7 @@
   { "id": "R8.38", "notE2e": "Nibfin 自身的開發方式" },
   { "id": "R8.40", "notE2e": "e2e 自身" },
   { "id": "R8.41", "notE2e": "Nibfin 自身的開發方式" },
+  { "id": "R8.42", "notE2e": "Nibfin 自身的開發方式" },
   { "id": "R9.12", "platforms": ["linux"], "scenarios": ["dashboard-operations"] },
   { "id": "R9.13", "platforms": ["linux"], "scenarios": ["dashboard-operations"] },
   { "id": "R9.14", "platforms": ["linux"], "scenarios": ["dashboard-views"] },
