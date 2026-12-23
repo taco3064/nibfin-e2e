@@ -1,4 +1,4 @@
-// Proposal R14.17, R14.19 and R14.23: the status data the MCP tools `view_person` and `view_repo`
+// Proposal R14.17, R14.19, R14.23 and R14.37: the status data the MCP tools `view_person` and `view_repo`
 // return for fixture Issues of the execution sandbox. The one fixture Job that must fail runs on the
 // test-only `scripted` provider (R8.26). Only the data is judged, never the in-chat card (R8.15).
 import { throwIfAborted } from '../../src/abort.ts';
@@ -29,6 +29,7 @@ import {
   issuesOf,
   localOnlyProblems,
   needsYouProblems,
+  repeatedProblems,
   summaryProblems,
 } from './status-checks.ts';
 import type { Fixture, Judged, Need, Stage, View } from './status-checks.ts';
@@ -139,7 +140,7 @@ function dataOf(a: McpToolAnswer): Record<string, unknown> | string {
 export function mcpStatus(host: HostServices): Scenario {
   return {
     id: 'mcp-status',
-    rules: ['R14.17', 'R14.19', 'R14.23'],
+    rules: ['R14.17', 'R14.19', 'R14.23', 'R14.37'],
     platforms: ['linux'],
     requires: ['nibfin'],
     limitMs: 45 * MIN,
@@ -280,6 +281,7 @@ export function mcpStatus(host: HostServices): Scenario {
         judged('R14.23', fixtureStageProblems(data, view, expected));
         fail('R14.19', summaryProblems(data, view));
         judged('R14.19', needsYouProblems(data, view, expected, records));
+        fail('R14.37', repeatedProblems(data, view));
       }
 
       return withNote(
@@ -287,7 +289,8 @@ export function mcpStatus(host: HostServices): Scenario {
           c,
           notReached,
           'view_person and view_repo return R5.47-compatible data without local image or memory data; every Issue has the ' +
-            'stage its labels give and runs null; the summary counts agree with the Issues; the pause, pending and ' +
+            'stage its labels give and runs null; the summary counts agree with the Issues; summary.repeated agrees with ' +
+            'the listed Deliver jobs; the pause, pending and ' +
             'failed-job fixtures are marked as needing the user and the controls are not',
         ),
         NOTES,
