@@ -2,6 +2,7 @@
 // message and the page's grid of one cell per concurrent job (Proposal R9.57), and the cards of busy
 // cells (Proposal R9.11). No browser, no network. The data's field names follow the `status --json`
 // schema (Proposal R9.45).
+import { PRODUCTION_WORKER_ORIGIN } from '../lib/worker-live.ts';
 import { liveWorkNames, normalText } from '../dashboard/checks.ts';
 import { issueRef, slotRows } from '../dashboard/runner-checks.ts';
 import type { RunnerRow } from '../dashboard/runner-checks.ts';
@@ -207,11 +208,11 @@ export function summarySnapshot(data: Record<string, unknown>): { result: { runn
 export const hasSummary = (data: Record<string, unknown>): boolean => data.hosts !== undefined && data.hosts !== null;
 
 /**
- * The production Nibfin Worker's URL, the value `gh nibfin` carries built in (Proposal R2.11;
- * gh-nibfin's `internal/nibfinapp/values.go`). It serves the Live page's data, and no Worker is
+ * The production Nibfin Worker's URL, the value `gh nibfin` carries built in (Proposal R2.11, R2.17).
+ * Its old workers.dev URL still answers the same. It serves the Live page's data, and no Worker is
  * derived per owner.
  */
-export const PRODUCTION_WORKER_URL = 'https://nibfin-worker.tabacotaco.workers.dev';
+export const PRODUCTION_WORKER_URL: string = PRODUCTION_WORKER_ORIGIN;
 
 /**
  * The jobs of a snapshot the page can be judged for: the page gives its busy cells the jobs in list
