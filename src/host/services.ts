@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { requireEnv } from './config.ts';
 import { createExec, createStart } from './exec.ts';
 import type { Env, Exec, Start } from './exec.ts';
-import { createGitHub } from './github.ts';
+import { createGitHub, DEFAULT_SERVER_ERROR_WINDOW_MS } from './github.ts';
 import type { GitHub } from './github.ts';
 import { createQuotaWatch } from '../quota.ts';
 import type { QuotaWatch } from '../quota.ts';
@@ -82,7 +82,7 @@ export function createServices(
     start: quota.wrapStart(createStart(env, log)),
     fetch: quota.wrapFetch(fetch),
     quota,
-    github: createGitHub(ownerToken, fetch, undefined, { log, onWait: rateLimits.record }, { log }),
+    github: createGitHub(ownerToken, fetch, undefined, { log, onWait: rateLimits.record }, { log, serverWindowMs: DEFAULT_SERVER_ERROR_WINDOW_MS }),
     rateLimits,
     repoRoot,
     workDir() {
@@ -96,7 +96,7 @@ export function createServices(
     },
     ownerToken,
     appReadToken,
-    appGithub: createGitHub(appReadToken, fetch, undefined, { log }, { log }),
+    appGithub: createGitHub(appReadToken, fetch, undefined, { log }, { log, serverWindowMs: DEFAULT_SERVER_ERROR_WINDOW_MS }),
     log,
   };
   return services;
