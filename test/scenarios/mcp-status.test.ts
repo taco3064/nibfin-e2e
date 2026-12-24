@@ -13,7 +13,7 @@ import {
   summaryProblems,
 } from '../../scenarios/mcp/status-checks.ts';
 import type { Fixture } from '../../scenarios/mcp/status-checks.ts';
-import { mcpStatus } from '../../scenarios/mcp/status.ts';
+import { mcpStatus, reposOf } from '../../scenarios/mcp/status.ts';
 import type { HostServices } from '../../src/host/services.ts';
 import type { RunContext } from '../../src/types.ts';
 
@@ -178,6 +178,12 @@ test('a missing fixture fails, and is not reached when the list is not whole', (
     fixtureStageProblems(repoView([{ number: 5, stage: 'done' }]), 'RepoView', [fixture(5)]).problems.join(),
     /stage "done", expected "shape"/,
   );
+});
+
+test('every repository an answer names is collected, those of blockers included', () => {
+  const blocked = (repo: string) => [{ number: 1, blockedBy: [{ repo, number: 4 }] }];
+  deepEqual(reposOf({ issues: blocked('Acme/Secret') }), ['acme/secret']);
+  deepEqual(reposOf({ repos: [{ repo: 'o/r', issues: blocked('x/y') }], manualIssues: [{ repo: 'o/m' }] }), ['o/r', 'o/m', 'x/y']);
 });
 
 test('a Worker that refuses the token is a precondition not reached, before any write', async () => {
