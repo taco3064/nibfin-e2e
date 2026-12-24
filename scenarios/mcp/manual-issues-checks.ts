@@ -93,8 +93,11 @@ export function manualIssueProblems(
 export function openBlockerProblems(answer: Json, f: FixtureRef, open: number): string[] {
   const issue = issuesOf(answer, 'PersonView').find((i) => same(f.repo, i.repo) && i.issue.number === f.number)?.issue;
   if (!issue) return [];
-  const numbers = objects(issue.blockedBy).map((b) => b.number);
+  const blockers = objects(issue.blockedBy);
+  const numbers = blockers.map((b) => b.number);
+  // Titles are left out: a blocker can belong to a private repository.
+  const given = blockers.map((b) => `${String(b.repo)}#${String(b.number)} ${String(b.state)}`);
   return numbers.length === 1 && numbers[0] === open
     ? []
-    : [`gives ${label(f)} blockedBy ${quote(issue.blockedBy)}, expected only its open blocker #${open}`];
+    : [`gives ${label(f)} blockedBy ${quote(given)}, expected only its open blocker #${open}`];
 }

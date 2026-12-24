@@ -118,9 +118,10 @@ test('two finished jobs, an older one, a missing one and one without a record fa
 });
 
 test('a closed blocker fails in view_person only', () => {
-  const issue = redone({ blockedBy: [{ number: 2, state: 'OPEN' }, { number: 3, state: 'CLOSED' }] });
+  const closedOne = { repo: 'o/r', number: 3, state: 'CLOSED', title: 'private title' };
+  const issue = redone({ blockedBy: [{ repo: 'o/r', number: 2, state: 'OPEN' }, closedOne] });
   const of = (view: View) => jobRecordProblems(viewOf(view, [issue], { repeated: [entry()] }), view, around(status(RECORDS)), 'o');
-  match(of('PersonView').jobs.join(), /not open in blockedBy of o\/r#1: .*"number":3/);
+  match(of('PersonView').jobs.join(), /not open in blockedBy of o\/r#1: \["o\/r#3 CLOSED"\]$/);
   deepEqual(of('RepoView').jobs, []);
 });
 

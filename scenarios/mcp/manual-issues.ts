@@ -119,7 +119,8 @@ export async function awaitSearch(
       readMs,
       () => github.list<{ number: number }>(`/search/issues?advanced_search=true&q=${encodeURIComponent(q)}`, 'items'),
       (items) => {
-        for (const i of items) found.add(i.number);
+        // The search can also return other Issues, which the person view need not list.
+        for (const x of wanted) if (items.some((i) => i.number === x.number)) found.add(x.number);
         return wanted.every((x) => found.has(x.number));
       },
     );

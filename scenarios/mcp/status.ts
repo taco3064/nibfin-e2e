@@ -138,9 +138,11 @@ const objects = (v: unknown): Record<string, unknown>[] =>
   Array.isArray(v) ? v.filter((x): x is Record<string, unknown> => x !== null && typeof x === 'object') : [];
 
 /** The repositories an answer names, so that texts can hide those that are not the sandboxes. */
-function reposOf(data: Record<string, unknown>): string[] {
+export function reposOf(data: Record<string, unknown>): string[] {
   const summary = objects([data.summary])[0];
-  return [data.repos, data.manualIssues, data.liveJobs, data.nibfinRepos, summary?.issues, summary?.repeated]
+  const issues = [...objects(data.issues), ...objects(data.repos).flatMap((r) => objects(r.issues))];
+  const blockers = issues.flatMap((i) => objects(i.blockedBy));
+  return [data.repos, data.manualIssues, data.liveJobs, data.nibfinRepos, summary?.issues, summary?.repeated, blockers]
     .flatMap(objects)
     .flatMap((x) => (typeof x.repo === 'string' ? [x.repo.toLowerCase()] : []));
 }

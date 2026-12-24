@@ -103,7 +103,8 @@ test('the search wait ends when both fixtures are found, and reports those never
       equal(u.searchParams.get('advanced_search'), 'true');
       match(u.searchParams.get('q') ?? '', /is:blocking OR "Why a person" in:body/);
       reads++;
-      return { items: reads > 1 ? [{ number: 1 }, { number: 2 }] : [{ number: 1 }] };
+      // Another Issue the search matches is not waited for.
+      return { items: reads > 1 ? [{ number: 1 }, { number: 2 }, { number: 8 }] : [{ number: 1 }, { number: 8 }] };
     },
   });
   const got = await awaitSearch(clock(), found.github, 'o/r', 'me', fixtures, 60_000, 15_000);
