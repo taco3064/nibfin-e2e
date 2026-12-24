@@ -5,6 +5,7 @@ import { createGitHub } from '../../src/host/github.ts';
 import {
   hostText,
   idleProblem,
+  jobText,
   otherHostsOnline,
   parseHostStatus,
   providerProblem,
@@ -116,6 +117,21 @@ test('a connected host parses with its slots, link and Worker, and reads idle', 
   deepEqual(s.workers[0]?.repos, ['o/exec']);
   equal(idleProblem(s, 2), undefined);
   equal(hostText(s), 'nibfin-host desk-1: service active, link connected since 2026-11-30T03:00:01Z, slots claude 0 (0 busy), scripted 2 (0 busy), jobs none');
+});
+
+test("a job's reason is read when status gives one, and shown after its code without any token", () => {
+  const read = (extra: Record<string, unknown>) => {
+    const s = withHost({ jobs: [{ ...HELD, ...extra }] });
+    const job = s.nibfinHost?.jobs[0];
+    if (!job) throw new Error('no job');
+    return { reason: job.reason, text: jobText(job) };
+  };
+  const plain = 'shape of o/exec#7 (job j-1, scripted, held with HOST_OFFLINE, started 2026-11-30T03:00:00Z)';
+  deepEqual(read({}), { reason: undefined, text: plain });
+  deepEqual(read({ reason: '' }), { reason: '', text: plain });
+  equal(read({ reason: 'GET /x returned 502' }).text, plain.replace('HOST_OFFLINE', 'HOST_OFFLINE: GET /x returned 502'));
+  equal(read({ reason: `bad ghs_${'a'.repeat(36)}` }).text, plain.replace('HOST_OFFLINE', 'HOST_OFFLINE: bad <token>'));
+  throws(() => read({ reason: 7 }), /host\.nibfinHost\.jobs\[0\]\.reason is missing or not a string/);
 });
 
 test('a missing or malformed field throws naming it', () => {
