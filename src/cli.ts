@@ -1,11 +1,12 @@
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { computeCoverage, crossCheck, loadMap, validateRegistry } from './coverage.ts';
-import { collaboratorRun, host, provisioning, quota, scenarios } from './registry.ts';
+import { collaboratorRun, host, provisioning, quota, scenarios, trial } from './registry.ts';
 import { detectPlatform, run } from './run.ts';
 import type { RunResult, WaitingRule } from './run.ts';
 import { LEG_PLATFORMS, parsePlan } from './plan-file.ts';
 import type { LegPlatform, PlanFile } from './plan-file.ts';
+import type { Trial } from './mcp-trial/trial.ts';
 import { collaboratorSelected, select } from './select.ts';
 import type { Selected, Selection } from './select.ts';
 import type { HostContext, MapEntry, ProvisioningStep, Scenario } from './types.ts';
@@ -35,6 +36,8 @@ export interface CliDeps {
   readFile?: (path: string) => string;
   /** Aborts when the Cloudflare quota is used up, which stops the run (see `RunInput.quota`). */
   quota?: AbortSignal;
+  /** The trial of the MCP tools, which only a full run with real AI on Linux starts (Proposal R8.48). */
+  trial?: Trial;
   /** Epoch ms the harness started; the budget counts from it (default: when `main` starts). */
   startedAt?: number;
   /**
@@ -259,6 +262,7 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
         : [];
   const startedAt = deps.startedAt ?? Date.now();
   let limitHit = false;
+  const tries = !manual && selection.all && realAi && platform === 'linux';
   const result = await run({
     selection,
     selected,
@@ -279,6 +283,7 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
     onProgress: resultPath === undefined ? undefined : checkpoint,
     interrupt: interrupt.signal,
     quota: deps.quota,
+    ...(tries && deps.trial ? { trial: deps.trial } : {}),
   });
   let written = true;
   try {
@@ -317,6 +322,7 @@ if (import.meta.main) {
     collaborator: collaboratorRun,
     host,
     quota,
+    trial,
     nodePlatform: process.platform,
     stdout: (t) => process.stdout.write(t),
     stderr: (t) => process.stderr.write(t),
