@@ -14,10 +14,12 @@ import { cap, coverIntro, fence, MAX_BODY, SCENARIO_FAILED } from './file.ts';
 import type { Subject } from './file.ts';
 import { isRetestRun, laterRetest } from './delivery-retest.ts';
 import type { LaterRetest } from './delivery-retest.ts';
+import { mcpFeedbackSection, readMcpFeedback } from './mcp-feedback.ts';
 import { NOT_IN_MAP, releaseCheck } from './plan.ts';
 import type { Gap } from './plan.ts';
 import { quotaReason, readQuotaStop } from './quota-stop.ts';
 import { ruleList } from '../waiting-outcome.ts';
+import type { McpFeedback } from '../mcp-trial/feedback.ts';
 import { requestsFile } from './requests.ts';
 import type { RequestsFile } from './requests.ts';
 
@@ -556,6 +558,8 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
 
   const usable: UsableResult[] = [];
   const quotaStops: { platform: string; where: string; recovery: string }[] = [];
+  /** The AI feedback of each usable Linux result, shown in the final summary and read by no decision. */
+  const feedback: (McpFeedback | undefined)[] = [];
   for (const file of input.results) {
     const r =
       file.text === undefined ? { error: file.error ?? 'unreadable' } : validateResult(file.path, file.text, registry);
@@ -564,6 +568,7 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
     else if (stop && 'error' in stop) decisions.push({ subject: file.path, decision: 'no result', reason: stop.error });
     else {
       usable.push(r);
+      if (r.platform === 'linux' && file.text !== undefined) feedback.push(readMcpFeedback(file.text));
       if (stop) quotaStops.push({ platform: r.platform, ...stop });
       let reason = `${r.platform}, runner ${r.runner ?? 'unknown'}`;
       if (r.interrupted) {
@@ -889,5 +894,8 @@ export async function report(input: ReportInput): Promise<{ output: ReportOutput
   if (releaseFails && plan) decisions.push(releaseCheck(plan.notInMode.length));
   const selectedGaps = plan?.gaps.length ?? 0;
   const failed = quota || failureCount > 0 || selectedGaps > 0 || requestsFailed || coverageFails || releaseFails;
-  return { output: { decisions, coverage, summary: decisionTable('Gate report', decisions) }, failed };
+  const table = decisionTable('Gate report', decisions);
+  const tried = (plan !== null && plan.selection.all && plan.realAi) || feedback.some((f) => f !== undefined);
+  const summary = tried ? `${table}\n${mcpFeedbackSection(feedback)}` : table;
+  return { output: { decisions, coverage, summary }, failed };
 }

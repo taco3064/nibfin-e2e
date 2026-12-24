@@ -5,6 +5,7 @@ import { collaboratorScenarios } from '../scenarios/collaborator/index.ts';
 import { readCollaboratorAccount } from './host/collaborator-account.ts';
 import { createHostContext } from './host/context.ts';
 import { createServices } from './host/services.ts';
+import { mcpTrial } from './mcp-trial/trial.ts';
 import { ordered } from './order.ts';
 import { collaboratorStep, createProvisioning } from './provisioning.ts';
 import type { ProvisioningStep, Scenario } from './types.ts';
@@ -176,6 +177,9 @@ export const collaboratorRun = {
 
 /** Aborts when the staging Worker or `gh nibfin` reports the Cloudflare quota used up (Proposal R8.40). */
 export const quota = services.quota?.signal;
+
+/** The real Claude's trial of the MCP tools in a full run with real AI (Proposal R8.48). */
+export const trial = mcpTrial(services);
 
 /** The host and sandboxes scenarios reach through their context. */
 export const host = createHostContext(services);

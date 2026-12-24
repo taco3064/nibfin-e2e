@@ -1,9 +1,13 @@
 import { redact } from '../scenarios/lib/check.ts';
 import { redact as redactSecrets } from '../scenarios/lib/checks.ts';
 import { computeCoverage } from './coverage.ts';
+import { noFeedback } from './mcp-trial/feedback.ts';
+import { TRIAL_LIMIT_MS } from './mcp-trial/trial.ts';
 import { orderScenarios } from './order.ts';
 import { quotaStopOf } from './quota.ts';
 import { ruleList, waitingOn, waitingOutcome } from './waiting-outcome.ts';
+import type { McpFeedback } from './mcp-trial/feedback.ts';
+import type { Trial } from './mcp-trial/trial.ts';
 import type { QuotaStop } from './quota.ts';
 import type { ScenarioOrdering } from './order.ts';
 import type { PlanHistory } from './plan-file.ts';
@@ -97,6 +101,11 @@ export interface RunResult {
    * the result is still complete, unless `interrupted` says otherwise.
    */
   quotaStop?: QuotaStop;
+  /**
+   * Present only in a run with a trial of the MCP tools: what a real Claude reported about them, or why
+   * there is nothing. No coverage, gate reason or exit code reads it (Proposal R8.50).
+   */
+  mcpFeedback?: McpFeedback;
 }
 
 /**
@@ -172,6 +181,11 @@ export interface RunInput {
    * carries `quotaStop` (Proposal R8.40).
    */
   quota?: AbortSignal;
+  /**
+   * The trial of the MCP tools by a real Claude, run after the last scenario and before the teardown
+   * (Proposal R8.48). Whatever it does changes only the result's `mcpFeedback`.
+   */
+  trial?: Trial;
 }
 
 /** What `attempt` keeps of an outcome; steps drop `causedBy` and scenarios drop `facts`. */
@@ -239,6 +253,11 @@ async function before<T>(p: Promise<T>, at: number): Promise<{ value: T } | unde
 }
 
 const minutes = (ms: number) => `${Number((ms / 60_000).toFixed(2))} min`;
+
+/** The time that must be left before the work limit for the trial to start: its limit, settle time and cleanups. */
+const TRIAL_ROOM_MS = 15 * 60_000;
+/** The trial's name in a quota stop and in logs. */
+const TRIAL = 'MCP trial';
 
 /**
  * A scenario's own time limit when it declares none. It is above the longest single
@@ -585,6 +604,8 @@ export async function run(input: RunInput): Promise<RunResult> {
   const ran: ProvisioningStep[] = [];
   const ranResults = new Map<string, ScenarioResult>();
   const teardown: TeardownResult[] = [];
+  /** Set when the trial ended or was skipped. */
+  let feedback: McpFeedback | undefined;
   /** Set once when `input.interrupt` aborts; from then on no checkpoint is reported and no teardown starts. */
   let stopped: string | undefined;
 
@@ -626,6 +647,17 @@ export async function run(input: RunInput): Promise<RunResult> {
       notInMode: selected.notInMode,
       coverage,
       ...(quotaStop ? { quotaStop: { ...quotaStop, during: [...quotaStop.during] } } : {}),
+      ...(input.trial
+        ? {
+            mcpFeedback:
+              feedback ??
+              noFeedback(
+                stopped === undefined
+                  ? 'the MCP trial had not ended when this result was written'
+                  : `the run was interrupted before the MCP trial ended: ${stopped}`,
+              ),
+          }
+        : {}),
     };
     if (stop !== undefined) {
       const recorded = new Set(provisioning.map((p) => p.id));
@@ -701,6 +733,46 @@ export async function run(input: RunInput): Promise<RunResult> {
     settleBy = Date.now() + settleMs;
     controller.abort(input.quota?.reason);
     endQuotaWait(undefined);
+  };
+
+  /** Why the trial does not start now; undefined when it may. */
+  const trialSkip = (): string | undefined => {
+    if (stoppedByQuota()) return quotaStop?.reason;
+    if (controller.signal.aborted || (workEndsAt !== undefined && workEndsAt - Date.now() < TRIAL_ROOM_MS))
+      return `less than ${minutes(TRIAL_ROOM_MS)} was left before the work limit`;
+    return undefined;
+  };
+
+  /** Runs the trial in a context and under a time limit of its own; it decides nothing but `feedback`. */
+  const runTrial = async (trial: Trial): Promise<McpFeedback> => {
+    const skip = trialSkip();
+    if (skip !== undefined) return noFeedback(`skipped: ${skip}`);
+    input.log(TRIAL);
+    inFlight.add(TRIAL);
+    const own: (() => Promise<unknown>)[] = [];
+    const ownAbort = new AbortController();
+    const signal = AbortSignal.any([controller.signal, ownAbort.signal]);
+    const endsAt = Date.now() + TRIAL_LIMIT_MS;
+    let got: McpFeedback | undefined;
+    const ended = await bounded(
+      TRIAL,
+      async () => {
+        got = await trial(contextWith(own, () => groups.length, endsAt, signal));
+        return { status: 'passed', reason: '' };
+      },
+      `harness budget of ${workBudget} ran out during the ${TRIAL}`,
+      {
+        endsAt,
+        own: ownAbort,
+        limitMs: TRIAL_LIMIT_MS,
+        reason: () => `time limit of ${minutes(TRIAL_LIMIT_MS)} ran out during the ${TRIAL}`,
+      },
+    );
+    await runCleanups(own, TRIAL, cleanupTimeoutMs, input.log);
+    inFlight.delete(TRIAL);
+    // What arrives after a cut-off is dropped.
+    if (ended.status === 'passed' && got) return got;
+    return noFeedback(ended.reason, (text) => redactSecrets(redact(text), input.host.secretValues()));
   };
 
   const body = async (): Promise<RunResult> => {
@@ -814,6 +886,14 @@ export async function run(input: RunInput): Promise<RunResult> {
       await Promise.all(group.map((s) => runScenario(s, i + 1)));
     }
     started = groups.length;
+
+    if (input.trial && stopped === undefined) {
+      feedback = await runTrial(input.trial);
+      if (stopped === undefined) {
+        input.log('reason' in feedback ? `${TRIAL}: no feedback: ${capped(feedback.reason)}` : `${TRIAL}: feedback collected`);
+        progress();
+      }
+    }
 
     // Teardown is not stopped by the work limit's abort: it gets a signal of its own and is bounded only by the final limit.
     // After an interruption no teardown starts. The next round's reset clears the sandbox content (Proposal R8.19).
