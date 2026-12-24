@@ -132,7 +132,8 @@ export function jobRecordProblems(answer: Json, view: View, reads: Around, owner
       const closed = objects(issue.blockedBy).filter((b) => b.state !== 'OPEN');
       // A blocker's title is left out: it can belong to a private repository.
       const named = closed.map((b) => `${String(b.repo)}#${String(b.number)} ${String(b.state)}`);
-      if (closed.length) out.jobs.push(`lists blockers that are not open in blockedBy of ${name}: ${quote(named)}`);
+      // Not cut: a repository name cut short would no longer be recognized and hidden.
+      if (closed.length) out.jobs.push(`lists blockers that are not open in blockedBy of ${name}: ${JSON.stringify(named)}`);
     }
     const shown = objects(issue.jobs);
     if (shown.length > 1)

@@ -1319,7 +1319,7 @@ this station cannot read, are not compared with them; a note counts them, and th
 
 A check is a precondition not reached, never a pass, when the slots are not all on `scripted` or the
 `failed` fixture does not stop in time; when a fixture is closed or relabelled during the run, or a manual
-fixture's open counts are no longer as set up; when a manual fixture could not be filed or an edge not made;
+fixture's open counts are no longer as set up (or `closed blocker` is still open); when a manual fixture could not be filed or an edge not made;
 when GitHub's search does not return a manual fixture in time (its absence is then not judged); when
 `manualIssues` is `null` with `manualIssuesError`, or a fixture is missing while `manualIssuesTruncated` is
 true; when a fixture is missing from a list that says it is `truncated` or has an `issuesError`; when the
