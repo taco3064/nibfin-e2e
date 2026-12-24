@@ -95,9 +95,10 @@ export function openBlockerProblems(answer: Json, f: FixtureRef, open: number): 
   if (!issue) return [];
   const blockers = objects(issue.blockedBy);
   const numbers = blockers.map((b) => b.number);
-  // Titles are left out: a blocker can belong to a private repository.
+  // Titles are left out, as a blocker can belong to a private repository; the list is not cut, so that
+  // no repository name is cut short and missed when names are hidden.
   const given = blockers.map((b) => `${String(b.repo)}#${String(b.number)} ${String(b.state)}`);
   return numbers.length === 1 && numbers[0] === open
     ? []
-    : [`gives ${label(f)} blockedBy ${quote(given)}, expected only its open blocker #${open}`];
+    : [`gives ${label(f)} blockedBy ${JSON.stringify(given)}, expected only its open blocker #${open}`];
 }

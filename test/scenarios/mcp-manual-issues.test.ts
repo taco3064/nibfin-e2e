@@ -124,7 +124,8 @@ test('a fixture that changed during the run is not judged', async () => {
     number: n, title: `T${n}`, html_url: url(n), state: 'open', labels: labels.map((name) => ({ name })),
   });
   const open = (...numbers: number[]) => numbers.map((number) => ({ number, state: 'open' }));
-  const table = (bLabels: string[]) => ({
+  const table = (bLabels: string[], cState = 'closed') => ({
+    'GET /repos/o/r/issues/3': { ...issue(3), state: cState },
     'GET /repos/o/r/issues/1': issue(1),
     'GET /repos/o/r/issues/2': issue(2, bLabels),
     'GET /repos/o/r/issues/1/dependencies/blocked_by': [],
@@ -135,8 +136,8 @@ test('a fixture that changed during the run is not judged', async () => {
   });
   const all = { ...fixtures, c: { number: 3 } as Issue };
   const deliver = [{ key: 'deliver', repo: 'o/r', number: 5 }];
-  const read = (bLabels: string[]) =>
-    readManualState(context(routes(table(bLabels)).github), 'o/r', all, new Set([1]), deliver);
+  const read = (bLabels: string[], cState?: string) =>
+    readManualState(context(routes(table(bLabels, cState)).github), 'o/r', all, new Set([1]), deliver);
 
   const same = await read([]);
   deepEqual(same.expected.map((f) => [f.number, f.title, f.searched]), [[1, 'T1', true], [2, 'T2', false]]);
@@ -146,4 +147,9 @@ test('a fixture that changed during the run is not judged', async () => {
   const changed = await read(['pause']);
   deepEqual(changed.expected.map((f) => f.number), [1]);
   match(changed.notReached.join(), /sections fixture o\/r#2 is not as set up: open, labels \[pause\]/);
+
+  // Left open, the closed blocker is a manual Issue, so listing it is not judged.
+  const unclosed = await read([], 'open');
+  deepEqual(unclosed.absent.map((f) => f.number), [5]);
+  match(unclosed.notReached.join(), /closed blocker fixture o\/r#3 is not as set up: open/);
 });

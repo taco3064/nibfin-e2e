@@ -155,7 +155,19 @@ export async function readManualState(
   others: readonly FixtureRef[],
 ): Promise<ManualState> {
   const out: ManualState = { expected: [], absent: [...others], notReached: [] };
-  if (fixtures.c) out.absent.push({ key: 'closed blocker', repo, number: fixtures.c.number });
+  // Still open, the closed blocker would be a manual Issue itself, as open Issues wait for it.
+  if (fixtures.c) {
+    const { number } = fixtures.c;
+    const name = `the closed blocker fixture ${repo}#${number}`;
+    try {
+      const { data } = await ctx.github.rest<Issue>('GET', `/repos/${repo}/issues/${number}`);
+      if (data.state === 'closed') out.absent.push({ key: 'closed blocker', repo, number });
+      else out.notReached.push(`${name} is not as set up: ${data.state}`);
+    } catch (error) {
+      throwIfAborted(ctx.signal);
+      out.notReached.push(`${name} was not read from GitHub: ${message(error)}`);
+    }
+  }
   const edges = (n: number, kind: 'blocked_by' | 'blocking') =>
     ctx.github.list<{ number: number; state: string }>(`/repos/${repo}/issues/${n}/dependencies/${kind}`);
   const open = (list: { state: string }[]) => list.filter((i) => i.state === 'open').length;
