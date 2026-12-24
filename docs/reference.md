@@ -1019,8 +1019,33 @@ text only, and the Dashboard's responses are never mocked or intercepted.
     limit of the memory budget (or `No station on this machine` without a station).
   It also judges that the page shows the Worker in nibfin-host's `settings.json`, with its connection,
   queue and job records, read through the station (R5.90).
-  The third view is judged by its name Station (R5.103, R5.19); R9.14 itself only by the three views
-  existing. The Dashboard on a machine without nibfin-host is not exercised: a second one would disturb the shared host's Dashboard.
+  The third view is judged by its name Station (R5.103, R5.19). The Dashboard on a machine without
+  nibfin-host is not exercised: a second one would disturb the shared host's Dashboard.
+- `dashboard-views` judges R9.14 by the three views existing and by who the person view holds: the open
+  Issues with `scope` or `request` assigned to the test owner, grouped by repository. The assigned
+  fixture with only `pause` and the closed one must be absent. The sandbox Issues the view draws are
+  compared with `is:issue is:open label:scope,request assignee:<login>`, read in full; Issues of other
+  repositories are not compared, as other work of the test owner changes them during the run.
+  - The view is read at most three times. Before each further read the scenario waits 15 s, searches
+    again and clicks the page's Refresh button, waiting up to 90 s for it to be enabled and up to 90 s
+    for it to be enabled again. A search also follows every read. A read with no difference ends the
+    comparison, without a refresh when it is the first; the later checks use the last read's list.
+  - Missing from the view: an Issue either search returned, open with `scope` or `request` when read
+    from GitHub, but not drawn. It is suspect when both searches around the read returned it, and
+    unjudged when only one did. A closed or relabelled Issue is not reported.
+  - Listed in the view: a drawn Issue that is closed or has neither label. It is suspect when neither
+    search around the read returned it, and not reported when either did.
+  - A suspect difference is unjudged when the list cannot be relied on: the page says that the Issue
+    search failed, the status could not be read, the refresh failed or the Issues are still being
+    read, the refresh did not end, or the sandbox Issue links or the page's notes changed while the
+    list was read. For a missing Issue this includes a page saying that the list is truncated. A read
+    whose search by the scenario failed is not taken as compared.
+  - R9.14 fails only when the same Issue is suspect on the same side in all three reads. Any other
+    difference left at the third read ends as `precondition not reached`; with both, the failure comes
+    first.
+  - Accepted limits: an index that drops the same Issue from three separate product searches while every
+    search of the scenario returns it fails falsely; a real fault that meets one unjudged read ends as
+    `precondition not reached`; and a note the Dashboard rewords is no longer recognised.
 - `dashboard-views` reads a run that ended `ISSUE_CLOSED` as a neutral stop, not a failure
   (R9.76, R4.58). The stopped wording is 「已停止：Issue 已關閉」 or an English text that says it
   stopped and the Issue closed:
@@ -1186,8 +1211,8 @@ It files these fixture Issues, assigned to the test owner, and closes them as no
 | `pending` | `scope`, `pending` | `shape` | yes, `pending` |
 | `failed` | `scope` | `shape` | yes, failed latest job |
 
-`view_person` lists only those with `scope`; it is read again every 15 s for up to 3 min until they all
-appear, as GitHub's search may lag.
+`view_person` lists those with `scope` or `request`; it is read again every 15 s for up to 3 min until
+they all appear, as GitHub's search may lag.
 
 The `failed` fixture's `nibfin-script` fails every `shape-author` and `repair` run on the `scripted`
 provider (R8.26), and is filed only when every Runner slot is on `scripted`. The scenario waits up to
