@@ -113,6 +113,9 @@ still counts them. A selection whose rules are all real-AI-only runs nothing. An
 run without real AI fails the release check (R8.16) with `N real-AI smoke rules are not run
 without real AI; a release needs a full run with real AI`.
 
+The full run with real AI also collects [AI feedback on the MCP tools](#ai-feedback-on-the-mcp-tools),
+which is not a scenario and decides nothing.
+
 model-choice runs four Shape Jobs one after the other, first without a model in the station's
 provider setting and then with one. Both sandboxes have the Repository variable
 `NIBFIN_MODEL=haiku`, which must choose nothing (R6.28):
@@ -1102,6 +1105,45 @@ text only, and the Dashboard's responses are never mocked or intercepted.
   the busy part was not seen. The result also says when jobs were seen but the page was not judged.
 - A failure names the Repository, Issue number and title only of jobs of the R9.40 Repositories (nibfin-core,
   gh-nibfin, nibfin-e2e and nibfin-plugin).
+
+## AI feedback on the MCP tools
+
+The MCP scenarios judge whether the tools follow the rules, not whether a description misleads a new
+user or two tools contradict each other. So a full run with real AI (`--all --real-ai`) also lets a real
+Claude use the staging Worker's MCP tools and report what misled it (R8.48–R8.50). The report is for
+the Owner only. Code: `src/mcp-trial/`, and `src/gate/mcp-feedback.ts` for the report.
+
+**When.** On the Linux leg, after the last scenario and before the teardown. Rule or section runs,
+retests, runs without real AI, the Windows leg and `--collaborator` do not start it, and `--list` does
+not name it. It has a limit of its own of 12 minutes, so that with the 2 minutes to unwind and its
+cleanups it stays within 15. It is skipped when the run was interrupted, the Cloudflare quota is used
+up or less than 15 minutes are left before the work limit, and it gives a reason instead of feedback
+when `E2E_APP_USER_TOKEN`, the Claude login, the image digest, the list of the account's repositories or
+the Worker's `/mcp` is missing.
+
+**How.** The harness starts a forwarder on `127.0.0.1` and the Claude CLI of the Nibfin image (by the
+digest `init` pinned) in the container `nibfin-e2e-mcp-trial`, with the login volume, the user mapping
+of a Job, host networking and a Podman `--timeout` of 13 minutes. The CLI has no built-in tool, only the
+forwarder as MCP server, and no skills, connectors, artifacts server or memory files. If its `init`
+event names another tool or server (`EndConversation`, which only ends the session, is allowed), it is
+stopped. The tasks (`tasks.ts`) are in a user's words and name no tool: what needs me now, the state of
+the execution sandbox and of one of its Issues, the stations, and a small piece of work planned up to
+the preview of its Issues.
+
+**Writes.** The forwarder adds the App user token, which the container never gets. It passes on a tool
+call only when the tool has `readOnlyHint: true`, or has a `yes` or `confirm` input and the call sets
+neither (or sets it to `false`); `import_proposal` with `part` is always refused. A refused call is
+answered with a note that writes are off in this trial, and is never sent.
+
+**Result.** The Linux result has `mcpFeedback`, either
+`{ findings: [{ tool, problem, expected }], unfinished: [{ task, why }], omitted? }` or `{ reason }`:
+at most 20 findings, 10 unfinished tasks and 600 characters a text, `omitted` counting what was cut.
+Token patterns, the harness's secrets and the names of the account's other repositories are hidden.
+Until the trial ends, checkpoints and interrupted results hold a reason. The final `report` shows it in
+its `summary`, after the decision table, under "AI feedback on the MCP tools, for the Owner (does not
+count for the gate)"; a malformed value reads as `missing: malformed` and leaves the result usable.
+Coverage, the gate's verdict, exit codes, requests and the release check are the same with or without
+it. Only a used-up Cloudflare quota still stops the run, as everywhere else.
 
 ## MCP scenarios
 
