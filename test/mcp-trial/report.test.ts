@@ -74,6 +74,21 @@ test('the section gives the reason there is nothing, and a malformed value does 
   }
 });
 
+test('a leg report has no section', async () => {
+  const gh = new FakeGate();
+  gh.runs.set('7', { created_at: '2026-12-24T09:00:00Z', run_attempt: 1 });
+  gh.jobs.set('7', []);
+  const { output } = await report({
+    gh,
+    env: { runId: '7', serverUrl: 'https://github.com', repository: 'taco3064/nibfin-e2e' },
+    plan: plan(true),
+    results: [result('linux', { mcpFeedback: { reason: 'r' } })],
+    registry,
+    leg: { runner: 'r' },
+  });
+  ok(!output.summary.includes(HEADING));
+});
+
 test('a run without real AI has the section only when a result has the key', async () => {
   ok(!(await summaryOf([result('linux')], false)).output.summary.includes(HEADING));
   ok((await summaryOf([result('linux', { mcpFeedback: { reason: 'r' } })], false)).output.summary.includes(HEADING));

@@ -110,12 +110,16 @@ function objectIn(text: string): unknown {
 
 const literal = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+// A name starts after anything a name cannot hold, or after an escape that ends in a letter or digit
+// (`%2F` of a URL, `\n` and `\u000a` of JSON text, which a reason quotes as the CLI printed it).
+const NAME_START = String.raw`(?:(?<![A-Za-z0-9._-])|(?<=%[0-9a-f]{2}|\\[nrtbf]|\\u[0-9a-f]{4}))`;
+
 /** Replaces the bare names of other repositories, compared as whole names and without case. */
 function bareNameHider(names: string[]): (text: string) => string {
   if (!names.length) return (text) => text;
   // Longest first, so a name that starts another one does not win over it.
   const any = [...names].sort((a, b) => b.length - a.length).map(literal).join('|');
-  const pattern = new RegExp(`(?<![A-Za-z0-9._-])(?:${any})(?![A-Za-z0-9_-]|\\.[A-Za-z0-9_-])`, 'gi');
+  const pattern = new RegExp(`${NAME_START}(?:${any})(?![A-Za-z0-9_-]|\\.[A-Za-z0-9_-])`, 'gi');
   return (text) => text.replace(pattern, 'another-repository');
 }
 
