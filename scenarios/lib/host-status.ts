@@ -23,7 +23,10 @@ export interface HostSlots {
   busy: number;
 }
 
-/** A job nibfin-host runs or holds; a held job carries the `code` that holds it. */
+/**
+ * A job nibfin-host runs or holds; a held job carries the `code` that holds it and, from a gh-nibfin
+ * that prints it, the `reason` in words.
+ */
 export interface HostJob {
   id: string;
   repo: string;
@@ -32,6 +35,7 @@ export interface HostJob {
   provider?: string;
   state: string;
   code?: string;
+  reason?: string;
   startedAt: string;
 }
 
@@ -175,6 +179,7 @@ function nibfinHostOf(v: unknown): NibfinHost {
       provider: optionalText(j, 'provider', f),
       state: text(j, 'state', f),
       code: optionalText(j, 'code', f),
+      reason: optionalText(j, 'reason', f),
       startedAt: text(j, 'startedAt', f),
     })),
     error: optionalError(h, 'error', at),
@@ -314,7 +319,9 @@ export const errorLine = (e: StatusError) => redact(`${e.code}: ${e.message}`);
 
 /** A job nibfin-host runs or holds, as messages name it. */
 export const jobText = (j: HostJob) =>
-  `${j.stage} of ${j.repo}${j.issue ? `#${j.issue}` : ''} (job ${j.id}, ${j.provider ?? 'no provider'}, ${j.state}${j.code ? ` with ${j.code}` : ''}, started ${j.startedAt})`;
+  redact(
+    `${j.stage} of ${j.repo}${j.issue ? `#${j.issue}` : ''} (job ${j.id}, ${j.provider ?? 'no provider'}, ${j.state}${j.code ? ` with ${j.code}` : ''}${j.reason ? `: ${j.reason}` : ''}, started ${j.startedAt})`,
+  );
 
 /** The nibfin-host part of a status in one line, as every station failure quotes it. */
 export function hostText(status: HostStatus): string {

@@ -24,6 +24,8 @@ import {
   prepareFixture,
 } from './fixture.ts';
 import { markerOf } from './analysis.ts';
+import { failWhenHeld, heldJobCheck } from './held-job.ts';
+import type { HeldJobCheck } from './held-job.ts';
 import { buildOutput, imageLine, initEvents, jobLog, jobRefOf } from './joblog.ts';
 import type { InitEvent } from './joblog.ts';
 import { message } from './kit.ts';
@@ -135,10 +137,14 @@ async function notPending(kit: Kit, repo: string, n: number, stage: string): Pro
     throw new Error(`the ${stage} stage ended with pending: ${await issueState(kit, repo, n)}`);
 }
 
-/** Waits for the nth `died`; a deadline failure names the stage and the Issue's state. */
+/**
+ * Waits for the nth `died`; a failure, at the deadline or because the Issue's job stays held, names
+ * the stage and the Issue's state.
+ */
 async function stageDied(
   kit: Kit,
   watch: Watch,
+  held: HeldJobCheck,
   repo: string,
   n: number,
   count: number,
@@ -146,7 +152,8 @@ async function stageDied(
   ms: number,
 ): Promise<void> {
   try {
-    await watch.died(count, ms, `the ${stage} Job container of ${repo}#${n} to end`);
+    const what = `the ${stage} Job container of ${repo}#${n} to end`;
+    await failWhenHeld(kit, watch, held, what, watch.died(count, ms, what));
   } catch (error) {
     throw new Error(`${message(error)}; ${await issueState(kit, repo, n)}`, { cause: error });
   }
@@ -237,11 +244,13 @@ async function observe(kit: Kit, provider: SandboxProvider, afterPrepare: () => 
     const n = await openFixture(kit, repo, 'e2e observed job: add double(n)', TASK_BODY);
     facts.issue = n;
     watch = watchJobContainers(kit, repo, n);
+    const held = heldJobCheck(kit, repo, n);
 
     // Shape.
-    const shapeStart = await watch.started(1, DEADLINE.shape, `the Shape Job container of ${repo}#${n} to start`);
+    const starting = `the Shape Job container of ${repo}#${n} to start`;
+    const shapeStart = await failWhenHeld(kit, watch, held, starting, watch.started(1, DEADLINE.shape, starting));
     facts.projection = await watch.projection(shapeStart.id);
-    await stageDied(kit, watch, repo, n, 1, 'Shape', DEADLINE.shape);
+    await stageDied(kit, watch, held, repo, n, 1, 'Shape', DEADLINE.shape);
     const all = (await comments(kit, repo, n)).map((c) => c.body).join('\n');
     const probe = parseProbe(all);
     facts.probe = probe ? Object.fromEntries(probe) : undefined;
@@ -263,7 +272,7 @@ async function observe(kit: Kit, provider: SandboxProvider, afterPrepare: () => 
     await notPending(kit, repo, n, 'Shape');
 
     // Deliver.
-    await stageDied(kit, watch, repo, n, 2, 'Deliver', DEADLINE.deliver);
+    await stageDied(kit, watch, held, repo, n, 2, 'Deliver', DEADLINE.deliver);
     await notPending(kit, repo, n, 'Deliver');
     const branch = `nibfin/issue-${n}`;
     const owner = repo.split('/')[0] as string;
@@ -275,21 +284,25 @@ async function observe(kit: Kit, provider: SandboxProvider, afterPrepare: () => 
       throw new Error(`no pull request from ${branch} after Deliver; ${await issueState(kit, repo, n)}`);
 
     // Review, then the finish Job, whose outcome shows on the pull request.
-    await stageDied(kit, watch, repo, n, 3, 'Review', DEADLINE.review);
+    await stageDied(kit, watch, held, repo, n, 3, 'Review', DEADLINE.review);
     facts.volumeFiles.afterJobs = await attempt(() => statVolume(kit.exec, CLAUDE_VOLUME));
     facts.loginAfterJobs = await attempt(() => readLoginFacts(kit.exec));
     facts.jobs = await observedJobs(watch);
     const pr = facts.pr;
+    const finishing = `PR #${pr} to merge or get Nibfin's comment about the missing approving review`;
     facts.finish = await remoteWait(
       kit,
-      `PR #${pr} to merge or get Nibfin's comment about the missing approving review`,
+      finishing,
       DEADLINE.finish,
       30_000,
       async () => {
         const { data } = await kit.github.rest<{ merged?: boolean }>('GET', `/repos/${repo}/pulls/${pr}`);
         if (data.merged) return { merged: true };
         const line = missingApprovalLine(await comments(kit, repo, pr), kit.secrets());
-        return line ? { merged: false, approvalComment: line } : undefined;
+        if (line) return { merged: false, approvalComment: line };
+        // No end yet: a held finish job, or a Review job that could not report, would never bring one.
+        await held.check(finishing);
+        return undefined;
       },
     );
     return {

@@ -14,6 +14,8 @@ export const DEADLINE = {
   finish: 20 * MIN,
   /** A Job's log after its container died: nibfin-host finishes its own steps and reports to the Worker first. */
   jobLog: 5 * MIN,
+  /** A job nibfin-host holds that has not continued: a reconnect, one of the events that continue it, fits in this. */
+  held: 5 * MIN,
   /** A restarted nibfin-host connecting to the Worker again. */
   runnerOnline: 5 * MIN,
   /** GitHub's branch read lagging a fast-forward of main that already succeeded. */
@@ -35,6 +37,8 @@ export const SETTINGS_READ_MS = 3_000;
  * a read-back that is judged afterwards and keeps every read). Re-reads every `intervalMs` until
  * `check` returns a value or the deadline passes, then throws naming `what`. They observe the system
  * under test and drive no Nibfin work. They end with the abort reason once `kit.signal` aborts.
+ * The one other loop over such a read is `failWhenHeld` in held-job.ts, which looks for a held job
+ * beside a container wait.
  */
 export async function remoteWait<T>(
   kit: Pick<Kit, 'now' | 'sleep' | 'signal'>,

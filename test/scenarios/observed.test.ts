@@ -56,6 +56,15 @@ const BEFORE = '120 1000 ./settings.json\n0 1000 ./e2e-decoy-old\n';
 const AFTER_SHAPE =
   '160 2000 ./settings.json\n0 2000 ./e2e-decoy-login\n0 1000 ./e2e-decoy-old\n4096 2001 ./projects/-workspace/s1.jsonl\n';
 
+/** The check for a held job repeats, so the kit's sleep must also let the simulated events through. */
+function yieldingSleep(kit: { sleep: (ms: number) => Promise<void> }): void {
+  const sleep = kit.sleep;
+  kit.sleep = async (ms) => {
+    await tick();
+    await sleep(ms);
+  };
+}
+
 interface SimOptions {
   /** Mounts of every Job container (by container id), replacing the login volume mount. */
   mounts?: (id: string) => unknown[];
@@ -108,6 +117,7 @@ async function simulate(probe = PROBE, opts: SimOptions = {}) {
     },
   });
   h.kit.workDir = mkdtempSync(join(tmpdir(), 'e2e-observed-'));
+  yieldingSleep(h.kit);
   const repo = h.repo(EXEC);
   const done = runObservedJob(h.kit, { realAi: opts.realAi });
 
@@ -277,6 +287,36 @@ test('a Shape container that never starts fails the step naming the Issue state'
     out.reason,
     /waiting for the Shape Job container of o\/exec#\d+ to start; o\/exec#\d+ labels \[scope\]; latest comment: none/,
   );
+});
+
+test('a held route job of the fixture Issue ends the step, naming the job and its reason without secrets', async () => {
+  const h = setup({
+    respond: (argv) => (argv.at(-1)?.startsWith('stat') ? { stdout: '0 755\n0 600\n{}' } : undefined),
+  });
+  yieldingSleep(h.kit);
+  const done = runObservedJob(h.kit);
+  await until(() => h.repo(EXEC).issues.length > 0 && h.events.open > 0);
+  const issue = h.repo(EXEC).issues[0]?.number as number;
+  h.nibfin.jobs = [
+    {
+      id: jobId(1),
+      repo: EXEC,
+      issue,
+      stage: 'route',
+      state: 'held',
+      code: 'GITHUB_READ_FAILED',
+      reason: 'the read with sandbox-token-value failed',
+      startedAt: '2026-11-30T03:00:00Z',
+    },
+  ];
+  const out = await done;
+  equal(out.status, 'failed');
+  match(
+    out.reason,
+    /^nibfin-host has held route of o\/exec#\d+ \(job \S+, no provider, held with GITHUB_READ_FAILED: the read with \[secret value removed by nibfin-e2e\] failed, started \S+\) for 300 s while the step waited for the Shape Job container of o\/exec#\d+ to start; o\/exec#\d+ labels \[scope\]; latest comment: none$/,
+  );
+  equal(h.events.open, 0);
+  equal(h.repo(EXEC).issues[0]?.state, 'closed');
 });
 
 test('agent-written probe values reach the facts and the scenario reasons only redacted', async () => {

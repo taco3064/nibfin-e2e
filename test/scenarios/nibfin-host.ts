@@ -41,6 +41,7 @@ export interface FakeJob {
   provider?: string;
   state: string;
   code?: string;
+  reason?: string;
   startedAt: string;
 }
 
