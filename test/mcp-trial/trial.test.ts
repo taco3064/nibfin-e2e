@@ -166,6 +166,12 @@ test('secrets and the names of other repositories are hidden, the sandboxes and 
   equal(report.unfinished[0]?.task, 'another-repository');
 });
 
+test('a name after an escape of the raw output is hidden in the reason that quotes it', async () => {
+  const reason = await reasonOf({ events: [init(), { type: 'user', text: 'repos:\nsecret-app\tSecret-App %2Fhush.io' }] });
+  match(reason, /without a result/);
+  ok(!/secret-app|hush/i.test(reason), reason);
+});
+
 test('another tool or server stops the CLI, as does a stream that does not say what it has', async () => {
   const report = finished(JSON.stringify({ findings: [], unfinished: [] }));
   for (const [events, expected] of [
