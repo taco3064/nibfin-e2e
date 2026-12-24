@@ -575,5 +575,8 @@
   { "id": "R14.34", "notE2e": "回覆指路到 Claude Code，同 R14.33 屬 R8.15 不在 e2e 驗的 Owner 日常使用工具，由 Worker 的單元測試與日常使用涵蓋" },
   { "id": "R14.35", "notE2e": "對話內畫面的翻譯與版面，R8.15 只驗工具回傳的資料、不驗卡片畫面；回傳畫面固定文字的唯讀工具只供翻譯使用，由 Worker 的單元測試涵蓋" },
   { "id": "R14.36", "notE2e": "Proposal 修改時寫明對每個 Repository 的影響，屬 R8.15 不在 e2e 驗的 Proposal 編輯工具，由 Worker 的單元測試與日常使用涵蓋" },
-  { "id": "R14.37", "platforms": ["linux"], "scenarios": ["mcp-status"] }
+  { "id": "R14.37", "platforms": ["linux"], "scenarios": ["mcp-status"] },
+  { "id": "R14.38", "platforms": ["linux"], "scenarios": ["mcp-status"] },
+  { "id": "R14.39", "platforms": ["linux"], "scenarios": ["mcp-status"] },
+  { "id": "R14.40", "platforms": ["linux"], "scenarios": ["mcp-status"] }
 ]
