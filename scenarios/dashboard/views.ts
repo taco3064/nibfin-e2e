@@ -3,6 +3,7 @@ import type { CDPSession, Locator, Page } from 'playwright-core';
 import type { Outcome, RunContext } from '../../src/types.ts';
 import { Check, message } from '../lib/check.ts';
 import { READ_ONLY_REPO, whoami } from '../lib/github.ts';
+import { personSearch } from '../lib/person-set.ts';
 import { resolutionGate } from '../lib/resolution.ts';
 import { readSettings } from '../lib/runner-env.ts';
 import { runnerHostOf } from '../lib/runners.ts';
@@ -93,6 +94,7 @@ import type { AutoShown, Dashboard, PageRead, Secrets, View } from './support.ts
 import { repoOperation, STATION_ADD, STATION_LOGIN, STATION_REMOVE, STATION_SETUP, STATION_UPGRADE } from './operations.ts';
 import { judgeViewWorker, peakOf, runnerViewProblems, stationStatusOf, stationTileProblems } from './runner-checks.ts';
 import type { StationStatus, StationViewRead } from './runner-checks.ts';
+import { comparePersonView, readDrawnList, refreshList } from './person-compare.ts';
 import { namesStoppedRun } from './stopped-run.ts';
 import { inPage, pageReader, visibleText, visibleTexts } from './visible-text.ts';
 import type { ReadElement } from './visible-text.ts';
@@ -278,7 +280,7 @@ interface Listed {
 }
 
 /**
- * The Proposal's person-view set: open scope Issues assigned to self (R5.48, R9.14).
+ * The Proposal's person-view set: open Issues with `scope` or `request` assigned to self (R9.14).
  * The search index lags behind new Issues, so it is read until it holds the fixtures.
  */
 async function personSet(ctx: RunContext, f: Fixtures): Promise<Listed> {
@@ -292,22 +294,19 @@ async function personSet(ctx: RunContext, f: Fixtures): Promise<Listed> {
 }
 
 export async function searchSet(ctx: RunContext): Promise<Listed> {
-  const login = await me(ctx.github);
-  const q = encodeURIComponent(`is:issue is:open label:scope assignee:${login}`);
-  const { data } = await ctx.github.rest<{
-    items: {
-      number: number;
-      title: string;
-      html_url: string;
-      repository_url: string;
-      labels: { name: string }[];
-      id: number;
-      node_id: string;
-      state: string;
-    }[];
-  }>('GET', `/search/issues?q=${q}&per_page=100`);
+  const q = encodeURIComponent(personSearch(await me(ctx.github)));
+  const items = await ctx.github.list<{
+    number: number;
+    title: string;
+    html_url: string;
+    repository_url: string;
+    labels: { name: string }[];
+    id: number;
+    node_id: string;
+    state: string;
+  }>(`/search/issues?q=${q}`, 'items');
   return {
-    issues: data.items.map((i) => ({
+    issues: items.map((i) => ({
       id: i.id,
       node_id: i.node_id,
       number: i.number,
@@ -605,6 +604,7 @@ async function personView(
   page: Page,
   ctx: RunContext,
   f: Fixtures,
+  searched: Listed,
   finished: FixtureJobs[],
   notes: string[],
   gate: Outcome | undefined,
@@ -614,7 +614,18 @@ async function personView(
     await issueElement(page, f[k].title)
       .waitFor({ state: 'visible', timeout: 90_000 })
       .catch(() => {});
-  // R9.14: grouped by repository; Proposal set included, N (no scope) and C (closed) absent.
+  // R9.14: the sandbox Issues drawn are those the search returns for the view.
+  const sandboxes = [ctx.sandbox.execution, ctx.sandbox.peer];
+  const listed = await comparePersonView({
+    sandboxes,
+    searched: searched.issues,
+    search: async () => (await searchSet(ctx)).issues,
+    read: () => readDrawnList(page, sandboxes, () => renderedIssues(page, ctx)),
+    issue: (repo, number) => readIssue(ctx.github, repo, number),
+    refresh: () => refreshList(page),
+    wait: sleep,
+  });
+  // R9.14: grouped by repository; Proposal set included, N (neither scope nor request) and C (closed) absent.
   const text = await bodyText(page);
   for (const repo of [ctx.sandbox.execution, ctx.sandbox.peer])
     check(text.includes(repo), 'R9.14', `a ${repo} group in the person view`, 'no such group heading');
@@ -623,7 +634,6 @@ async function personView(
     check(!text.includes(f[k].title), 'R9.14', `fixture ${k} not in the person view`, 'listed');
 
   // R9.1: tiles computed from the Issues the page lists, read back from GitHub.
-  const listed = await renderedIssues(page, ctx);
   const openTile = await summaryTile(page, 'Open Issues', /^open\b/i);
   const open = countNear(openTile, /open(?: issues?)?/);
   check(
@@ -1727,8 +1737,8 @@ export const dashboardViews = defineScenario({
         'missing',
       );
     }
-    // The person view lists through native search (R5.48), whose index lags behind new Issues.
-    await personSet(ctx, f);
+    // The person view lists through GitHub's native search, whose index lags behind new Issues.
+    const searched = await personSet(ctx, f);
     const finished = await fixtureJobs(ctx, f);
     // Every page needs its own server: a session proof is exchanged once (R9.26).
     const dash = await startDashboard(ctx, secrets);
@@ -1736,7 +1746,7 @@ export const dashboardViews = defineScenario({
       const { page } = await openPage(ctx);
       await openDashboard(page, dash);
       const markers: Record<string, string> = {};
-      const personFeatures = await personView(page, ctx, f, finished, notes, gate);
+      const personFeatures = await personView(page, ctx, f, searched, finished, notes, gate);
       markers.person = await readUpdateMarker(page);
       await repoView(page, ctx, f, notes);
       markers.repo = await readUpdateMarker(page);

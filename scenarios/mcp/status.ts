@@ -17,6 +17,7 @@ import { createKit } from '../lib/kit.ts';
 import type { Kit } from '../lib/kit.ts';
 import { createMcpClient } from '../lib/mcp.ts';
 import type { McpToolAnswer } from '../lib/mcp.ts';
+import { inPersonView } from '../lib/person-set.ts';
 import { readStatusSchema } from '../lib/schema.ts';
 import { withScript } from '../lib/script.ts';
 import { remoteReads } from '../lib/waits.ts';
@@ -223,7 +224,7 @@ export function mcpStatus(host: HostServices): Scenario {
         keep('RepoView', 'mcp-view-repo', await client.callTool('view_repo', { repo }));
       });
       await c.part('R14.17', async () => {
-        const scoped = fixtures.filter((f) => f.labels.includes('scope'));
+        const inView = fixtures.filter((f) => inPersonView(f.labels));
         const reads = await remoteReads(
           base,
           SEARCH_MS,
@@ -233,7 +234,7 @@ export function mcpStatus(host: HostServices): Scenario {
             const data = dataOf(a);
             if (typeof data === 'string') return true;
             const listed = issuesOf(data, 'PersonView');
-            return scoped.every((f) =>
+            return inView.every((f) =>
               listed.some((i) => i.repo.toLowerCase() === f.repo.toLowerCase() && i.issue.number === f.number),
             );
           },
@@ -276,8 +277,8 @@ export function mcpStatus(host: HostServices): Scenario {
           const key = unchanged.find((f) => f.repo.toLowerCase() === of.toLowerCase() && f.number === issue.number)?.key;
           fail('R14.23', issueProblems(issue).map((p) => `${of}#${String(issue.number)}${key ? ` (${key})` : ''} ${p}`));
         }
-        // view_person lists only the `scope` Issues.
-        const expected = view === 'PersonView' ? unchanged.filter((f) => f.labels.includes('scope')) : unchanged;
+        // view_person lists only the Issues with `scope` or `request`; view_repo lists every one.
+        const expected = view === 'PersonView' ? unchanged.filter((f) => inPersonView(f.labels)) : unchanged;
         judged('R14.23', fixtureStageProblems(data, view, expected));
         fail('R14.19', summaryProblems(data, view));
         judged('R14.19', needsYouProblems(data, view, expected, records));
