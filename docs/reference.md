@@ -1237,7 +1237,7 @@ and the other reads succeed, every failure is a verdict, and the [gate](#gate) r
 `waiting` while an open nibfin-core `scope` Issue lists it in its `Proposal rules:` line (or its
 Shape's).
 
-**`mcp-status`** (Linux, R14.17, R14.19, R14.23, R14.37) calls `view_person` and `view_repo` (for the execution
+**`mcp-status`** (Linux, R14.17, R14.19, R14.23, R14.37, R14.38, R14.39, R14.40) calls `view_person` and `view_repo` (for the execution
 sandbox) and judges the data they return. It needs the `nibfin` step.
 
 It files these fixture Issues, assigned to the test owner, and closes them as not planned at its end:
@@ -1253,8 +1253,24 @@ It files these fixture Issues, assigned to the test owner, and closes them as no
 | `pending` | `scope`, `pending` | `shape` | yes, `pending` |
 | `failed` | `scope` | `shape` | yes, failed latest job |
 
+It also files manual Issue fixtures without any label, so no Job starts for them, and makes native
+Blocked by edges:
+
+| Fixture | How it is made | Under `manualIssues` |
+|---|---|---|
+| `blocking` | plain body | listed: `openBlockers` 0, `blocking` 2, `ready` true |
+| `sections` | the headings `What to do`, `Why a person` and `When done`; Blocked by `blocking` and `closed blocker` | listed: `openBlockers` 1, `blocking` 0, `ready` false |
+| `closed blocker` | Blocked by `blocking`, then closed | absent |
+| `deliver` (above) | also Blocked by `blocking` and `closed blocker` | absent |
+| `none` (above) | neither waited for nor with the sections | absent |
+
+Before the views, GitHub's own search, asked with `advanced_search=true` (without it `is:blocking` finds
+nothing), is read every 15 s for up to 3 min until it returns `blocking` and `sections`.
+
 `view_person` lists those with `scope` or `request`; it is read again every 15 s for up to 3 min until
-they all appear, as GitHub's search may lag.
+they all appear, as GitHub's search may lag, together with the manual fixtures the search found.
+`gh nibfin status --json` is read immediately before and after each view for the Worker's records of the
+last 24 hours.
 
 The `failed` fixture's `nibfin-script` fails every `shape-author` and `repair` run on the `scripted`
 provider (R8.26), and is filed only when every Runner slot is on `scripted`. The scenario waits up to
@@ -1280,21 +1296,43 @@ Worker's other work, naming no Repository but the sandboxes.
   `repairing`; the `failed` one has a failed newest job agreeing with the Worker record and `latestRun`
   `failed`; the controls have neither label and no failed `latestRun`.
 - **R14.37:** in both answers, `summary.repeated` is an array naming exactly the listed Issues, not only
-  the fixtures, without `delivered` that have at least two `deliver` jobs with the result `success` under
-  `jobs`. Each entry has its `repo` and `number`, that count as `delivers`, the Issue's `url` and the
-  newest of those jobs' end time as `lastDeliverEndedAt`; the order is not judged. An empty list is right
-  when no Issue qualifies. The scenario makes no Issue go through Deliver twice, so the list is usually
-  empty.
+  the fixtures, without `delivered` whose Worker records hold at least two `deliver` jobs with the result
+  `success`. Each entry has its `repo` and `number`, that count as `delivers`, the Issue's `url` and the
+  newest of those records' end time, compared by the whole second, as `lastDeliverEndedAt`; the order is not
+  judged. The scenario makes no Issue go through Deliver twice, so the list is usually empty.
+- **R14.38:** `view_person` lists `blocking` and `sections` once each under `manualIssues`, with GitHub's
+  title and URL and the counts of the table, and none of the other fixtures. No entry has `scope`,
+  `request` or `delivered`; every `ready` is true exactly without open blockers, `pending` and `pause`; no
+  ready entry follows one that is not; and no listed manual Issue is also under `repos` or in
+  `summary.issues`. An absent `manualIssues`, or `null` without `manualIssuesError`, fails.
+- **R14.39:** in both answers, every listed Issue has a `summary.issues` entry whose `nextJob` fits the
+  answer's `liveJobs`: `running` when a job of it runs; otherwise `queued` when its first one waits for
+  `NEXT_EVENT` and `waiting` for any other code; and `null` without one or with `jobsError`.
+- **R14.40:** in both answers, each Issue has at most one entry under `jobs`, which matches the newest
+  Worker record of it by stage, result and end second (any of those sharing that second); none is shown
+  without a record or missing with one. In `view_person`, every `blockedBy` entry is `OPEN`, and
+  `deliver`'s names only `blocking`.
+
+An answer that agrees with the records read before or after it is right for R14.37 and R14.40. A difference
+is a failure only when both reads hold the same records of that Issue. Issues of another owner, whose records
+this station cannot read, are not compared with them; a note counts them, and the other checks still apply.
 
 A check is a precondition not reached, never a pass, when the slots are not all on `scripted` or the
-`failed` fixture does not stop in time; when a fixture is closed or relabelled during the run; when a
-fixture is missing from a list that says it is `truncated` or has an `issuesError`; when the `pending`
-state or the jobs were not read; and when the schema cannot be read. A fixture missing from a whole
-list is a failure.
+`failed` fixture does not stop in time; when a fixture is closed or relabelled during the run, or a manual
+fixture's open counts are no longer as set up; when a manual fixture could not be filed or an edge not made;
+when GitHub's search does not return a manual fixture in time (its absence is then not judged); when
+`manualIssues` is `null` with `manualIssuesError`, or a fixture is missing while `manualIssuesTruncated` is
+true; when a fixture is missing from a list that says it is `truncated` or has an `issuesError`; when the
+`pending` state or the jobs were not read; when the sandbox owner's records were not read, or changed around
+a view while the answer disagrees; and when the schema cannot be read. A fixture missing from a whole list
+is a failure.
 
-A reason of a run that reached the views ends with two notes: the admin/member scope difference of
-R14.17 is not exercised (the gate has only the test account, R8.32), and the card UI and its five-Issue
-cap are not judged (R8.15). While the Worker does not implement R14.27, `initialize` gets 401: the
+The `view_person` sample keeps only the sandboxes' `manualIssues` entries.
+
+A reason of a run that reached the views ends with notes: the admin/member scope difference of
+R14.17 is not exercised (the gate has only the test account, R8.32); the card UI and its five-Issue
+cap are not judged (R8.15); and, when no listed Issue had a running or queued job, only the "no next job"
+case of R14.39 was exercised. While the Worker does not implement R14.27, `initialize` gets 401: the
 scenario is a precondition not reached, quoting the status, and writes nothing.
 
 **`mcp-hosts`** (Linux, R14.21, R14.22) calls `view_hosts` for the sandboxes' account and judges the data

@@ -1,6 +1,6 @@
-// Proposal R14.17, R14.19, R14.23 and R14.37: the status data the MCP tools `view_person` and `view_repo`
-// return for fixture Issues of the execution sandbox. The one fixture Job that must fail runs on the
-// test-only `scripted` provider (R8.26). Only the data is judged, never the in-chat card (R8.15).
+// Proposal R14.17, R14.19, R14.23 and R14.37–R14.40: the status data the MCP tools `view_person` and
+// `view_repo` return for fixture Issues of the execution sandbox. The one fixture Job that must fail runs on
+// the test-only `scripted` provider (R8.26). Only the data is judged, never the in-chat card (R8.15).
 import { throwIfAborted } from '../../src/abort.ts';
 import { STAGING_WORKER_URL, requireEnv } from '../../src/host/config.ts';
 import type { HostServices } from '../../src/host/services.ts';
@@ -30,10 +30,13 @@ import {
   issuesOf,
   localOnlyProblems,
   needsYouProblems,
-  repeatedProblems,
   summaryProblems,
 } from './status-checks.ts';
 import type { Fixture, Judged, Need, Stage, View } from './status-checks.ts';
+import { awaitSearch, fileManualFixtures, readManualState } from './manual-issues.ts';
+import { manualIssueProblems, openBlockerProblems } from './manual-issues-checks.ts';
+import { jobRecordProblems, nextJobProblems } from './status-jobs-checks.ts';
+import type { Around, StatusRead } from './status-jobs-checks.ts';
 
 const MIN = 60_000;
 /** How long the failed fixture's runs, its reruns and its repair job may take to end. */
@@ -131,6 +134,17 @@ export async function settle(
   }
 }
 
+const objects = (v: unknown): Record<string, unknown>[] =>
+  Array.isArray(v) ? v.filter((x): x is Record<string, unknown> => x !== null && typeof x === 'object') : [];
+
+/** The repositories an answer names, so that texts can hide those that are not the sandboxes. */
+function reposOf(data: Record<string, unknown>): string[] {
+  const summary = objects([data.summary])[0];
+  return [data.repos, data.manualIssues, data.liveJobs, data.nibfinRepos, summary?.issues, summary?.repeated]
+    .flatMap(objects)
+    .flatMap((x) => (typeof x.repo === 'string' ? [x.repo.toLowerCase()] : []));
+}
+
 /** The answer's data, or why the tool gave none, quoted. */
 function dataOf(a: McpToolAnswer): Record<string, unknown> | string {
   if (a.error) return `${a.call} returned the JSON-RPC error ${a.error.code}: ${redact(a.error.message).slice(0, 200)}`;
@@ -141,7 +155,7 @@ function dataOf(a: McpToolAnswer): Record<string, unknown> | string {
 export function mcpStatus(host: HostServices): Scenario {
   return {
     id: 'mcp-status',
-    rules: ['R14.17', 'R14.19', 'R14.23', 'R14.37'],
+    rules: ['R14.17', 'R14.19', 'R14.23', 'R14.37', 'R14.38', 'R14.39', 'R14.40'],
     platforms: ['linux'],
     requires: ['nibfin'],
     limitMs: 45 * MIN,
@@ -195,6 +209,10 @@ export function mcpStatus(host: HostServices): Scenario {
         ctx.defer(() => close(base, repo, issue.number));
         fixtures.push({ ...s, repo, number: issue.number });
       }
+      // Filed before the wait below, so that GitHub's search index catches up meanwhile.
+      const deliver = fixtures.find((f) => f.key === 'deliver')?.number;
+      const manual = await fileManualFixtures(ctx, kit, base, repo, owner, deliver);
+      notReached.push(...manual.notReached);
 
       let records: IssueJob[] = [];
       const failed = fixtures.find((f) => f.need === 'failed');
@@ -210,37 +228,68 @@ export function mcpStatus(host: HostServices): Scenario {
         }
       }
 
-      const answers: { view: View; call: string; data: Record<string, unknown> }[] = [];
-      const keep = (view: View, name: string, a: McpToolAnswer) => {
+      const search = await awaitSearch(base, ctx.github, repo, owner, manual, SEARCH_MS, SEARCH_READ_MS);
+      notReached.push(...search.notReached);
+
+      const sandboxes = sandboxNames(ctx.sandbox);
+      const readStatus = async (): Promise<StatusRead> => {
+        try {
+          return await readHostStatus(base.ghNibfin);
+        } catch (error) {
+          throwIfAborted(ctx.signal);
+          return message(error);
+        }
+      };
+      const answers: { view: View; call: string; data: Record<string, unknown>; records: Around }[] = [];
+      const keep = (view: View, name: string, a: McpToolAnswer, records: Around) => {
         const data = dataOf(a);
         if (typeof data === 'string') {
           c.fail('R14.17', data);
           return;
         }
-        ctx.sample?.(name, a.call, JSON.stringify(data));
-        answers.push({ view, call: a.call, data });
+        for (const r of reposOf(data)) sandboxes.seen.add(r);
+        // Only the sandboxes' manual Issues are stored, so no title of another one is.
+        const own = (m: Record<string, unknown>) => sandboxes.nameable.has(String(m.repo).toLowerCase());
+        const sampled =
+          view === 'PersonView' && Array.isArray(data.manualIssues)
+            ? { ...data, manualIssues: objects(data.manualIssues).filter(own) }
+            : data;
+        ctx.sample?.(name, a.call, JSON.stringify(sampled));
+        answers.push({ view, call: a.call, data, records });
       };
       await c.part('R14.17', async () => {
-        keep('RepoView', 'mcp-view-repo', await client.callTool('view_repo', { repo }));
+        const before = await readStatus();
+        const answer = await client.callTool('view_repo', { repo });
+        keep('RepoView', 'mcp-view-repo', answer, { before, after: await readStatus() });
       });
       await c.part('R14.17', async () => {
         const inView = fixtures.filter((f) => inPersonView(f.labels));
+        let before: StatusRead = 'nothing was read';
         const reads = await remoteReads(
           base,
           SEARCH_MS,
           SEARCH_READ_MS,
-          () => client.callTool('view_person'),
+          async () => {
+            before = await readStatus();
+            return client.callTool('view_person');
+          },
           (a) => {
             const data = dataOf(a);
             if (typeof data === 'string') return true;
             const listed = issuesOf(data, 'PersonView');
-            return inView.every((f) =>
-              listed.some((i) => i.repo.toLowerCase() === f.repo.toLowerCase() && i.issue.number === f.number),
+            const byHand = Array.isArray(data.manualIssues) ? objects(data.manualIssues) : undefined;
+            const manualListed = (n: number) =>
+              byHand?.some((m) => String(m.repo).toLowerCase() === repo.toLowerCase() && m.number === n);
+            return (
+              inView.every((f) =>
+                listed.some((i) => i.repo.toLowerCase() === f.repo.toLowerCase() && i.issue.number === f.number),
+              ) &&
+              (!byHand || [...search.found].every(manualListed))
             );
           },
         );
         const last = reads.at(-1);
-        if (last) keep('PersonView', 'mcp-view-person', last.value);
+        if (last) keep('PersonView', 'mcp-view-person', last.value, { before, after: await readStatus() });
       });
 
       // A fixture someone closed or relabelled meanwhile no longer is the condition its checks need.
@@ -258,7 +307,14 @@ export function mcpStatus(host: HostServices): Scenario {
           );
       }
 
-      for (const { view, call, data } of answers) {
+      const plain = unchanged.filter((f) => f.key === 'none' || f.key === 'deliver');
+      const byHand = await readManualState(ctx, repo, manual, search.found, plain);
+      notReached.push(...byHand.notReached);
+      const sandboxOwner = repo.split('/')[0] as string;
+      const otherOwners = new Set<string>();
+      let liveJob = false;
+
+      for (const { view, call, data, records: around } of answers) {
         const fail = (rule: string, problems: string[]) => {
           for (const p of problems) c.fail(rule, `${call}: ${p}`);
         };
@@ -282,19 +338,40 @@ export function mcpStatus(host: HostServices): Scenario {
         judged('R14.23', fixtureStageProblems(data, view, expected));
         fail('R14.19', summaryProblems(data, view));
         judged('R14.19', needsYouProblems(data, view, expected, records));
-        fail('R14.37', repeatedProblems(data, view));
+        const hide = (texts: string[]) => texts.map((t) => hideRepos(redact(t), sandboxes));
+        const next = nextJobProblems(data, view);
+        liveJob ||= next.live;
+        fail('R14.39', hide(next.problems));
+        const past = jobRecordProblems(data, view, around, sandboxOwner);
+        fail('R14.37', hide(past.repeated));
+        fail('R14.40', hide(past.jobs));
+        notReached.push(...hide(past.notReached.map((n) => `${call}: ${n}`)));
+        for (const name of past.left) otherOwners.add(name.toLowerCase());
+        if (view === 'PersonView') {
+          const found = manualIssueProblems(data, byHand.expected, byHand.absent);
+          judged('R14.38', { problems: hide(found.problems), notReached: hide(found.notReached) });
+          const held = plain.find((f) => f.key === 'deliver');
+          if (held && byHand.openBlocker !== undefined)
+            fail('R14.40', hide(openBlockerProblems(data, held, byHand.openBlocker)));
+        }
       }
+      const notes = [NOTES];
+      if (otherOwners.size)
+        notes.push(`${otherOwners.size} Issue(s) of another owner, whose records this station cannot read, were not compared with them`);
+      if (answers.length && !liveJob)
+        notes.push('no listed Issue had a running or queued job, so only the "no next job" case of R14.39 was exercised');
 
       return withNote(
         outcomeOf(
           c,
           notReached,
           'view_person and view_repo return R5.47-compatible data without local image or memory data; every Issue has the ' +
-            'stage its labels give and runs null; the summary counts agree with the Issues; summary.repeated agrees with ' +
-            'the listed Deliver jobs; the pause, pending and ' +
-            'failed-job fixtures are marked as needing the user and the controls are not',
+            'stage its labels give and runs null; the summary counts agree with the Issues; each Issue has its next job and ' +
+            'at most its newest finished job, and summary.repeated agrees with the Worker records; view_person lists the ' +
+            'manual Issue fixtures apart and no closed blocker; the pause, pending and failed-job fixtures are marked as ' +
+            'needing the user and the controls are not',
         ),
-        NOTES,
+        notes.join('; '),
       );
     },
   };
