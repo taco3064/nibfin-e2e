@@ -38,6 +38,7 @@
   { "id": "R2.16", "notE2e": "只有 Owner 能讀取，不是使用者操作" },
   { "id": "R2.17", "notE2e": "Owner 服務的網域配置；e2e 只驅動 staging Worker（R2.11、R8.30），網站網址見 R9.36" },
   { "id": "R2.18", "notE2e": "e2e 的工作站只登記 staging Worker，閘門無法安排存正式 Worker 兩個網址的工作站設定" },
+  { "id": "R2.19", "notE2e": "Owner 的營運承諾，不是使用者操作" },
   { "id": "R3.1", "notE2e": "人工流程" },
   { "id": "R3.2", "notE2e": "由 Nibfin 自我開發驗證（R8.15）" },
   { "id": "R3.56", "notE2e": "由 Nibfin 自我開發驗證（R8.15）" },
