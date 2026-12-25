@@ -1898,7 +1898,7 @@ export function updateMarkerState(headerTexts: string[], pageText: string): Upda
  * Standalone counts: digit runs that are not part of a longer word, a login, an Issue
  * reference (`#12`, `repo#12`), a path or a decimal (`3.1`).
  */
-const COUNT = /(?<![\p{L}\d_#./-])\d+(?![\p{L}\d_]|\.\d)/gu;
+export const COUNT = /(?<![\p{L}\d_#./-])\d+(?![\p{L}\d_]|\.\d)/gu;
 /** Most non-digit characters between a word and its count. */
 const COUNT_GAP = 16;
 
@@ -2459,12 +2459,6 @@ export function autoProblem(
   if (r && r.at <= readAt - LAG_MS)
     return `its resolution record ${r.url} (written ${new Date(r.at).toISOString()}) is more than ${LAG_MS / 1000} s older than the read at ${new Date(readAt).toISOString()}`;
   return undefined;
-}
-
-/** R9.1's expected needs-intervention Issues: the held ones minus those shown as 自動排除中 and eligible (R9.52). */
-export function needsExpected<T extends { html_url: string }>(held: T[], autoShownEligible: T[]): T[] {
-  const out = new Set(autoShownEligible.map((i) => i.html_url));
-  return held.filter((i) => !out.has(i.html_url));
 }
 
 /** Text for loose comparison: no markdown emphasis or code marks, whitespace collapsed, lower case. */

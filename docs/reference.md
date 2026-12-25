@@ -1049,6 +1049,21 @@ text only, and the Dashboard's responses are never mocked or intercepted.
   - Accepted limits: an index that drops the same Issue from three separate product searches while every
     search of the scenario returns it fails falsely; a real fault that meets one unjudged read ends as
     `precondition not reached`; and a note the Dashboard rewords is no longer recognised.
+- `dashboard-views` judges the two numbers of the person view's Needs you tile and their filters
+  (R9.1, R9.52), each read as the number directly before its words:
+  - `waiting for you` counts the listed Issues with `pending` that are not shown as being repaired by
+    Nibfin (自動排除中). An Issue shown so counts as waiting all the same when it may not be shown so
+    (no Nibfin `pending` comment, or a resolution record older than the Dashboard's lag);
+  - `paused` counts the other listed Issues with `pause`. An Issue with both labels is in one number
+    only: waiting, or paused when it is shown as being repaired. No fixture has both labels; unit tests
+    cover that case;
+  - the repair states and the tile are re-read together for at most 60 s, until both numbers agree, as a
+    repair can start or end between two reads. While the repair Dashboard's delivery gate is set, the
+    states are not read and every `pending` Issue counts as waiting;
+  - `Show waiting` and then `Show paused` are each turned on and off again. Under each, its own Issues
+    must be listed, those of the other number and those with neither label must not, and all must be
+    listed again afterwards. Issues being repaired that have no `pause` are not judged under a filter.
+    An Issue named only as a blocker inside another Issue's entry does not count as listed.
 - `dashboard-views` reads a run that ended `ISSUE_CLOSED` as a neutral stop, not a failure
   (R9.76, R4.58). The stopped wording is 「已停止：Issue 已關閉」 or an English text that says it
   stopped and the Issue closed:
