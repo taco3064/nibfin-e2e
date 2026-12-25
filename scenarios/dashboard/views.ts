@@ -17,7 +17,6 @@ import {
   checkRunStats,
   closedBlockers,
   countNear,
-  needsExpected,
   dateTexts,
   digestHex12,
   entryText,
@@ -95,6 +94,8 @@ import { repoOperation, STATION_ADD, STATION_LOGIN, STATION_REMOVE, STATION_SETU
 import { judgeViewWorker, peakOf, runnerViewProblems, stationStatusOf, stationTileProblems } from './runner-checks.ts';
 import type { StationStatus, StationViewRead } from './runner-checks.ts';
 import { comparePersonView, readDrawnList, refreshList } from './person-compare.ts';
+import { needsProblems, needsSplit } from './needs-tile.ts';
+import type { NeedsSplit } from './needs-tile.ts';
 import { namesStoppedRun } from './stopped-run.ts';
 import { inPage, pageReader, visibleText, visibleTexts } from './visible-text.ts';
 import type { ReadElement } from './visible-text.ts';
@@ -351,13 +352,40 @@ async function tileRegion(page: Page, name: string, title: RegExp): Promise<Loca
 
 const tileText = (tile: Locator) => until(() => visibleText(tile).catch(() => ''), hasCount, 30_000, 1000);
 
-/** The Issue hrefs the page currently shows. */
-const visibleHrefs = async (page: Page) =>
+/** The part of a DOM element the Issue link read uses in the page; the project has no DOM typings. */
+interface LinkElement {
+  href?: string;
+  parentElement: LinkElement | null;
+  ownerDocument: { querySelectorAll(selector: string): ArrayLike<LinkElement> };
+  closest(selector: string): LinkElement | null;
+  getAttribute(name: string): string | null;
+}
+
+/**
+ * The hrefs of the Issues the page currently lists. A link in an entry nested inside another
+ * Issue's list item, article or row, such as a "Waiting on" blocker, does not list its Issue.
+ */
+export const visibleHrefs = async (page: Page) =>
   new Set(
     await page
       .locator('a[href*="/issues/"]')
       .filter({ visible: true })
-      .evaluateAll((els) => els.map((e) => e.getAttribute('href') ?? '')),
+      .evaluateAll((els) => {
+        const SEL = 'li, article, [role="listitem"], [role="row"], [role="article"]';
+        const ISSUE = /^https:\/\/github\.com\/[^/?#]+\/[^/?#]+\/issues\/\d+(?=$|[?#])/;
+        const links = els as unknown as LinkElement[];
+        // The entries that hold an Issue link of their own.
+        const owners = new Set(
+          Array.from(links[0]?.ownerDocument.querySelectorAll('a[href]') ?? [])
+            .filter((a) => ISSUE.test(a.href ?? ''))
+            .map((a) => a.closest(SEL)),
+        );
+        const nested = (a: LinkElement) => {
+          for (let p = a.closest(SEL)?.parentElement; p; p = p.parentElement) if (owners.has(p)) return true;
+          return false;
+        };
+        return links.filter((a) => !nested(a)).map((a) => a.getAttribute('href') ?? '');
+      }),
   );
 
 /**
@@ -527,26 +555,20 @@ export async function renderedIssues(page: Page, ctx: RunContext): Promise<Issue
 }
 
 /**
- * R9.1 with R9.52: the expected needs-intervention Issues leave out those the page shows as
- * 自動排除中 that may show it (a Nibfin `pending` with no record older than the Dashboard's lag).
+ * The listed Issues as the Needs you tile counts them, with those the page shows as 自動排除中 and
+ * whether each may show it (a Nibfin `pending` with no record older than the Dashboard's lag).
  */
 async function expectedNeeds(
   page: Page,
   ctx: RunContext,
-  held: Issue[],
-): Promise<{ expected: Issue[]; auto: AutoShown<Issue>[] }> {
+  listed: Issue[],
+): Promise<NeedsSplit<Issue> & { auto: AutoShown<Issue>[] }> {
   const auto = await readAutoShown(
     page,
     ctx.github,
-    held.filter((i) => i.labels.includes('pending')),
+    listed.filter((i) => i.labels.includes('pending')),
   );
-  return {
-    expected: needsExpected(
-      held,
-      auto.filter((a) => !a.problem).map((a) => a.issue),
-    ),
-    auto,
-  };
+  return { ...needsSplit(listed, auto), auto };
 }
 
 const describeAuto = (auto: AutoShown<Issue>[]) =>
@@ -556,7 +578,6 @@ const describeAuto = (auto: AutoShown<Issue>[]) =>
         .join('; ')
     : 'none';
 
-/** `gate` is the resolution Dashboard's delivery gate: while it is set, R9.1 is checked as before R9.52. */
 /** The fixtures an Issue element is judged for in the person view. */
 const PERSON_FIXTURES = ['A', 'B', 'D', 'F', 'P'] as const;
 
@@ -598,6 +619,84 @@ async function fixtureJobs(ctx: RunContext, f: Fixtures): Promise<FixtureJobs[]>
       `none after ${FINISHED_JOB_WAIT_MS / 1000} s, so the run lists were not exercised${unread.length ? `; ${unread.join('; ')}` : ''}`,
     );
   return found;
+}
+
+/**
+ * Judges the Needs you tile's two numbers and the filter of each (Proposal R9.1, R9.52). `gate`
+ * is the resolution Dashboard's delivery gate: while it is set, no repair state is read and every
+ * `pending` Issue counts as waiting.
+ */
+async function judgeNeedsYou(
+  page: Page,
+  ctx: RunContext,
+  listed: Issue[],
+  gate: Outcome | undefined,
+): Promise<NeedsSplit<Issue>> {
+  const tile = await tileRegion(page, 'Needs you', /^needs you\b/i);
+  let text = await tileText(tile);
+  let read: NeedsSplit<Issue> & { auto: AutoShown<Issue>[] };
+  if (gate) {
+    read = { ...needsSplit(listed, []), auto: [] };
+  } else {
+    // The states and the tile are re-read together for up to 60 s (R9.24).
+    const end = Date.now() + 60_000;
+    read = await expectedNeeds(page, ctx, listed);
+    while (needsProblems(text, read).length && Date.now() < end) {
+      // Spaces out the re-reads: each one reads the Issues' states from GitHub again.
+      await sleep(5000);
+      read = await expectedNeeds(page, ctx, listed);
+      text = await tileText(tile);
+    }
+  }
+  const { waiting, paused, repairing, auto } = read;
+  const problems = needsProblems(text, read);
+  check(
+    !problems.length,
+    gate ? 'R9.1' : 'R9.1, R9.52',
+    `the needs-intervention counts ${waiting.length} waiting for you and ${paused.length} paused`,
+    () =>
+      `${problems.join('; ')} (tile: ${quote(text)})${gate ? '' : `; shown as 自動排除中: ${describeAuto(auto)}`}`,
+  );
+  const others = listed.filter((i) => !i.labels.includes('pause') && !i.labels.includes('pending'));
+  // Repairing Issues get no assertion under either filter: no rule says whether a filter shows them.
+  await judgeFilter(page, tile, 'Show waiting', listed, waiting, [...paused, ...others]);
+  await judgeFilter(page, tile, 'Show paused', listed, paused, [...waiting, ...others]);
+  return { waiting, paused, repairing };
+}
+
+/** Turns one filter of the Needs you tile on, judges the list and turns it off again (Proposal R9.1). */
+async function judgeFilter(
+  page: Page,
+  tile: Locator,
+  name: string,
+  listed: Issue[],
+  mustIn: Issue[],
+  mustNot: Issue[],
+) {
+  const toggle = tile.getByRole('button', { name, exact: true }).first();
+  await reaches(toggle, 'attached', DRAW_WAIT_MS);
+  if (!(await toggle.count()))
+    fail('R9.1', `the Needs you tile's ${quote(name)} button`, `none (tile: ${quote(await visibleText(tile))})`);
+  await toggle.click();
+  const filtered = await until(
+    () => visibleHrefs(page),
+    (h) => mustIn.every((i) => h.has(i.html_url)) && !mustNot.some((i) => h.has(i.html_url)),
+    10_000,
+    500,
+  );
+  for (const i of mustIn)
+    check(filtered.has(i.html_url), 'R9.1', `${i.repo}${num(i)} listed under ${quote(name)}`, 'missing');
+  for (const i of mustNot)
+    check(!filtered.has(i.html_url), 'R9.1', `${i.repo}${num(i)} filtered out by ${quote(name)}`, 'still listed');
+  await toggle.click();
+  const restored = await until(
+    () => visibleHrefs(page),
+    (h) => listed.every((i) => h.has(i.html_url)),
+    10_000,
+    500,
+  );
+  for (const i of listed)
+    check(restored.has(i.html_url), 'R9.1', `${i.repo}${num(i)} listed again after ${quote(name)} is off`, 'missing');
 }
 
 async function personView(
@@ -647,70 +746,7 @@ async function personView(
     const got = countNear(openTile, new RegExp(stage));
     check(got === want, 'R9.1', `the stage stack to show ${stage} ${want}`, () => `${got} (tile: ${quote(openTile)})`);
   }
-  const held = listed.filter((i) => i.labels.includes('pause') || i.labels.includes('pending'));
-  const needsTile = await tileRegion(page, 'Needs you', /^needs you\b/i);
-  let needsText = await tileText(needsTile);
-  let needsN = countNear(needsText, /pending or paused/);
-  let mustIn = held;
-  let autoHeld: Issue[] = [];
-  if (gate) {
-    check(
-      needsN === held.length,
-      'R9.1',
-      `the needs-intervention count ${held.length}`,
-      () => `${needsN} (tile: ${quote(needsText)})`,
-    );
-  } else {
-    // R9.52: 自動排除中 is not counted. The states and the tile are re-read together for up to 60 s (R9.24).
-    const end = Date.now() + 60_000;
-    let read = await expectedNeeds(page, ctx, held);
-    while (needsN !== read.expected.length && Date.now() < end) {
-      // Spaces out the re-reads: each one reads the Issues' states from GitHub again.
-      await sleep(5000);
-      read = await expectedNeeds(page, ctx, held);
-      needsText = await tileText(needsTile);
-      needsN = countNear(needsText, /pending or paused/);
-    }
-    const { expected, auto } = read;
-    check(
-      needsN === expected.length,
-      'R9.1, R9.52',
-      `the needs-intervention count ${expected.length} (${held.length} with pause or pending, less those shown as 自動排除中 and eligible)`,
-      () => `${needsN} (tile: ${quote(needsText)}); shown as 自動排除中: ${describeAuto(auto)}`,
-    );
-    mustIn = expected;
-    autoHeld = held.filter((i) => !expected.includes(i));
-  }
-  const toggle = needsTile.getByRole('button', { name: /show(?:ing)? only these/i }).first();
-  await reaches(toggle, 'attached', DRAW_WAIT_MS);
-  check(await toggle.count(), 'R9.1', "the Needs you tile's filter toggle", () => `none (tile: ${quote(needsText)})`);
-  const others = listed.filter((x) => !held.includes(x));
-  await toggle.click();
-  // Issues shown as 自動排除中 (autoHeld) get no assertion either way: no rule says whether the filter shows them.
-  const filtered = await until(
-    () => visibleHrefs(page),
-    (h) => mustIn.every((i) => h.has(i.html_url)) && !others.some((i) => h.has(i.html_url)),
-    10_000,
-    500,
-  );
-  for (const i of mustIn)
-    check(filtered.has(i.html_url), 'R9.1', `${i.repo}${num(i)} in the needs-intervention filter`, 'missing');
-  for (const i of others)
-    check(!filtered.has(i.html_url), 'R9.1', `${i.repo}${num(i)} (no pause or pending) filtered out`, 'still listed');
-  await toggle.click();
-  const restored = await until(
-    () => visibleHrefs(page),
-    (h) => listed.every((i) => h.has(i.html_url)),
-    10_000,
-    500,
-  );
-  for (const i of listed)
-    check(
-      restored.has(i.html_url),
-      'R9.1',
-      `${i.repo}${num(i)} listed again after the needs-intervention filter is off`,
-      'missing',
-    );
+  const needs = await judgeNeedsYou(page, ctx, listed, gate);
   // Run-conclusion statistics equal the listed Issues' run strips, against one settled tile state.
   const { reads, tile } = await settledRunStats(
     () => summaryTile(page, 'Runs', /^runs?\b/i),
@@ -734,7 +770,7 @@ async function personView(
     () => `${tileProblems.join('; ')}; tile: ${quote(stationTile)}; status: ${hostText(tileBefore.status)}`,
   );
   notes.push(
-    `person view: ${listed.length} open, ${mustIn.length} need intervention${autoHeld.length ? ` (${autoHeld.length} more shown as 自動排除中)` : ''}, tiles agree`,
+    `person view: ${listed.length} open, ${needs.waiting.length} waiting for you, ${needs.paused.length} paused, ${needs.repairing.length} repairing, tiles agree`,
   );
 
   // R9.2, R9.19 on the fixtures.
@@ -1722,7 +1758,8 @@ export const dashboardViews = defineScenario({
   requires: ['nibfin'],
   async run(ctx, secrets) {
     const notes: string[] = [];
-    // Until the resolution Dashboard is delivered, R9.1 counts every Issue with pause or pending (R8.20).
+    // Until the resolution Dashboard is delivered, every `pending` Issue counts as waiting for the person,
+    // also one Nibfin repairs itself; the paused count is the other Issues with `pause` (R8.20).
     const gate = await resolutionGate(ctx.github, 'dashboard');
     const f = await ensureFixtures(ctx.github, ctx.sandbox);
     for (const [k, b] of [

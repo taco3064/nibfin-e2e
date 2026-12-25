@@ -11,7 +11,6 @@ import {
   elementMissing,
   LAG_MS,
   latestPending,
-  needsExpected,
   nextStepActions,
   nextStepLines,
   nibfinPending,
@@ -185,28 +184,6 @@ test('autoEligible: no pause, a Nibfin pending, and no record older than the Das
   );
   equal(autoEligible({ labels }, events, [], T0 + 60_000), false, 'fixture D');
   match(autoProblem({ labels }, events, [], T0 + 60_000) ?? '', /no Nibfin pending comment/);
-});
-
-test('needsExpected leaves out only Issues shown as 自動排除中 and eligible', () => {
-  const issue = (n: number) => ({ html_url: `https://github.com/o/exec/issues/${n}`, n });
-  const [a, d, p, r] = [issue(1), issue(2), issue(3), issue(4)];
-  const held = [a, d, p, r];
-  deepEqual(needsExpected(held, []), held, 'no 自動排除中 Issue: every held Issue counts');
-  deepEqual(needsExpected(held, [a]), [d, p, r], 'an eligible 自動排除中 Issue is not counted');
-  // D shown as auto is not eligible, so the caller passes only eligible ones; it stays counted.
-  const shown = [
-    { i: a, eligible: autoEligible({ labels: ['pending'] }, [labeled(0)], [comment(PENDING(), 0)], T0 + 1000) },
-    { i: d, eligible: autoEligible({ labels: ['pending'] }, [labeled(0)], [], T0 + 1000) },
-  ];
-  deepEqual(
-    needsExpected(
-      held,
-      shown.filter((x) => x.eligible).map((x) => x.i),
-    ),
-    [d, p, r],
-  );
-  // A re-added pending whose only record is older, but which the Dashboard does not show as auto, stays counted.
-  deepEqual(needsExpected(held, []).length, 4);
 });
 
 test('causeShown matches the first 20 characters loosely; nextStepLines reads the steps under the heading', () => {
