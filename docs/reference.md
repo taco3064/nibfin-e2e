@@ -1064,6 +1064,11 @@ text only, and the Dashboard's responses are never mocked or intercepted.
     must be listed, those of the other number and those with neither label must not, and all must be
     listed again afterwards. Issues being repaired that have no `pause` are not judged under a filter.
     An Issue named only as a blocker inside another Issue's entry does not count as listed.
+- `dashboard-views` judges the person view's `pending` marker (R9.2, R9.52) on each fixture with that
+  label: a badge whose whole text is `Pending` or names a repair state (`Repairing`, `Waiting for your
+  choice`, `Needs your action`, or their Chinese names) passes. The reason sentence, the title and links
+  never count. Which state is right is judged by `dashboard-resolution`. A failure quotes the element's
+  text.
 - `dashboard-views` reads a run that ended `ISSUE_CLOSED` as a neutral stop, not a failure
   (R9.76, R4.58). The stopped wording is 「已停止：Issue 已關閉」 or an English text that says it
   stopped and the Issue closed:

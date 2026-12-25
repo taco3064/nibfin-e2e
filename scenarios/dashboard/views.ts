@@ -96,6 +96,7 @@ import type { StationStatus, StationViewRead } from './runner-checks.ts';
 import { comparePersonView, readDrawnList, refreshList } from './person-compare.ts';
 import { needsProblems, needsSplit } from './needs-tile.ts';
 import type { NeedsSplit } from './needs-tile.ts';
+import { checkPendingMarker } from './pending-marker.ts';
 import { namesStoppedRun } from './stopped-run.ts';
 import { inPage, pageReader, visibleText, visibleTexts } from './visible-text.ts';
 import type { ReadElement } from './visible-text.ts';
@@ -804,8 +805,7 @@ async function personView(
     );
     const t = await visibleText(el);
     if (f[k].labels.includes('pause')) check(/\bpaused?\b/i.test(t), 'R9.2', `a pause marker on fixture ${k}`, 'none');
-    if (f[k].labels.includes('pending'))
-      check(/\bpending\b/i.test(t), 'R9.2', `a pending marker on fixture ${k}`, 'none');
+    if (f[k].labels.includes('pending')) await checkPendingMarker(el, k);
   }
   const elB = await mustIssue(page, f.B, 'R9.2', 'person view');
   const waitingB = await visibleText(elB);
