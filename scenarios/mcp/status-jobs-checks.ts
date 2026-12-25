@@ -1,12 +1,14 @@
 // The judges of the jobs `view_person` and `view_repo` give with their Issues, for mcp-status:
 // Proposal R14.37 (the Issues redone without being delivered), R14.39 (each Issue's next job) and
-// R14.40 (only the newest finished job, and in the person view only open blockers). The answer no
+// R14.40 (only the newest finished job, successful `route` jobs left out, and in the person view only
+// open blockers). The answer no
 // longer lists every finished job, so past jobs come from the Worker's records of the last 24 hours,
 // read once before and once after the view. Each returns its problems without a rule id.
 import { isDeepStrictEqual } from 'node:util';
 import { message } from '../lib/check.ts';
 import { workerOfOwner, workerRecords } from '../lib/host-status.ts';
 import type { HostStatus, WorkerRecord } from '../lib/host-status.ts';
+import { newestRecords } from './newest-record.ts';
 import { issuesOf } from './status-checks.ts';
 import type { AnswerIssue, View } from './status-checks.ts';
 
@@ -164,16 +166,18 @@ export function jobRecordProblems(answer: Json, view: View, reads: Around, owner
 
     if (shown.length <= 1)
       judge(out.jobs, 'its finished job was', (records) => {
-        const newest = Math.max(...records.map((r) => second(r.endedAt)));
         // Records that ended in the same second cannot be told apart by their order.
-        const accepted = records.filter((r) => second(r.endedAt) === newest);
+        const accepted = newestRecords(records);
+        const newest = () =>
+          `the newest Worker record is ${quote(recordText(accepted[0]))}, with successful route jobs left out`;
         const job = shown[0];
         if (!job)
-          return accepted.length ? `gives ${name} no finished job, but the newest Worker record is ${quote(recordText(accepted[0]))}` : undefined;
+          return accepted.length ? `gives ${name} no finished job, but ${newest()}` : undefined;
         if (accepted.some((r) => jobKey(r) === jobKey(job))) return undefined;
         const given = `gives ${name} the finished job ${quote(recordText(job))}`;
-        if (!accepted.length) return `${given}, but the Worker has no record of it`;
-        return `${given}, but the newest Worker record is ${quote(recordText(accepted[0]))}`;
+        if (!accepted.length)
+          return `${given}, but no Worker record counts as the newest finished job, with successful route jobs left out`;
+        return `${given}, but ${newest()}`;
       });
 
     if (delivered(item) || !Array.isArray(entries)) continue;

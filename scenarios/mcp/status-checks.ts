@@ -4,6 +4,7 @@
 // manual-issues-checks.ts. Each returns its problems without a rule id.
 import type { IssueJob } from '../lib/issue-jobs.ts';
 import { schemaValidator } from '../lib/schema.ts';
+import { newestRecords } from './newest-record.ts';
 
 export type View = 'PersonView' | 'RepoView';
 export type Stage = 'scope' | 'shape' | 'deliver' | 'done' | null;
@@ -15,7 +16,10 @@ export interface AnswerIssue {
   issue: Json;
 }
 
-/** How a fixture stands for the needs-you part of R14.19; `control` is one that must not be marked. */
+/**
+ * How a fixture stands for the two groups of the status card (Proposal R14.19): `pause` is among the
+ * paused Issues, `pending` and `failed` need the user, and `control` must not be marked.
+ */
 export type Need = 'pause' | 'pending' | 'failed' | 'control';
 
 export interface Fixture {
@@ -38,6 +42,7 @@ const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
 const objects = (v: unknown): Json[] => list(v).filter(isObject);
 const quote = (v: unknown): string => (v === undefined ? 'absent' : JSON.stringify(v).slice(0, 120));
 const same = (a: unknown, b: string): boolean => typeof a === 'string' && a.toLowerCase() === b.toLowerCase();
+/** The newest of the jobs an answer itself gives, none left out. */
 const newest = <T extends { endedAt?: unknown }>(jobs: readonly T[]): T | undefined =>
   [...jobs].sort((a, b) => Date.parse(String(b.endedAt)) - Date.parse(String(a.endedAt)))[0];
 
@@ -112,6 +117,13 @@ export function issueProblems(issue: Json): string[] {
   return problems;
 }
 
+const labelled = (issue: Json, name: string): boolean => list(issue.labels).some((l) => same(l, name));
+
+// An Issue counts once. One with `pending` waits for the user unless Nibfin is repairing it, also when
+// its pending state was not read and so no `repair` is given; otherwise one with `pause` is paused.
+const waits = (issue: Json): boolean =>
+  labelled(issue, 'pending') && !(isObject(issue.repair) && issue.repair.state === 'repairing');
+
 /** The summary numbers of the status card (Proposal R14.19) against the Issues the same answer lists. */
 export function summaryProblems(answer: Json, view: View): string[] {
   const summary = answer.summary;
@@ -120,6 +132,13 @@ export function summaryProblems(answer: Json, view: View): string[] {
   const issues = issuesOf(answer, view);
   if (summary.open !== issues.length)
     problems.push(`has summary.open ${quote(summary.open)}, but lists ${issues.length} Issue(s)`);
+  const groups = {
+    needs_you: issues.filter((i) => waits(i.issue)).length,
+    paused: issues.filter((i) => !waits(i.issue) && labelled(i.issue, 'pause')).length,
+  };
+  for (const [field, count] of Object.entries(groups))
+    if (summary[field] !== count)
+      problems.push(`has summary.${field} ${quote(summary[field])}, but the listed Issues give ${count}`);
   const stages = isObject(summary.stages) ? summary.stages : {};
   for (const stage of ['shape', 'deliver', 'done']) {
     const count = issues.filter((i) => i.issue.stage === stage).length;
@@ -203,9 +222,10 @@ export const failedResult = (result: unknown): boolean =>
   typeof result === 'string' && result !== 'success' && result !== 'ISSUE_CLOSED';
 
 /**
- * Whether the answer's data marks each fixture as needing the user or not (Proposal R14.19):
- * `pause`, `pending` outside automatic resolution (R9.52), or a failed latest job. `records` are
- * the Worker's job records read apart from `/mcp`, which the failed fixture's data must agree with.
+ * Whether the answer's data puts each fixture where the status card has it (Proposal R14.19): the
+ * `pause` one among the paused, so without `pending`; `pending` outside automatic resolution (R9.52)
+ * and a failed latest job as needing the user. `records` are the Worker's job records read apart from
+ * `/mcp`, which the failed fixture's data must agree with.
  */
 export function needsYouProblems(
   answer: Json,
@@ -227,6 +247,7 @@ export function needsYouProblems(
     const fail = (what: string) => out.problems.push(`gives ${label(f)} ${what}`);
     if (f.need === 'pause') {
       if (issue.pause !== true) fail(`pause ${quote(issue.pause)}, expected true`);
+      if (issue.pending !== false) fail(`pending ${quote(issue.pending)}, expected false`);
     } else if (f.need === 'pending') {
       if (issue.pending !== true) fail(`pending ${quote(issue.pending)}, expected true`);
       if (issue.pendingCommentError !== undefined)
@@ -242,18 +263,22 @@ export function needsYouProblems(
         out.notReached.push(`${label(f)}: its jobs were not read: ${quote(issue.jobsError)}`);
         continue;
       }
-      const record = newest(records.filter((r) => same(r.repo, f.repo) && r.issue === f.number));
+      const [record] = newestRecords(records.filter((r) => same(r.repo, f.repo) && r.issue === f.number));
       if (!record) {
-        out.notReached.push(`${label(f)}: the Worker records read no job of it`);
+        out.notReached.push(`${label(f)}: the Worker records read no job of it other than successful route jobs`);
         continue;
       }
       if (entry?.latestRun !== 'failed') fail(`latestRun ${quote(entry?.latestRun)} in summary.issues, expected "failed"`);
       const job = newest(objects(issue.jobs));
-      if (!job) fail(`no job under jobs, but its newest Worker record is a ${record.stage} job with ${record.result}`);
+      if (!job)
+        fail(
+          `no job under jobs, but its newest Worker record, successful route jobs left out, is a ${record.stage} ` +
+            `job with ${record.result}`,
+        );
       else if (!failedResult(job.result) || job.result !== record.result || job.stage !== record.stage)
         fail(
           `a newest job of stage ${quote(job.stage)} with result ${quote(job.result)}, expected the failed ` +
-            `${record.stage} job with ${record.result} of its newest Worker record`,
+            `${record.stage} job with ${record.result} of its newest Worker record, successful route jobs left out`,
         );
     }
   }

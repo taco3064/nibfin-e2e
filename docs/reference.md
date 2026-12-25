@@ -1262,7 +1262,7 @@ It files these fixture Issues, assigned to the test owner, and closes them as no
 | `none` | — | `null` | no (control) |
 | `request` | `request`, `pause` | `scope` | not judged |
 | `no-scope` | `shaped`, `delivered` | `null` | no (control) |
-| `shape` | `scope`, `pause` | `shape` | yes, `pause` |
+| `shape` | `scope`, `pause` | `shape` | no, paused |
 | `deliver` | `scope`, `shaped`, `pause` | `deliver` | not judged |
 | `done` | `scope`, `shaped`, `delivered`, `pause` | `done` | not judged |
 | `pending` | `scope`, `pending` | `shape` | yes, `pending` |
@@ -1290,8 +1290,8 @@ last 24 hours.
 The `failed` fixture's `nibfin-script` fails every `shape-author` and `repair` run on the `scripted`
 provider (R8.26), and is filed only when every Runner slot is on `scripted`. The scenario waits up to
 30 min until it has stopped: open with `pending`, no job of it running or held, no queued or running job
-of it in the Worker's job list on any host, its newest record (`gh nibfin status --json`) failed, and all
-of that still so 2 min later. Queued work of other Issues, commits and Repositories does not count. A
+of it in the Worker's job list on any host, its newest record (`gh nibfin status --json`), successful
+`route` jobs left out, failed, and all of that still so 2 min later. Queued work of other Issues, commits and Repositories does not count. A
 queue that cannot be read, or a job list that is missing or names fewer jobs than the Worker counts, is
 not taken as no job of the fixture. A timeout's reason lists the fixture's remaining jobs apart from the
 Worker's other work, naming no Repository but the sandboxes.
@@ -1307,7 +1307,10 @@ Worker's other work, naming no Repository but the sandboxes.
 - **R14.19:** `summary.open` and `summary.stages` agree with the Issues returned, each `summary.issues`
   entry has its Issue's `stage` and `repair.state`, and the station (`summary.stations`) and queue
   (`health.worker.queue`) numbers, when returned, are non-negative integers with busy ≤ total and online ≤
-  total stations. The `pause` fixture has `pause: true`; the `pending` one has `pending: true` outside
+  total stations. In both answers `summary.needs_you` counts the listed Issues labelled `pending` whose
+  `repair.state` is not `repairing`, one whose pending state was not read (it has no `repair`) included, and
+  `summary.paused` the other listed Issues labelled `pause`, so an Issue with both labels is in one count
+  only: waiting, or paused while `repairing`. The `pause` fixture has `pause: true` and `pending: false`; the `pending` one has `pending: true` outside
   `repairing`; the `failed` one has a failed newest job agreeing with the Worker record and `latestRun`
   `failed`; the controls have neither label and no failed `latestRun`.
 - **R14.37:** in both answers, `summary.repeated` is an array naming exactly the listed Issues, not only
@@ -1324,8 +1327,9 @@ Worker's other work, naming no Repository but the sandboxes.
   answer's `liveJobs`: `running` when a job of it runs; otherwise `queued` when its first one waits for
   `NEXT_EVENT` and `waiting` for any other code; and `null` without one or with `jobsError`.
 - **R14.40:** in both answers, each Issue has at most one entry under `jobs`, which matches the newest
-  Worker record of it by stage, result and end second (any of those sharing that second); none is shown
-  without a record or missing with one. In `view_person`, every `blockedBy` entry is `OPEN`, and
+  Worker record of it, `route` jobs with the result `success` left out, by stage, result and end second
+  (any of those sharing that second); none is shown without such a record, also when only successful
+  `route` records exist, or missing with one. R14.37 still counts all records. In `view_person`, every `blockedBy` entry is `OPEN`, and
   `deliver`'s names only `blocking`.
 
 An answer that agrees with the records read before or after it is right for R14.37 and R14.40. A difference
@@ -1402,7 +1406,7 @@ shows it.
 Names of the account's other repositories are hidden in reasons and samples. While the Worker does not
 implement R14.27, `initialize` gets 401: the scenario is a precondition not reached and writes nothing.
 
-**`mcp-issue-card`** (Linux, R14.20) judges the data behind the MCP App's Issue card and the answer it
+**`mcp-issue-card`** (Linux, R14.20, R14.41) judges the data behind the MCP App's Issue card and the answer it
 writes. As the card does, it reads `view_repo` for the execution sandbox and answers a waiting choice
 through `exclusion`: a preview with `option` or `reply`, then the same with the preview's `ref` and
 `yes: true`. The `answer` tool is not used: it refuses an Issue that has an exclusion record, which a
@@ -1422,10 +1426,13 @@ It files these fixtures, assigned to the test owner, and closes them as not plan
   stage its labels give. Every Issue's `openBlockers` is the count of `OPEN` entries in its `blockedBy`,
   and the blocked fixture's is 1 with both blockers listed. The two choices and the auto fixture have
   their `jobs` newest first, the newest one equal to the Worker's newest record
-  (`gh nibfin status --json`); the held repair is in `liveJobs` with `latestRun` `running`.
+  (`gh nibfin status --json`), `route` jobs with the result `success` left out, and none when only those
+  exist; the held repair is in `liveJobs` with `latestRun` `running`.
 - **The options:** `view_repo` (`repair.state` `choose`, with the record's URL) and the `exclusion` read
-  (`waiting-for-choice`, with a `ref` and `can_answer`) list the two scripted options with only the first
+  (with a `ref` and `can_answer`) list the two scripted options with only the first
   recommended.
+- **The state names (R14.41):** the `exclusion` read's `state` is the name `view_repo` uses:
+  `choose` for a waiting choice and `repairing` for the auto fixture.
 - **自動排除中:** shown as `repairing` with its reason and no options. An answer is refused with
   `NOT_WAITING_FOR_CHOICE` and writes nothing. The fixture is then closed, which stops its held Job.
 - **The answers:** one choice is answered with the recommended option, the other in words unique to the

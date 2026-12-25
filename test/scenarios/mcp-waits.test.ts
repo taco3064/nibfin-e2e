@@ -72,6 +72,14 @@ test('unrelated queued work holds neither wait', async () => {
   equal(b.min, 1);
 });
 
+test('a successful route job after the failed one does not keep the wait going', async () => {
+  const routed = { ...failed, stage: 'route', result: 'success', startedAt: failed.endedAt, endedAt: '2026-11-26T10:02:00Z' };
+  const a = await settled(() => ({ records: [failed, routed], queued: 0 }));
+  ok('records' in a.out, JSON.stringify(a.out));
+  equal(a.min, 2);
+  equal('records' in a.out ? a.out.records.length : 0, 2);
+});
+
 test("the fixture's own queued or running work holds both waits and is named apart from other work", async () => {
   for (const own of [job({ waiting: 'NO_FREE_SLOT' }), job({ state: 'running', host: 'other' })]) {
     const at = () => shows(2, [own, unrelated[1] as object]);
