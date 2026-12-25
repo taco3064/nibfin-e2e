@@ -1,7 +1,8 @@
 // Proposal R14.20: the data behind the MCP App's Issue card and the answer it writes, through the
 // staging Worker's `/mcp`. The card reads `view_repo` and answers a waiting choice through the
 // `exclusion` tool (preview, then `yes` with its `ref`); the `answer` tool refuses an Issue that has
-// an exclusion record, which a waiting choice always has. The fixtures' Jobs run on the test-only
+// an exclusion record, which a waiting choice always has. The `exclusion` read must name the Issue's
+// state as `view_repo` does (R14.41). The fixtures' Jobs run on the test-only
 // `scripted` provider (R8.26). Only the data is judged, never the in-chat card (R8.15).
 import { throwIfAborted } from '../../src/abort.ts';
 import { STAGING_WORKER_URL, requireEnv } from '../../src/host/config.ts';
@@ -32,6 +33,7 @@ import {
   cardProblems,
   chooseReadProblems,
   chooseViewProblems,
+  exclusionStateProblems,
   issueOf,
   jobProblems,
   previewProblems,
@@ -71,7 +73,7 @@ function dataOf(a: McpToolAnswer): Json | string {
 export function mcpIssueCard(host: HostServices): Scenario {
   return {
     id: 'mcp-issue-card',
-    rules: ['R14.20'],
+    rules: ['R14.20', 'R14.41'],
     platforms: ['linux'],
     requires: ['nibfin'],
     limitMs: 60 * MIN,
@@ -242,8 +244,8 @@ export function mcpIssueCard(host: HostServices): Scenario {
         if (a.structuredContent) ctx.sample?.(`${ID}-${sample}`, callOf(tool, args), JSON.stringify(a.structuredContent));
         return a;
       };
-      const fail = (tool: string, args: Json, problems: string[]) => {
-        for (const p of problems) c.fail('R14.20', `${callOf(tool, args)}: ${p}`);
+      const fail = (tool: string, args: Json, problems: string[], rule = 'R14.20') => {
+        for (const p of problems) c.fail(rule, `${callOf(tool, args)}: ${p}`);
       };
 
       /** Runs one fixture's tool calls; a throw is a failure that names the fixture, and the rest still runs. */
@@ -359,14 +361,19 @@ export function mcpIssueCard(host: HostServices): Scenario {
       }
       for (const f of choose) {
         const read = reads.get(f.number);
-        if (read && rest.has(f.number)) fail('exclusion', { repo, issue: f.number }, chooseReadProblems(read, f));
+        if (!read || !rest.has(f.number)) continue;
+        fail('exclusion', { repo, issue: f.number }, exclusionStateProblems(read, f, 'choose'), 'R14.41');
+        fail('exclusion', { repo, issue: f.number }, chooseReadProblems(read, f));
       }
 
       // ---- 自動排除中 cannot be answered ----
       if (auto && rest.has(auto.number)) {
         const f = auto;
         const read = reads.get(f.number);
-        if (read) fail('exclusion', { repo, issue: f.number }, autoReadProblems(read, f));
+        if (read) {
+          fail('exclusion', { repo, issue: f.number }, exclusionStateProblems(read, f, 'repairing'), 'R14.41');
+          fail('exclusion', { repo, issue: f.number }, autoReadProblems(read, f));
+        }
         const args = { repo, issue: f.number, option: 1 };
         await onFixture(f, async () => {
           const was = await restOf(f.number);

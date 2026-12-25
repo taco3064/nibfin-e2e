@@ -114,7 +114,23 @@ test('two finished jobs, an older one, a missing one and one without a record fa
   match(jobsOf([job(14, 'success', 'shape'), job(12)]), /2 finished jobs under jobs/);
   match(jobsOf([job(12)]), /gives o\/r#1 the finished job .*12:00.*newest Worker record is .*14:00/);
   match(jobsOf([]), /gives o\/r#1 no finished job/);
-  match(judged([redone()], [], around(status([]))).jobs.join(), /has no record of it/);
+  match(judged([redone()], [], around(status([]))).jobs.join(), /no Worker record counts as the newest finished job/);
+});
+
+test('a successful route job does not hide the failed one, and a failed route job counts', () => {
+  const records = [record(10, 'JOB_FAILED', 'shape'), record(12, 'success', 'route')];
+  const jobsOf = (jobs: Json[], of = records) => judged([redone({ jobs })], [], around(status(of))).jobs.join();
+  equal(jobsOf([job(10, 'JOB_FAILED', 'shape')]), '');
+  match(jobsOf([job(12, 'success', 'route')]), /finished job .*"route".*newest Worker record is .*JOB_FAILED/);
+  match(jobsOf([]), /no finished job/);
+
+  const failedRoute = [record(10, 'success', 'shape'), record(12, 'JOB_FAILED', 'route')];
+  equal(jobsOf([job(12, 'JOB_FAILED', 'route')], failedRoute), '');
+  match(jobsOf([job(10, 'success', 'shape')], failedRoute), /newest Worker record is .*"route"/);
+
+  const only = [record(12, 'success', 'route')];
+  equal(jobsOf([], only), '');
+  match(jobsOf([job(12, 'success', 'route')], only), /no Worker record counts as the newest finished job/);
 });
 
 test('a closed blocker fails in view_person only', () => {

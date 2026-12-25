@@ -1,4 +1,4 @@
-// The mcp-issue-card scenario (Proposal R14.20): its judges and its refusal to write without an MCP
+// The mcp-issue-card scenario (Proposal R14.20, R14.41): its judges and its refusal to write without an MCP
 // session.
 import { deepEqual, equal, match, ok } from 'node:assert/strict';
 import { test } from 'node:test';
@@ -14,6 +14,7 @@ import {
   cardProblems,
   chooseReadProblems,
   chooseViewProblems,
+  exclusionStateProblems,
   jobProblems,
   previewProblems,
   unchangedProblems,
@@ -95,6 +96,24 @@ test('the latest job is the newest record and a running job is shown', () => {
   match(jobProblems(running, f, [], [], idle).problems.join(), /no job of it runs/);
 });
 
+test('a successful route job is not the latest job', () => {
+  const routed = (n: number, result = 'success'): IssueJob => ({ ...record(n, result), stage: 'route' });
+  const failed = record(3, 'AGENT_RUN_FAILED');
+  const records = [failed, routed(5)];
+  const shown = (...jobs: Json[]) => jobProblems(viewOf({ jobs }), f, records, records, idle);
+  deepEqual(shown(job(3, { result: 'AGENT_RUN_FAILED' })), { problems: [], notReached: [] });
+  match(shown(job(5, { stage: 'route' })).problems.join(), /newest job .*"route".*newest Worker record is .*AGENT_RUN_FAILED/);
+
+  const failedRoute = [failed, routed(5, 'JOB_FAILED')];
+  const view = viewOf({ jobs: [job(5, { stage: 'route', result: 'JOB_FAILED' })] });
+  deepEqual(jobProblems(view, f, failedRoute, failedRoute, idle).problems, []);
+
+  const only = [routed(5)];
+  deepEqual(jobProblems(viewOf({ jobs: [] }), f, only, only, idle), { problems: [], notReached: [] });
+  const given = jobProblems(viewOf({ jobs: [job(5, { stage: 'route' })] }), f, only, only, idle);
+  match(given.problems.join(), /no Worker record counts as the newest finished job/);
+});
+
 test('the card job and the record are compared by the whole second of their end', () => {
   const ended = (endedAt: string, more: Partial<IssueJob> = {}): IssueJob => ({ ...record(5), endedAt, ...more });
   const view = viewOf({ jobs: [job(5, { endedAt: '2026-12-13T10:05:00.661Z' })] });
@@ -109,7 +128,7 @@ const options = (recommended: number[]) => DECISION_OPTIONS.map((o, i) => ({ tit
 const chooseView = (repair: Json = {}, more: Json = {}) =>
   viewOf({ pending: true, repair: { state: 'choose', record: 'r', options: options([1]), ...repair } }, { state: 'choose' }, more);
 const chooseRead = (more: Json = {}): Json => ({
-  state: 'waiting-for-choice',
+  state: 'choose',
   options: options([1]),
   record: { ref: 'abc' },
   you: { can_answer: true },
@@ -128,6 +147,13 @@ test('a waiting choice lists the two options with only the first recommended, to
   match(chooseViewProblems(chooseView({}, { permission: 'READ' }), f, 'r').join(), /permission "READ"/);
 });
 
+test('the exclusion read names the state as view_repo does', () => {
+  deepEqual(exclusionStateProblems(chooseRead(), f, 'choose'), []);
+  deepEqual(exclusionStateProblems({ state: 'repairing' }, f, 'repairing'), []);
+  match(exclusionStateProblems(chooseRead({ state: 'waiting-for-choice' }), f, 'choose').join(), /state "waiting-for-choice", expected "choose"/);
+  match(exclusionStateProblems({ state: 'needs-person' }, f, 'repairing').join(), /state "needs-person", expected "repairing"/);
+});
+
 const tool = (more: Partial<McpToolAnswer>): McpToolAnswer => ({
   call: 'POST /mcp tools/call exclusion',
   status: 200,
@@ -141,7 +167,7 @@ test('an Issue in 自動排除中 is shown and refuses an answer', () => {
   deepEqual(autoViewProblems(viewOf({ repair: { state: 'repairing', reason: 'why' } }), f), []);
   match(autoViewProblems(viewOf({ repair: { state: 'choose', reason: 'why', options: options([1]) } }), f).join('; '), /"choose".*expected none/);
   deepEqual(autoReadProblems({ state: 'repairing', options: [] }, f), []);
-  match(autoReadProblems({ state: 'waiting-for-choice', options: options([1]) }, f).join('; '), /waiting-for-choice.*expected none/);
+  match(autoReadProblems({ state: 'choose', options: options([1]) }, f).join('; '), /has options .*expected none/);
   deepEqual(autoRefusalProblems(tool({ isError: true, structuredContent: { code: 'NOT_WAITING_FOR_CHOICE' } }), f), []);
   deepEqual(autoRefusalProblems(tool({ isError: true, text: 'NOT_WAITING_FOR_CHOICE: repairing' }), f), []);
   match(autoRefusalProblems(tool({ structuredContent: { ref: 'abc' } }), f).join(), /got an answer: \{"ref":"abc"\}/);

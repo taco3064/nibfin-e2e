@@ -35,6 +35,7 @@ import {
 import type { Fixture, Judged, Need, Stage, View } from './status-checks.ts';
 import { awaitSearch, fileManualFixtures, readManualState } from './manual-issues.ts';
 import { manualIssueProblems, openBlockerProblems } from './manual-issues-checks.ts';
+import { newestRecords } from './newest-record.ts';
 import { jobRecordProblems, nextJobProblems } from './status-jobs-checks.ts';
 import type { Around, StatusRead } from './status-jobs-checks.ts';
 
@@ -81,8 +82,8 @@ type Filed = Fixture & { labels: string[] };
 
 /**
  * Waits until the failed fixture has stopped: open with `pending`, no job of it running or held,
- * no queued or running job of it listed by the Worker on any host and its newest record a failed
- * one, and still so `SETTLE_HOLD_MS` later. Work of other Issues does not count; a job list that
+ * no queued or running job of it listed by the Worker on any host and its newest record, successful
+ * `route` jobs left out, a failed one, and still so `SETTLE_HOLD_MS` later. Work of other Issues does not count; a job list that
  * cannot rule out work of the fixture does. Returns the records then read, or why not.
  */
 export async function settle(
@@ -107,7 +108,7 @@ export async function settle(
       const records = (await readFinishedJobs(host, [f.repo], since)).filter(
         (j) => j.repo === f.repo && j.issue === f.number,
       );
-      const record = [...records].sort((a, b) => Date.parse(b.endedAt ?? '') - Date.parse(a.endedAt ?? ''))[0];
+      const [record] = newestRecords(records);
       const queue = issueQueue(s, [{ repo: f.repo, n: f.number }], names);
       last =
         `${issue ? issue.state : 'not listed'}, labels [${labels.join(', ')}]; ` +
@@ -370,8 +371,8 @@ export function mcpStatus(host: HostServices): Scenario {
           'view_person and view_repo return R5.47-compatible data without local image or memory data; every Issue has the ' +
             'stage its labels give and runs null; the summary counts agree with the Issues; each Issue has its next job and ' +
             'at most its newest finished job, and summary.repeated agrees with the Worker records; view_person lists the ' +
-            'manual Issue fixtures apart and no closed blocker; the pause, pending and failed-job fixtures are marked as ' +
-            'needing the user and the controls are not',
+            'manual Issue fixtures apart and no closed blocker; the pause fixture is marked as paused, the pending and ' +
+            'failed-job fixtures as needing the user and the controls as neither',
         ),
         notes.join('; '),
       );

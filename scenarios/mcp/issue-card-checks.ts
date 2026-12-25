@@ -1,5 +1,5 @@
 // The judges of the mcp-issue-card scenario: the data behind the MCP App's Issue card and the answer
-// it writes, against Proposal R14.20. The data is `view_repo`'s and the `exclusion` tool's, and the
+// it writes, against Proposal R14.20 and, for the `exclusion` tool's state names, R14.41. The data is `view_repo`'s and the `exclusion` tool's, and the
 // GitHub reads are what they are held to. Each returns its problems without a rule id.
 import { isDeepStrictEqual } from 'node:util';
 import { decisionOption, ownWordsComment } from '../dashboard/checks.ts';
@@ -7,6 +7,7 @@ import { DECISION_OPTIONS } from '../dashboard/decision.ts';
 import { redact } from '../lib/check.ts';
 import type { IssueJob } from '../lib/issue-jobs.ts';
 import type { McpToolAnswer } from '../lib/mcp.ts';
+import { newestRecords } from './newest-record.ts';
 import { expectedStage } from './status-checks.ts';
 import type { Judged } from './status-checks.ts';
 
@@ -115,7 +116,6 @@ const endOf = (j: { endedAt?: unknown }) => Date.parse(String(j.endedAt));
 // The card gives end times in milliseconds and `gh nibfin status --json` in whole seconds with the
 // fraction dropped, so a job is held to its record by the whole second, the precision both share.
 const endSecond = (j: { endedAt?: unknown }) => Math.floor(endOf(j) / 1000);
-const newest = (records: IssueJob[]): IssueJob | undefined => [...records].sort((a, b) => endSecond(b) - endSecond(a))[0];
 const jobKey = (j: { stage?: unknown; result?: unknown; endedAt?: unknown } | undefined) =>
   j ? [j.stage, j.result, endSecond(j)] : [];
 
@@ -149,14 +149,17 @@ export function jobProblems(
       if (typeof j.stage !== 'string' || typeof j.result !== 'string' || Number.isNaN(Date.parse(String(j.startedAt))) || Number.isNaN(endOf(j)))
         say(`has a job without a stage, result and ISO times: ${quote(j)}`);
     if (jobs.some((j, i) => i > 0 && endOf(j) > endOf(jobs[i - 1] as Json))) say(`has jobs not newest first: ${quote(jobs)}`);
-    const [a, b] = [newest(before), newest(after)];
+    const [a, b] = [newestRecords(before)[0], newestRecords(after)[0]];
     if (!isDeepStrictEqual(jobKey(a), jobKey(b))) unread('its newest Worker record changed while the view was read');
     else {
       const shown = jobs[0];
       if (!isDeepStrictEqual(jobKey(shown), jobKey(a)))
         say(
-          `has newest job ${quote(shown)}, but the newest Worker record is ` +
-            quote(a && { stage: a.stage, result: a.result, endedAt: a.endedAt }),
+          `has newest job ${quote(shown)}, but ` +
+            (a
+              ? `the newest Worker record is ${quote({ stage: a.stage, result: a.result, endedAt: a.endedAt })}, ` +
+                'with successful route jobs left out'
+              : 'no Worker record counts as the newest finished job, with successful route jobs left out'),
         );
     }
   }
@@ -201,10 +204,14 @@ export function chooseViewProblems(view: Json, f: CardFixture, record: string): 
   return problems.map((p) => `${nameOf(f)} ${p}`);
 }
 
-/** A 等你選擇 fixture in the `exclusion` read. */
+/** The state an `exclusion` read gives, which must be the same name `view_repo` uses for it. */
+export function exclusionStateProblems(read: Json, f: CardFixture, expected: 'choose' | 'repairing'): string[] {
+  return read.state === expected ? [] : [`${nameOf(f)} has state ${quote(read.state)}, expected "${expected}"`];
+}
+
+/** A 等你選擇 fixture in the `exclusion` read, apart from its state. */
 export function chooseReadProblems(read: Json, f: CardFixture): string[] {
   const problems: string[] = [];
-  if (read.state !== 'waiting-for-choice') problems.push(`has state ${quote(read.state)}, expected "waiting-for-choice"`);
   problems.push(...optionProblems(read.options));
   const ref = object(read.record).ref;
   if (typeof ref !== 'string' || !ref) problems.push(`has record.ref ${quote(ref)}, expected a non-empty string`);
@@ -225,10 +232,9 @@ export function autoViewProblems(view: Json, f: CardFixture): string[] {
   return problems.map((p) => `${nameOf(f)} ${p}`);
 }
 
-/** The 自動排除中 fixture in the `exclusion` read. */
+/** The 自動排除中 fixture in the `exclusion` read, apart from its state. */
 export function autoReadProblems(read: Json, f: CardFixture): string[] {
   const problems: string[] = [];
-  if (read.state !== 'repairing') problems.push(`has state ${quote(read.state)}, expected "repairing"`);
   if (objects(read.options).length) problems.push(`has options ${quote(read.options)}, expected none`);
   return problems.map((p) => `${nameOf(f)} ${p}`);
 }

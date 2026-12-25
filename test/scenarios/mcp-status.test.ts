@@ -86,6 +86,8 @@ const repoView = (issues: Record<string, unknown>[], more: Record<string, unknow
   issues,
   summary: {
     open: issues.length,
+    needs_you: 0,
+    paused: 0,
     stages: {
       shape: issues.filter((i) => i.stage === 'shape').length,
       deliver: 0,
@@ -106,10 +108,53 @@ test('summary counts must agree with the Issues, and returned numbers must be we
   const queue = { health: { worker: { answered: true, queue: { queued: -1, hostsOnline: 2, hostsTotal: 1 } } } };
   match(summaryProblems({ ...view, ...queue }, 'RepoView').join(), /queued -1.*hostsOnline 2 above/);
 
-  const person = { repos: [], summary: { open: 0, stages: { shape: 0, deliver: 0, done: 0 }, issues: [], stations: null } };
+  const person = { repos: [], summary: { open: 0, needs_you: 0, paused: 0, stages: { shape: 0, deliver: 0, done: 0 }, issues: [], stations: null } };
   deepEqual(summaryProblems(person, 'PersonView'), []);
   const busy = { ...person, summary: { ...person.summary, stations: { total: 1, busy: 2 } } };
   match(summaryProblems(busy, 'PersonView').join(), /busy 2 above summary\.stations\.total 1/);
+});
+
+// Each case: the labels, the repair state, and whether it counts as waiting or as paused.
+const COUNTED: [string[], string | undefined, number, number][] = [
+  [['scope', 'pause'], undefined, 0, 1],
+  [['Pending'], 'act', 1, 0],
+  [['pending'], 'choose', 1, 0],
+  // A pending state that was not read gives no repair.
+  [['pending'], undefined, 1, 0],
+  [['pending'], 'repairing', 0, 0],
+  [['pending', 'Pause'], 'act', 1, 0],
+  [['pending', 'pause'], undefined, 1, 0],
+  [['pending', 'pause'], 'repairing', 0, 1],
+  [['scope'], undefined, 0, 0],
+];
+
+test('each listed Issue is counted in at most one of needs_you and paused, in both views', () => {
+  for (const [labels, state, needsYou, paused] of COUNTED) {
+    const issue = { number: 1, stage: 'shape', labels, ...(state ? { repair: { state } } : {}) };
+    const base = repoView([issue]);
+    Object.assign(base.summary.issues[0] ?? {}, { state: state ?? null });
+    const views = { RepoView: base, PersonView: { repos: [{ repo: 'o/r', issues: [issue] }], summary: base.summary } };
+    Object.assign(base.summary.issues[0] ?? {}, { repo: 'o/r' });
+    const of = (view: 'RepoView' | 'PersonView', counts: object) =>
+      summaryProblems({ ...views[view], summary: { ...base.summary, ...counts } }, view);
+    for (const view of ['RepoView', 'PersonView'] as const) {
+      const what = `${view} ${labels.join()} ${String(state)}`;
+      deepEqual(of(view, { needs_you: needsYou, paused }), [], what);
+      match(of(view, { needs_you: needsYou + 1, paused }).join(), /summary\.needs_you/, what);
+      match(of(view, { needs_you: needsYou, paused: paused + 1 }).join(), /summary\.paused/, what);
+    }
+  }
+});
+
+test('paused Issues counted as waiting, an Issue in both counts and an absent count fail', () => {
+  const listed = (labels: string[]) => repoView([{ number: 1, stage: 'shape', labels }]);
+  const counted = (labels: string[], counts: object) => {
+    const view = listed(labels);
+    return summaryProblems({ ...view, summary: { ...view.summary, ...counts } }, 'RepoView').join('; ');
+  };
+  match(counted(['pause'], { needs_you: 1, paused: 0 }), /needs_you 1, but the listed Issues give 0.*paused 0, but .* give 1/);
+  match(counted(['pending', 'pause'], { needs_you: 1, paused: 1 }), /^has summary\.paused 1, but the listed Issues give 0$/);
+  match(counted([], { needs_you: undefined, paused: undefined }), /needs_you absent.*paused absent/);
 });
 
 const fixture = (number: number, need?: Fixture['need']): Fixture => ({
@@ -146,6 +191,24 @@ test('each needs-you fixture is marked by its data and the control is not', () =
   Object.assign(wrong.summary.issues[3] ?? {}, { latestRun: 'failed' });
   const { problems } = needsYouProblems(wrong, 'RepoView', needs, [record]);
   equal(problems.length, 5, problems.join('; '));
+});
+
+test('a pause fixture that is also pending is not among the paused', () => {
+  const view = marked();
+  Object.assign(view.issues[0] ?? {}, { pending: true });
+  match(needsYouProblems(view, 'RepoView', needs, [record]).problems.join(), /pause fixture .* pending true, expected false/);
+});
+
+test('a successful route job after the failed one is not the newest record', () => {
+  const route: IssueJob = { ...record, stage: 'route', result: 'success', endedAt: '2026-12-01T12:00:00Z' };
+  const records = [record, route];
+  deepEqual(needsYouProblems(marked(), 'RepoView', needs, records), { problems: [], notReached: [] });
+
+  const hidden = marked();
+  Object.assign(hidden.issues[2] ?? {}, { jobs: [{ stage: 'route', result: 'success', endedAt: route.endedAt }] });
+  match(needsYouProblems(hidden, 'RepoView', needs, records).problems.join(), /newest job of stage "route".*expected the failed repair job/);
+
+  equal(needsYouProblems(marked(), 'RepoView', needs, [route]).notReached.length, 1);
 });
 
 test('a latestRun or a job that disagrees with the records fails', () => {
