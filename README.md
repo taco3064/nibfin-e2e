@@ -11,7 +11,8 @@
   <a href="https://github.com/taco3064/gh-nibfin">gh nibfin</a> ·
   <a href="https://github.com/taco3064/nibfin-e2e"><b>e2e</b></a> ·
   <a href="https://github.com/taco3064/nibfin-plugin">Plus</a> ·
-  <a href="https://nibfin.com/">Website</a>
+  <a href="https://nibfin.com/">Website</a> ·
+  <a href="https://claude.ai/directory/nibfin">Claude connector</a>
 </p>
 
 <p align="center">
@@ -25,11 +26,15 @@ Nibfin delivers software from a Proposal without anyone watching: it opens Issue
 the rules, designs and builds each change, reviews and merges it, and checks the result
 end to end against the Proposal. All state lives in Git and GitHub.
 
+With the [Claude connector](https://claude.ai/directory/nibfin), you can plan work and
+follow delivery from Claude.
+
 | Repository | Role |
 | --- | --- |
-| [nibfin-core](https://github.com/taco3064/nibfin-core) | Delivery engine: the Scope, Shape, Deliver and Accept roles, the stages, the workflows and the Job image |
-| [gh-nibfin](https://github.com/taco3064/gh-nibfin) | `gh nibfin`, the GitHub CLI extension: runners, repository setup, status and the Dashboard |
+| [nibfin-core](https://github.com/taco3064/nibfin-core) | Delivery engine: the Scope, Shape, Deliver and Accept roles, the stages, the Nibfin Worker, Nibfin MCP, the Claude Code plugins and the Job image |
+| [gh-nibfin](https://github.com/taco3064/gh-nibfin) | `gh nibfin`, the GitHub CLI extension: stations, repository setup, status and the Dashboard; also the docs website |
 | [nibfin-e2e](https://github.com/taco3064/nibfin-e2e) | End-to-end acceptance of Core and gh nibfin against the Proposal |
+| [nibfin-plugin](https://github.com/taco3064/nibfin-plugin) | Nibfin Plus, the optional App that files alerts, upgrades and errors as Issues |
 
 ## This repository
 
