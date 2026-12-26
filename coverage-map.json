@@ -308,6 +308,7 @@
   { "id": "R6.37", "notE2e": "Job 內的登入保護，由 nibfin-core 的容器測試驗" },
   { "id": "R6.38", "notE2e": "Job 內的登入保護，由 nibfin-core 的容器測試驗" },
   { "id": "R6.40", "notE2e": "Job 內的登入保護，由 nibfin-core 的容器測試驗" },
+  { "id": "R6.46", "notE2e": "Job 內的登入保護，由 nibfin-core 的容器測試驗" },
   { "id": "R6.42", "notE2e": "Job 內的登入保護，由 nibfin-core 的容器測試驗" },
   { "id": "R6.11", "platforms": ["linux"], "scenarios": ["login-command"] },
   { "id": "R6.12", "platforms": ["linux"], "scenarios": ["login-volume"] },
