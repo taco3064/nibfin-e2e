@@ -589,5 +589,7 @@
   { "id": "R14.39", "platforms": ["linux"], "scenarios": ["mcp-status"] },
   { "id": "R14.40", "platforms": ["linux"], "scenarios": ["mcp-status"] },
   { "id": "R14.41", "platforms": ["linux"], "scenarios": ["mcp-issue-card"] },
-  { "id": "R14.42", "notE2e": "有 pending 但沒有說明停止原因的留言時，排除工具的說明與下一步，由 Worker 的單元測試涵蓋" }
+  { "id": "R14.42", "notE2e": "有 pending 但沒有說明停止原因的留言時，排除工具的說明與下一步，由 Worker 的單元測試涵蓋" },
+  { "id": "R14.43", "notE2e": "給模型的安裝引導說明，R8.15 不在 e2e 驗，由 Worker 的單元測試與發布前的試用涵蓋" },
+  { "id": "R14.44", "notE2e": "setup 回覆的安裝下一步，同 R14.43 屬 R8.15 不在 e2e 驗的安裝引導，由 Worker 的單元測試與發布前的試用涵蓋" }
 ]
