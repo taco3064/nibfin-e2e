@@ -9,36 +9,30 @@ import {
   snapshotOpenIssues,
   snapshotRepos,
 } from '../dashboard/checks.ts';
-import { openIssues, sleep, until } from '../dashboard/github.ts';
-import { bodyText, defineScenario, openPage, readRunnerRows } from '../dashboard/support.ts';
+import { openIssues, sleep } from '../dashboard/github.ts';
+import { bodyText, defineScenario, openPage } from '../dashboard/support.ts';
 import { message, precondition, redact } from '../lib/check.ts';
 import { latestImageCommit, mainDigest, placeAgainstImage, placeBuild } from '../lib/image.ts';
 import type { BuildFact, ImageFact } from '../lib/image.ts';
 import { WorkerLiveError, readLiveBuild, readLiveSummary } from '../lib/worker-live.ts';
+import { capacityJudge, readCapacity } from './live-capacity.ts';
+import { WATCH_MS, judgeMessages } from './live-messages.ts';
 import {
-  GRID_NOT_JUDGED,
   PRODUCTION_WORKER_URL,
   cells,
   dataProblems,
-  gridMismatch,
   hasSummary,
   judgeUnlisted,
   liveRunners,
-  pageJobs,
   pageProblems,
-  pageStep,
   runnerSummary,
   summarySnapshot,
-  watchJobs,
   withoutWork,
 } from './live-runners.ts';
-import type { PageWatch } from './live-runners.ts';
 
 export const LIVE_URL = 'https://nibfin.com/live/';
 export const NIBFIN_REPOS = ['nibfin-core', 'gh-nibfin', 'nibfin-e2e', 'nibfin-plugin'];
 const OWNER = 'taco3064';
-/** How long the page has to show the grid and a job of the latest data. */
-const PAGE_JOB_MS = 10_000;
 
 /** Self-hosted runner names from the R9.40 repositories' recent Nibfin job records. */
 async function selfHostedRunnerNames(gh: GitHub): Promise<string[]> {
@@ -209,10 +203,10 @@ export const livePage = defineScenario({
   async run(ctx) {
     const { page } = await openPage(ctx);
     const sockets: string[] = [];
-    const frames: { at: number; data: unknown; raw: string }[] = [];
+    const frames: { connection: number; at: number; data: unknown; raw: string }[] = [];
     const scripts: string[] = [];
     page.on('websocket', (ws) => {
-      sockets.push(ws.url());
+      const connection = sockets.push(ws.url());
       ws.on('framereceived', (f) => {
         const raw = typeof f.payload === 'string' ? f.payload : f.payload.toString('utf8');
         let data: unknown;
@@ -221,7 +215,7 @@ export const livePage = defineScenario({
         } catch {
           data = undefined;
         }
-        frames.push({ at: Date.now(), data, raw });
+        frames.push({ connection, at: Date.now(), data, raw });
       });
     });
     page.on('response', (r) => {
@@ -232,54 +226,20 @@ export const livePage = defineScenario({
         );
     });
     await page.goto(LIVE_URL, { waitUntil: 'networkidle' });
-    const kinds = () => frames.map((f) => messageKind(f.data));
     const latest = () => [...frames].reverse().find((f) => messageKind(f.data) === 'snapshot')?.data;
-    // The station grid on the page, one cell per concurrent job (R9.57), is matched with the latest data
-    // until one read agrees; a busy cell's job (R9.11) is tried whenever the latest data has one the
-    // page can be judged for, until one try has judged a job. Jobs and counts change at any time.
-    const capacity = page.getByRole('region', { name: /^capacity$/i });
-    let gridMatched = false;
-    let gridMiss: string | undefined;
-    const judgeGrid = async () => {
-      if (gridMatched || !cells(liveRunners(latest()))) return;
-      const miss = await until(
-        async () => {
-          // A missing region reads as no rows, which would match a station with no cells.
-          if (!(await capacity.count())) return 'the Live page has no Capacity region';
-          const rows = await readRunnerRows(capacity);
-          return gridMismatch(rows, latest());
-        },
-        (m) => m === undefined || m === GRID_NOT_JUDGED,
-        PAGE_JOB_MS,
-        1000,
-      );
-      if (miss === undefined) gridMatched = true;
-      else if (miss !== GRID_NOT_JUDGED) gridMiss = miss;
-    };
-    let judged: PageWatch | undefined;
-    const judgePage = async () => {
-      await judgeGrid();
-      const jobs = pageJobs(latest());
-      if (judged || !jobs.length) return;
-      let watch = watchJobs(jobs);
-      await until(
-        async () => {
-          const rows = await readRunnerRows(capacity);
-          watch = pageStep(watch, rows, latest());
-          return watch;
-        },
-        (w) => !w.waiting.length,
-        PAGE_JOB_MS,
-        1000,
-      );
-      if (watch.shown || watch.waiting.length) judged = watch;
-    };
-    const end = Date.now() + 90_000;
-    while (Date.now() < end && frames.filter((f) => messageKind(f.data) === 'checked').length < 2) {
-      await judgePage();
+    // The station grid on the page (R9.57) and a busy cell's job (R9.11) are judged against the latest
+    // data while the watch runs.
+    const region = page.getByRole('region', { name: /^capacity$/i });
+    const capacity = capacityJudge(() => readCapacity(region), latest);
+    const end = Date.now() + WATCH_MS;
+    // A page check may run past the watch; a message that arrived after it does not count.
+    const watched = () => judgeMessages(frames.filter((f) => f.at <= end));
+    while (Date.now() < end && !watched().advanced) {
+      await capacity.attempt();
       await sleep(1000);
     }
-    await judgePage();
+    await capacity.finish();
+    const { gridMatched, gridMiss, judged } = capacity.result();
 
     // R9.44: the Worker pushes over WebSocket; no token reaches the browser.
     check(sockets.length, 'R9.44', 'the Live page to open a WebSocket', 'none');
@@ -290,23 +250,11 @@ export const livePage = defineScenario({
         'the socket to go to the Worker, not GitHub',
         s,
       );
-    const snapIdx = kinds().indexOf('snapshot');
-    check(snapIdx >= 0, 'R9.44', 'a snapshot message', `kinds ${kinds().join(', ') || 'none'}`);
-    // A page check may run past the watch; a message that arrived after it does not count.
-    const checked = frames.filter((f) => messageKind(f.data) === 'checked' && f.at <= end);
-    check(
-      checked.length >= 1 && frames.indexOf(checked[0] as (typeof frames)[number]) > snapIdx,
-      'R9.44',
-      'checked events after the snapshot',
-      `kinds ${kinds().join(', ')}`,
-    );
-    const ats = checked.map((f) => Date.parse(String((f.data as Record<string, unknown>).at ?? '')));
-    check(
-      ats.length >= 2 && (ats[ats.length - 1] as number) > (ats[0] as number),
-      'R9.44',
-      'checked.at advancing within 90 s',
-      ats.map((a) => (Number.isFinite(a) ? new Date(a).toISOString() : 'none')).join(', ') || 'one checked event',
-    );
+    const live = watched();
+    const within = `within ${WATCH_MS / 1000} s`;
+    check(live.snapshot, 'R9.44', `a snapshot message ${within}`, live.observed);
+    check(live.answers, 'R9.44', `a checked answer after the snapshot ${within}`, live.observed);
+    check(live.advanced, 'R9.44', `the checked time to advance ${within}`, live.observed);
     const storage = await page.evaluate(() => {
       const g = globalThis as unknown as {
         localStorage: { length: number; key(i: number): string | null; getItem(k: string): string | null };
@@ -410,6 +358,6 @@ export const livePage = defineScenario({
         ? `; station data on the production page not judged: ${runnerData.notReached.join('; ')}`
         : '',
     ].join('');
-    return `Live page: ${frames.length} messages (${checked.length} checked) from ${new URL(sockets[0] as string).host}; ${NIBFIN_REPOS.length} read-only repo views; open Issues match; no token, station or host names (${runnerNames.length} self-hosted runner names checked); ${runnerSummary(received, Boolean(judged), gridMatched)}${stationNote}`;
+    return `Live page: ${frames.length} messages (${live.answers} checked) from ${new URL(sockets[0] as string).host}; ${NIBFIN_REPOS.length} read-only repo views; open Issues match; no token, station or host names (${runnerNames.length} self-hosted runner names checked); ${runnerSummary(received, Boolean(judged), gridMatched)}${stationNote}`;
   },
 });

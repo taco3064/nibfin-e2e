@@ -13,6 +13,7 @@ import { guideInOrder, guideSteps, judgeRows, rowsWithin, slotRows, stationBusy,
 import type { JudgeRead } from '../../scenarios/dashboard/runner-checks.ts';
 import { browserLaunchOptions, readLists, readRunnerRows, readStationNow, readStationView } from '../../scenarios/dashboard/support.ts';
 import { localLog } from '../../scenarios/dashboard/updates.ts';
+import { readCapacity } from '../../scenarios/site/live-capacity.ts';
 import { childEnv } from '../../src/host/exec.ts';
 import { setup } from './kit.ts';
 import { jobId } from './nibfin-host.ts';
@@ -166,6 +167,26 @@ test('rows are read inside a given region only', async (t) => {
     { text: 'Job 2 Idle', stage: '' },
   ]);
   deepEqual(slotRows(await readRunnerRows(p)).map((r) => r.state), ['busy', 'idle']);
+});
+
+test('a Capacity region with hidden content is told apart from a shown one', async (t) => {
+  const area = (body: string) => `<section aria-labelledby="h"><h2 id="h">Capacity</h2>${body}</section>`;
+  const waiting = (old: string) =>
+    area(`<div style="visibility:hidden" aria-hidden="true">${old}</div><p>Waiting for the current data…</p>`);
+  const read = async (body: string) => {
+    const p = await render(t, body);
+    return p && readCapacity(p.getByRole('region', { name: /^capacity$/i }));
+  };
+  if (!(await render(t, ''))) return;
+  deepEqual(await read(waiting('<ul><li>Job 1 Busy</li></ul>')), { state: 'hidden' });
+  // A station with no cells draws only a sentence.
+  deepEqual(await read(waiting('<p>No station is online.</p>')), { state: 'hidden' });
+  // An element that is not displayed, and an empty one that is not visible, hide nothing.
+  deepEqual(
+    await read(area('<p style="display:none">old</p><span style="visibility:hidden"></span><ul><li>Job 1 Idle</li></ul>')),
+    { state: 'shown', rows: [{ text: 'Job 1 Idle', stage: '' }] },
+  );
+  deepEqual(await read('<p>no area</p>'), { state: 'missing' });
 });
 
 test('the Station view is read with its cards, meter, running items and one section per provider', async (t) => {

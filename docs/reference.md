@@ -1110,11 +1110,15 @@ text only, and the Dashboard's responses are never mocked or intercepted.
   number, stage) fail whatever the placement.
 - **The grid (R9.57).** The page's "Capacity" region must show one cell for each concurrent job, as
   many of them busy as the data says. It has 10 seconds a try to agree with the latest data, and passes
-  when any read agreed. A page without that region fails.
-- **The busy cells (R9.11).** When the latest data has a job, the Capacity region has 10 seconds to
-  show those facts in one busy cell. A job that leaves its cell or takes another stage meanwhile is no
-  failure. The page gives its busy cells the jobs in list order, so only the first jobs, as many as
-  there are busy cells, are judged on the page.
+  when any read agreed. A page without that region fails. While the stored data is old, the page keeps
+  the region's content but does not show it until a check answers. A try does not start while the
+  content is hidden, and a hidden read is no mismatch. After the watch, the last try waits up to 10
+  seconds for the content to be shown; an area that was never shown fails, saying it stayed hidden.
+- **The busy cells (R9.11).** When the latest data has a job, the Capacity region has 10 seconds, while
+  the page shows its content, to show those facts in one busy cell. A hidden read is no missing job, and
+  a try that ends on one leaves the jobs still waiting to a later try. A job that leaves its cell or
+  takes another stage meanwhile is no failure. The page gives its busy cells the jobs in list order, so
+  only the first jobs, as many as there are busy cells, are judged on the page.
 - **Names (R9.11).** No station or host name may be in the staging summary, the production data or on the page. The Owner's names are
   not public, so what is checked is that no station, host or machine key of the data has a value and
   that no self-hosted runner name of the Nibfin job records appears. An unknown station name in other
