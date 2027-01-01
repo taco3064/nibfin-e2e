@@ -101,7 +101,8 @@ jobs:
           DELIVERED_ISSUE: ${{ github.event.client_payload.issue }}
           VERIFIED_SHA: ${{ github.event.client_payload.sha }}
         run: |
-          set -uo pipefail
+          # GitHub runs the script with `-e`; +e lets a failing command reach the lines after it.
+          set +e -uo pipefail
           args=()
           if [[ "$EVENT" == repository_dispatch ]]; then
             [[ "$DELIVERED_REPO" =~ ^taco3064/(nibfin-core|gh-nibfin|nibfin-e2e)$ ]] \
@@ -191,7 +192,8 @@ jobs:
           E2E_APP_READ_TOKEN: ${{ github.token }}
           COMMIT: ${{ needs.select.outputs.commit }}
         run: |
-          set -uo pipefail
+          # GitHub runs the script with `-e`; +e lets a failing command reach the lines after it.
+          set +e -uo pipefail
           # --result rewrites result.json after every finished step, scenario and teardown,
           # so a leg cancelled by a newer retest (Proposal R8.28) keeps what it recorded.
           npm run --silent e2e -- --plan gate/plan.json --gh-nibfin-commit "$COMMIT" --result result.json
@@ -211,7 +213,8 @@ jobs:
           # Read-only: the report reads this run and its jobs; Nibfin Plus files the requests (R13.4).
           NIBFIN_GITHUB_TOKEN: ${{ github.token }}
         run: |
-          set -uo pipefail
+          # GitHub runs the script with `-e`; +e lets a failing command reach the lines after it.
+          set +e -uo pipefail
           mkdir -p leg
           [[ -f result.json ]] && cp result.json leg/
           # --requests-out writes, as data, every request this leg files (README "Requests file").
@@ -260,7 +263,8 @@ jobs:
           # Read-only: the report reads this run and its jobs; Nibfin Plus files the requests (R13.4).
           NIBFIN_GITHUB_TOKEN: ${{ github.token }}
         run: |
-          set -uo pipefail
+          # GitHub runs the script with `-e`; +e lets a failing command reach the lines after it.
+          set +e -uo pipefail
           mkdir -p results
           plan=()
           [[ -f gate/plan.json ]] && plan=(--plan gate/plan.json)
